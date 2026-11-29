@@ -43,5 +43,8 @@ RUN git clone -q https://github.com/mattpocock/skills /tmp/mps \
  && cp /tmp/mps/LICENSE /home/pwuser/.claude/skills/LICENSE-mattpocock-skills \
  && rm -rf /tmp/mps
 
+# Claude wartet im Druckmodus auf Hintergrund-Agenten statt sie nach 10 Minuten abzubrechen (Abbruch PROJ-1, Budricks/entscheidungs-eingang#2, 29.11.2026). Die Job-Zeitgrenze der Factory bleibt der Schutz.
+ENV CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0
+
 WORKDIR /work
 ENTRYPOINT ["/factory/entrypoint.sh"]
