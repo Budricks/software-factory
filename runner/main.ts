@@ -32,6 +32,11 @@ export type Config = {
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  /**
+   * Netz-Vorabprüfung vor jedem Job-Start: Ein Container aus dem Job-Image muss api.anthropic.com und api.github.com erreichen.
+   * Standard: an, ohne Neustart. restartCommand: einmaliger Neustart der Docker-VM pro Ausfall, z. B. ["colima", "restart", "factory"].
+   */
+  netCheck?: { enabled?: boolean; restartCommand?: string[] };
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -624,13 +629,14 @@ async function improveRunning(cfg: Config): Promise<boolean> {
   return running;
 }
 
-async function maybeImprove(cfg: Config, freeSlots: number) {
+async function maybeImprove(cfg: Config, freeSlots: number, net: NetGate) {
   if (freeSlots <= 0) return;
   const requested = join(cfg.dataDir, "improve-requested");
   const lastRun = join(cfg.dataDir, "improve-last");
   const days = cfg.improve?.everyDays;
   const due = !!days && (!existsSync(lastRun) || Date.now() - statSync(lastRun).mtimeMs > days * 86400000);
   if (!existsSync(requested) && !due) return;
+  if (!(await net.ok())) return; // Anforderung bleibt liegen, nächster Durchlauf versucht es erneut
   rmSync(requested, { force: true });
   if (!cfg.factoryRepo) { log("improve:error", { error: "factoryRepo fehlt in der Config" }); return; }
   writeFileSync(lastRun, new Date().toISOString());
@@ -651,6 +657,60 @@ async function maybeImprove(cfg: Config, freeSlots: number) {
   log("improve:started", { repo: cfg.factoryRepo });
 }
 
+// ---------- Netz-Vorabprüfung ----------
+// Nach einem Neustart des Hosts kann die Docker-VM (z. B. Colima) hochkommen, ohne dass Container Netz haben.
+// Jeder Lauf endet dann nach Sekunden ohne Ergebnis und ohne Hinweis auf die Ursache. Deshalb prüft der Runner
+// vor dem ersten Job-Start eines Durchlaufs, ob ein Container aus dem Job-Image die beiden Dienste erreicht.
+// Ohne Netz startet kein Job: Die Issues bleiben in ihrem Status und kommen beim nächsten Durchlauf dran.
+
+export const NET_HOSTS = ["api.anthropic.com", "api.github.com"];
+export const NET_DOWN_MESSAGE = "Container ohne Netz – Colima neu starten";
+let netRestartTried = false; // einmaliger Neustart pro Ausfall, zurückgesetzt, sobald das Netz wieder da ist
+export const resetNetState = () => { netRestartTried = false; };
+
+/** Startet einen kurzen Container aus dem Job-Image und fragt beide Dienste an. Jede HTTP-Antwort zählt als erreichbar. */
+export async function probeContainerNetwork(cfg: Config): Promise<{ ok: boolean; detail: string }> {
+  const script = NET_HOSTS.map((h) => `printf '%s=' ${h}; curl -s -o /dev/null -m 10 -w '%{http_code}\\n' https://${h}/ || echo 000`).join("; ");
+  try {
+    const out = await docker(["run", "--rm", "--label", "sf.netcheck=1", "--entrypoint", "sh", cfg.image, "-c", script], undefined, 2 * 60_000);
+    const codes: Record<string, string> = {};
+    for (const line of out.split("\n")) {
+      const [host, code] = line.trim().split("=");
+      if (host && code !== undefined) codes[host] = code.slice(0, 3);
+    }
+    const ok = NET_HOSTS.every((h) => /^[1-5]\d\d$/.test(codes[h] ?? ""));
+    return { ok, detail: NET_HOSTS.map((h) => `${h}=${codes[h] ?? "?"}`).join(", ") };
+  } catch (e) {
+    return { ok: false, detail: `Prüf-Container nicht startbar: ${redact(String(e)).slice(0, 300)}` };
+  }
+}
+
+/** Prüft das Netz; bei Ausfall optional ein einziger Neustart der Docker-VM (nur wenn gerade kein Lauf aktiv ist). */
+async function ensureNetwork(cfg: Config, canRestart: boolean): Promise<boolean> {
+  let r = await probeContainerNetwork(cfg);
+  if (r.ok) { netRestartTried = false; return true; }
+  const cmd = cfg.netCheck?.restartCommand;
+  if (cmd?.length && canRestart && !netRestartTried) {
+    netRestartTried = true;
+    log("net:restarting", { command: cmd.join(" "), detail: r.detail });
+    try { await run(cmd, { timeoutMs: 10 * 60_000 }); }
+    catch (e) { log("net:restart-error", { error: redact(String(e)).slice(0, 500) }); }
+    r = await probeContainerNetwork(cfg);
+    log(r.ok ? "net:restart-ok" : "net:restart-failed", { detail: r.detail });
+    if (r.ok) { netRestartTried = false; return true; }
+  }
+  log("net:down", { error: NET_DOWN_MESSAGE, detail: r.detail, hint: "Kein Job gestartet, die Issues bleiben in der Warteschlange." });
+  return false;
+}
+
+/** Prüfung höchstens einmal pro Durchlauf und nur, wenn tatsächlich ein Job starten würde. */
+export type NetGate = { ok: () => Promise<boolean> };
+export function networkGate(cfg: Config, canRestart: boolean): NetGate {
+  if (cfg.netCheck?.enabled === false) return { ok: async () => true };
+  let result: Promise<boolean> | undefined;
+  return { ok: () => (result ??= ensureNetwork(cfg, canRestart)) };
+}
+
 // ---------- Hauptschleife ----------
 
 /** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
@@ -665,7 +725,7 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   return false;
 }
 
-async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
+async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }, net: NetGate) {
   const issues: Issue[] = (await listOpenIssues(cfg, repo))
     // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
     .filter((i) => !i.parent);
@@ -741,6 +801,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (!phase) continue;
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
     if (slots.free <= 0) continue;
+    // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
+    if (!(await net.ok())) { slots.free = 0; continue; }
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
 
     if (phase === "accept") {
@@ -779,14 +841,16 @@ async function tick(cfg: Config) {
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
   const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+  // Ein Neustart der Docker-VM würde laufende Jobs abbrechen, deshalb nur, wenn keiner läuft
+  const net = networkGate(cfg, containers.length === 0 && !improving);
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
   for (const repo of cfg.repos) {
-    try { await tickRepo(cfg, repo, containers, slots); }
+    try { await tickRepo(cfg, repo, containers, slots, net); }
     catch (e) { log("repo:error", { repo, error: String(e) }); }
   }
 
-  await maybeImprove(cfg, slots.free).catch((e) => log("improve:error", { error: String(e) }));
+  await maybeImprove(cfg, slots.free, net).catch((e) => log("improve:error", { error: String(e) }));
 }
 
 async function main() {
@@ -807,6 +871,11 @@ async function main() {
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
     containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
   });
+  // Sofort sichtbar machen, ob Container Netz haben (gesperrt wird erst vor dem jeweiligen Job-Start)
+  if (cfg.netCheck?.enabled !== false) {
+    const n = await probeContainerNetwork(cfg);
+    log(n.ok ? "net:ok" : "net:down", n.ok ? { detail: n.detail } : { error: NET_DOWN_MESSAGE, detail: n.detail });
+  }
   while (true) {
     try {
       cfg = loadConfig();
