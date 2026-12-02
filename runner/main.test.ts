@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -150,17 +150,22 @@ import { finish } from "./main.ts";
 type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
 let headSha = "abc1234";
+/** Optionale Antwort pro Aufruf (Vorrang vor den Standardantworten), z. B. für Docker-Netzprüfung und Issue-Listen */
+let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
     calls.push(call);
     let out = "";
+    let code = 0;
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
+    const r = respond?.(cmd);
+    if (r) { out = r.out; code = r.code ?? 0; }
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
-      exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return 0; })(),
+      exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return code; })(),
     };
   },
 };
@@ -227,4 +232,113 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- Netz-Vorabprüfung (Docker und GitHub simuliert) ----------
+
+import { NET_DOWN_MESSAGE, probeContainerNetwork, resetNetState, tick } from "./main.ts";
+
+const isNetProbe = (cmd: string[]) => cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("sf.netcheck=1");
+const netOut = (code: string) => ({ out: `api.anthropic.com=${code}\napi.github.com=${code}\n` });
+
+/** Ein Durchlauf mit einem freigegebenen Issue, das gebaut werden soll. Liefert Aufrufe und Log-Zeilen. */
+type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean };
+async function tickWithNet(net: (n: number) => { out: string; code?: number }, o: TickOpts = {}) {
+  const config = cfg({ repos: ["a/b"], ...o.config });
+  const approved = {
+    ...issue([c("alex", `<!-- software-factory:${o.marker ?? "approved:check"} -->\nok`)]),
+    labels: [{ name: `factory:${o.status ?? "approved"}` }],
+  };
+  // Optional: ein laufender Job eines anderen Repos (belegt keinen Platz von a/b, verbietet aber den VM-Neustart)
+  const other = [{ Config: { Labels: { "sf.repo": "x/y", "sf.issue": "9", "sf.phase": "build" } },
+    State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }];
+  let probes = 0;
+  respond = (cmd) => {
+    if (isNetProbe(cmd)) return net(++probes);
+    if (cmd[0] === "docker" && cmd[1] === "ps") return { out: o.runningElsewhere && cmd.includes("label=software-factory=1") ? "sf-x-y-9\n" : "" };
+    if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify(other) };
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("closed") ? [] : [approved]) };
+    return undefined;
+  };
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  calls.length = 0;
+  try { await tick(config); } finally { console.log = orig; respond = null; }
+  return { calls: [...calls], logs, probes, config };
+}
+const jobStarts = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "run" && x.cmd.includes("-d"));
+const ghWrites = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "issue" && (x.cmd[2] === "edit" || x.cmd[2] === "comment"));
+
+test("Netzprüfung: Antworten zählen als erreichbar, 000 und Docker-Fehler nicht", async () => {
+  respond = (cmd) => (isNetProbe(cmd) ? { out: "api.anthropic.com=404\napi.github.com=200\n" } : undefined);
+  assert.equal((await probeContainerNetwork(cfg())).ok, true);
+  respond = (cmd) => (isNetProbe(cmd) ? { out: "api.anthropic.com=000\napi.github.com=200\n" } : undefined);
+  const half = await probeContainerNetwork(cfg());
+  assert.equal(half.ok, false);
+  assert.ok(half.detail.includes("api.anthropic.com=000"));
+  respond = (cmd) => (isNetProbe(cmd) ? { out: "", code: 125 } : undefined);
+  assert.equal((await probeContainerNetwork(cfg())).ok, false);
+  respond = null;
+});
+
+test("Kein Netz im Container: kein Job startet, nichts wird failed, Issue bleibt in der Warteschlange", async () => {
+  resetNetState();
+  const r = await tickWithNet(() => netOut("000"));
+  assert.equal(r.probes, 1);
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.equal(ghWrites(r.calls).length, 0); // kein Label-Wechsel, kein Fehlerkommentar
+  const down = r.logs.map((l) => JSON.parse(l)).find((l) => l.event === "net:down");
+  assert.ok(down, "net:down wird geloggt");
+  assert.equal(down.error, NET_DOWN_MESSAGE);
+  assert.ok(String(down.detail).includes("api.github.com=000"));
+});
+
+const restart = { config: { netCheck: { restartCommand: ["colima", "restart", "factory"] } } };
+const restarts = (cs: Call[]) => cs.filter((x) => x.cmd.join(" ") === "colima restart factory").length;
+
+test("Kein Netz: höchstens ein automatischer Neustart pro Ausfall", async () => {
+  resetNetState();
+  const first = await tickWithNet(() => netOut("000"), restart);
+  assert.equal(restarts(first.calls), 1);
+  assert.equal(first.probes, 2); // vor und nach dem Neustart
+  assert.ok(first.logs.some((l) => l.includes("net:restart-failed")));
+  assert.equal(jobStarts(first.calls).length, 0);
+  const second = await tickWithNet(() => netOut("000"), restart);
+  assert.equal(restarts(second.calls), 0);
+  assert.equal(jobStarts(second.calls).length, 0);
+  assert.equal(ghWrites(second.calls).length, 0);
+});
+
+test("Netz nach dem Neustart wieder da: beim nächsten Ausfall ist wieder ein Neustart erlaubt", async () => {
+  resetNetState();
+  // Der Start des Jobs selbst braucht root (chown), deshalb wird hier nur bis zur bestandenen Prüfung geschaut
+  const r = await tickWithNet((n) => netOut(n === 1 ? "000" : "404"), restart);
+  assert.equal(r.probes, 2);
+  assert.equal(restarts(r.calls), 1);
+  assert.ok(r.logs.some((l) => l.includes("net:restart-ok")));
+  assert.ok(!r.logs.some((l) => l.includes('"net:down"')));
+  const next = await tickWithNet(() => netOut("000"), restart);
+  assert.equal(restarts(next.calls), 1);
+});
+
+test("Kein Neustart der Docker-VM, solange ein anderer Job läuft", async () => {
+  resetNetState();
+  const r = await tickWithNet(() => netOut("000"), { ...restart, config: { ...restart.config, maxParallel: 2 }, runningElsewhere: true });
+  assert.equal(r.probes, 1);
+  assert.equal(restarts(r.calls), 0);
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.ok(r.logs.some((l) => l.includes('"net:down"')));
+  assert.equal(r.calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill").length, 0); // fremder Job bleibt unberührt
+});
+
+test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbraucht", async () => {
+  resetNetState();
+  const r = await tickWithNet(() => netOut("000"), { status: "working", marker: "approved:check" });
+  assert.equal(r.probes, 1);
+  assert.equal(ghWrites(r.calls).length, 0);
+  assert.ok(!existsSync(join(r.config.dataDir, "state", "a__b__7.json")), "lostRetries bleibt unangetastet");
+  // Gegenprobe: mit Netz wird der verlorene Lauf gezählt (der Start selbst scheitert im Test am chown)
+  const ok = await tickWithNet(() => netOut("200"), { status: "working", marker: "approved:check" });
+  assert.equal(JSON.parse(readFileSync(join(ok.config.dataDir, "state", "a__b__7.json"), "utf8")).lostRetries, 1);
 });

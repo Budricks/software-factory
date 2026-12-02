@@ -272,6 +272,8 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
 | `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
 | `improve.everyDays` | `0` (aus) | Automatischer Verbesserungs-Lauf alle X Tage. Sonst nur mit `factory-improve` |
+| `netCheck.enabled` | `true` | Vor jedem Job-Start prüft ein kurzer Container aus dem Job-Image, ob `api.anthropic.com` und `api.github.com` erreichbar sind. Ohne Netz startet kein Job, die Issues bleiben in der Warteschlange und im Log steht `net:down` |
+| `netCheck.restartCommand` | – (aus) | Optional: Befehl für einen einmaligen Neustart der Docker-VM pro Ausfall, z. B. `["colima", "restart", "factory"]`. Läuft nur, wenn gerade kein Job aktiv ist. Vorschau-Container werden dabei mit beendet und im nächsten Durchlauf neu aufgebaut |
 
 Nach Änderungen: `systemctl restart software-factory`.
 
