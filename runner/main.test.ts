@@ -345,15 +345,19 @@ test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbra
 
 // ---------- Faire Vergabe über alle Repos (Docker und GitHub simuliert) ----------
 
+const issueUrl = (repo: string, n: number) => `https://github.com/${repo}/issues/${n}`;
 type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[] };
 /**
  * Ein Durchlauf über mehrere Repos. `issues` je Repo, `running` sind laufende Job-Container.
  * Ein versuchter Start ist am angelegten Job-Ordner erkennbar (der Start selbst kann im Test am chown scheitern).
  */
-async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: string; issue: number }[], config: Partial<Config>) {
+async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: string; issue: number }[], config: Partial<Config>,
+  more?: (cmd: string[]) => { out: string; code?: number } | undefined) {
   const conf = cfg({ repos: Object.keys(issues), netCheck: { enabled: false }, ...config });
   const name = (r: { repo: string; issue: number }) => `sf-${r.repo.replace("/", "-")}-${r.issue}`;
   respond = (cmd) => {
+    const m = more?.(cmd);
+    if (m) return m;
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? running.map(name).join("\n") : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const r = running.find((x) => name(x) === cmd[2])!;
@@ -365,6 +369,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
       const list = issues[cmd[cmd.indexOf("-R") + 1]] ?? [];
       return { out: JSON.stringify(list.map((i) => ({
         ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
+        url: issueUrl(cmd[cmd.indexOf("-R") + 1], i.number),
         labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null,
       }))) };
     }
@@ -386,7 +391,7 @@ test("Vergabe: Kandidaten aller Repos zählen, ein Repo ohne laufenden Job kommt
   assert.deepEqual(r.attempted, ["c/d#8"]);
   const planned = r.logs.find((l) => l.event === "plan");
   assert.deepEqual(planned.start, ["c/d#8"]);
-  assert.deepEqual(planned.waiting, [{ job: "a/b#7", reason: "global-limit" }]);
+  assert.deepEqual(planned.waiting, [{ job: "a/b#7", reason: "next-round" }]);
 });
 
 test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidaten", async () => {
@@ -404,4 +409,318 @@ test("Vergabe: Reihum-Reihenfolge übersteht einen Neustart (letzter Start je Re
   writeFileSync(join(dataDir, "last-started.json"), JSON.stringify({ "a/b": "2026-12-01T10:00:00.000Z" }));
   const r = await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { maxParallel: 1, dataDir });
   assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["c/d#8"]);
+});
+
+// ---------- Reservierung und Störfälle (Docker und GitHub als zustandsbehaftete Welt simuliert) ----------
+
+type WorldJob = { repo: string; issue: number; running?: boolean };
+/**
+ * Eine kleine simulierte Welt: Issues je Repo und Job-Container. `docker run -d` legt einen laufenden Container an
+ * (außer `failStart` sagt nein), `docker kill`/`rm` entfernen ihn. So lassen sich mehrere Durchläufe hintereinander prüfen.
+ */
+function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], config: Partial<Config> = {}) {
+  const conf = cfg({ repos: Object.keys(issues), netCheck: { enabled: false }, ...config });
+  const name = (r: { repo: string; issue: number }) => `sf-${r.repo.replace("/", "-")}-${r.issue}`;
+  const containers = new Map<string, WorldJob>(jobs.map((j) => [name(j), { running: true, ...j }]));
+  const w = {
+    failStart: (_repo: string, _issue: number) => false,
+    /** Container, die beim Auflisten noch fehlen (z. B. gerade von einem zweiten Runner-Prozess gestartet) */
+    hidden: new Set<string>(),
+    starts: [] as string[], kills: [] as string[], logs: [] as any[],
+  };
+  const handler = (cmd: string[]): { out: string; code?: number } | undefined => {
+    if (cmd[0] === "docker" && cmd[1] === "ps") {
+      return { out: cmd.includes("label=software-factory=1") ? [...containers.keys()].filter((n) => !w.hidden.has(n)).join("\n") : "" };
+    }
+    if (cmd[0] === "docker" && cmd[1] === "inspect") {
+      const j = containers.get(cmd[cmd.length - 1]);
+      if (!j) return { out: "Error: No such object", code: 1 };
+      return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build" } },
+        State: { Running: j.running !== false, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
+    }
+    if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d")) {
+      const repo = cmd.find((a) => a.startsWith("sf.repo="))!.slice(8);
+      const n = Number(cmd.find((a) => a.startsWith("sf.issue="))!.slice(9));
+      w.starts.push(`${repo}#${n}`);
+      if (w.failStart(repo, n)) return { out: "docker: Fehler beim Start", code: 125 };
+      containers.set(name({ repo, issue: n }), { repo, issue: n, running: true });
+      return { out: "id\n" };
+    }
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("--add-label")) {
+      const i = issues[cmd[cmd.indexOf("-R") + 1]]?.find((x) => x.number === Number(cmd[3]));
+      if (i) i.status = cmd[cmd.indexOf("--add-label") + 1].slice("factory:".length);
+      return { out: "" };
+    }
+    if (cmd[0] === "docker" && cmd[1] === "kill") { w.kills.push(cmd[2]); return { out: "" }; }
+    if (cmd[0] === "docker" && cmd[1] === "rm") { containers.delete(cmd[cmd.length - 1]); return { out: "" }; }
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
+      if (cmd.includes("closed")) return { out: "[]" };
+      const list = issues[cmd[cmd.indexOf("-R") + 1]] ?? [];
+      return { out: JSON.stringify(list.map((i) => ({
+        ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
+        labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null,
+      }))) };
+    }
+    return undefined;
+  };
+  /** Ein Durchlauf oder mehrere gleichzeitig laufende */
+  const ticks = async (n = 1, conf2: Config = conf) => {
+    respond = handler;
+    const orig = console.log;
+    console.log = (s: string) => w.logs.push(JSON.parse(String(s)));
+    calls.length = 0;
+    try { await Promise.all(Array.from({ length: n }, () => tick(conf2))); } finally { console.log = orig; respond = null; }
+  };
+  const running = () => [...containers.values()].filter((j) => j.running !== false).map((j) => `${j.repo}#${j.issue}`).sort();
+  return { conf, containers, issues, name, w, ticks, running };
+}
+
+test("Störfall: schlägt ein Start fehl, ist der Platz im selben Durchlauf frei und der Auftrag kommt später wieder dran", async () => {
+  const s = world({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { maxParallel: 1 });
+  s.w.failStart = (repo) => repo === "a/b";
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7", "c/d#8"]); // der Platz von a/b#7 geht im selben Durchlauf an c/d#8
+  assert.deepEqual(s.running(), ["c/d#8"]);
+  assert.ok(s.w.logs.some((l) => l.event === "job:start-failed" && l.repo === "a/b" && l.issue === 7));
+  // a/b#7 zählt nicht als gestartet: Sobald wieder Platz ist und der Start klappt, kommt es dran
+  s.containers.delete(s.name({ repo: "c/d", issue: 8 }));
+  s.issues["c/d"] = [];
+  s.w.failStart = () => false;
+  await s.ticks();
+  assert.deepEqual(s.running(), ["a/b#7"]);
+});
+
+test("Störfall: zwei aufeinanderfolgende oder überlappende Durchläufe starten denselben Auftrag nicht doppelt", async () => {
+  const s = world({ "a/b": [{ number: 7 }] }, [], { maxParallel: 2 });
+  await s.ticks(2); // überlappend
+  await s.ticks(); // danach
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  assert.deepEqual(s.running(), ["a/b#7"]);
+  assert.equal(s.w.kills.length, 0);
+});
+
+test("Störfall: läuft der Container eines Auftrags schon (nach dem Auflisten aufgetaucht), wird er weder ersetzt noch doppelt gestartet", async () => {
+  const s = world({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [{ repo: "a/b", issue: 7 }], { maxParallel: 1 });
+  s.w.hidden.add(s.name({ repo: "a/b", issue: 7 }));
+  await s.ticks();
+  assert.deepEqual(s.w.starts, []); // a/b#7 läuft schon, und sein Platz ist belegt: auch c/d#8 startet nicht
+  assert.deepEqual(s.running(), ["a/b#7"]);
+  assert.ok(!calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm"), "laufender Container wird nicht entfernt");
+  assert.ok(s.w.logs.some((l) => l.event === "job:already-running" && l.issue === 7));
+});
+
+test("Störfall: nach einem Runner-Neustart zählen laufende Container gegen globales und Projektlimit", async () => {
+  // Frischer Datenordner = Runner ohne Gedächtnis; nur die laufenden Container sind bekannt
+  const s = world({
+    "a/b": [{ number: 7, status: "working" }, { number: 9, status: "accepting" }, { number: 10 }],
+    "c/d": [{ number: 3, status: "checking" }, { number: 4 }],
+    "e/f": [{ number: 1 }],
+  }, [{ repo: "a/b", issue: 7 }, { repo: "a/b", issue: 9 }, { repo: "c/d", issue: 3 }], { maxParallel: 4, maxParallelPerRepo: 2 });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["e/f#1"]); // a/b ist am Projektlimit, der letzte freie Platz geht an e/f (c/d: nächste Runde)
+  assert.equal(s.w.kills.length, 0);
+  assert.ok(!existsSync(join(s.conf.dataDir, "state", "a__b__7.json")), "laufender Auftrag gilt nicht als verloren");
+  const planned = s.w.logs.find((l) => l.event === "plan");
+  assert.deepEqual(planned.waiting, [{ job: "a/b#10", reason: "repo-limit" }, { job: "c/d#4", reason: "next-round" }]);
+});
+
+test("Störfall: globales Limit von 8 auf 2 gesenkt bei 5 laufenden Jobs: nichts wird abgebrochen, nichts Neues startet", async () => {
+  const jobs = [1, 2, 3].map((issue) => ({ repo: "a/b", issue })).concat([4, 5].map((issue) => ({ repo: "c/d", issue })));
+  const s = world({
+    "a/b": [1, 2, 3].map((number) => ({ number, status: "working" })).concat([{ number: 20, status: "approved" }]),
+    "c/d": [4, 5].map((number) => ({ number, status: "working" })).concat([{ number: 21, status: "approved" }]),
+  }, jobs, { maxParallel: 2 });
+  for (const done of ["a/b#1", "c/d#4", "a/b#2", "c/d#5"]) { // 5, 4, 3 und 2 laufende Jobs
+    await s.ticks();
+    assert.deepEqual(s.w.starts, [], `kein Start bei ${s.running().length} laufenden`);
+    assert.equal(s.w.kills.length, 0);
+    // Ein Job endet regulär (Container weg, Issue wartet auf eine Antwort)
+    const [repo, n] = done.split("#");
+    s.containers.delete(s.name({ repo, issue: Number(n) }));
+    s.issues[repo].find((i) => i.number === Number(n))!.status = "question";
+  }
+  await s.ticks(); // jetzt läuft nur noch einer: ein Platz ist frei
+  assert.equal(s.w.starts.length, 1);
+  assert.equal(s.running().length, 2);
+});
+
+test("Störfall: Projektlimit gesenkt: laufende Jobs laufen weiter, das Repo startet erst unter dem neuen Limit wieder", async () => {
+  const s = world({
+    "a/b": [{ number: 1, status: "working" }, { number: 2, status: "working" }, { number: 3, status: "working" }, { number: 20 }],
+    "c/d": [{ number: 21 }],
+  }, [1, 2, 3].map((issue) => ({ repo: "a/b", issue })), { maxParallel: 8, maxParallelPerRepo: 2 });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["c/d#21"]);
+  assert.equal(s.w.kills.length, 0);
+  s.containers.delete(s.name({ repo: "a/b", issue: 1 }));
+  s.issues["a/b"][0].status = "question";
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["c/d#21"], "2 laufende in a/b: noch kein neuer Start");
+  s.containers.delete(s.name({ repo: "a/b", issue: 2 }));
+  s.issues["a/b"][1].status = "question";
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["c/d#21", "a/b#20"]);
+});
+
+test("Störfall: entferntes Label stoppt den Job, der freie Platz wird genau einmal gezählt", async () => {
+  const s = world({ "a/b": [{ number: 6, status: "working" }, { number: 7 }, { number: 8 }] },
+    [{ repo: "a/b", issue: 5 }, { repo: "a/b", issue: 6 }], { maxParallel: 2 }); // #5 hat sein Label verloren
+  await s.ticks();
+  assert.deepEqual(s.w.kills, [s.name({ repo: "a/b", issue: 5 })]);
+  assert.deepEqual(s.w.starts, ["a/b#7"]); // genau ein Platz wurde frei, nicht zwei
+  assert.deepEqual(s.running(), ["a/b#6", "a/b#7"]);
+  assert.ok(s.w.logs.some((l) => l.event === "job:stopped" && l.issue === 5));
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+});
+
+test("Störfall: ein verlorener Lauf wird höchstens einmal automatisch neu gestartet", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [], { maxParallel: 2 });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  s.containers.delete(s.name({ repo: "a/b", issue: 7 })); // wieder verloren (z. B. Server-Neustart)
+  await s.ticks();
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  assert.equal(s.issues["a/b"][0].status, "failed");
+});
+
+test("Störfall: ein gestoppter Lauf (Label entfernt und wieder gesetzt) wird höchstens einmal neu gestartet", async () => {
+  const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7 }], { maxParallel: 2 });
+  await s.ticks();
+  assert.deepEqual(s.w.kills, [s.name({ repo: "a/b", issue: 7 })]);
+  s.issues["a/b"] = [{ number: 7, status: "working" }];
+  await s.ticks();
+  s.containers.delete(s.name({ repo: "a/b", issue: 7 }));
+  await s.ticks();
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  assert.equal(s.issues["a/b"][0].status, "failed");
+});
+
+test("Störfall: für einen Auftrag mit Sub-Issues startet nie ein eigener Lauf eines Sub-Issues, je Auftrag höchstens ein Container", async () => {
+  const s = world({ "a/b": [{ number: 4 }, { number: 14, parent: 4 }, { number: 15, parent: 4, status: "working" }] }, [], { maxParallel: 8 });
+  await s.ticks();
+  await s.ticks();
+  await s.ticks(2);
+  assert.deepEqual(s.w.starts, ["a/b#4"]);
+  assert.deepEqual(s.running(), ["a/b#4"]);
+  assert.equal(s.containers.size, 1);
+});
+
+test("Priorität: Wartezeit kommt aus dem Datenordner und übersteht einen Neustart", async () => {
+  // Ohne gespeicherte Wartezeit gewinnt der Bau (#8, 60 min Vorsprung) gegen die neue Prüfung (#7)
+  const fresh = await tickRepos({ "a/b": [{ number: 7, status: "new" }, { number: 8 }] }, [], { maxParallel: 1 });
+  assert.deepEqual(fresh.logs.find((l) => l.event === "plan").start, ["a/b#8"]);
+  const saved = JSON.parse(readFileSync(join(fresh.config.dataDir, "waiting-since.json"), "utf8"));
+  assert.deepEqual(Object.keys(saved).sort(), ["a/b#7", "a/b#8"]);
+  assert.equal(saved["a/b#7"].kind, "check");
+  assert.equal(saved["a/b#8"].kind, "build");
+  // Nach einem Neustart: die Prüfung wartet laut Datei schon 5 Stunden → Alterung, sie kommt vor dem Bau
+  const dataDir = tmp();
+  const fiveHoursAgo = new Date(Date.now() - 5 * 3600_000).toISOString();
+  writeFileSync(join(dataDir, "waiting-since.json"), JSON.stringify({ "a/b#7": { kind: "check", since: fiveHoursAgo } }));
+  const r = await tickRepos({ "a/b": [{ number: 7, status: "new" }, { number: 8 }] }, [], { maxParallel: 1, dataDir });
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["a/b#7"]);
+  assert.equal(JSON.parse(readFileSync(join(dataDir, "waiting-since.json"), "utf8"))["a/b#7"].since, fiveHoursAgo);
+});
+
+test("Improve: startet nicht, solange ein regulärer Auftrag wartet (auch nur am Projektlimit)", async () => {
+  const requested = (dataDir: string) => { writeFileSync(join(dataDir, "improve-requested"), ""); return dataDir; };
+  // Platz frei, aber a/b#8 wartet am Projektlimit → Anforderung bleibt liegen
+  const blocked = await tickRepos({ "a/b": [{ number: 7, status: "working" }, { number: 8 }] }, [{ repo: "a/b", issue: 7 }],
+    { maxParallel: 3, maxParallelPerRepo: 1, factoryRepo: "x/factory", dataDir: requested(tmp()) });
+  assert.deepEqual(blocked.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#8", reason: "repo-limit" }]);
+  assert.ok(existsSync(join(blocked.config.dataDir, "improve-requested")), "Improve wurde nicht versucht");
+  // Gegenprobe: nichts wartet → Improve wird versucht (Anforderung verbraucht)
+  const idle = await tickRepos({ "a/b": [{ number: 7, status: "working" }] }, [{ repo: "a/b", issue: 7 }],
+    { maxParallel: 3, maxParallelPerRepo: 1, factoryRepo: "x/factory", dataDir: requested(tmp()) });
+  assert.ok(!existsSync(join(idle.config.dataDir, "improve-requested")), "Improve wurde versucht");
+});
+
+// ---------- Wartegründe auf dem Board (GitHub-Projekt simuliert) ----------
+
+import { initBoard, resetBoardCache } from "./main.ts";
+
+// Board mit allen Spalten und Schritten; Options-IDs sind lesbar: "S:<Spalte>", "T:<Schritt>". Item-ID = "item:<url>".
+const boardRespond = (cmd: string[]) => {
+  if (cmd[0] !== "gh" || cmd[1] !== "project") return undefined;
+  if (cmd[2] === "view") return { out: JSON.stringify({ id: "P", title: "Board" }) };
+  if (cmd[2] === "field-list") {
+    const opts = (p: string, names: string[]) => names.map((n) => ({ id: `${p}:${n}`, name: n }));
+    return { out: JSON.stringify({ fields: [
+      { id: "F-status", name: "Status", options: opts("S", ["Neu", "In Prüfung", "Rückfrage", "Abgelehnt", "Freigegeben", "In Arbeit", "Abnahme", "Review", "Fertig", "Fehlgeschlagen"]) },
+      { id: "F-step", name: "Schritt", options: opts("T", ["Architektur", "Umsetzung", "Tests", "Wartet: globales Limit", "Wartet: Projektlimit", "Wartet: nächste Runde", "Wartet: Abhängigkeit/Antwort"]) },
+    ] }) };
+  }
+  if (cmd[2] === "item-add") return { out: JSON.stringify({ id: `item:${cmd[cmd.indexOf("--url") + 1]}` }) };
+  return { out: "" };
+};
+const project = { owner: "o", number: 1 };
+/** Board-Aufrufe für ein Issue: gesetzte Option je item-edit ("clear" fürs Leeren), "add" für item-add. */
+function boardCalls(cs: Call[], repo: string, n: number) {
+  const url = issueUrl(repo, n);
+  return cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "project" &&
+    (x.cmd.includes(`item:${url}`) || (x.cmd[2] === "item-add" && x.cmd.includes(url))))
+    .map((x) => x.cmd[2] === "item-add" ? "add" : x.cmd.includes("--clear") ? "clear" : x.cmd[x.cmd.indexOf("--single-select-option-id") + 1]);
+}
+async function freshBoard() {
+  respond = boardRespond;
+  await initBoard(cfg({ project }));
+  respond = null;
+  resetBoardCache();
+}
+
+test("Wartegrund: steht im Log und als Schritt auf dem Board, nur bei Änderung geschrieben (auch nach Neustart)", async () => {
+  await freshBoard();
+  const dataDir = tmp();
+  const conf = { project, dataDir, maxParallel: 1, maxParallelPerRepo: 1 };
+  // Der einzige Platz ist durch c/d#8 belegt → a/b#7 wartet am globalen Limit
+  const elsewhere = () => tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, boardRespond);
+  const first = await elsewhere();
+  assert.deepEqual(first.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#7", reason: "global-limit" }]);
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: globales Limit"]);
+  assert.equal(ghWrites(calls).filter((x) => x.cmd.includes("comment")).length, 0, "kein Issue-Kommentar für Wartegründe");
+
+  // Gleicher Grund im nächsten Durchlauf und nach einem Neustart des Runners (Speicher leer) → kein Board-Aufruf
+  await elsewhere();
+  assert.deepEqual(boardCalls(calls, "a/b", 7), []);
+  resetBoardCache();
+  const again = await elsewhere();
+  assert.deepEqual(boardCalls(calls, "a/b", 7), []);
+  assert.ok(again.logs.some((l) => l.event === "plan"), "Log-Eintrag trotzdem in jedem Durchlauf");
+
+  // Grund ändert sich: jetzt läuft a/b#6 → Projektlimit, genau ein neuer Schritt
+  await tickRepos({ "a/b": [{ number: 6, status: "working" }, { number: 7 }] }, [{ repo: "a/b", issue: 6 }], conf, boardRespond);
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: Projektlimit"]);
+
+  // Job läuft: Wartegrund verschwindet, der normale Schritt des Jobs steht auf dem Board
+  const jobDir = join(dataDir, "jobs", "a__b__7");
+  mkdirSync(jobDir, { recursive: true });
+  writeFileSync(join(jobDir, "status.json"), '{"status":"working","step":"implementing"}');
+  await tickRepos({ "a/b": [{ number: 7, status: "working" }] }, [{ repo: "a/b", issue: 7 }], conf, boardRespond);
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["S:In Arbeit", "T:Umsetzung"]);
+  assert.ok(!("a/b#7" in JSON.parse(readFileSync(join(dataDir, "wait-reasons.json"), "utf8"))));
+});
+
+test("Wartegrund Antwort: Rückfrage ohne Antwort steht als Abhängigkeit/Antwort auf dem Board und startet nicht", async () => {
+  await freshBoard();
+  const r = await tickRepos({ "a/b": [{ number: 1, status: "question", comments: [] }] }, [], { project, maxParallel: 2 }, boardRespond);
+  assert.deepEqual(r.attempted, []);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#1", reason: "dependency" }]);
+  assert.deepEqual(boardCalls(calls, "a/b", 1), ["add", "S:Rückfrage", "T:Wartet: Abhängigkeit/Antwort"]);
+});
+
+test("Freier Platz ohne gestarteten Job setzt keinen Fortschritts- oder Erfolgsstatus", async () => {
+  await freshBoard();
+  resetNetState();
+  // Platz frei, a/b#7 ist eingeplant, aber der Start unterbleibt (kein Netz im Container)
+  const r = await tickRepos({ "a/b": [{ number: 7 }] }, [], { project, maxParallel: 2, netCheck: {} },
+    (cmd) => isNetProbe(cmd) ? netOut("000") : boardRespond(cmd));
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["a/b#7"]);
+  assert.ok(!r.logs.some((l) => l.event === "job:started"));
+  assert.equal(ghWrites(calls).length, 0, "kein Label-Wechsel, kein Kommentar");
+  const progress = ["S:In Prüfung", "S:In Arbeit", "S:Abnahme", "S:Review", "S:Fertig"];
+  const written = boardCalls(calls, "a/b", 7);
+  assert.ok(!written.some((o) => progress.includes(o) || o.startsWith("T:")), String(written));
 });
