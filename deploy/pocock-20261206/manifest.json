@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "oldCommit": "4c3765b0ccf15bd5cba7bba4639b8ddf93852920",
+  "newCommit": "321f8a0dbc89e4f7a73e6acf0069ad78d7d43e25",
+  "oldImage": "sha256:c71e486848094ae84a4c5584003d568bf3b757f757b4841e35bf9e2df6ae6052",
+  "newImage": "sha256:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2",
+  "configWithoutImageSha256": "062748752b50bd2d6958f57ff9ee8dd2bc49089ea6fd90ef581e6e7ee30ec508",
+  "requiredImages": [
+    {
+      "reference": "sf-job-budricks-hausverwaltung:base-v2-d52b4b8602e35af404c816172b40b0e1265d69877f06c37d12bd262154d82913",
+      "id": "sha256:5d9584d30178687ab8041e85958d1c5df5e68e7e869cf90785f79a594432e8de"
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+#0 building with "colima-factory" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 1.26kB done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/sf-job-base:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2
+#2 DONE 0.0s
+
+#3 [internal] load .dockerignore
+#3 transferring context: 2B done
+#3 DONE 0.0s
+
+#4 [1/2] FROM docker.io/library/sf-job-base:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2@sha256:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2
+#4 resolve docker.io/library/sf-job-base:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2@sha256:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2 done
+#4 DONE 0.0s
+
+#5 [2/2] RUN apt-get update  && apt-get install -y --no-install-recommends python3-cryptography xz-utils postgresql-16 postgresql-client-16  && rm -rf /var/lib/apt/lists/*  && ARCH="$(dpkg --print-architecture | sed 's/amd64/x64/')"  && BASE=https://nodejs.org/dist/latest-v22.x  && FILE="$(curl -fsSL "$BASE/SHASUMS256.txt" | grep -oE "node-v22.[0-9.]+-linux-${ARCH}.tar.xz" | head -1)"  && curl -fsSLO "$BASE/$FILE"  && curl -fsSL "$BASE/SHASUMS256.txt" | grep " $FILE$" | sha256sum -c -  && tar -xJf "$FILE" -C /usr/local --strip-components=1  && rm "$FILE"  && hash -r && node -v | grep -q '^v22\.'
+#5 0.297 Get:1 https://deb.nodesource.com/node_26.x nodistro InRelease [12.1 kB]
+#5 0.322 Get:2 https://cli.github.com/packages stable InRelease [3917 B]
+#5 0.352 Get:3 https://deb.nodesource.com/node_26.x nodistro/main arm64 Packages [5395 B]
+#5 0.379 Get:4 https://cli.github.com/packages stable/main arm64 Packages [357 B]
+#5 0.787 Get:5 http://azure.ports.ubuntu.com/ubuntu-ports noble InRelease [256 kB]
+#5 1.443 Get:6 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates InRelease [126 kB]
+#5 1.605 Get:7 http://azure.ports.ubuntu.com/ubuntu-ports noble-backports InRelease [126 kB]
+#5 1.787 Get:8 http://azure.ports.ubuntu.com/ubuntu-ports noble-security InRelease [126 kB]
+#5 1.987 Get:9 http://azure.ports.ubuntu.com/ubuntu-ports noble/restricted arm64 Packages [113 kB]
+#5 2.082 Get:10 http://azure.ports.ubuntu.com/ubuntu-ports noble/universe arm64 Packages [19.0 MB]
+#5 5.955 Get:11 http://azure.ports.ubuntu.com/ubuntu-ports noble/main arm64 Packages [1776 kB]
+#5 6.115 Get:12 http://azure.ports.ubuntu.com/ubuntu-ports noble/multiverse arm64 Packages [274 kB]
+#5 6.135 Get:13 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 Packages [1980 kB]
+#5 6.279 Get:14 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/restricted arm64 Packages [3753 kB]
+#5 6.544 Get:15 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/multiverse arm64 Packages [124 kB]
+#5 6.552 Get:16 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/universe arm64 Packages [2268 kB]
+#5 6.713 Get:17 http://azure.ports.ubuntu.com/ubuntu-ports noble-backports/universe arm64 Packages [36.3 kB]
+#5 6.715 Get:18 http://azure.ports.ubuntu.com/ubuntu-ports noble-backports/multiverse arm64 Packages [669 B]
+#5 6.715 Get:19 http://azure.ports.ubuntu.com/ubuntu-ports noble-backports/main arm64 Packages [49.0 kB]
+#5 6.719 Get:20 http://azure.ports.ubuntu.com/ubuntu-ports noble-security/restricted arm64 Packages [3525 kB]
+#5 6.927 Get:21 http://azure.ports.ubuntu.com/ubuntu-ports noble-security/multiverse arm64 Packages [119 kB]
+#5 6.933 Get:22 http://azure.ports.ubuntu.com/ubuntu-ports noble-security/main arm64 Packages [1635 kB]
+#5 7.013 Get:23 http://azure.ports.ubuntu.com/ubuntu-ports noble-security/universe arm64 Packages [1701 kB]
+#5 7.130 Fetched 37.0 MB in 7s (5382 kB/s)
+#5 7.130 Reading package lists...
+#5 7.624 Reading package lists...
+#5 8.133 Building dependency tree...
+#5 8.270 Reading state information...
+#5 8.418 The following additional packages will be installed:
+#5 8.418   libc-bin libc6 libjson-perl libllvm17t64 libpq5 locales
+#5 8.418   postgresql-client-common postgresql-common python3-cffi-backend ssl-cert ucf
+#5 8.419 Suggested packages:
+#5 8.419   manpages glibc-doc libnss-nis libnss-nisplus postgresql-doc-16
+#5 8.419   python-cryptography-doc python3-cryptography-vectors
+#5 8.419 Recommended packages:
+#5 8.419   libjson-xs-perl sysstat logrotate
+#5 8.453 The following NEW packages will be installed:
+#5 8.454   libjson-perl libllvm17t64 libpq5 locales postgresql-16 postgresql-client-16
+#5 8.454   postgresql-client-common postgresql-common python3-cffi-backend
+#5 8.454   python3-cryptography ssl-cert ucf xz-utils
+#5 8.454 The following packages will be upgraded:
+#5 8.454   libc-bin libc6
+#5 8.528 2 upgraded, 13 newly installed, 0 to remove and 65 not upgraded.
+#5 8.528 Need to get 50.9 MB of archives.
+#5 8.528 After this operation, 197 MB of additional disk space will be used.
+#5 8.528 Get:1 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 libc6 arm64 2.39-0ubuntu8.12 [2774 kB]
+#5 8.726 Get:2 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 libc-bin arm64 2.39-0ubuntu8.12 [591 kB]
+#5 8.739 Get:3 http://azure.ports.ubuntu.com/ubuntu-ports noble/main arm64 libjson-perl all 4.10000-1 [81.9 kB]
+#5 8.740 Get:4 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 postgresql-client-common all 257build1.1 [36.4 kB]
+#5 8.741 Get:5 http://azure.ports.ubuntu.com/ubuntu-ports noble/main arm64 ssl-cert all 1.1.2ubuntu1 [17.8 kB]
+#5 8.741 Get:6 http://azure.ports.ubuntu.com/ubuntu-ports noble/main arm64 ucf all 3.0043+nmu1 [56.5 kB]
+#5 8.743 Get:7 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 postgresql-common all 257build1.1 [161 kB]
+#5 8.745 Get:8 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 locales all 2.39-0ubuntu8.12 [4232 kB]
+#5 8.821 Get:9 http://azure.ports.ubuntu.com/ubuntu-ports noble/main arm64 python3-cffi-backend arm64 1.16.0-2build1 [82.2 kB]
+#5 8.822 Get:10 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 xz-utils arm64 5.6.1+really5.4.5-1ubuntu0.4 [268 kB]
+#5 8.826 Get:11 http://azure.ports.ubuntu.com/ubuntu-ports noble/main arm64 libllvm17t64 arm64 1:17.0.6-9ubuntu1 [25.0 MB]
+#5 9.091 Get:12 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 libpq5 arm64 16.15-0ubuntu0.24.04.1 [149 kB]
+#5 9.092 Get:13 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 postgresql-client-16 arm64 16.15-0ubuntu0.24.04.1 [1293 kB]
+#5 9.103 Get:14 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 postgresql-16 arm64 16.15-0ubuntu0.24.04.1 [15.4 MB]
+#5 9.239 Get:15 http://azure.ports.ubuntu.com/ubuntu-ports noble-updates/main arm64 python3-cryptography arm64 41.0.7-4ubuntu0.4 [776 kB]
+#5 9.411 debconf: delaying package configuration, since apt-utils is not installed
+#5 9.434 Fetched 50.9 MB in 1s (64.9 MB/s)
+#5 9.458 (Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 35209 files and directories currently installed.)
+#5 9.508 Preparing to unpack .../libc6_2.39-0ubuntu8.12_arm64.deb ...
+#5 9.553 Unpacking libc6:arm64 (2.39-0ubuntu8.12) over (2.39-0ubuntu8.9) ...
+#5 9.980 Setting up libc6:arm64 (2.39-0ubuntu8.12) ...
+#5 11.04 (Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 35209 files and directories currently installed.)
+#5 11.05 Preparing to unpack .../libc-bin_2.39-0ubuntu8.12_arm64.deb ...
+#5 11.05 Unpacking libc-bin (2.39-0ubuntu8.12) over (2.39-0ubuntu8.9) ...
+#5 11.10 Setting up libc-bin (2.39-0ubuntu8.12) ...
+#5 11.38 Selecting previously unselected package libjson-perl.
+#5 11.38 (Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 35209 files and directories currently installed.)
+#5 11.39 Preparing to unpack .../00-libjson-perl_4.10000-1_all.deb ...
+#5 11.39 Unpacking libjson-perl (4.10000-1) ...
+#5 11.40 Selecting previously unselected package postgresql-client-common.
+#5 11.40 Preparing to unpack .../01-postgresql-client-common_257build1.1_all.deb ...
+#5 11.40 Unpacking postgresql-client-common (257build1.1) ...
+#5 11.41 Selecting previously unselected package ssl-cert.
+#5 11.41 Preparing to unpack .../02-ssl-cert_1.1.2ubuntu1_all.deb ...
+#5 11.41 Unpacking ssl-cert (1.1.2ubuntu1) ...
+#5 11.42 Selecting previously unselected package ucf.
+#5 11.42 Preparing to unpack .../03-ucf_3.0043+nmu1_all.deb ...
+#5 11.43 Moving old data out of the way
+#5 11.43 Unpacking ucf (3.0043+nmu1) ...
+#5 11.44 Selecting previously unselected package postgresql-common.
+#5 11.44 Preparing to unpack .../04-postgresql-common_257build1.1_all.deb ...
+#5 11.44 Adding 'diversion of /usr/bin/pg_config to /usr/bin/pg_config.libpq-dev by postgresql-common'
+#5 11.45 Unpacking postgresql-common (257build1.1) ...
+#5 11.47 Selecting previously unselected package locales.
+#5 11.47 Preparing to unpack .../05-locales_2.39-0ubuntu8.12_all.deb ...
+#5 11.47 Unpacking locales (2.39-0ubuntu8.12) ...
+#5 11.55 Selecting previously unselected package python3-cffi-backend:arm64.
+#5 11.55 Preparing to unpack .../06-python3-cffi-backend_1.16.0-2build1_arm64.deb ...
+#5 11.55 Unpacking python3-cffi-backend:arm64 (1.16.0-2build1) ...
+#5 11.56 Selecting previously unselected package xz-utils.
+#5 11.56 Preparing to unpack .../07-xz-utils_5.6.1+really5.4.5-1ubuntu0.4_arm64.deb ...
+#5 11.56 Unpacking xz-utils (5.6.1+really5.4.5-1ubuntu0.4) ...
+#5 11.57 Selecting previously unselected package libllvm17t64:arm64.
+#5 11.57 Preparing to unpack .../08-libllvm17t64_1%3a17.0.6-9ubuntu1_arm64.deb ...
+#5 11.58 Unpacking libllvm17t64:arm64 (1:17.0.6-9ubuntu1) ...
+#5 11.93 Selecting previously unselected package libpq5:arm64.
+#5 11.93 Preparing to unpack .../09-libpq5_16.15-0ubuntu0.24.04.1_arm64.deb ...
+#5 11.93 Unpacking libpq5:arm64 (16.15-0ubuntu0.24.04.1) ...
+#5 11.94 Selecting previously unselected package postgresql-client-16.
+#5 11.94 Preparing to unpack .../10-postgresql-client-16_16.15-0ubuntu0.24.04.1_arm64.deb ...
+#5 11.94 Unpacking postgresql-client-16 (16.15-0ubuntu0.24.04.1) ...
+#5 11.98 Selecting previously unselected package postgresql-16.
+#5 11.98 Preparing to unpack .../11-postgresql-16_16.15-0ubuntu0.24.04.1_arm64.deb ...
+#5 11.98 Unpacking postgresql-16 (16.15-0ubuntu0.24.04.1) ...
+#5 12.20 Selecting previously unselected package python3-cryptography.
+#5 12.20 Preparing to unpack .../12-python3-cryptography_41.0.7-4ubuntu0.4_arm64.deb ...
+#5 12.20 Unpacking python3-cryptography (41.0.7-4ubuntu0.4) ...
+#5 12.23 Setting up postgresql-client-common (257build1.1) ...
+#5 12.23 Setting up libpq5:arm64 (16.15-0ubuntu0.24.04.1) ...
+#5 12.23 Setting up locales (2.39-0ubuntu8.12) ...
+#5 12.41 Generating locales (this might take a while)...
+#5 12.42 Generation complete.
+#5 12.43 Setting up libllvm17t64:arm64 (1:17.0.6-9ubuntu1) ...
+#5 12.43 Setting up ssl-cert (1.1.2ubuntu1) ...
+#5 12.64 Created symlink /etc/systemd/system/multi-user.target.wants/ssl-cert.service → /usr/lib/systemd/system/ssl-cert.service.
+#5 12.65 Setting up xz-utils (5.6.1+really5.4.5-1ubuntu0.4) ...
+#5 12.65 update-alternatives: using /usr/bin/xz to provide /usr/bin/lzma (lzma) in auto mode
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzma.1.gz because associated file /usr/share/man/man1/xz.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/unlzma.1.gz because associated file /usr/share/man/man1/unxz.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzcat.1.gz because associated file /usr/share/man/man1/xzcat.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzmore.1.gz because associated file /usr/share/man/man1/xzmore.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzless.1.gz because associated file /usr/share/man/man1/xzless.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzdiff.1.gz because associated file /usr/share/man/man1/xzdiff.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzcmp.1.gz because associated file /usr/share/man/man1/xzcmp.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzgrep.1.gz because associated file /usr/share/man/man1/xzgrep.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzegrep.1.gz because associated file /usr/share/man/man1/xzegrep.1.gz (of link group lzma) doesn't exist
+#5 12.65 update-alternatives: warning: skip creation of /usr/share/man/man1/lzfgrep.1.gz because associated file /usr/share/man/man1/xzfgrep.1.gz (of link group lzma) doesn't exist
+#5 12.65 Setting up ucf (3.0043+nmu1) ...
+#5 12.69 Setting up libjson-perl (4.10000-1) ...
+#5 12.69 Setting up python3-cffi-backend:arm64 (1.16.0-2build1) ...
+#5 12.69 Setting up postgresql-client-16 (16.15-0ubuntu0.24.04.1) ...
+#5 12.82 update-alternatives: using /usr/share/postgresql/16/man/man1/psql.1.gz to provide /usr/share/man/man1/psql.1.gz (psql.1.gz) in auto mode
+#5 12.84 Setting up python3-cryptography (41.0.7-4ubuntu0.4) ...
+#5 12.96 Setting up postgresql-common (257build1.1) ...
+#5 13.11 
+#5 13.11 Creating config file /etc/postgresql-common/createcluster.conf with new version
+#5 13.14 Building PostgreSQL dictionaries from installed myspell/hunspell packages...
+#5 13.14   en_us
+#5 13.15 Removing obsolete dictionary files:
+#5 13.18 invoke-rc.d: could not determine current runlevel
+#5 13.18 invoke-rc.d: policy-rc.d denied execution of start.
+#5 13.22 Created symlink /etc/systemd/system/multi-user.target.wants/postgresql.service → /usr/lib/systemd/system/postgresql.service.
+#5 13.25 Setting up postgresql-16 (16.15-0ubuntu0.24.04.1) ...
+#5 13.32 Creating new PostgreSQL cluster 16/main ...
+#5 13.32 /usr/lib/postgresql/16/bin/initdb -D /var/lib/postgresql/16/main --auth-local peer --auth-host scram-sha-256 --no-instructions
+#5 13.34 The files belonging to this database system will be owned by user "postgres".
+#5 13.34 This user must also own the server process.
+#5 13.34 
+#5 13.34 The database cluster will be initialized with locale "C.UTF-8".
+#5 13.34 The default database encoding has accordingly been set to "UTF8".
+#5 13.34 The default text search configuration will be set to "english".
+#5 13.34 
+#5 13.34 Data page checksums are disabled.
+#5 13.34 
+#5 13.34 fixing permissions on existing directory /var/lib/postgresql/16/main ... ok
+#5 13.34 creating subdirectories ... ok
+#5 13.34 selecting dynamic shared memory implementation ... posix
+#5 13.34 selecting default max_connections ... 100
+#5 13.35 selecting default shared_buffers ... 128MB
+#5 13.35 selecting default time zone ... Etc/UTC
+#5 13.36 creating configuration files ... ok
+#5 13.36 running bootstrap script ... ok
+#5 13.41 performing post-bootstrap initialization ... ok
+#5 13.54 syncing data to disk ... ok
+#5 14.50 invoke-rc.d: could not determine current runlevel
+#5 14.50 invoke-rc.d: policy-rc.d denied execution of start.
+#5 14.51 Processing triggers for libc-bin (2.39-0ubuntu8.12) ...
+#5 14.95 node-v22.23.5-linux-arm64.tar.xz: OK
+#5 DONE 16.8s
+
+#6 exporting to image
+#6 exporting layers
+#6 exporting layers 7.3s done
+#6 exporting manifest sha256:393c7afa448e0fa323226d973c83e4ce8d96c98b0cfed11b05b258021f5b7bb3 done
+#6 exporting config sha256:996a0d6716a590623be2300b9af0375f44124783b28b29e99c538701a34de0e9 done
+#6 exporting attestation manifest sha256:a37f31de3e9b0f483862ad130eacb99098087ac11a314a485b59676d3b2ccabe done
+#6 exporting manifest list sha256:5d9584d30178687ab8041e85958d1c5df5e68e7e869cf90785f79a594432e8de done
+#6 naming to docker.io/library/sf-job-budricks-hausverwaltung:base-v2-d52b4b8602e35af404c816172b40b0e1265d69877f06c37d12bd262154d82913 done
+#6 unpacking to docker.io/library/sf-job-budricks-hausverwaltung:base-v2-d52b4b8602e35af404c816172b40b0e1265d69877f06c37d12bd262154d82913
+#6 unpacking to docker.io/library/sf-job-budricks-hausverwaltung:base-v2-d52b4b8602e35af404c816172b40b0e1265d69877f06c37d12bd262154d82913 1.6s done
+#6 DONE 9.0s

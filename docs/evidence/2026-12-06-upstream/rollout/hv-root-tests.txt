@@ -1,0 +1,53 @@
+TAP version 13
+# Subtest: Zweite Linie: ein irgendwie durchgesickerter Schlüssel wird aus Werkzeugergebnissen, Verlauf und Ergebnis entfernt
+ok 1 - Zweite Linie: ein irgendwie durchgesickerter Schlüssel wird aus Werkzeugergebnissen, Verlauf und Ergebnis entfernt
+  ---
+  duration_ms: 23.48342
+  type: 'test'
+  ...
+# Subtest: Zweite Linie: API-Fehlertext mit Schlüssel landet geschwärzt in Ergebnis, errTail und Verlauf
+ok 2 - Zweite Linie: API-Fehlertext mit Schlüssel landet geschwärzt in Ergebnis, errTail und Verlauf
+  ---
+  duration_ms: 5.97832
+  type: 'test'
+  ...
+# Subtest: Dateiwerkzeuge und Schreiben von Verlauf/Ergebnis laufen über die Rechte-Naht (asUser), Befehle nicht
+ok 3 - Dateiwerkzeuge und Schreiben von Verlauf/Ergebnis laufen über die Rechte-Naht (asUser), Befehle nicht
+  ---
+  duration_ms: 6.74888
+  type: 'test'
+  ...
+# Subtest: Auswertung der UID-Probe: Leerzeile vor stderr stört nicht, Treffer, Dateien und Fehlercodes fallen auf
+ok 4 - Auswertung der UID-Probe: Leerzeile vor stderr stört nicht, Treffer, Dateien und Fehlercodes fallen auf
+  ---
+  duration_ms: 0.261492
+  type: 'test'
+  ...
+# openai-worker: fertig nach 2 Schritten
+# Subtest: Als root: Werkzeuge laufen als anderer Nutzer und können weder Umgebung, /proc noch Speicher des Arbeiters lesen
+ok 5 - Als root: Werkzeuge laufen als anderer Nutzer und können weder Umgebung, /proc noch Speicher des Arbeiters lesen
+  ---
+  duration_ms: 153.462385
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends, er erscheint in keinem Artefakt
+ok 6 - OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends, er erscheint in keinem Artefakt
+  ---
+  duration_ms: 546.869012
+  type: 'test'
+  ...
+# Subtest: Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen vor dem Start ab
+ok 7 - Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen vor dem Start ab
+  ---
+  duration_ms: 184.084047
+  type: 'test'
+  ...
+1..7
+# tests 7
+# suites 0
+# pass 7
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 1069.021895
