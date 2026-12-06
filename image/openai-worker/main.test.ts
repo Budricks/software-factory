@@ -66,7 +66,7 @@ test("CLI: Grenze erreicht → Exit-Code 1 und benannte Ursache in der Ergebnisd
   const api = await startFakeApi([loop, loop, loop]);
   try {
     const r = await run(["--base-url", api.baseUrl, "--model", "m", "--work-dir", work, "--prompt-file", join(d, "prompt.md"),
-      "--result-file", join(d, "r.json"), "--max-steps", "2", "--key-stdin"], KEY);
+      "--result-file", join(d, "r.json"), "--log-file", join(d, "r.jsonl"), "--max-steps", "2", "--key-stdin"], KEY);
     assert.equal(r.code, 1);
     assert.equal(JSON.parse(readFileSync(join(d, "r.json"), "utf8")).stopReason, "max_steps");
   } finally { await api.close(); }
@@ -87,7 +87,7 @@ test("CLI: ohne Schlüssel oder ohne Basis-URL im Testmodus kein Start", async (
     assert.match(res.resultText, /Schlüssel fehlt/);
   } finally { await api.close(); }
   const noUrl = await run(["--model", "m", "--work-dir", work, "--prompt-file", join(d, "prompt.md"),
-    "--result-file", join(d, "b.json"), "--key-stdin"], KEY, { ...process.env, OPENAI_WORKER_TEST_MODE: "1" });
+    "--result-file", join(d, "b.json"), "--log-file", join(d, "b.jsonl"), "--key-stdin"], KEY, { ...process.env, OPENAI_WORKER_TEST_MODE: "1" });
   assert.equal(noUrl.code, 2);
   assert.match(noUrl.stderr, /Basis-URL fehlt/);
   assert.equal(existsSync(join(d, "b.json")), false);
@@ -100,4 +100,19 @@ test("CLI: Schlüssel aus der Umgebung wird nicht verwendet", async () => {
     "--result-file", join(d, "a.json")], "", { ...process.env, OPENAI_API_KEY: KEY });
   assert.equal(r.code, 2);
   assert.match(r.stderr, /--key-stdin/);
+});
+
+test("CLI: ohne ausdrückliche --work-dir/--result-file/--log-file kein Start (kein stilles Schreiben nach /work)", async () => {
+  const { d } = setup();
+  const work = mkdtempSync(join(tmpdir(), "sf-oai-cli-work-"));
+  const base = ["--base-url", "http://127.0.0.1:9", "--model", "m", "--prompt-file", join(d, "prompt.md"), "--key-stdin"];
+  const all: Record<string, string> = { "--work-dir": work, "--result-file": join(d, "x.json"), "--log-file": join(d, "x.jsonl") };
+  for (const missing of Object.keys(all)) {
+    const args = [...base];
+    for (const [k, v] of Object.entries(all)) if (k !== missing) args.push(k, v);
+    const r = await run(args, KEY);
+    assert.equal(r.code, 2, missing);
+    assert.match(r.stderr, new RegExp(`${missing} fehlt`));
+  }
+  assert.equal(existsSync(join(d, "x.json")), false);
 });

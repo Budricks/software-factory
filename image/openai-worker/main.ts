@@ -2,7 +2,7 @@
 // Eigenständiger Einstieg des OpenAI-Arbeiters.
 //
 //   node image/openai-worker/main.ts --model <m> --prompt-file /work/prompt.md [--instructions-file <f>] \
-//     [--work-dir /work/repo] [--base-url <url>] [--result-file /work/openai-result.json] [--log-file /work/openai.jsonl] \
+//     --work-dir /work/repo --result-file /work/openai-result.json --log-file /work/openai.jsonl [--base-url <url>] \
 //     [--max-steps N] [--max-duration-s S] [--tool-timeout-s S] [--max-tool-output ZEICHEN] [--max-tokens N] \
 //     [--max-retries N] [--request-timeout-s S] [--tool-wrapper '<JSON-Array>'] [--file-user <nutzer>] [--pass-env NAME ...] \
 //     --key-stdin   < schlüssel
@@ -57,6 +57,8 @@ async function main() {
   if (!values["key-stdin"]) die("Schlüssel nur über stdin: --key-stdin angeben (Umgebungsvariablen werden bewusst nicht gelesen)");
   if (!values.model) die("--model fehlt");
   if (!values["prompt-file"]) die("--prompt-file fehlt");
+  // Keine Vorgabepfade unter /work: der Aufrufer (Entrypoint, Tests) nennt alle Schreibziele ausdrücklich.
+  for (const o of ["work-dir", "result-file", "log-file"]) if (!values[o]) die(`--${o} fehlt`);
 
   let baseUrl: string;
   try { baseUrl = resolveBaseUrl(values["base-url"]); } catch (e) { die((e as Error).message); }
@@ -93,9 +95,9 @@ async function main() {
     baseUrl, apiKey, model: values.model,
     prompt: read(values["prompt-file"]),
     instructions: values["instructions-file"] ? read(values["instructions-file"]) : "",
-    workDir: values["work-dir"] ?? "/work/repo",
-    resultFile: values["result-file"] ?? "/work/openai-result.json",
-    logFile: values["log-file"] ?? "/work/openai.jsonl",
+    workDir: values["work-dir"],
+    resultFile: values["result-file"],
+    logFile: values["log-file"],
     wrapperPrefix, asUser,
     toolEnv: buildToolEnv(process.env, values["pass-env"] ?? []),
     limits: {
