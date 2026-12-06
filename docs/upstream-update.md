@@ -8,8 +8,8 @@ Arbeitszweig: `codex/factory-upstream-maintenance`, Ausgangspunkt `dd5a26b45b2d8
 
 | Paket | Status | Nächster Schritt |
 |---|---|---|
-| Pocock-Update und Erhalt der Factory-Anpassungen | erster Image-Test bestanden, Quellprüfung bestanden | Finales Image nach integrierter Korrektur prüfen |
-| Regelmäßiger Versionscheck | gebaut und unabhängig geprüft | Im aktuellen Chat terminieren und Zeitplan zurücklesen |
+| Pocock-Update und Erhalt der Factory-Anpassungen | im getrennten Image geprüft, unabhängig gegengelesen | Konkreten Kandidaten Thomas zur Produktiventscheidung vorlegen |
+| Regelmäßiger Versionscheck | geprüft, terminiert und zurückgelesen | Erster regulärer Wochenlauf am 07.12.2026 um 09:30 Europe/Madrid |
 | Produktive Übernahme | nicht freigegeben | Konkrete Fassung, Prüfbelege und Rückweg Thomas vorlegen |
 
 ## Vergleichsstände
@@ -58,6 +58,15 @@ Vor einem späteren Rollout: freigegebene Git-SHA und Image-ID festhalten, tats�
 
 Diese Prüfung verwendet den echten Entrypoint, `factory-verify` und `factory-report` gegen lokale Nachbauten. Sie ist **kein echter Claude-Modellpilot**. Insbesondere das Verbot vorzeitiger PR-Freigabe bleibt eine Anweisung an das Modell; der Runner verhindert ein erfolgreiches Bau-Ergebnis ohne passende Prüfung, nicht jeden verfrühten GitHub-Klick. Ein späterer begrenzter Modellpilot ist vor breiter Nutzung empfehlenswert und muss separat als solcher belegt werden.
 
+### Finaler Integrationsnachweis
+
+- Getesteter Quellstand `e9dd5d1e6115bccb078336105a54b80a97957e30`, einschließlich der korrigierten Claude-/OpenAI-Abgrenzung und Versionschecker.
+- Getrenntes Testimage `factory-upstream-test:e9dd5d1`, ID `sha256:7c4e0ddd43a2c1ff7c9656d150cd0d213885f6aa29edf9e1de8d156fa6eeba71`. Vom festen vorhandenen Laufzeitimage abgeleitet, nur Original-Skills und Factory-Dateien ausgetauscht; keine unbemerkten Updates von Claude/uv/OS-Paketen. Der normale Dockerfile-Neubau könnte weitere ungepinnte Werkzeuge aktualisieren und ist deshalb **nicht** durch diese Image-Prüfung abgenommen.
+- Finale Vollregression: **232 Tests, 231 bestanden, 0 fehlgeschlagen, 1 Root-Test planmäßig übersprungen**. Der gesonderte 7/7-Root-/Zugangsnachweis bleibt für den unveränderten Zugangs-Code gültig. Endgültiges Image enthält nachweislich alle 89 unveränderten Pocock-Dateien und die korrigierten Factory-Overlays.
+- Belege: [Build](evidence/2026-12-06-upstream/build-final.txt), [finale Regression](evidence/2026-12-06-upstream/regression-final.txt), [Zugangstrennung](evidence/2026-12-06-upstream/access-tests.txt), [echter Herstellervergleich des Kandidaten](evidence/2026-12-06-upstream/version-check-candidate.json), [Vergleich des bisherigen Studio-Quellpins](evidence/2026-12-06-upstream/version-check-operating-source.json).
+- Unabhängige Prüfung: Pocock-Quellen auf `1f31fc1…` und Checker auf `5523f87…` bestanden. Spätere Änderungen bis `e9dd5d1…` betreffen Nachweise/Anleitung, nicht die geprüfte Implementierung.
+- Produktionskontrolle: Studio-Quellstand weiterhin `4c3765b0ccf15bd5cba7bba4639b8ddf93852920`, bisheriger Pocock-Pin `d653911…`; beobachteter laufender Auftrag weiterhin auf Image `c71e4868…`. Keine Produktionskonfiguration geändert und kein Dienst neu gestartet.
+
 Diese Datei ist keine Betriebsfreigabe.
 
 ## Bedienung des Versionschecks
@@ -81,4 +90,6 @@ Implementierung `5523f87439c3200bca66a4146834501d3dc7c3e7`, unabhängig geprüft
 
 ### Wochenplan
 
-Vorgesehen: montags 09:30 **Europe/Madrid**, als nur lesende Codex-Routine im aktuellen Chat auf dem MacBook. Zeitplan-ID und Rücklesebeleg folgen nach Einrichtung. Die Routine hat keinen Auftrag zur Übernahme oder zum Start von Factory-Jobs. Laufendes MacBook und verfügbare lokale Codex-Ausführung sind Voraussetzungen; kein vom MacBook unabhängiger Serverdienst.
+Eingerichtet: montags 09:30 **Europe/Madrid**, als nur lesende Codex-Routine im aktuellen Chat auf dem MacBook. ID `087635a6-eff3-4f10-a64e-4c9fd7a56e37`, Name „Factory-Bausteine wöchentlich prüfen“, Status **ACTIVE**. Anlage über `automation_update`, anschließend `view` und gespeichertes `automation.toml` zurückgelesen: Wochenregel Montag 09:30, richtige Chat-ID, richtiger Prompt und aktive Einstellung. Erster regulärer Lauf vorgesehen am 07.12.2026; eine tatsächliche automatische Auslösung ist vor diesem Termin noch nicht belegt.
+
+Die Routine hat keinen Auftrag zur Übernahme oder zum Start von Factory-Jobs. Checker und Quellenverzeichnis sind im Auftrag per SHA-256 gebunden; veränderte/fehlende Dateien führen zu einer offenen Prüfung statt Ausführung. Der aktuelle Checkout unter `/Users/thomasswiderski/.codex/worktrees/factory-upstream-maintenance/software-factory` muss erhalten bleiben; bei späterem Umzug ist die Routine gezielt umzustellen. Laufendes MacBook und verfügbare lokale Codex-Ausführung sind Voraussetzungen; kein vom MacBook unabhängiger Serverdienst. Rückweg: diese Routine über „Geplant“ pausieren; das ändert die Factory nicht.

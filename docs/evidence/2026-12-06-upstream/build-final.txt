@@ -1,0 +1,52 @@
+#0 building with "colima-factory" instance using docker driver
+
+#1 [internal] load remote build context
+#1 DONE 0.1s
+
+#1 [internal] load remote build context
+#1 DONE 0.1s
+
+#2 copy /context /
+#2 DONE 0.1s
+
+#3 [internal] load metadata for docker.io/library/software-factory-pilot:7957b89
+#3 DONE 0.0s
+
+#4 [1/9] FROM docker.io/library/software-factory-pilot:7957b89@sha256:c71e486848094ae84a4c5584003d568bf3b757f757b4841e35bf9e2df6ae6052
+#4 resolve docker.io/library/software-factory-pilot:7957b89@sha256:c71e486848094ae84a4c5584003d568bf3b757f757b4841e35bf9e2df6ae6052 done
+#4 DONE 0.0s
+
+#5 [2/9] RUN rm -rf /home/pwuser/.claude/skills
+#5 CACHED
+
+#6 [3/9] COPY --chown=pwuser:pwuser skills/ /home/pwuser/.claude/skills/
+#6 CACHED
+
+#7 [4/9] COPY --chown=pwuser:pwuser source/ /tmp/factory-src/
+#7 DONE 0.0s
+
+#8 [5/9] COPY --chown=pwuser:pwuser source/workflows/ /factory/workflows/
+#8 DONE 0.0s
+
+#9 [6/9] COPY --chown=pwuser:pwuser source/playbooks/ /factory/playbooks/
+#9 DONE 0.0s
+
+#10 [7/9] COPY --chown=pwuser:pwuser source/playbooks/factory.md /factory/playbook.md
+#10 DONE 0.0s
+
+#11 [8/9] COPY --chown=pwuser:pwuser source/image/entrypoint.sh /factory/entrypoint.sh
+#11 DONE 0.0s
+
+#12 [9/9] WORKDIR /tmp/factory-src
+#12 DONE 0.0s
+
+#13 exporting to image
+#13 exporting layers 0.0s done
+#13 exporting manifest sha256:ebd23516750c96a8ce171fe717a2c664dac3eed324faae79daa808fb655df9ae done
+#13 exporting config sha256:437c45f3e107feb81426c15fc40d1e52c724b954944ab57b5f1b4077d8237aea done
+#13 exporting attestation manifest sha256:8ca70dfc5c353691455f8eb1e9bed4bf5d1095adad96469ad2b678c482043615
+#13 exporting attestation manifest sha256:8ca70dfc5c353691455f8eb1e9bed4bf5d1095adad96469ad2b678c482043615 done
+#13 exporting manifest list sha256:7c4e0ddd43a2c1ff7c9656d150cd0d213885f6aa29edf9e1de8d156fa6eeba71 done
+#13 naming to docker.io/library/factory-upstream-test:e9dd5d1 done
+#13 unpacking to docker.io/library/factory-upstream-test:e9dd5d1 0.0s done
+#13 DONE 0.1s
