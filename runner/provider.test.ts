@@ -1,0 +1,148 @@
+// Anbietervertrag: Claude-Adapter (ohne Docker, ohne Netz, ohne echte Zugangsdaten).
+// Ausführen: node --test runner/
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getProvider, providerOf } from "./provider.ts";
+
+const tmp = () => mkdtempSync(join(tmpdir(), "sf-provider-"));
+const claude = getProvider("claude");
+const base = { model: "opus" } as any;
+
+test("Ohne Anbieterangabe ist Claude der Anbieter", () => {
+  assert.equal(providerOf(undefined), "claude");
+  assert.equal(providerOf({}), "claude");
+  assert.equal(getProvider(undefined).id, "claude");
+});
+
+test("Anbieter-Label: bekannte Werte übernommen, unbekannte abgelehnt statt umgedeutet", () => {
+  assert.equal(providerOf({ "sf.provider": "openai" }), "openai");
+  assert.throws(() => providerOf({ "sf.provider": "gemini" }), /Unbekannter Anbieter/);
+  assert.throws(() => providerOf({ "sf.provider": 3 }), /Unbekannter Anbieter/);
+});
+
+test("Nicht angebundener Anbieter wird abgelehnt statt still auf Claude zu fallen", () => {
+  assert.throws(() => getProvider("gemini" as any), /nicht angebunden/);
+});
+
+test("Claude: Zugang ist OAuth-Token oder API-Key, nur Namen gehen an docker", () => {
+  assert.match(claude.checkAccess({}) ?? "", /Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY/);
+  assert.equal(claude.checkAccess({ ANTHROPIC_API_KEY: "k" }), null);
+  const both = claude.containerEnv(base, { provider: "claude" }, { CLAUDE_CODE_OAUTH_TOKEN: "t", ANTHROPIC_API_KEY: "k" });
+  assert.deepEqual(both, { model: "opus", env: ["CLAUDE_CODE_OAUTH_TOKEN"], args: [], processEnv: {} });
+  assert.deepEqual(claude.containerEnv(base, { provider: "claude", model: "sonnet" }, { ANTHROPIC_API_KEY: "k" }).env, ["ANTHROPIC_API_KEY"]);
+  assert.equal(claude.containerEnv(base, { provider: "claude", model: "sonnet" }, {}).model, "sonnet");
+});
+
+test("Claude: Ergebnis aus der letzten Zeile von claude.jsonl im einheitlichen Format", () => {
+  const d = tmp();
+  writeFileSync(join(d, "claude.jsonl"), '{"type":"system"}\n' + JSON.stringify({
+    type: "result", is_error: false, result: "fertig", num_turns: 12, duration_ms: 125000, total_cost_usd: 1.5,
+    usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 7 },
+    modelUsage: { "claude-opus-4-1": {} },
+  }) + "\n");
+  writeFileSync(join(d, "claude.err"), "warnung");
+  assert.deepEqual(claude.readResult(d), {
+    isError: false, resultText: "fertig", turns: 12, durationMs: 125000, costUsd: 1.5,
+    usage: { inputTokens: 112, cachedInputTokens: 5, cacheWriteTokens: 7, outputTokens: 20, reasoningTokens: null, totalTokens: 132 },
+    reportedModel: "claude-opus-4-1", errTail: "warnung",
+  });
+});
+
+test("Claude: fehlende oder kaputte Ausgabe heißt unbekannt (null), nie 0", () => {
+  const d = tmp();
+  assert.deepEqual(claude.readResult(d), {
+    isError: false, resultText: null, turns: null, durationMs: null, costUsd: null, usage: null, reportedModel: null, errTail: "",
+  });
+  writeFileSync(join(d, "claude.jsonl"), "{kaputt\n");
+  assert.equal(claude.readResult(d).turns, null);
+});
+
+test("Claude: gemeldeter Fehler wird als Fehler mit Fehlerart ausgewiesen", () => {
+  const d = tmp();
+  writeFileSync(join(d, "claude.jsonl"), JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: true, num_turns: 3 }) + "\n");
+  const r = claude.readResult(d);
+  assert.equal(r.isError, true);
+  assert.equal(r.errorKind, "other");
+});
+
+const SYNTH_KEY = "sk-proj-SYNTHETISCH-provider-0000000000";
+const keyFileWith = (mode: number, content = SYNTH_KEY + "\n") => {
+  const f = join(tmp(), "openai.key");
+  writeFileSync(f, content);
+  chmodSync(f, mode);
+  return f;
+};
+
+test("OpenAI-Zugangsdatei: fehlt, ist keine normale Datei, ein Symlink oder leer → verständlicher Fehler vor dem Start", () => {
+  const openai = getProvider("openai");
+  const d = tmp();
+  assert.match(openai.checkAccess({}, { openaiKeyFile: join(d, "fehlt.key") } as any) ?? "", /fehlt\.key fehlt.*openaiKeyFile/);
+  assert.match(openai.checkAccess({}, { openaiKeyFile: d } as any) ?? "", /keine normale Datei/);
+  const real = keyFileWith(0o600);
+  symlinkSync(real, join(d, "link.key"));
+  assert.match(openai.checkAccess({}, { openaiKeyFile: join(d, "link.key") } as any) ?? "", /Symlink/);
+  assert.match(openai.checkAccess({}, { openaiKeyFile: keyFileWith(0o600, "\n") } as any) ?? "", /leer/);
+});
+
+test("OpenAI-Zugangsdatei: Rechte offener als 0600 werden abgelehnt, 0600 und 0400 akzeptiert", () => {
+  const openai = getProvider("openai");
+  for (const mode of [0o644, 0o640, 0o604, 0o660, 0o666, 0o700, 0o610]) {
+    assert.match(openai.checkAccess({}, { openaiKeyFile: keyFileWith(mode) } as any) ?? "", /Rechte.*zu offen.*0600/, mode.toString(8));
+  }
+  for (const mode of [0o600, 0o400]) assert.equal(openai.checkAccess({}, { openaiKeyFile: keyFileWith(mode) } as any), null, mode.toString(8));
+});
+
+test("OpenAI-Container: Schlüssel nur als Name für -e, Wert nur in der Prozessumgebung; kein Claude-Zugang; Root ohne Capabilities außer SETUID/SETGID/KILL", () => {
+  const openai = getProvider("openai");
+  const cfg = { model: "opus", jobTimeoutMinutes: 90, openai: { models: ["m1", "m2"], defaultModel: "m1" }, openaiKeyFile: keyFileWith(0o600) } as any;
+  const ce = openai.containerEnv(cfg, { provider: "openai", model: "m2" }, { CLAUDE_CODE_OAUTH_TOKEN: "t", ANTHROPIC_API_KEY: "k" });
+  assert.equal(ce.model, "m2");
+  assert.deepEqual(ce.env, ["OPENAI_API_KEY"]);
+  assert.deepEqual(ce.processEnv, { OPENAI_API_KEY: SYNTH_KEY }); // ohne Zeilenende
+  assert.deepEqual(ce.args, ["--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
+    "--security-opt", "no-new-privileges"]);
+  assert.ok(!JSON.stringify([ce.args, ce.env]).includes(SYNTH_KEY));
+  assert.equal(openai.containerEnv(cfg, { provider: "openai" }).model, "m1");
+  // Zu offene Datei: kein Start mit dem Wert
+  assert.throws(() => openai.containerEnv({ ...cfg, openaiKeyFile: keyFileWith(0o644) }, { provider: "openai" }), /zu offen/);
+});
+
+test("OpenAI: Abbruchmeldung des Jobs (openai.err) erreicht die Auswertung; kein Ergebnis heißt unbekannt", () => {
+  const d = tmp();
+  writeFileSync(join(d, "openai.err"), "Anbieter OpenAI ist in diesem Job-Image noch nicht angebunden.");
+  const r = getProvider("openai").readResult(d);
+  assert.match(r.errTail, /noch nicht angebunden/);
+  assert.equal(r.usage, null);
+  assert.equal(r.costUsd, null);
+});
+
+test("OpenAI: Ergebnis aus openai-result.json (Arbeiter-Format) im einheitlichen Format", () => {
+  const d = tmp();
+  writeFileSync(join(d, "openai-result.json"), JSON.stringify({
+    isError: true, resultText: "Abbruch: Tokenbudget erschöpft", turns: 4, durationMs: 9000,
+    usage: { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 1000, cacheWriteTokens: null, reasoningTokens: 200, totalTokens: 1500 },
+    costUsd: null, reportedModel: "gpt-test-2026", errorKind: "other", errTail: "Abbruch: Tokenbudget erschöpft", stopReason: "token_budget",
+  }));
+  writeFileSync(join(d, "openai.err"), "stderr des Arbeiters");
+  assert.deepEqual(getProvider("openai").readResult(d), {
+    isError: true, resultText: "Abbruch: Tokenbudget erschöpft", turns: 4, durationMs: 9000, costUsd: null,
+    usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 },
+    reportedModel: "gpt-test-2026", errorKind: "other", errTail: "stderr des Arbeiters\nAbbruch: Tokenbudget erschöpft",
+  });
+});
+
+test("OpenAI: kaputte Ergebnisdatei → unbekannt, Fehlerausgabe aus openai.err; unbekannte Fehlerart wird nicht übernommen", () => {
+  const d = tmp();
+  writeFileSync(join(d, "openai-result.json"), "{kaputt");
+  writeFileSync(join(d, "openai.err"), "abgestürzt");
+  const r = getProvider("openai").readResult(d);
+  assert.deepEqual(r, { isError: false, resultText: null, turns: null, durationMs: null, usage: null, costUsd: null, reportedModel: null, errTail: "abgestürzt" });
+  writeFileSync(join(d, "openai-result.json"), JSON.stringify({ isError: true, errorKind: "erfunden", costUsd: 5 }));
+  const r2 = getProvider("openai").readResult(d);
+  assert.equal(r2.errorKind, "other");
+  assert.equal(r2.costUsd, null, "Die Responses API meldet keine Kosten; ein Betrag in der Datei wird nicht als Abrechnung übernommen");
+});

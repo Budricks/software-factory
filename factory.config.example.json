@@ -19,5 +19,14 @@
   "factoryRepo": "AUTO",
   "improve": {
     "everyDays": 0
+  },
+  "openaiKeyFile": "/etc/software-factory/openai.key",
+  "openai": {
+    "_quelle": "Modell-IDs laut offizieller Modellübersicht https://developers.openai.com/api/docs/models, abgerufen am 06.12.2026 (gpt-6.2-astra: empfohlenes Flaggschiff für komplexes Reasoning und Coding; gpt-6.2-sol: Alltagsmodell für Coding und Agenten). Siehe docs/providers.md",
+    "models": [
+      "gpt-6.2-astra",
+      "gpt-6.2-sol"
+    ],
+    "defaultModel": "gpt-6.2-astra"
   }
 }

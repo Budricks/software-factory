@@ -4,10 +4,19 @@
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
 import {
-  appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
+  appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import { readJobFile } from "./jobfile.ts";
+import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
+import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
+import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
+import { estimateCost, type Pricing } from "./usage.ts";
+import { checkGuards, hashText, type GuardStart } from "./guard.ts";
+import type { OpenaiLimits } from "./limits.ts";
+
+export { readJobFile };
 
 export type Config = {
   repos: string[];
@@ -37,11 +46,23 @@ export type Config = {
    * Standard: an, ohne Neustart. restartCommand: einmaliger Neustart der Docker-VM pro Ausfall, z. B. ["colima", "restart", "factory"].
    */
   netCheck?: { enabled?: boolean; restartCommand?: string[] };
+  /** OpenAI-Modelle, die ein Issue wählen darf, und das Standardmodell. Leer/fehlend: OpenAI-Auswahl wird abgelehnt. */
+  openai?: { models?: string[]; defaultModel?: string; /** Grenzen je Lauf (runner/limits.ts); fehlt: Standardwerte des Arbeiters */ limits?: OpenaiLimits };
+  /** Datei mit dem OpenAI-Schlüssel (Standard: /etc/software-factory/openai.key) */
+  openaiKeyFile?: string;
+  /**
+   * Preistabelle für Kostenschätzungen (USD je 1 Mio. Tokens) je Modellname, mit Quelle und Stand.
+   * Fehlt sie oder das Modell, bleibt die Schätzung unbekannt. Beschreibung: docs/providers.md (Verbrauchsausweis)
+   */
+  pricing?: Pricing;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
-type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
+type Issue = {
+  number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
+  parent?: { number: number } | null; author?: { login: string } | null;
+};
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -59,6 +80,7 @@ const STATUS: Record<string, { name: string; color: string; description: string 
   review: { name: "Review", color: "PINK", description: "PR und Vorschau sind bereit, du bist dran" },
   done: { name: "Fertig", color: "GREEN", description: "Gemergt" },
   failed: { name: "Fehlgeschlagen", color: "RED", description: "Technisch hängen geblieben, Kommentar startet neuen Versuch" },
+  paused: { name: "Pausiert", color: "YELLOW", description: "Guthaben/Kontingent beim Anbieter erschöpft, weiter nur mit factory-resume" },
 };
 const STEPS: Record<string, string> = { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" };
 // Alte Labels (vor dem neuen Status-Modell) → neue
@@ -107,26 +129,6 @@ const docker = (args: string[], env?: Record<string, string>, timeoutMs?: number
 // Der Container kann in seinem Job-Ordner beliebige Dateien anlegen, auch Symlinks auf Dateien des Servers.
 // Der Runner läuft als root: Er liest und schreibt dort deshalb nur normale Dateien und folgt keinen Links.
 
-/** Liest eine normale Datei (keine Symlinks, keine Geräte oder Pipes). Bei großen Dateien das Ende. */
-export function readJobFile(path: string, maxBytes = 1_000_000): string | null {
-  let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { return null; }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) return null;
-    const len = Math.min(st.size, maxBytes);
-    const start = st.size - len;
-    const buf = Buffer.alloc(len);
-    let off = 0;
-    while (off < len) {
-      const n = readSync(fd, buf, off, len - off, start + off);
-      if (n <= 0) break;
-      off += n;
-    }
-    return buf.subarray(0, off).toString("utf8");
-  } finally { closeSync(fd); }
-}
-
 /** Legt eine Datei neu an (ein vorhandener Link wird entfernt, nicht verfolgt) und übergibt sie dem Container-Nutzer. */
 export function writeJobFile(path: string, content: string, uid = CONTAINER_UID, gid = uid) {
   rmSync(path, { force: true });
@@ -143,12 +145,14 @@ export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]")
+    // OpenAI-Schlüssel (sk-…, sk-proj-…, sk-svcacct-…), z. B. vom Server in Fehlermeldungen zurückgespiegelt
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[Zugangsdaten entfernt]");
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
-type IssueState = { lostRetries?: number };
+type IssueState = { lostRetries?: number; /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */ selection?: ProviderSelection };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
@@ -156,6 +160,23 @@ function getState(cfg: Config, repo: string, n: number): IssueState {
 function setState(cfg: Config, repo: string, n: number, s: IssueState) {
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
   writeFileSync(stateFile(cfg, repo, n), JSON.stringify(s));
+}
+
+// Festgehaltene Anbieterwahl in eigener Datei: setState/finish()/lostJob setzen den Zustand zurück, die Auswahl
+// bleibt aber bis zum Abschluss („done“) bestehen. Sie gewinnt gegen jeden späteren Kommentar (runner/selection.ts).
+const selectionFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.provider.json`);
+export function getSelection(cfg: Config, repo: string, n: number): ProviderSelection | undefined {
+  try {
+    const v = JSON.parse(readFileSync(selectionFile(cfg, repo, n), "utf8"));
+    if (v && isProviderId(v.provider)) return typeof v.model === "string" ? { provider: v.provider, model: v.model } : { provider: v.provider };
+  } catch {}
+  return getState(cfg, repo, n).selection; // Altbestand
+}
+// Prüftore eines laufenden OpenAI-Laufs (runner/guard.ts): beim Start festgehalten, in finish() verglichen und entfernt.
+const guardFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.guard.json`);
+function setSelection(cfg: Config, repo: string, n: number, sel: ProviderSelection) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  writeFileSync(selectionFile(cfg, repo, n), JSON.stringify(sel));
 }
 
 // ---------- GitHub ----------
@@ -186,6 +207,7 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
   for (let i = issue.comments.length - 1; i >= 0; i--) {
     if (!isFactoryComment(issue.comments[i])) continue;
     const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
+    if (m?.[1] === "provider") continue; // Bestätigung der Anbieterwahl ist kein Status
     if (m) return { status: m[1], phase: m[2] as Phase | undefined };
   }
   return null;
@@ -210,12 +232,13 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] 
 
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
   const args = ["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json"];
-  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent"])); }
+  // author: Eine Anbieterwahl im Issue-Text zählt nur, wenn der Autor berechtigt ist
+  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent,author"])); }
   catch (e) {
     // Ältere GitHub CLI kennt das Feld "parent" noch nicht
     if (!String(e).includes("parent")) throw e;
     log("gh:no-parent-field", { hint: "GitHub CLI aktualisieren (ab 2.94), sonst werden Sub-Issues nicht erkannt" });
-    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments"]));
+    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,author"]));
   }
 }
 
@@ -297,6 +320,12 @@ const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
 const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
 
+/** MODEL aus der Container-Umgebung (nur dieser Wert wird gelesen, keine Zugangswerte). */
+const modelOf = (env: unknown): string | undefined => {
+  const e = Array.isArray(env) ? env.find((x) => typeof x === "string" && x.startsWith("MODEL=")) : undefined;
+  return e ? e.slice("MODEL=".length) || undefined : undefined;
+};
+
 async function listContainers(): Promise<Container[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Container[] = [];
@@ -306,6 +335,8 @@ async function listContainers(): Promise<Container[]> {
       name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
+      provider: providerOf(info.Config.Labels),
+      model: modelOf(info.Config.Env),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -366,7 +397,32 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
   return tag;
 }
 
-async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string) {
+/**
+ * Alle Prüfungen des gewählten Anbieters, bevor irgendetwas sichtbar passiert (Status, Board, Kommentare):
+ * Zugang/Container-Umgebung (containerEnv wirft z. B. bei fehlender Schlüsseldatei) und bei OpenAI die Ausgangswerte
+ * der Prüftore (Hash des Issue-Texts, SHA des Standardzweigs). Fehler → Meldung, kein Start.
+ */
+export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection): Promise<{ error: string } | { guard?: GuardStart }> {
+  try { getProvider(sel.provider).containerEnv(cfg, sel, process.env); } catch (e) { return { error: (e as Error).message }; }
+  if (sel.provider !== "openai") return {};
+  let defaultBranch = "", defaultSha = "";
+  try {
+    defaultBranch = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
+    if (defaultBranch) defaultSha = (await gh(["api", `repos/${repo}/git/ref/heads/${defaultBranch}`, "--jq", ".object.sha"])).trim();
+  } catch {}
+  if (!defaultBranch || !defaultSha) return { error: "Der Standardzweig des Repos ist nicht ermittelbar; ohne ihn sind die Prüftore des OpenAI-Laufs nicht möglich." };
+  return { guard: { issueBodyHash: hashText(issue.body ?? ""), defaultBranch, defaultSha } };
+}
+
+/** Startwerte der Prüftore festhalten (nur OpenAI); ohne Werte eine alte Datei entfernen. */
+export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardStart) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  if (guard) writeFileSync(guardFile(cfg, repo, n), JSON.stringify(guard));
+  else rmSync(guardFile(cfg, repo, n), { force: true });
+}
+
+async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -383,24 +439,50 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const scen = scenarioDir(cfg, repo, issue.number);
   mkdirSync(scen, { recursive: true });
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
-  const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   await setStage(repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["rm", "-f", name]).catch(() => {});
-  await docker([
-    "run", "-d", "--name", name,
-    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
-    ...agentLimits(cfg),
-    "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
-    "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
-    "-v", `${dir}:/work`, ...scenarioMount,
-    await imageFor(cfg, repo),
-  ], { GH_TOKEN: ghToken });
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name });
+  recordGuard(cfg, repo, issue.number, guard);
+  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
+  await docker(args, { ...processEnv, GH_TOKEN: ghToken });
+  log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
+}
+
+/**
+ * Argumente für `docker run` eines Agent-Laufs und zusätzliche Werte für die Prozessumgebung des docker-Aufrufs.
+ * Anbieterspezifisches (Modell, Zugang, Container-Optionen) kommt aus dem Anbietervertrag (provider.ts).
+ * Ohne Anbieterangabe: Claude, Argumente exakt wie vor der Anbieter-Naht.
+ */
+export function dockerRunArgs(
+  cfg: Config,
+  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string },
+  sel: ProviderSelection = DEFAULT_SELECTION,
+  env: Env = process.env,
+): { args: string[]; processEnv: Record<string, string> } {
+  const { name, repo, issue, phase, mode, dir, scen } = job;
+  const p = getProvider(sel.provider).containerEnv(cfg, sel, env);
+  const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
+  // Nur abweichende Anbieter bekommen ein Label; fehlt es, wertet finish() den Lauf als Claude-Lauf aus
+  const providerLabel = sel.provider === "claude" ? [] : ["--label", `sf.provider=${sel.provider}`];
+  // Der Job erfährt den Anbieter über PROVIDER; fehlt die Variable, ist es Claude (wie bisher)
+  const providerEnv = sel.provider === "claude" ? [] : ["-e", `PROVIDER=${sel.provider}`];
+  return {
+    args: [
+      "run", "-d", "--name", name,
+      "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
+      ...providerLabel,
+      ...agentLimits(cfg),
+      ...p.args,
+      "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
+      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv,
+      "-e", "GH_TOKEN", ...p.env.flatMap((e) => ["-e", e]), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
+      "-v", `${dir}:/work`, ...scenarioMount,
+      job.image,
+    ],
+    processEnv: p.processEnv,
+  };
 }
 
 /** Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün und ist die Spec unverändert? */
@@ -423,13 +505,30 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
   return null;
 }
 
+/** Vergleicht die beim Start festgehaltenen Prüftor-Werte mit dem Stand nach dem Lauf. Fehlende Startwerte = Verstoß. */
+async function checkGuardsAfterRun(cfg: Config, c: Container): Promise<string | null> {
+  const file = guardFile(cfg, c.repo, c.issue);
+  let start: GuardStart | null = null;
+  try { start = JSON.parse(readFileSync(file, "utf8")); } catch {}
+  rmSync(file, { force: true });
+  if (!start) return "Prüftor nicht auswertbar (OpenAI-Lauf): Die beim Start festgehaltenen Werte fehlen. Bitte Issue, Standardzweig und Pull Request prüfen.";
+  try {
+    const issueBody = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "body"])).body ?? "";
+    const defaultSha = (await gh(["api", `repos/${c.repo}/git/ref/heads/${start.defaultBranch}`, "--jq", ".object.sha"])).trim();
+    let pr: { mergedAt: string | null; autoMergeRequest: unknown } | null = null;
+    try { pr = JSON.parse(await gh(["pr", "view", `factory/${c.issue}`, "-R", c.repo, "--json", "mergedAt,autoMergeRequest"])); } catch {} // kein PR
+    return checkGuards(start, { issueBody, defaultSha, pr });
+  } catch (e) {
+    return `Prüftor nicht auswertbar (OpenAI-Lauf): ${String((e as Error)?.message ?? e).slice(0, 200)}. Bitte Issue, Standardzweig und Pull Request prüfen.`;
+  }
+}
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
-  let result: any = {};
-  const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
-  try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
+  const provider = getProvider(c.provider);
+  const result = provider.readResult(dir);
 
   const endStates: Record<Phase, string[]> = {
     check: ["approved", "question", "rejected", "failed"],
@@ -438,17 +537,34 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   };
   let problem = reason ?? null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
-  if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
+  if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
+  // Prüftore des OpenAI-Laufs (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
+  const violation = c.provider === "openai" ? await checkGuardsAfterRun(cfg, c) : null;
+  if (violation) problem = violation;
   const ended = !problem;
-  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
+  // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts); Prüftor-Verstoß nie pausieren
+  const failStage = violation ? "failed" : failureStage(result, reason);
+  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : failStage;
+  // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
+  const requestedModel = c.model ?? getSelection(cfg, c.repo, c.issue)?.model
+    ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
+  const estimate = estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
+  const usageReport = {
+    provider: provider.id, requestedModel, reportedModel: result.reportedModel,
+    job: `${c.repo}#${c.issue}`, runId: `${c.name}@${c.startedAt}`,
+    usage: result.usage, usageComplete: result.usage !== null && result.usageComplete !== false,
+    costEstimateUsd: estimate?.costEstimateUsd ?? null,
+    ...(estimate ? { priceModel: estimate.priceModel, priceSource: estimate.priceSource, priceDate: estimate.priceDate } : {}),
+    ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+  };
 
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
-    minutes: result.duration_ms ? Math.round(result.duration_ms / 60000) : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null,
+    minutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
+    turns: result.turns, costUsd: result.costUsd,
   });
-  const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
+  const errTail = redact(result.errTail);
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   try {
     const runsDir = join(cfg.dataDir, "runs");
@@ -456,8 +572,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
-      result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
-      turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, errTail,
+      result: result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
+      turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
@@ -465,16 +581,24 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model,
+    // model: das Modell, mit dem der Lauf gestartet wurde (bei Claude festgehalten bzw. bei Altaufträgen das Config-Modell)
+    turns: result.turns, costUsd: result.costUsd, model: requestedModel, ...usageReport,
   }) + "\n");
 
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
   } else {
-    let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
+    let detail = result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
+    if (failStage === "paused") {
+      await setStage(c.repo, issue, "paused");
+      await syncBoard(cfg, issue.url, "paused");
+      await comment(c.repo, c.issue, `paused:${c.phase}`, pauseNotice(c.phase, provider.label, detail));
+      await docker(["rm", "-f", c.name]).catch(() => {});
+      return;
+    }
     await setStage(c.repo, issue, "failed");
     await syncBoard(cfg, issue.url, "failed");
     await comment(c.repo, c.issue, `failed:${c.phase}`,
@@ -756,6 +880,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
+      rmSync(selectionFile(cfg, repo, issue.number), { force: true });
       log("job:done", { repo, issue: issue.number });
     }
   }
@@ -779,6 +904,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let mode: Mode = "new";
     let prUrl: string | undefined;
     let lost = false;
+    let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
     const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
     if (current === "new") phase = "check";
@@ -794,6 +920,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
+    else if (current === "paused") {
+      // Nur ein ausdrückliches `factory-resume` einer berechtigten Person setzt fort (runner/pause.ts)
+      const d = decidePaused(humanCommentsSinceFactory(cfg, issue), marker);
+      if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
+    }
     else if (answered && current === "review") {
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
@@ -803,16 +934,48 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (slots.free <= 0) continue;
     // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
     if (!(await net.ok())) { slots.free = 0; continue; }
+
+    // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
+    const decision = decideSelection({
+      cfg, env: process.env, status: current, state: { selection: getSelection(cfg, repo, issue.number) },
+      trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
+    }, issue);
+    // Alle Anbieter-Prüfungen vor Status, Board und Kommentaren (auch vor lostJob, damit kein Versuch verbraucht wird)
+    const pre = decision.kind === "error" ? decision : await preflight(cfg, repo, issue, decision.sel);
+    if ("error" in pre || decision.kind === "error") {
+      const message = "message" in pre ? pre.message : (pre as { error: string }).error;
+      log("selection:error", { repo, issue: issue.number, error: message });
+      await setStage(repo, issue, "failed");
+      await syncBoard(cfg, issue.url, "failed");
+      await comment(repo, issue.number, `failed:${phase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
+        `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
+        `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
+        `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
+      continue;
+    }
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
+    const sel = decision.sel;
+    const guard = "guard" in pre ? pre.guard : undefined;
+    if (decision.confirm) {
+      // Vor dem ersten Lauf: Bestätigung im Issue (Quelle der Wahrheit) und im Runner-Zustand festhalten
+      await comment(repo, issue.number, "provider", confirmationBody(sel));
+      log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
+    }
+    // Auswahl festhalten (auch Claude: neue Aufträge mit Modell, Altaufträge ohne), damit spätere Kommentare
+    // und eine geänderte Config (cfg.model) Anbieter und Modell eines begonnenen Auftrags nicht mehr ändern (US-4)
+    const stored = getSelection(cfg, repo, issue.number);
+    if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
+    // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
+    if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${phase}`, resumeNotice({ ...resume, phase }));
 
     if (phase === "accept") {
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
       const reworks = reworksSinceApproval(issue);
       const last = reworks >= cfg.maxReworks;
       await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`);
+        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
     } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl);
+      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, sel, guard);
     }
     slots.free--;
   }
@@ -856,8 +1019,9 @@ async function tick(cfg: Config) {
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
-  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY) {
-    log("config:error", { error: "Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt" });
+  const accessError = getProvider("claude").checkAccess(process.env);
+  if (accessError) {
+    log("config:error", { error: accessError });
     process.exit(1);
   }
   if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {

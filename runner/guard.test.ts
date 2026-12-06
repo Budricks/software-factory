@@ -1,0 +1,29 @@
+// Technische Prüftore für OpenAI-Läufe (#11): Spec unverändert, kein Merge/Auto-Merge, kein Push auf den Standardzweig.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { checkGuards, hashText } from "./guard.ts";
+
+const start = { issueBodyHash: hashText("Spec v1"), defaultBranch: "main", defaultSha: "a".repeat(40) };
+const ok = { issueBody: "Spec v1", defaultSha: "a".repeat(40), pr: { mergedAt: null, autoMergeRequest: null } };
+
+test("Alles unverändert: kein Verstoß (auch ohne Pull Request)", () => {
+  assert.equal(checkGuards(start, ok), null);
+  assert.equal(checkGuards(start, { ...ok, pr: null }), null);
+});
+
+test("Geänderter Issue-Text wird erkannt", () => {
+  assert.match(checkGuards(start, { ...ok, issueBody: "Spec v2" }) ?? "", /Issue-Text/);
+});
+
+test("Push auf den Standardzweig wird erkannt", () => {
+  assert.match(checkGuards(start, { ...ok, defaultSha: "b".repeat(40) }) ?? "", /Standardzweig `main`.*aaaaaaa.*bbbbbbb/);
+});
+
+test("Merge und Auto-Merge werden erkannt; mehrere Verstöße in einer Meldung", () => {
+  assert.match(checkGuards(start, { ...ok, pr: { mergedAt: "2026-12-06T10:00:00Z", autoMergeRequest: null } }) ?? "", /gemergt/);
+  const both = checkGuards(start, { ...ok, issueBody: "x", pr: { mergedAt: null, autoMergeRequest: { mergeMethod: "SQUASH" } } }) ?? "";
+  assert.match(both, /Auto-Merge/);
+  assert.match(both, /Issue-Text/);
+  assert.match(both, /nicht?s wurde automatisch zurückgedreht/i);
+});
