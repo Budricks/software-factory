@@ -852,7 +852,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
     const nextPhase = phase;
     candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current, start: async () => {
-      const stateBefore = getState(cfg, repo, issue.number);
+      const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
       if (lost && !(await lostJob(cfg, repo, issue))) return false;
       try {
         if (nextPhase === "accept") {
@@ -866,7 +866,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         }
       } catch (e) {
         // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
-        if (lost && !(await jobRunning(repo, issue.number))) setState(cfg, repo, issue.number, stateBefore);
+        if (lost && !(await jobRunning(repo, issue.number))) {
+          setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
+        }
         throw e;
       }
       return true;
