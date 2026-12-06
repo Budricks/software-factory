@@ -8,7 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
-import { plan } from "./scheduler.ts";
+import { jobKind, plan, trackWaiting, type JobKind, type WaitingState } from "./scheduler.ts";
 
 export type Config = {
   repos: string[];
@@ -729,7 +729,7 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
 }
 
 /** Startfähiger Auftrag eines Repos. `start` startet ihn (false: verlorener Lauf wird nicht noch einmal gestartet). */
-type StartCandidate = { repo: string; issue: number; start: () => Promise<boolean> };
+type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; start: () => Promise<boolean> };
 
 /** Pflege eines Repos (Stoppen, Labels, Fertig, Board, Vorschau) und Einsammeln der startfähigen Aufträge. Startet selbst nichts. */
 async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; stopped: string[] }> {
@@ -810,7 +810,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (!phase) continue;
     // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
     const p = phase;
-    candidates.push({ repo, issue: issue.number, start: async () => {
+    candidates.push({ repo, issue: issue.number, kind: jobKind(p, mode), start: async () => {
       if (lost && !(await lostJob(cfg, repo, issue))) return false;
       if (p === "accept") {
         if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
@@ -871,9 +871,11 @@ async function tickOnce(cfg: Config) {
   // 2. Alle Repos pflegen und ihre startfähigen Aufträge einsammeln. Ein fehlerhaftes Repo darf die anderen nicht blockieren.
   const candidates: StartCandidate[] = [];
   const stopped = new Set<string>();
+  const seenRepos: string[] = [];
   for (const repo of cfg.repos) {
     try {
       const r = await tickRepo(cfg, repo, containers);
+      seenRepos.push(repo);
       candidates.push(...r.candidates);
       r.stopped.forEach((n) => stopped.add(n));
     } catch (e) { log("repo:error", { repo, error: String(e) }); }
@@ -885,11 +887,18 @@ async function tickOnce(cfg: Config) {
   // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
   const running: { repo: string; issue: number }[] = containers.filter((c) => !stopped.has(c.name));
   const lastStarted = readLastStarted(cfg);
+  // Wartebeginn je Auftrag aus dem Datenordner fortschreiben (Priorität und Alterung, siehe docs/scheduler.md)
+  const now = new Date().toISOString();
+  const waits = trackWaiting(readWaiting(cfg), candidates, now, seenRepos);
+  writeWaiting(cfg, waits);
+  for (const c of candidates) c.waitingSince = waits[`${c.repo}#${c.issue}`]?.since;
   const otherBusy = improving ? 1 : 0;
   const tried = new Set<StartCandidate>();
+  let spare = 0;
   for (let first = true; ; first = false) {
     const p = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), running, otherBusy,
-      maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted });
+      maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
+    spare = p.spare;
     if (first && candidates.length) {
       log("plan", { start: p.start.map((c) => `${c.repo}#${c.issue}`),
         waiting: p.waiting.map((w) => ({ job: `${w.candidate.repo}#${w.candidate.issue}`, reason: w.reason })) });
@@ -917,8 +926,19 @@ async function tickOnce(cfg: Config) {
     }
   }
 
+  // Improve nur auf Plätzen, die nach allen regulären Aufträgen übrig bleiben (Plan.spare der letzten Planung)
   const free = cfg.maxParallel - running.length - otherBusy;
-  await maybeImprove(cfg, free, net).catch((e) => log("improve:error", { error: String(e) }));
+  await maybeImprove(cfg, Math.min(free, spare), net).catch((e) => log("improve:error", { error: String(e) }));
+}
+
+// Wartebeginn je startfähigem Auftrag, dauerhaft gespeichert: Alterung übersteht so einen Neustart
+const waitingFile = (cfg: Config) => join(cfg.dataDir, "waiting-since.json");
+function readWaiting(cfg: Config): WaitingState {
+  try { return JSON.parse(readFileSync(waitingFile(cfg), "utf8")); } catch { return {}; }
+}
+function writeWaiting(cfg: Config, data: WaitingState) {
+  mkdirSync(cfg.dataDir, { recursive: true });
+  writeFileSync(waitingFile(cfg), JSON.stringify(data));
 }
 
 // Letzter Jobstart je Repo, dauerhaft gespeichert: Reihum-Reihenfolge des Planers übersteht so einen Neustart
