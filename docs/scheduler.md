@@ -71,8 +71,11 @@ Zuordnung: `jobKind(phase, mode)` in `runner/scheduler.ts`; die Werte stehen in 
   sieht deshalb sofort alle laufenden Jobs; sie zählen gegen das globale und das Projektlimit.
 - **Start einzeln, Platz bei Fehlschlag zurück.** Der Runner startet die Kandidaten des Planers einzeln und plant nach
   jedem Versuch neu. Schlägt ein Start fehl (Log `job:start-failed`), zählt der Auftrag nicht als gestartet, ein halb
-  angelegter Container wird entfernt und der Platz geht noch im selben Durchlauf an den nächsten Kandidaten. Der Auftrag
-  kommt in einem späteren Durchlauf wieder dran.
+  angelegter Container wird entfernt und der Platz geht noch im selben Durchlauf an den nächsten Kandidaten (aber nicht
+  an Improve: der Auftrag wartet ja weiter). Label, Board-Spalte, Übernahme-Kommentar und Wartebeginn bleiben
+  unverändert, denn der Runner setzt den Status erst, wenn `docker run` gelungen ist. Bei einem verlorenen Lauf wird
+  auch der Wiederholungsversuch nicht verbraucht. Der Auftrag kommt in einem späteren Durchlauf als normaler Kandidat
+  wieder dran.
 - **Kein Doppelstart.** Es läuft höchstens ein Durchlauf gleichzeitig (überlappende werden mit `tick:skipped`
   übersprungen). Vor jedem Start fragt der Runner Docker direkt, ob der Container des Auftrags schon läuft
   (`job:already-running`); dann belegt dieser den Platz und wird weder ersetzt noch neu gestartet. Je Auftrag gibt es
@@ -112,7 +115,9 @@ Regeln:
   ist bzw. ein Tor bestanden wurde.
 - `dependency`-Aufträge zählen nicht als wartende Warteschlange: Sie halten Improve nicht auf (`Plan.spare`) und
   bekommen keine Wartemarke für die Alterung.
-- Ältere Boards bekommen die Schritte „Wartet: …“ beim Start des Runners automatisch ergänzt.
+- Ältere Boards bekommen die Schritte „Wartet: …“ beim Start des Runners automatisch ergänzt (einmalig, nur wenn
+  Schritte fehlen). Die vorhandenen Schritte behalten dabei ihre IDs, gesetzte Werte auf den Items bleiben also stehen;
+  nur ihre Farbe wird auf Grau und ihre Beschreibung auf leer gesetzt.
 
 ## Start- und Rückwegkonfiguration
 

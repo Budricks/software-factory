@@ -8,7 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
-import { jobKind, plan, trackWaiting, type JobKind, type Plan, type WaitReason, type WaitingState } from "./scheduler.ts";
+import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type Plan, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
@@ -266,6 +266,14 @@ async function fieldList(owner: string, number: number) {
   return JSON.parse(await gh(["project", "field-list", String(number), "--owner", owner, "--format", "json"])).fields as any[];
 }
 const toField = (f: any): BoardField => ({ id: f.id, options: Object.fromEntries((f.options ?? []).map((o: any) => [o.name, o.id])) });
+/**
+ * Optionen für updateProjectV2Field. Ersetzt die Liste vollständig; vorhandene Optionen gleichen Namens behalten ihre ID,
+ * sonst verlören Items ihren gesetzten Wert (ProjectV2SingleSelectFieldOptionInput hat ein optionales `id`).
+ */
+const optionInputs = (field: any, options: { name: string; color: string; description: string }[]) => {
+  const ids = toField(field).options;
+  return options.map((o) => `{${ids[o.name] ? `id: ${JSON.stringify(ids[o.name])}, ` : ""}name: ${JSON.stringify(o.name)}, color: ${o.color}, description: ${JSON.stringify(o.description)}}`).join(", ");
+};
 
 async function initBoard(cfg: Config) {
   if (!cfg.project) return;
@@ -278,7 +286,7 @@ async function initBoard(cfg: Config) {
     const status = fields.find((f) => f.name === "Status");
     const have = new Set((status?.options ?? []).map((o: any) => o.name));
     if (status && Object.values(STATUS).some((s) => !have.has(s.name))) {
-      const options = Object.values(STATUS).map((s) => `{name: ${JSON.stringify(s.name)}, color: ${s.color}, description: ${JSON.stringify(s.description)}}`).join(", ");
+      const options = optionInputs(status, Object.values(STATUS));
       await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${status.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
       log("board:columns", { columns: Object.values(STATUS).map((s) => s.name) });
     }
@@ -291,7 +299,7 @@ async function initBoard(cfg: Config) {
       // Ältere Boards: Wartegründe als Schritte ergänzen
       const haveSteps = new Set((stepField.options ?? []).map((o: any) => o.name));
       if (stepNames.some((n) => !haveSteps.has(n))) {
-        const options = stepNames.map((n) => `{name: ${JSON.stringify(n)}, color: GRAY, description: ""}`).join(", ");
+        const options = optionInputs(stepField, stepNames.map((name) => ({ name, color: "GRAY", description: "" })));
         await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${stepField.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
       }
     }
@@ -333,7 +341,7 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
   }
 }
 /** Nur für Tests: vergisst die im Speicher gemerkten Board-Items (wie ein Neustart des Runners). */
-export const resetBoardCache = () => boardItems.clear();
+const resetBoardCache = () => boardItems.clear();
 
 // ---------- Jobs ----------
 
@@ -452,17 +460,10 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
-  if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
-    await comment(repo, issue.number, "claimed",
-      `🏭 Die Factory hat das Issue übernommen und prüft es jetzt. Den Fortschritt siehst du am Status (Label bzw. Board).`);
-  }
-  const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
   // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
   const scen = scenarioDir(cfg, repo, issue.number);
   mkdirSync(scen, { recursive: true });
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
-  await setStage(repo, issue, status);
-  await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", "-f", name]).catch(() => {});
@@ -470,6 +471,21 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
   await docker(args, { ...processEnv, GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
+
+  // Status und Übernahme-Kommentar erst, wenn der Container wirklich läuft: Ein fehlgeschlagener Start lässt Label,
+  // Spalte und Wartebeginn unverändert, und der nächste Durchlauf hält den Auftrag nicht für einen verlorenen Lauf.
+  // Ein GitHub-Fehler hier macht den Start nicht ungeschehen (der Job läuft und belegt seinen Platz).
+  try {
+    if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
+      await comment(repo, issue.number, "claimed",
+        `🏭 Die Factory hat das Issue übernommen und prüft es jetzt. Den Fortschritt siehst du am Status (Label bzw. Board).`);
+    }
+    const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
+    await setStage(repo, issue, status);
+    await syncBoard(cfg, issue.url, status);
+  } catch (e) {
+    log("job:stage-error", { repo, issue: issue.number, error: redact(String(e)) });
+  }
 }
 
 /**
@@ -966,8 +982,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     }
     // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
     // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
-    const p = phase;
-    candidates.push({ repo, issue: issue.number, kind: jobKind(p, mode), url: issue.url, status: current, start: async () => {
+    const nextPhase = phase;
+    candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current, start: async () => {
       // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
       const decision = decideSelection({
         cfg, env: process.env, status: current, state: { selection: getSelection(cfg, repo, issue.number) },
@@ -980,12 +996,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         log("selection:error", { repo, issue: issue.number, error: message });
         await setStage(repo, issue, "failed");
         await syncBoard(cfg, issue.url, "failed");
-        await comment(repo, issue.number, `failed:${p}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
+        await comment(repo, issue.number, `failed:${nextPhase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
           `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
           `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
           `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
         return false; // kein Start: der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten
       }
+      const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
       if (lost && !(await lostJob(cfg, repo, issue))) return false;
       const sel = decision.sel;
       const guard = "guard" in pre ? pre.guard : undefined;
@@ -999,16 +1016,24 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       const stored = getSelection(cfg, repo, issue.number);
       if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
       // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
-      if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${p}`, resumeNotice({ ...resume, phase: p }));
+      if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }));
 
-      if (p === "accept") {
-        if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
-        const reworks = reworksSinceApproval(issue);
-        const last = reworks >= cfg.maxReworks;
-        await launch(cfg, repo, issue, "accept", mode, prUrl,
-          `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
-      } else {
-        await launch(cfg, repo, issue, p, mode, prUrl, undefined, sel, guard);
+      try {
+        if (nextPhase === "accept") {
+          if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
+          const reworks = reworksSinceApproval(issue);
+          const last = reworks >= cfg.maxReworks;
+          await launch(cfg, repo, issue, "accept", mode, prUrl,
+            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
+        } else {
+          await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard);
+        }
+      } catch (e) {
+        // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
+        if (lost && !(await jobRunning(repo, issue.number))) {
+          setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
+        }
+        throw e;
       }
       return true;
     } });
@@ -1077,29 +1102,29 @@ async function tickOnce(cfg: Config) {
   // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
   // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
   const running: { repo: string; issue: number }[] = containers.filter((c) => !stopped.has(c.name));
-  const lastStarted = readLastStarted(cfg);
+  const lastStarted = readStateJson<Record<string, string>>(cfg, LAST_STARTED_FILE);
   // Wartebeginn je Auftrag aus dem Datenordner fortschreiben (Priorität und Alterung, siehe docs/scheduler.md)
   const now = new Date().toISOString();
-  const waits = trackWaiting(readWaiting(cfg), candidates, now, seenRepos);
-  writeWaiting(cfg, waits);
-  for (const c of candidates) c.waitingSince = waits[`${c.repo}#${c.issue}`]?.since;
+  const waits = trackWaiting(readStateJson<WaitingState>(cfg, WAITING_FILE), candidates, now, seenRepos);
+  writeStateJson(cfg, WAITING_FILE, waits);
+  for (const c of candidates) c.waitingSince = waits[jobKey(c)]?.since;
   const otherBusy = improving ? 1 : 0;
   const tried = new Set<StartCandidate>();
   const launched = new Set<StartCandidate>();
   let spare = 0;
+  let startFailed = false; // ein Kandidat mit Startfehler wartet weiter und hält Improve auf, wie jeder wartende Auftrag
   let firstPlan: Plan<StartCandidate> | null = null;
   for (let first = true; ; first = false) {
-    const p = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), blocked, running, otherBusy,
+    const planned = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), blocked, running, otherBusy,
       maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
-    spare = p.spare;
+    spare = planned.spare;
     if (first) {
-      firstPlan = p;
+      firstPlan = planned;
       if (candidates.length || blocked.length) {
-        log("plan", { start: p.start.map((c) => `${c.repo}#${c.issue}`),
-          waiting: p.waiting.map((w) => ({ job: `${w.candidate.repo}#${w.candidate.issue}`, reason: w.reason })) });
+        log("plan", { start: planned.start.map(jobKey), waiting: planned.waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason })) });
       }
     }
-    const c = p.start[0];
+    const c = planned.start[0];
     if (!c) break;
     tried.add(c);
     // Läuft der Container doch schon (nach dem Auflisten aufgetaucht), belegt er den Platz; nie ersetzen oder doppelt starten
@@ -1117,10 +1142,11 @@ async function tickOnce(cfg: Config) {
       launched.add(c);
       running.push(c);
       lastStarted[c.repo] = new Date().toISOString();
-      writeLastStarted(cfg, lastStarted);
+      writeStateJson(cfg, LAST_STARTED_FILE, lastStarted);
     } catch (e) {
       // Platz zurückgeben: nicht als gestartet zählen, halb angelegten Container entfernen; das Issue kommt später wieder dran
       log("job:start-failed", { repo: c.repo, issue: c.issue, error: redact(String(e)) });
+      startFailed = true;
       if (!(await jobRunning(c.repo, c.issue))) await docker(["rm", "-f", containerName(c.repo, c.issue)]).catch(() => {});
     }
   }
@@ -1128,50 +1154,40 @@ async function tickOnce(cfg: Config) {
   // Wartegründe wie im Log (erste Planung) aufs Board, nur bei Änderung
   if (firstPlan) await showWaitReasons(cfg, firstPlan, launched, seenRepos);
 
-  // Improve nur auf Plätzen, die nach allen regulären Aufträgen übrig bleiben (Plan.spare der letzten Planung)
+  // Improve nur auf Plätzen, die nach allen regulären Aufträgen übrig bleiben (Plan.spare der letzten Planung).
+  // Die Neuplanung nach einem Startfehler lässt den gescheiterten Kandidaten weg; er wartet trotzdem → kein Improve.
   const free = cfg.maxParallel - running.length - otherBusy;
-  await maybeImprove(cfg, Math.min(free, spare), net).catch((e) => log("improve:error", { error: String(e) }));
+  await maybeImprove(cfg, startFailed ? 0 : Math.min(free, spare), net).catch((e) => log("improve:error", { error: String(e) }));
 }
 
-// Wartebeginn je startfähigem Auftrag, dauerhaft gespeichert: Alterung übersteht so einen Neustart
-const waitingFile = (cfg: Config) => join(cfg.dataDir, "waiting-since.json");
-function readWaiting(cfg: Config): WaitingState {
-  try { return JSON.parse(readFileSync(waitingFile(cfg), "utf8")); } catch { return {}; }
+// Kleine JSON-Zustandsdateien im Datenordner (Wartebeginn, Wartegründe, letzter Start je Repo). Fehlt oder kaputt: leer.
+function readStateJson<T extends object>(cfg: Config, file: string): T {
+  try { return JSON.parse(readFileSync(join(cfg.dataDir, file), "utf8")); } catch { return {} as T; }
 }
-function writeWaiting(cfg: Config, data: WaitingState) {
+function writeStateJson(cfg: Config, file: string, data: object) {
   mkdirSync(cfg.dataDir, { recursive: true });
-  writeFileSync(waitingFile(cfg), JSON.stringify(data));
+  writeFileSync(join(cfg.dataDir, file), JSON.stringify(data));
 }
-
+// Wartebeginn je startfähigem Auftrag, dauerhaft gespeichert: Alterung übersteht so einen Neustart
+const WAITING_FILE = "waiting-since.json";
+// Letzter Jobstart je Repo, dauerhaft gespeichert: Reihum-Reihenfolge des Planers übersteht so einen Neustart
+const LAST_STARTED_FILE = "last-started.json";
 // Zuletzt aufs Board geschriebener Wartegrund je Auftrag ("Spalte:Grund"), dauerhaft gespeichert: gleichbleibende Gründe
 // erzeugen so auch nach einem Neustart keine Board-Aufrufe. Wartegründe gehen nie als Issue-Kommentar raus.
-const waitReasonsFile = (cfg: Config) => join(cfg.dataDir, "wait-reasons.json");
-async function showWaitReasons(cfg: Config, p: Plan<StartCandidate>, launched: Set<StartCandidate>, seenRepos: string[]) {
-  let prev: Record<string, string> = {};
-  try { prev = JSON.parse(readFileSync(waitReasonsFile(cfg), "utf8")); } catch {}
+const WAIT_REASONS_FILE = "wait-reasons.json";
+
+async function showWaitReasons(cfg: Config, firstPlan: Plan<StartCandidate>, handled: Set<StartCandidate>, seenRepos: string[]) {
+  const prev = readStateJson<Record<string, string>>(cfg, WAIT_REASONS_FILE);
   const next: Record<string, string> = {};
-  for (const [key, v] of Object.entries(prev)) if (!seenRepos.includes(key.slice(0, key.lastIndexOf("#")))) next[key] = v;
-  for (const { candidate: c, reason } of p.waiting) {
-    if (launched.has(c)) continue; // nach einem Startfehler doch noch nachgerückt und gestartet
-    const key = `${c.repo}#${c.issue}`, shown = `${c.status}:${reason}`;
+  for (const [key, v] of Object.entries(prev)) if (!seenRepos.includes(repoOfKey(key))) next[key] = v;
+  for (const { candidate: c, reason } of firstPlan.waiting) {
+    if (handled.has(c)) continue; // nach einem Startfehler doch noch nachgerückt und gestartet
+    const key = jobKey(c), shown = `${c.status}:${reason}`;
     if (prev[key] === shown || await syncBoard(cfg, c.url, c.status, undefined, reason)) next[key] = shown;
   }
   // Eingeplant, aber nicht gestartet (Netz, Startfehler, lief schon): kein Wartegrund, Spalte bleibt, kein Fortschritt
-  for (const c of p.start) if (!launched.has(c)) await syncBoard(cfg, c.url, c.status);
-  if (JSON.stringify(next) !== JSON.stringify(prev)) {
-    mkdirSync(cfg.dataDir, { recursive: true });
-    writeFileSync(waitReasonsFile(cfg), JSON.stringify(next));
-  }
-}
-
-// Letzter Jobstart je Repo, dauerhaft gespeichert: Reihum-Reihenfolge des Planers übersteht so einen Neustart
-const lastStartedFile = (cfg: Config) => join(cfg.dataDir, "last-started.json");
-function readLastStarted(cfg: Config): Record<string, string> {
-  try { return JSON.parse(readFileSync(lastStartedFile(cfg), "utf8")); } catch { return {}; }
-}
-function writeLastStarted(cfg: Config, data: Record<string, string>) {
-  mkdirSync(cfg.dataDir, { recursive: true });
-  writeFileSync(lastStartedFile(cfg), JSON.stringify(data));
+  for (const c of firstPlan.start) if (!handled.has(c)) await syncBoard(cfg, c.url, c.status);
+  if (JSON.stringify(next) !== JSON.stringify(prev)) writeStateJson(cfg, WAIT_REASONS_FILE, next);
 }
 
 async function main() {
@@ -1210,6 +1226,6 @@ async function main() {
   }
 }
 
-export { finish, initBoard, tick }; // für Tests
+export { finish, initBoard, resetBoardCache, tick }; // für Tests
 
 if ((import.meta as any).main) main();

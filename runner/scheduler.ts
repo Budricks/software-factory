@@ -20,6 +20,11 @@ export function jobKind(phase: string, mode: string): JobKind {
   return phase === "build" ? "build" : "check";
 }
 
+/** Schlüssel eines Auftrags in Log und Zustandsdateien: `owner/repo#12`. */
+export const jobKey = (job: { repo: string; issue: number }) => `${job.repo}#${job.issue}`;
+/** Repo-Teil eines Schlüssels aus `jobKey`. */
+export const repoOfKey = (key: string) => key.slice(0, key.lastIndexOf("#"));
+
 /**
  * Ein startfähiger Auftrag. Der Runner hängt eigene Felder an (z. B. Startfunktion); der Planer reicht sie durch.
  * Ohne `kind`/`waitingSince` gilt der Auftrag als neue Prüfung, die gerade erst wartet.
@@ -127,9 +132,9 @@ export type WaitingState = Record<string, { kind: JobKind; since: string }>;
  */
 export function trackWaiting(prev: WaitingState, candidates: Candidate[], now: string, seenRepos: string[]): WaitingState {
   const next: WaitingState = {};
-  for (const [key, v] of Object.entries(prev)) if (!seenRepos.includes(key.slice(0, key.lastIndexOf("#")))) next[key] = v;
+  for (const [key, v] of Object.entries(prev)) if (!seenRepos.includes(repoOfKey(key))) next[key] = v;
   for (const c of candidates) {
-    const key = `${c.repo}#${c.issue}`, kind = c.kind ?? "check", old = prev[key];
+    const key = jobKey(c), kind = c.kind ?? "check", old = prev[key];
     next[key] = old && old.kind === kind ? old : { kind, since: now };
   }
   return next;
