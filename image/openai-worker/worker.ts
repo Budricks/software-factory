@@ -57,6 +57,7 @@ export type WorkerOptions = {
   prompt: string;              // Auftragstext
   workDir: string;
   limits?: Partial<Limits>;
+  signal?: AbortSignal;        // externer Drain-Abbruch für Requests und Werkzeuge
   exec?: CommandExecutor;      // injizierbare Ausführungsschicht (Standard: spawn mit wrapperPrefix)
   wrapperPrefix?: string[];    // Drop-Wrapper vor jedem Werkzeugbefehl (#9)
   toolEnv?: Record<string, string>; // vollständige Werkzeug-Umgebung; Standard: buildToolEnv(process.env)
@@ -170,7 +171,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   const baseUrl = chat ? loopbackOrigin(opts.baseUrl) : resolveBaseUrl(opts.baseUrl);
   if (chat && opts.model !== MODEL_ALIAS) throw new Error("Selfhosting-Modell nicht freigegeben.");
   const deadline = started + limits.maxDurationMs;
-  const exec = opts.exec ?? createExecutor(opts.wrapperPrefix ?? []);
+  const execute = opts.exec ?? createExecutor(opts.wrapperPrefix ?? []);
+  const exec: CommandExecutor = (spec) => execute({ ...spec, signal: opts.signal });
   const toolEnv = opts.toolEnv ?? buildToolEnv(process.env);
   const asUser = opts.asUser ?? (<T>(fn: () => T): T => fn());
   const clean = (t: string) => scrub(t, opts.apiKey);
@@ -206,6 +208,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   };
   const fail = (reason: Exclude<StopReason, "completed">, text: string, kind?: ErrorKind) => finish(reason, text, kind);
 
+  const cancelled = (partial = "") => fail("timeout", `Abbruch im Sicherungsfenster.${partial ? `\n${truncate(partial, 4000)}` : ""}`);
+
   log({ type: "start", model: opts.model, baseUrl, limits });
   if (!opts.apiKey) {
     return fail("api_error", "Zugang fehlt: Der OpenAI-Schlüssel fehlt (leer). Es wurde keine Anfrage gesendet.", "access");
@@ -224,7 +228,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${opts.apiKey}` },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(opts.signal ? [opts.signal] : [])]),
       });
       text = await res.text();
     } catch (e: any) {
@@ -263,6 +267,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     if (acc.total >= limits.maxTotalTokens) {
       return fail("token_budget", `Abbruch: Tokenbudget erschöpft (${acc.total} von ${limits.maxTotalTokens} Tokens).`);
     }
+    if (opts.signal?.aborted) return cancelled(lastText);
     if (deadline - now() <= 0) return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms).`);
 
     const body = chat ? chatRequest(opts.model, clean(opts.instructions), input) : {
@@ -274,6 +279,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     let resp: any;
     for (let n = 0; ; n++) {
       const a = await attempt(body, turns);
+      if (opts.signal?.aborted) { if (chat && !a.ok) uncountedChatAttempts++; return cancelled(lastText); }
       if (a.ok) { resp = a.resp; break; }
       if (chat) uncountedChatAttempts++;
       if (now() >= deadline) {
@@ -320,6 +326,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
       });
       log({ type: "tool", step: turns, call_id: call.call_id, name: call.name, arguments: truncate(String(call.arguments ?? ""), 2000),
         ok: r.ok, ms: now() - t0, output: truncate(r.output, 2000) });
+      if (opts.signal?.aborted) return cancelled(r.output);
       if (chat && !r.ok) firstToolError ??= `Pflichtwerkzeug fehlgeschlagen: ${truncate(r.output, 1400)}`;
       // Zweite Linie (#9): Werkzeugergebnisse an das Modell ohne Schlüssel
       input.push({ type: "function_call_output", call_id: call.call_id, output: clean(r.output) });

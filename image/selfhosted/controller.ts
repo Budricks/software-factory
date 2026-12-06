@@ -112,8 +112,8 @@ export class Controller {
     return this.owned(podId, s => s.stage === 'starting' || s.stage === 'ready' ? { ...s, stage: 'draining' } : s);
   }
 
-  tick(podId: string) {
-    return this.owned(podId, (s, now) => {
+  tick(podId: string, abort?: AbortController) {
+    const state = this.owned(podId, (s, now) => {
       if (s.stage === 'stopped') return s;
       if (now < s.deadline - SAVE_WINDOW_MS) return s;
       const stage = s.stage === 'ready' || s.stage === 'starting' ? 'draining' : s.stage;
@@ -121,6 +121,10 @@ export class Controller {
       return s.cancelRequested && s.stage === stage && s.deadlineMissed === deadlineMissed ? s
         : { ...s, stage, cancelRequested: true, deadlineMissed };
     });
+    // Erst die Anforderung dauerhaft publizieren, dann den lokalen Besitzer signalisieren.
+    // Der Besitzer meldet Ende erst nach beobachtetem Request-/Prozessende.
+    if (state.cancelRequested && state.stage !== 'stopped') abort?.abort();
+    return state;
   }
 
   save(podId: string, outcome: Outcome, totalTokens: number | null = null, detail: string | null = null) {
