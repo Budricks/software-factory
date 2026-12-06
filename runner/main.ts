@@ -50,6 +50,7 @@ export type Config = {
   openai?: { models?: string[]; defaultModel?: string; /** Grenzen je Lauf (runner/limits.ts); fehlt: Standardwerte des Arbeiters */ limits?: OpenaiLimits };
   /** Datei mit dem OpenAI-Schlüssel (Standard: /etc/software-factory/openai.key) */
   openaiKeyFile?: string;
+  selfhosted?: import("../image/selfhosted/profile.ts").SelfhostedProfile;
   /**
    * Preistabelle für Kostenschätzungen (USD je 1 Mio. Tokens) je Modellname, mit Quelle und Stand.
    * Fehlt sie oder das Modell, bleibt die Schätzung unbekannt. Beschreibung: docs/providers.md (Verbrauchsausweis)
@@ -168,7 +169,9 @@ const selectionFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir
 export function getSelection(cfg: Config, repo: string, n: number): ProviderSelection | undefined {
   try {
     const v = JSON.parse(readFileSync(selectionFile(cfg, repo, n), "utf8"));
-    if (v && isProviderId(v.provider)) return typeof v.model === "string" ? { provider: v.provider, model: v.model } : { provider: v.provider };
+    if (v && isProviderId(v.provider)) return { provider: v.provider,
+      ...(typeof v.model === "string" ? { model: v.model } : {}),
+      ...(v.provider === "selfhosted" && typeof v.endpoint === "string" ? { endpoint: v.endpoint } : {}) };
   } catch {}
   return getState(cfg, repo, n).selection; // Altbestand
 }
@@ -404,7 +407,7 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
  */
 export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection): Promise<{ error: string } | { guard?: GuardStart }> {
   try { getProvider(sel.provider).containerEnv(cfg, sel, process.env); } catch (e) { return { error: (e as Error).message }; }
-  if (sel.provider !== "openai") return {};
+  if (sel.provider === "claude") return {};
   let defaultBranch = "", defaultSha = "";
   try {
     defaultBranch = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
@@ -540,7 +543,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
   // Prüftore des OpenAI-Laufs (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
-  const violation = c.provider === "openai" ? await checkGuardsAfterRun(cfg, c) : null;
+  const violation = c.provider === "openai" || c.provider === "selfhosted" ? await checkGuardsAfterRun(cfg, c) : null;
   if (violation) problem = violation;
   const ended = !problem;
   // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts); Prüftor-Verstoß nie pausieren
@@ -548,8 +551,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : failStage;
   // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
   const requestedModel = c.model ?? getSelection(cfg, c.repo, c.issue)?.model
-    ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
-  const estimate = estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
+    ?? (provider.id === "claude" ? cfg.model : provider.id === "openai" ? cfg.openai?.defaultModel : null) ?? null;
+  const estimate = provider.id === "selfhosted" ? null : estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
   const usageReport = {
     provider: provider.id, requestedModel, reportedModel: result.reportedModel,
     job: `${c.repo}#${c.issue}`, runId: `${c.name}@${c.startedAt}`,
@@ -964,7 +967,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     // Auswahl festhalten (auch Claude: neue Aufträge mit Modell, Altaufträge ohne), damit spätere Kommentare
     // und eine geänderte Config (cfg.model) Anbieter und Modell eines begonnenen Auftrags nicht mehr ändern (US-4)
     const stored = getSelection(cfg, repo, issue.number);
-    if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
+    if (stored?.provider !== sel.provider || stored?.model !== sel.model || stored?.endpoint !== sel.endpoint) setSelection(cfg, repo, issue.number, sel);
     // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
     if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${phase}`, resumeNotice({ ...resume, phase }));
 

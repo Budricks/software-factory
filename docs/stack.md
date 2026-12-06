@@ -44,8 +44,8 @@ Die vollständige Testreihe ist nur unter **Linux** zugesagt, so wie im Job-Imag
 | **Testnutzer mit UID 1001** (wie `pwuser` im Image) **oder root** | Der Runner übergibt Job-Ordner per `chown` an die Container-UID (Standard 1001). Unter einer anderen UID ohne root schlägt das mit `EPERM` fehl. Dann starten die Start-, Auswahl- und Phasentests in `runner/main.test.ts` keinen Job. |
 | Node ≥ 22.6 (Image: v26), `git`, `jq`, `mkfifo` | Type-Stripping, Test-Repos, Grenzen im Entrypoint, Nachbau-E2E |
 
-Die echte UID-Trennung (`access.test.ts` „Als root …“ und `entrypoint.test.ts` mit Rechteabgabe an `pwuser`) läuft nur als
-root im Image mit den Optionen eines OpenAI-Auftrags: `image/zugangstrennung-pruefen.sh`. Sonst wird sie übersprungen.
+Die echte UID-Trennung (`access.test.ts` „Als root …“ und `entrypoint.test.ts` mit Rechteabgabe an `pwuser` für OpenAI und Selfhosting) läuft nur als
+root im lokalen Job-Image mit den Job-Capabilities: `image/zugangstrennung-pruefen.sh`. Sonst wird sie übersprungen.
 Eine lokale Testzahl ersetzt diesen Nachweis nicht.
 
 **MacBook (macOS):** Die Testreihe läuft dort **nicht vollständig**. Grund sind die System-Bash 3.2 und eine UID ungleich 1001
@@ -58,7 +58,7 @@ git archive HEAD | docker run --rm -i --network none --cap-drop ALL --entrypoint
   'mkdir -p /tmp/src && tar -x -C /tmp/src && cd /tmp/src && node --experimental-strip-types --test runner/ image/openai-worker/ scripts/ image/openai/'
 ```
 
-Erwartet: alles grün, nur der eine Root-Test übersprungen. Danach `image/zugangstrennung-pruefen.sh` für den Root-Teil.
+Erwartet: alles grün, nur die Root-Tests übersprungen. Danach `image/zugangstrennung-pruefen.sh` für den Root-Teil.
 
 ## Stack-Packs
 

@@ -27,6 +27,8 @@ import { appendFileSync, writeFileSync } from "node:fs";
 import { backoffMs, classifyHttpError, retryAfterMs, scrub, type ErrorKind } from "./errors.ts";
 import { buildToolEnv, createExecutor, type CommandExecutor } from "./exec.ts";
 import { executeTool, TOOL_DEFINITIONS, truncate } from "./tools.ts";
+import { chatRequest, chatResponse } from "./chat.ts";
+import { loopbackOrigin, MODEL_ALIAS } from "../selfhosted/profile.ts";
 
 export type { ErrorKind };
 
@@ -47,6 +49,7 @@ export const DEFAULT_LIMITS: Limits = {
 };
 
 export type WorkerOptions = {
+  protocol?: "responses" | "vllm";
   baseUrl?: string;            // Pflicht im Testmodus; sonst https://api.openai.com
   apiKey: string;
   model: string;
@@ -54,6 +57,7 @@ export type WorkerOptions = {
   prompt: string;              // Auftragstext
   workDir: string;
   limits?: Partial<Limits>;
+  signal?: AbortSignal;        // externer Drain-Abbruch für Requests und Werkzeuge
   exec?: CommandExecutor;      // injizierbare Ausführungsschicht (Standard: spawn mit wrapperPrefix)
   wrapperPrefix?: string[];    // Drop-Wrapper vor jedem Werkzeugbefehl (#9)
   toolEnv?: Record<string, string>; // vollständige Werkzeug-Umgebung; Standard: buildToolEnv(process.env)
@@ -76,7 +80,7 @@ export type Usage = {
   reasoningTokens: number | null; totalTokens: number | null;
 };
 /** Benannte Ursache, warum der Lauf endete. */
-export type StopReason = "completed" | "max_steps" | "timeout" | "token_budget" | "api_error" | "incomplete" | "bad_response";
+export type StopReason = "completed" | "max_steps" | "timeout" | "token_budget" | "api_error" | "incomplete" | "bad_response" | "tool_error";
 export type RunResult = {
   isError: boolean;
   resultText: string | null;
@@ -96,7 +100,7 @@ export type RunResult = {
 };
 
 const ERROR_KIND: Record<Exclude<StopReason, "completed">, ErrorKind> = {
-  max_steps: "other", token_budget: "other", incomplete: "other", timeout: "timeout", api_error: "api", bad_response: "api",
+  max_steps: "other", token_budget: "other", incomplete: "other", timeout: "timeout", api_error: "api", bad_response: "api", tool_error: "other",
 };
 
 /** Ergebnis eines einzelnen API-Aufrufs: Antwort oder klassifizierter Fehler. */
@@ -163,9 +167,12 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   const sleep = opts.sleep ?? realSleep;
   const started = now();
   const limits: Limits = { ...DEFAULT_LIMITS, ...(opts.limits ?? {}) };
-  const baseUrl = resolveBaseUrl(opts.baseUrl);
+  const chat = opts.protocol === "vllm";
+  const baseUrl = chat ? loopbackOrigin(opts.baseUrl) : resolveBaseUrl(opts.baseUrl);
+  if (chat && opts.model !== MODEL_ALIAS) throw new Error("Selfhosting-Modell nicht freigegeben.");
   const deadline = started + limits.maxDurationMs;
-  const exec = opts.exec ?? createExecutor(opts.wrapperPrefix ?? []);
+  const execute = opts.exec ?? createExecutor(opts.wrapperPrefix ?? []);
+  const exec: CommandExecutor = (spec) => execute({ ...spec, signal: opts.signal });
   const toolEnv = opts.toolEnv ?? buildToolEnv(process.env);
   const asUser = opts.asUser ?? (<T>(fn: () => T): T => fn());
   const clean = (t: string) => scrub(t, opts.apiKey);
@@ -175,19 +182,21 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   };
 
   const acc: Acc = { input: 0, cached: 0, output: 0, reasoning: 0, total: 0, parts: 0, unknownParts: 0 };
-  const input: any[] = [{ role: "user", content: opts.prompt }];
+  const input: any[] = [{ role: "user", content: chat ? clean(opts.prompt) : opts.prompt }];
   let turns = 0;
   let retries = 0;
+  let uncountedChatAttempts = 0;
   let reportedModel: string | null = null;
   let lastText = "";
+  let firstToolError: string | undefined;
 
   const finish = (stopReason: StopReason, text: string, kind?: ErrorKind): RunResult => {
     const isError = stopReason !== "completed";
     const resultText = clean(text);
     const result: RunResult = {
       isError, resultText, turns, durationMs: now() - started,
-      usage: finalUsage(acc), usageComplete: acc.parts > 0 && acc.unknownParts === 0,
-      usageParts: acc.parts, usageUnknownParts: acc.unknownParts, costUsd: null, reportedModel,
+      usage: finalUsage(acc), usageComplete: acc.parts > 0 && acc.unknownParts === 0 && uncountedChatAttempts === 0,
+      usageParts: acc.parts + uncountedChatAttempts, usageUnknownParts: acc.unknownParts + uncountedChatAttempts, costUsd: null, reportedModel,
       ...(stopReason !== "completed" ? { errorKind: kind ?? ERROR_KIND[stopReason] } : {}),
       errTail: isError ? resultText.slice(-1500) : "",
       stopReason, retries,
@@ -198,6 +207,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     return result;
   };
   const fail = (reason: Exclude<StopReason, "completed">, text: string, kind?: ErrorKind) => finish(reason, text, kind);
+
+  const cancelled = (partial = "") => fail("timeout", `Abbruch im Sicherungsfenster.${partial ? `\n${truncate(partial, 4000)}` : ""}`);
 
   log({ type: "start", model: opts.model, baseUrl, limits });
   if (!opts.apiKey) {
@@ -212,16 +223,20 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     let res: Response;
     let text: string;
     try {
-      res = await fetch(`${baseUrl}/v1/responses`, {
+      res = await fetch(`${baseUrl}${chat ? '/v1/chat/completions' : '/v1/responses'}`, {
+        ...(chat ? { redirect: 'manual' } as const : {}),
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${opts.apiKey}` },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(opts.signal ? [opts.signal] : [])]),
       });
       text = await res.text();
     } catch (e: any) {
       if (e?.name === "TimeoutError") return transient("timeout", "timeout", `Zeitüberschreitung des API-Aufrufs (nach ${timeoutMs} ms)`);
       return transient("api", "api_error", `Verbindung abgebrochen oder API nicht erreichbar: ${e?.cause?.code ?? e?.message ?? e}`);
+    }
+    if (chat && res.status >= 300 && res.status < 400) {
+      return { ok: false, kind: 'request', retry: false, stopReason: 'api_error', message: 'Selfhosting-Weiterleitung blockiert.', waitMs: null };
     }
     if (!res.ok) {
       let err: any = null;
@@ -237,6 +252,10 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     try { resp = JSON.parse(text); } catch {
       return transient("api", "bad_response", "API-Antwort ist kein gültiges JSON (beschädigt oder unvollständig übertragen)");
     }
+    if (chat) {
+      const parsed = chatResponse(resp, opts.model, opts.apiKey);
+      return parsed ? { ok: true, resp: parsed } : transient('api', 'bad_response', 'Ungültige vLLM-Chat-Antwort');
+    }
     if (!resp || typeof resp !== "object" || !Array.isArray(resp.output)) return transient("api", "bad_response", "API-Antwort ohne output-Liste");
     return { ok: true, resp };
   };
@@ -248,9 +267,10 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     if (acc.total >= limits.maxTotalTokens) {
       return fail("token_budget", `Abbruch: Tokenbudget erschöpft (${acc.total} von ${limits.maxTotalTokens} Tokens).`);
     }
+    if (opts.signal?.aborted) return cancelled(lastText);
     if (deadline - now() <= 0) return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms).`);
 
-    const body = {
+    const body = chat ? chatRequest(opts.model, clean(opts.instructions), input) : {
       model: opts.model, instructions: opts.instructions, input, tools: TOOL_DEFINITIONS,
       parallel_tool_calls: true, store: false, include: ["reasoning.encrypted_content"],
     };
@@ -259,7 +279,9 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     let resp: any;
     for (let n = 0; ; n++) {
       const a = await attempt(body, turns);
+      if (opts.signal?.aborted) { if (chat && !a.ok) uncountedChatAttempts++; return cancelled(lastText); }
       if (a.ok) { resp = a.resp; break; }
+      if (chat) uncountedChatAttempts++;
       if (now() >= deadline) {
         return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms) während des API-Aufrufs. Letzter Fehler: ${a.message}`);
       }
@@ -286,7 +308,11 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     if (resp.status === "incomplete") {
       return fail("incomplete", `Antwort unvollständig: ${resp.incomplete_details?.reason ?? "unbekannt"}`);
     }
-    if (calls.length === 0) return finish("completed", outputText(resp));
+    if (calls.length === 0) {
+      // Ein Schlusswort ist kein maschinenprüfbarer Nachweis, dass fehlgeschlagene Arbeit nachgeholt wurde.
+      if (firstToolError) return fail("tool_error", firstToolError);
+      return finish("completed", outputText(resp));
+    }
 
     // Antwortelemente unverändert anhängen, dann je call_id das Ergebnis (Reihenfolge wie vom Modell geliefert)
     input.push(...resp.output);
@@ -300,6 +326,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
       });
       log({ type: "tool", step: turns, call_id: call.call_id, name: call.name, arguments: truncate(String(call.arguments ?? ""), 2000),
         ok: r.ok, ms: now() - t0, output: truncate(r.output, 2000) });
+      if (opts.signal?.aborted) return cancelled(r.output);
+      if (chat && !r.ok) firstToolError ??= `Pflichtwerkzeug fehlgeschlagen: ${truncate(r.output, 1400)}`;
       // Zweite Linie (#9): Werkzeugergebnisse an das Modell ohne Schlüssel
       input.push({ type: "function_call_output", call_id: call.call_id, output: clean(r.output) });
     }

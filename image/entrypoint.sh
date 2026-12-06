@@ -30,8 +30,8 @@ reject_provider() {
 # Anbieter dieses Laufs (vom Runner bestätigt). Nicht gesetzt = Claude wie bisher. Alles andere wird abgelehnt,
 # bevor irgendetwas startet: kein stiller Wechsel zu Claude. Die Meldung landet in der Fehlerdatei, die der Runner auswertet.
 case "$PROVIDER" in
-  claude|openai) ;;
-  *) reject_provider claude.err "Unbekannter Anbieter '$(printf '%s' "$PROVIDER" | tr -cd 'a-zA-Z0-9._-' | cut -c1-40)'. Erlaubt: claude, openai. Der Lauf wird abgebrochen." ;;
+  claude|openai|selfhosted) ;;
+  *) reject_provider claude.err "Unbekannter Anbieter '$(printf '%s' "$PROVIDER" | tr -cd 'a-zA-Z0-9._-' | cut -c1-40)'. Erlaubt: claude, openai, selfhosted. Der Lauf wird abgebrochen." ;;
 esac
 
 # ---------- OpenAI: Schlüssel vom Rest trennen ----------
@@ -42,13 +42,23 @@ if [ "$PROVIDER" = openai ] && [ -z "${FACTORY_STAGE:-}" ]; then
   exec 3< <(printf '%s\n' "$OPENAI_API_KEY")
   exec env -u OPENAI_API_KEY FACTORY_STAGE=openai bash "$0" "$@"
 fi
+# Selfhosting übernimmt nie Zugänge aus der Job-Umgebung. Auch die Startumgebung in /proc wird ersetzt.
+if [ "$PROVIDER" = selfhosted ] && [ -z "${FACTORY_STAGE:-}" ]; then
+  exec env -u SELFHOSTED_MODEL_KEY -u RUNPOD_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
+    FACTORY_STAGE=selfhosted bash "$0" "$@"
+fi
 # Stufe 2 (root): Schlüssel nur in einer Shell-Variable, Vorbereitung als pwuser, dann der Arbeiter als einziger root-Prozess.
-if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
+if { [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; } ||
+   { [ "$PROVIDER" = selfhosted ] && [ "${FACTORY_STAGE:-}" = selfhosted ]; }; then
   OPENAI_KEY=""
-  IFS= read -r OPENAI_KEY <&3 || true
-  exec 3<&-
+  if [ "$PROVIDER" = selfhosted ]; then
+    [ -n "${SELFHOSTED_ENDPOINT:-}" ] || reject_provider openai.err "Lokaler Selfhosting-Endpoint fehlt."
+  else
+    IFS= read -r OPENAI_KEY <&3 || true
+    exec 3<&-
+    [ -n "$OPENAI_KEY" ] || reject_provider openai.err "OpenAI-Schlüssel fehlt im Job (OPENAI_API_KEY). Der Lauf wird abgebrochen."
+  fi
   unset OPENAI_API_KEY
-  [ -n "$OPENAI_KEY" ] || reject_provider openai.err "OpenAI-Schlüssel fehlt im Job (OPENAI_API_KEY). Der Lauf wird abgebrochen."
   TEST_MODE="${OPENAI_WORKER_TEST_MODE:-}"
   if [ "$(id -u)" != 0 ] && [ "$TEST_MODE" != 1 ]; then
     reject_provider openai.err "OpenAI-Lauf braucht root im Container (docker run --user 0:0), sonst ist der Schlüssel nicht von den Werkzeugen getrennt. Der Lauf wird abgebrochen."
@@ -70,6 +80,10 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
     [ -n "${OPENAI_BASE_URL:-}" ] && EXTRA+=(--base-url "$OPENAI_BASE_URL")
     # Ersatz für den /scenarios-Mount im Nachbau-Test (gesetzt nur, wenn der Lauf ihn laut docker-Argumenten hätte)
     EXTRA+=(--pass-env FACTORY_SCENARIOS)
+  fi
+  if [ "$PROVIDER" = selfhosted ]; then
+    # Nach den Testoptionen anfügen; OPENAI_BASE_URL ist für Selfhosting bedeutungslos.
+    EXTRA+=(--vllm-simulation --base-url "$SELFHOSTED_ENDPOINT" --max-retries 0)
   fi
 
   # Grenzen aus der Config (Runner: OPENAI_LIMITS, JSON, runner/limits.ts). jq prüft Typ und Wert (ganze Zahlen) und
@@ -93,7 +107,7 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   fi
 
   set +e
-  "${DROP[@]}" env FACTORY_STAGE=prepare bash "$0"; CODE=$?
+  "${DROP[@]}" env FACTORY_STAGE=prepare bash "$0" </dev/null; CODE=$?
   set -e
   [ $CODE -eq 0 ] || { append_err openai.err "Vorbereitung des Repos fehlgeschlagen (Exit-Code $CODE)."; exit $CODE; }
 
@@ -117,15 +131,22 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
 
   log "Starte OpenAI-Arbeiter ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW, Schritte: $STEP_FILE) für $REPO#$ISSUE auf $BRANCH"
   set +e
-  printf '%s\n' "$OPENAI_KEY" | node --experimental-strip-types --no-warnings "$WORKER" \
+  if [ "$PROVIDER" = selfhosted ]; then
+    # Normalbetrieb: Der Arbeiter erzeugt seinen eigenen Wegwerfmarker. Nur der isolierte Test speist stdin ein.
+    if [ "$TEST_MODE" = 1 ]; then exec 3<&0; else exec 3</dev/null; fi
+  else
+    exec 3< <(printf '%s\n' "$OPENAI_KEY")
+  fi
+  node --experimental-strip-types --no-warnings "$WORKER" \
     --model "$MODEL" --prompt-file "$WORK_DIR/openai-auftrag.md" --instructions-file "$WORK_DIR/openai-anweisungen.md" --work-dir "$WORK_DIR/repo" \
     --result-file "$WORK_DIR/openai-result.json" --log-file "$WORK_DIR/openai.jsonl" \
     --tool-wrapper "$WRAPPER" "${FILE_USER[@]}" "${EXTRA[@]}" "${LIMIT_ARGS[@]}" \
     --pass-env GH_TOKEN --pass-env REPO --pass-env ISSUE --pass-env BRANCH --pass-env MODEL --pass-env WORKFLOW \
     --pass-env PHASE --pass-env MODE --pass-env PROVIDER --pass-env FACTORY_WORK --pass-env NODE_PATH \
     --pass-env PLAYWRIGHT_BROWSERS_PATH --pass-env FACTORY_DEFAULT_BRANCH --key-stdin \
-    2> >("${DROP[@]}" tee -a "$WORK_DIR/openai.err" >&2)
-  CODE=${PIPESTATUS[1]}
+    <&3 3<&- 2> >("${DROP[@]}" tee -a "$WORK_DIR/openai.err" >&2)
+  CODE=$?
+  exec 3<&-
   set -e
   OPENAI_KEY=""
   log "OpenAI-Arbeiter beendet mit Exit-Code $CODE"
@@ -176,7 +197,7 @@ fi
 
 export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
 # OpenAI-Vorbereitung (als pwuser) endet hier; den Arbeiter startet Stufe 2 oben (sie braucht den Standard-Branch)
-if [ "$PROVIDER" = openai ]; then printf '%s\n' "$DEFAULT_BRANCH" > "$WORK_DIR/default-branch"; exit 0; fi
+if [ "$PROVIDER" = openai ] || [ "$PROVIDER" = selfhosted ]; then printf '%s\n' "$DEFAULT_BRANCH" > "$WORK_DIR/default-branch"; exit 0; fi
 MODE="${MODE:-new}"
 
 # Playbook: eigenes pro Workflow, sonst das allgemeine

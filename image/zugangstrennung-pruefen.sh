@@ -11,6 +11,8 @@
 #   - entrypoint.test.ts (ganzer OpenAI-Lauf über image/entrypoint.sh mit Rechteabgabe an pwuser).
 set -euo pipefail
 IMAGE="${1:-software-factory-job:latest}"
-exec docker run --rm --user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --security-opt no-new-privileges \
+# Das Image muss lokal aus dem zu prüfenden Commit gebaut sein; nie automatisch ein Image laden.
+# Der Selfhosting-Entrypoint-Test benutzt zwei verschiedene synthetische Marker und prüft /proc am tatsächlichen API-PID.
+exec docker run --rm --pull=never --network none --user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --security-opt no-new-privileges \
   --workdir /tmp --entrypoint node "$IMAGE" --experimental-strip-types --no-warnings --test \
   /factory/openai-worker/access.test.ts /factory/openai-worker/entrypoint.test.ts

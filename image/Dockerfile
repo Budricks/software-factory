@@ -23,6 +23,7 @@ COPY image/preview.sh /factory/preview.sh
 COPY image/improve.sh /factory/improve.sh
 # OpenAI-Arbeiter (nur Node, keine Abhängigkeiten); Tests liegen bei, damit image/zugangstrennung-pruefen.sh sie im Image ausführen kann
 COPY image/openai-worker/ /factory/openai-worker/
+COPY image/selfhosted/ /factory/selfhosted/
 # Anweisungen je Phase/Bau-Schritt für den OpenAI-Arbeiter (ohne Claude-Slash-Commands), vom Entrypoint zusammengestellt
 COPY image/openai/ /factory/openai/
 COPY playbooks/factory.md /factory/playbook.md

@@ -8,6 +8,7 @@
 
 import { getProvider, isProviderId, type Env, type ProviderSelection } from "./provider.ts";
 import type { Config } from "./main.ts";
+import { MODEL_ALIAS, simulationEndpoint } from "../image/selfhosted/profile.ts";
 
 type Comment = { author: { login: string } | null; body: string; createdAt?: string };
 type IssueLike = { body: string; author?: { login: string } | null; comments: Comment[] };
@@ -50,7 +51,7 @@ export function validateRequests(cfg: Config, sources: { providers: string[]; mo
   if (providers.length === 0) return { ok: false, error: "`factory-model` ohne `factory-provider` angegeben." };
   const [provider] = providers;
   if (!/^[a-z0-9-]+$/.test(provider)) return { ok: false, error: `Anbieterangabe \`${provider || "(leer)"}\` ist ungültig.` };
-  if (!isProviderId(provider)) return { ok: false, error: `Unbekannter Anbieter \`${provider}\`. Erlaubt: \`claude\`, \`openai\`.` };
+  if (!isProviderId(provider)) return { ok: false, error: `Unbekannter Anbieter \`${provider}\`. Erlaubt: \`claude\`, \`openai\`, \`selfhosted\`.` };
   return checkSelection(cfg, { provider, ...(models.length ? { model: models[0] } : {}) }, "request");
 }
 
@@ -67,6 +68,14 @@ function checkSelection(cfg: Config, sel: ProviderSelection, origin: "request" |
     // Claude-Modelle bleiben Sache der Config (bisherige Regeln); eine Modellwahl im Issue gibt es nur für openai
     if (sel.model !== undefined) return { ok: false, error: "`factory-model` ist nur für openai vorgesehen; Claude nutzt das Modell aus der Config." };
     return { ok: true, sel: claudeFromConfig(cfg) };
+  }
+  if (sel.provider === "selfhosted") {
+    if (sel.model !== MODEL_ALIAS) return { ok: false, error: `Selfhosting verlangt factory-model: ${MODEL_ALIAS}.` };
+    try {
+      const endpoint = simulationEndpoint(cfg.selfhosted);
+      if (origin === "pinned" && sel.endpoint !== endpoint) return { ok: false, error: "Der festgehaltene Selfhosting-Endpoint fehlt oder wurde geändert." };
+      return { ok: true, sel: { provider: "selfhosted", model: MODEL_ALIAS, endpoint } };
+    } catch (e) { return { ok: false, error: (e as Error).message }; }
   }
   const allowed = cfg.openai?.models ?? [];
   if (allowed.length === 0) return { ok: false, error: "In der Config sind keine OpenAI-Modelle freigegeben (`openai.models`)." };
@@ -87,19 +96,20 @@ function claudeFromConfig(cfg: Config): ProviderSelection {
 
 /** Text des Bestätigungskommentars (ohne Marker). Die letzte Zeile ist maschinenlesbar. */
 export function confirmationBody(sel: ProviderSelection): string {
-  const what = sel.provider === "openai" ? `**OpenAI**, Modell \`${sel.model}\``
+  const what = sel.provider === "selfhosted" ? `**Selfhosting (Simulation)**, Modell \`${sel.model}\``
+    : sel.provider === "openai" ? `**OpenAI**, Modell \`${sel.model}\``
     : sel.model ? `**Claude**, Modell \`${sel.model}\`` : "**Claude** (Modell aus der Config)";
   return `### Anbieter festgelegt\n\nDieser Auftrag läuft in allen Phasen mit ${what}. ` +
     `Spätere Angaben in Kommentaren oder Labels ändern das nicht.\n\n` +
-    `provider=${sel.provider}${sel.model ? ` model=${sel.model}` : ""}`;
+    `provider=${sel.provider}${sel.model ? ` model=${sel.model}` : ""}${sel.provider === "selfhosted" && sel.endpoint ? ` endpoint=${sel.endpoint}` : ""}`;
 }
 
 /** Liest die Auswahl aus einem Bestätigungskommentar. null = kein lesbarer Bestätigungskommentar. */
 export function parseConfirmation(body: string): ProviderSelection | null {
   if (!body.includes(PROVIDER_MARK)) return null;
-  const m = body.match(/^provider=([a-z0-9-]+)(?: model=(\S+))?\s*$/m);
-  if (!m || !isProviderId(m[1])) return null;
-  return m[2] ? { provider: m[1], model: m[2] } : { provider: m[1] };
+  const m = body.match(/^provider=([a-z0-9-]+)(?: model=(\S+))?(?: endpoint=(\S+))?\s*$/m);
+  if (!m || !isProviderId(m[1]) || (m[3] && m[1] !== "selfhosted")) return null;
+  return { provider: m[1], ...(m[2] ? { model: m[2] } : {}), ...(m[3] ? { endpoint: m[3] } : {}) };
 }
 
 export type SelectionContext = {

@@ -12,7 +12,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:net";
+import { randomUUID } from "node:crypto";
 import { startFakeApi, respond, functionCall, message } from "./fake-api.ts";
+import { MODEL_ALIAS } from "../selfhosted/profile.ts";
 
 const isRoot = process.getuid?.() === 0;
 const ENTRYPOINT = join(import.meta.dirname, "..", "entrypoint.sh");
@@ -38,6 +41,9 @@ function fakeBin(dir: string, bare: string) {
   const bin = join(dir, "bin");
   mkdirSync(bin);
   writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash
+if [ "\${PROVIDER:-}" = selfhosted ]; then
+  test -z "$SELFHOSTED_MODEL_KEY$RUNPOD_API_KEY$OPENAI_API_KEY" || exit 90
+fi
 case "$1 $2" in
   "auth setup-git") exit 0 ;;
   "api user") case "$*" in *login*) echo bot ;; *) echo 1 ;; esac ;;
@@ -69,9 +75,10 @@ function bareRepo(dir: string) {
   return join(dir, "bare.git");
 }
 
-function run(env: Record<string, string>): Promise<{ code: number | null; out: string }> {
+function run(env: Record<string, string>, key?: string): Promise<{ code: number | null; out: string }> {
   return new Promise((resolve) => {
-    const p = spawn("bash", [ENTRYPOINT], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn("bash", [ENTRYPOINT], { env, stdio: [key === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    p.stdin?.end(key && `${key}\n`);
     let out = "";
     p.stdout.on("data", (c) => out += c);
     p.stderr.on("data", (c) => out += c);
@@ -163,3 +170,78 @@ test("Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen
     assert.match(readFileSync(join(r.work, "openai.err"), "utf8"), /Ungültige Grenzen/, bad);
   }
 });
+
+async function localOrigin() {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => probe.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address() as { port: number };
+  await new Promise<void>((resolve, reject) => probe.close(e => e ? reject(e) : resolve()));
+  return `http://127.0.0.1:${port}`;
+}
+
+function selfhostedJob(t: { after: (fn: () => void) => void }, endpoint: string) {
+  const d = mkdtempSync(join(tmpdir(), 'sf-entry-chat-'));
+  t.after(() => asRepoUser('rm', ['-rf', join(d, 'work'), join(d, 'src'), join(d, 'bare.git')]));
+  const work = join(d, 'work');
+  mkdirSync(work);
+  if (isRoot) for (const x of [d, work]) chmodSync(x, 0o777);
+  writeFileSync(join(work, 'prompt.md'), 'Nur lokal prüfen.');
+  const bin = fakeBin(d, bareRepo(d));
+  return { d, work, env: { PATH: `${bin}:${process.env.PATH}`, HOME: d, FACTORY_WORK: work,
+    REPO: 'a/b', ISSUE: '7', BRANCH: 'factory/7', MODEL: MODEL_ALIAS, MODE: 'new', WORKFLOW: 'pocock',
+    PROVIDER: 'selfhosted', GH_TOKEN: 'ghs_synthetisch', SELFHOSTED_ENDPOINT: endpoint } };
+}
+
+for (const [phase, heading] of [['check', 'Prüfung'], ['build', 'Bau im Workflow pocock'], ['accept', 'Abnahme']]) {
+  test(`Regulärer Selfhosting-Entrypoint startet seinen Listener selbst: ${phase}`, async t => {
+    const { env, work } = selfhostedJob(t, await localOrigin());
+    // Nur ohne root den schon vorhandenen Test-Bypass für den UID-Wechsel verwenden.
+    const r = await run({ ...env, PHASE: phase, ...(!isRoot ? { OPENAI_WORKER_TEST_MODE: '1' } : {}) });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(readFileSync(join(work, 'openai-auftrag.md'), 'utf8').includes(`Anweisung für diesen Lauf: ${heading}`));
+    const result = JSON.parse(readFileSync(join(work, 'openai-result.json'), 'utf8'));
+    assert.equal(result.turns, 3);
+    assert.equal(result.reportedModel, MODEL_ALIAS);
+    assert.match(result.resultText, new RegExp(`Simulation ${phase}:`));
+    assert.match(readFileSync(join(work, 'openai.jsonl'), 'utf8'), /factory\/7/);
+    assert.equal(existsSync(join(work, 'status.json')), false, 'Der Stub meldet keine echte Phasenfreigabe');
+  });
+}
+
+test('Selfhosting: bei belegter Origin werden keine Daten an einen fremden Listener gesendet', async t => {
+  let connections = 0;
+  const occupied = createServer(s => { connections++; s.destroy(); });
+  await new Promise<void>((resolve, reject) => occupied.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => occupied.close(() => resolve())));
+  const { port } = occupied.address() as { port: number };
+  const { env } = selfhostedJob(t, `http://127.0.0.1:${port}`);
+  const r = await run({ ...env, PHASE: 'build', ...(!isRoot ? { OPENAI_WORKER_TEST_MODE: '1' } : {}) });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /EADDRINUSE/);
+  assert.equal(connections, 0);
+});
+
+const probedAccess = async (t: { after: (fn: () => void) => void }, expectUidBoundary = false) => {
+  const { env, work } = selfhostedJob(t, await localOrigin());
+  const model = `modell-${randomUUID()}`, controller = `controller-${randomUUID()}`;
+  const r = await run({ ...env, PHASE: 'accept', OPENAI_WORKER_TEST_MODE: '1',
+    SELFHOSTED_MODEL_KEY: 'nicht-aus-der-umgebung', RUNPOD_API_KEY: controller }, model);
+  assert.equal(r.code, 0, r.out); // Der lokale Server verlangt den stdin-Marker im Authorization-Header.
+  const log = readFileSync(join(work, 'openai.jsonl'), 'utf8');
+  const probe = log.trim().split('\n').map(line => JSON.parse(line)).find(e => e.type === 'tool' && e.call_id === 'probe');
+  assert.equal(probe?.ok, true);
+  assert.match(probe.output, /marker-getrennt/);
+  assert.equal(probe.output.includes("uid-grenze-ok"), isRoot);
+  if (expectUidBoundary) assert.match(probe.output, /uid-grenze-ok/);
+  const artifacts = filesUnder(work).filter(f => statSync(f).size < 5_000_000).map(f => readFileSync(f, 'utf8'));
+  assert.ok([r.out, ...artifacts].every(text => !text.includes(model) && !text.includes(controller)));
+};
+
+test('Selfhosting: synthetische Marker bleiben aus Vorbereitung, Werkzeugen und Artefakten', async t => {
+  await probedAccess(t);
+});
+
+test('Selfhosting als root: Zugriff auf Speicher, Umgebung und fd des API-Prozesses gesperrt',
+  { skip: !isRoot ? 'nur im Job-Image als root: image/zugangstrennung-pruefen.sh' : false }, async t => {
+    await probedAccess(t, true);
+  });
