@@ -127,7 +127,7 @@ export type Decision =
  */
 export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decision {
   const factory = issue.comments.filter(ctx.isFactory);
-  let sel: ProviderSelection | null = null;
+  let sel: ProviderSelection;
   let confirm = false;
   // Der Job arbeitet mit dem Token des Factory-Logins und könnte selbst einen Bestätigungskommentar posten.
   // Deshalb zählt eine Bestätigung nur, wenn sie vor dem ersten Lauf liegt, d. h. vor dem ersten sonstigen
@@ -141,8 +141,12 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
     sel = ctx.state.selection;
     confirm = !anyConfirmation && sel.provider !== "claude";
   } else if (earlyConfirmation) {
-    sel = parseConfirmation(earlyConfirmation.body);
-    if (!sel) return { kind: "error", message: "Der Bestätigungskommentar zur Anbieterwahl ist nicht lesbar." };
+    const parsed = parseConfirmation(earlyConfirmation.body);
+    if (!parsed) return { kind: "error", message: "Der Bestätigungskommentar zur Anbieterwahl ist nicht lesbar." };
+    sel = parsed;
+    // Für Claude gibt es keine Allowlist: ein Modell aus einem Kommentar (den auch ein Job posten könnte) zählt nur, wenn es
+    // dem Config-Modell entspricht. Sonst Claude ohne festes Modell wie bei Altaufträgen, nie ein fremdes Modell.
+    if (sel.provider === "claude" && sel.model !== undefined && sel.model !== ctx.cfg.model) sel = { provider: "claude" };
   } else {
     const claimed = factory.some((c) => c.body.includes(CLAIMED_MARK));
     const selectionRejected = factory.some((c) => c.body.includes(PROVIDER_ERROR_MARK));

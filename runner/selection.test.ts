@@ -113,10 +113,17 @@ test("Festgehaltenes Claude-Modell gilt in allen Phasen, auch wenn sich cfg.mode
   for (const status of RESUME) {
     assert.deepEqual(decideSelection(ctx({ status, cfg: changed, state: { selection: { provider: "claude", model: "opus" } } }), iss("x", [claimed])),
       { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false }, status);
-    // Frühe Bestätigung mit Modell (Runner-Zustand verloren): ebenfalls festgehalten
-    assert.deepEqual(decideSelection(ctx({ status, cfg: changed }), iss("x", [confirmed("provider=claude model=opus"), claimed])),
+    // Runner-Zustand verloren, frühe Bestätigung mit Modell: zählt nur, wenn es dem Config-Modell entspricht (kein fremdes Modell per Kommentar)
+    assert.deepEqual(decideSelection(ctx({ status }), iss("x", [confirmed("provider=claude model=opus"), claimed])),
       { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false }, status);
+    assert.deepEqual(decideSelection(ctx({ status, cfg: changed }), iss("x", [confirmed("provider=claude model=opus"), claimed])),
+      { kind: "run", sel: { provider: "claude" }, confirm: false }, status);
   }
+  // Frühe Bestätigung mit fremdem Claude-Modell (könnte ein Job auf einem neuen Issue gepostet haben): Modell zählt nicht
+  assert.deepEqual(decideSelection(ctx({ status: "working" }), iss("x", [confirmed("provider=claude model=fremdes-modell"), claimed])),
+    { kind: "run", sel: { provider: "claude" }, confirm: false });
+  assert.deepEqual(decideSelection(ctx(), iss("x", [confirmed("provider=claude model=fremdes-modell")])),
+    { kind: "run", sel: { provider: "claude" }, confirm: false });
   // Ungültiger festgehaltener Wert: Fehler, kein Fallback
   assert.equal(decideSelection(ctx({ status: "working", state: { selection: { provider: "claude", model: "a b" } } }), iss("x", [claimed])).kind, "error");
 });

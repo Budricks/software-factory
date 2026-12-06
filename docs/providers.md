@@ -87,11 +87,13 @@ Angabe: Sie laufen mit Claude, und das Modell aus `model` wird beim ersten Lauf 
 Die Datei liegt nur beim Runner (`dataDir/state`) und wird nie in einen Job-Container gemountet; der Job kann sie also nicht ändern.
 Diese Datei wird beim Zurücksetzen des Runner-Zustands (erfolgreicher Lauf, verlorener Job) nicht gelöscht, sondern erst beim Abschluss
 („Fertig“). Ab dann gilt die Auswahl für Prüfung, Bau, Abnahme und jede Wiederaufnahme (Antwort, Änderungswunsch,
-Retry, Rework). Spätere Kommentare, Änderungen am Issue-Text oder Labels wechseln einen begonnenen Auftrag nicht.
+Retry, Rework). Spätere Kommentare, Änderungen am Issue-Text, Labels oder eine geänderte Config wechseln weder Anbieter noch Modell
+eines begonnenen Auftrags.
 
 **Fälschungsschutz.** Der Job arbeitet mit dem GitHub-Token des Factory-Logins und könnte selbst einen Kommentar mit dem
 Bestätigungsmarker posten. Deshalb gilt: (1) Die festgehaltene Datei gewinnt gegen jeden Kommentar. (2) Fehlt sie (z. B. neuer Runner-Host),
-zählt ein Bestätigungskommentar nur, wenn er **vor dem ersten Lauf** liegt, also vor dem ersten sonstigen Factory-Statuskommentar
+zählt ein Bestätigungskommentar nur, wenn er **vor dem ersten Lauf** liegt (ein Claude-Modell darin nur, wenn es dem Config-Modell
+entspricht; sonst gilt Claude ohne festes Modell wie bei Altaufträgen), also vor dem ersten sonstigen Factory-Statuskommentar
 (`claimed`, Rückfrage, Fehler …; eine abgelehnte Anbieterwahl zählt nicht als Lauf). Spätere Bestätigungen werden ignoriert.
 
 **Altaufträge.** Hat ein Auftrag schon begonnen (Übernahme-Kommentar `claimed` vorhanden oder Status nicht „Neu“) und gibt es weder
