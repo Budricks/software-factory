@@ -1,0 +1,16 @@
+✔ Zweite Linie: ein irgendwie durchgesickerter Schlüssel wird aus Werkzeugergebnissen, Verlauf und Ergebnis entfernt (23.813895ms)
+✔ Zweite Linie: API-Fehlertext mit Schlüssel landet geschwärzt in Ergebnis, errTail und Verlauf (4.908172ms)
+✔ Dateiwerkzeuge und Schreiben von Verlauf/Ergebnis laufen über die Rechte-Naht (asUser), Befehle nicht (4.615019ms)
+✔ Auswertung der UID-Probe: Leerzeile vor stderr stört nicht, Treffer, Dateien und Fehlercodes fallen auf (0.249821ms)
+openai-worker: fertig nach 2 Schritten
+✔ Als root: Werkzeuge laufen als anderer Nutzer und können weder Umgebung, /proc noch Speicher des Arbeiters lesen (212.126959ms)
+✔ OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends, er erscheint in keinem Artefakt (11103.315136ms)
+✔ Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen vor dem Start ab (174.776552ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 11762.352077

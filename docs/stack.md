@@ -29,7 +29,7 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
 ## Prüfen
 
 - Tests (alle Ordner aus `.factory/setup.json`): `node --experimental-strip-types --test runner/`, `… --test image/openai-worker/`,
-  `… --test scripts/`, `… --test image/openai/` (Node 22.6+; ab Node 23.6 geht auch `node --test <ordner>`).
+  `… --test scripts/`, `… --test image/openai/` und `FACTORY_POCOCK_IMAGE_TEST=1 node --experimental-strip-types --test image/pocock/` im zum Pin passenden Image (Node 22.6+; ab Node 23.6 geht auch `node --test <ordner>`).
   Braucht kein GitHub, kein Docker, keine Zugangsdaten und keine Live-API, nur `git`, `jq`, `bash` und `mkfifo`
   (OpenAI läuft gegen den lokalen Nachbau). Die UID-Trennung prüft zusätzlich `image/zugangstrennung-pruefen.sh` im Image (root).
 - Pflicht-Checks für `factory-verify`: `.factory/setup.json`.
@@ -47,6 +47,8 @@ Die vollständige Testreihe ist nur unter **Linux** zugesagt, so wie im Job-Imag
 Die echte UID-Trennung (`access.test.ts` „Als root …“ und `entrypoint.test.ts` mit Rechteabgabe an `pwuser`) läuft nur als
 root im Image mit den Optionen eines OpenAI-Auftrags: `image/zugangstrennung-pruefen.sh`. Sonst wird sie übersprungen.
 Eine lokale Testzahl ersetzt diesen Nachweis nicht.
+
+Die Pocock-Image-Prüfung vergleicht die unveränderten Originaldateien mit `image/pocock/checksums.json` und die installierten Factory-Overlays mit dem zu prüfenden Checkout. Ohne `FACTORY_POCOCK_IMAGE_TEST=1` werden die Image-Fälle ausdrücklich übersprungen; das ist keine vollständige Abnahme. Beim Update muss das getrennte Kandidatenimage verwendet werden, nicht das noch alte Betriebsimage. Verfahren und Grenzen: [Baustein-Updates](upstream-update.md).
 
 **MacBook (macOS):** Die Testreihe läuft dort **nicht vollständig**. Grund sind die System-Bash 3.2 und eine UID ungleich 1001
 (meist 501). Erwartbar sind Fehler in den Entrypoint-, Phasen- und Nachbau-E2E-Tests (Bash) und in den Start- und

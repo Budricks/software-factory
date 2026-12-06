@@ -8,8 +8,8 @@ Arbeitszweig: `codex/factory-upstream-maintenance`, Ausgangspunkt `dd5a26b45b2d8
 
 | Paket | Status | Nächster Schritt |
 |---|---|---|
-| Pocock-Update und Erhalt der Factory-Anpassungen | Vorprüfung | Unabhängig gegengelesenen Zielstand im getrennten Image prüfen |
-| Regelmäßiger Versionscheck | wartet auf Pocock-Test | Nur lesenden Vergleich bauen, testen und im aktuellen Chat terminieren |
+| Pocock-Update und Erhalt der Factory-Anpassungen | erster Image-Test bestanden, Quellprüfung bestanden | Finales Image nach integrierter Korrektur prüfen |
+| Regelmäßiger Versionscheck | gebaut und unabhängig geprüft | Im aktuellen Chat terminieren und Zeitplan zurücklesen |
 | Produktive Übernahme | nicht freigegeben | Konkrete Fassung, Prüfbelege und Rückweg Thomas vorlegen |
 
 ## Vergleichsstände
@@ -42,7 +42,43 @@ Vor einem späteren Rollout: freigegebene Git-SHA und Image-ID festhalten, tats�
 - ❌ Der erste Prüfsummenversuch im laufenden OpenAI-Container scheiterte an Dateirechten. Das ist kein Nachweis fehlender Skills; die neue Integrationsprüfung verwendet ein eigenes Testimage unter dem vorgesehenen Nutzer.
 - ❌ Eine erste Darstellung bezeichnete das frühe PR-Ready als neuen Konflikt. Gegenlesen zeigt: Diese Anweisung bestand schon am alten Pin. Neu sind PR-Body-Neufassung und Review-Kommentare; der bestehende Factory-Vorrang wird ausdrücklich erhalten.
 - ⚠️ Neu am Zielpin: ADR-Anweisung verlangt Löschen abgelöster Entscheidungen; Factory-Override erhält die Entscheidungsspur. `perfect-docs` liegt unter `in-progress` und wird durch die bestehenden Installationsgruppen nicht aufgenommen.
+- ❌ Der erste Testkontext wurde als unkomprimiertes PAX-Tar vom Docker-Eingang als Dockerfile gelesen. Kein Container entstand. Lösung: gzip-komprimiertes Kontextarchiv; derselbe Inhalt wurde anschließend korrekt gebaut.
+- ❌ Die erste neue Delegationsregel war im gemeinsamen Playbook auch auf OpenAI lesbar und hätte dessen Ablauf widersprochen. Unabhängiger Prüfer fand den Konflikt. Lösung: ausschließlich Claude-Bau mit `/implement-spec`; OpenAI folgt ausdrücklich seiner eigenen Phasenanweisung ohne Unteragenten. Korrektur `1f31fc1dc162b95f6f825b47ee30090d1b65c0d0` unabhängig gegengelesen.
+- ❌ Der erste Checker-Test fand eine falsche Erkennung des CLI-Einstiegs hinter dem macOS-`/tmp`-Symlink und eine zu weite Validierung führender Bindestriche in Quellen-IDs. Beides korrigiert und mit Gegenbeispielen abgesichert.
 
 ## Belege
 
-Prüfergebnisse, konkrete Image-/Commit-IDs und Terminierungsquittung werden nach Durchführung hier ergänzt. Diese Datei ist bis dahin keine Betriebsfreigabe.
+### Erste Integrationsprüfung (06.12.2026)
+
+- Code `bae55cbef288cd8f849bbae69578558d5bdd3896`, Testimage `sha256:52882bce9250cb52dc4044296497883627b6e65b7c0dea7ca3233791281f1131`, Basisimage `c71e4868…` wie oben.
+- Pocock: 12/12 bestanden. Originaldateien (89 einschließlich Lizenz), Review-Diff mit uncommitteten/unversionierten Dateien, neuer Bau, vorhandene Tickets, Wiederholung, Nacharbeit, Änderungswunsch, Rückfrage, Fehlerabbruch, rote Pflichtprüfung und getrennte Prüf-/Abnahmephase.
+- Vollregression: 218 Tests, 217 bestanden, 1 Root-Test planmäßig übersprungen; anschließend gesonderte echte UID-/Zugangstrennung: 7/7 bestanden, 0 übersprungen. Nur synthetische Testzugänge, keine echten Werte.
+- Log SHA-256 Vollregression `1d75a907affecda967f13475988588d7495b63e68daa4255345d77e3234a9dd3`; Zugangstrennung `d94c9d9cb51dcd8d6ead45d56a32ca0f351d36e94e4f89cb624295eef32c0751`.
+- Unabhängige Quellprüfung auf `1f31fc1…`: bestanden, einschließlich eigener GitHub-Tree-/Blob-Prüfung aller 89 Dateien (keine Differenz zum SHA-256-Manifest). Die korrigierte Playbook-Zeile braucht noch den abschließenden Image-/Phasennachweis.
+
+Diese Prüfung verwendet den echten Entrypoint, `factory-verify` und `factory-report` gegen lokale Nachbauten. Sie ist **kein echter Claude-Modellpilot**. Insbesondere das Verbot vorzeitiger PR-Freigabe bleibt eine Anweisung an das Modell; der Runner verhindert ein erfolgreiches Bau-Ergebnis ohne passende Prüfung, nicht jeden verfrühten GitHub-Klick. Ein späterer begrenzter Modellpilot ist vor breiter Nutzung empfehlenswert und muss separat als solcher belegt werden.
+
+Diese Datei ist keine Betriebsfreigabe.
+
+## Bedienung des Versionschecks
+
+Auf dem **MacBook**, im geprüften Factory-Checkout:
+
+```bash
+node scripts/check-upstreams.ts
+node scripts/check-upstreams.ts --json
+```
+
+Der Pocock-Vergleich nutzt standardmäßig den Dockerfile-Pin dieses Checkouts. Vor dem Rollout ist das ein **Testkandidat**, kein Betriebsstand. Für den getrennt und lesend ermittelten Quellstand des Mac Studio kann der Aufrufer `--pocock-ref <vollständige SHA>` übergeben. Die Ausgabe kennzeichnet diese Herkunft ausdrücklich und beweist auch dann keine Image-Installation. Misslingt die Studio-Abfrage, ist der Betriebsbezug **unbekannt**; der lokale Kandidatencheck darf das nicht verdecken.
+
+`upstream-sources.json` hält Herkunft und Art der vier Basen fest. Die Factory-Basis wird nach einem späteren geprüften Upstream-Merge auf die tatsächlich übernommene Hersteller-SHA nachgezogen. Beim Starter Kit ist der ursprüngliche Importstand weiterhin unbekannt; neue Herstelleränderungen verlangen inhaltlichen Vergleich mit unserer eingebetteten Fassung. Die Template-Basis dient nur zur Beobachtung neuer Projektvorlagen.
+
+Der Checker löst die Herstellerreferenz zuerst auf eine vollständige SHA auf und vergleicht danach feste Stände. Fehler, ungültige Antworten und fehlende Basen werden **unknown**, abweichende Historie **history-changed** (Exit 1). Neue Commits ergeben **updates-available**, technisch erfolgreicher Check (Exit 0). Ein begrenzter GitHub-Dateiauszug wird gekennzeichnet. Keine Dateiänderung, kein Pull/Merge und kein Installer.
+
+### Nachweis des Checkers
+
+Implementierung `5523f87439c3200bca66a4146834501d3dc7c3e7`, unabhängig geprüft. 14/14 Tests, durch Prüfer selbst wiederholt. Getrennte reale GET-Proben bestätigen: Kandidat `f72828b…` aktuell, bisheriger Studio-Quellpin `d653911…` 28 Commits zurück; Factory-/Starter-Kit-/Template-Basen unverändert. Eine unveränderte Beobachtungsbasis bedeutet nicht, dass die eingebettete Software identisch oder aktuell installiert ist.
+
+### Wochenplan
+
+Vorgesehen: montags 09:30 **Europe/Madrid**, als nur lesende Codex-Routine im aktuellen Chat auf dem MacBook. Zeitplan-ID und Rücklesebeleg folgen nach Einrichtung. Die Routine hat keinen Auftrag zur Übernahme oder zum Start von Factory-Jobs. Laufendes MacBook und verfügbare lokale Codex-Ausführung sind Voraussetzungen; kein vom MacBook unabhängiger Serverdienst.
