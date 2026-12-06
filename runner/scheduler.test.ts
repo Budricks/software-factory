@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { plan, type Candidate, type PlanInput } from "./scheduler.ts";
+import { plan, trackWaiting, type Candidate, type JobKind, type PlanInput } from "./scheduler.ts";
 
 const cand = (repo: string, issue: number): Candidate => ({ repo, issue });
 const input = (extra: Partial<PlanInput<Candidate>>): PlanInput<Candidate> => ({
@@ -112,4 +112,97 @@ test("Gesenkte Limits: mehr laufende Jobs als erlaubt startet nichts Neues, auch
   assert.deepEqual(started(q), ["c/c#8"]);
   const r = plan(input({ maxParallel: 2, otherBusy: 1, running: [{ repo: "a/a", issue: 1 }], candidates: [cand("b/b", 9)] }));
   assert.deepEqual(r.start, []); // laufendes Improve belegt einen globalen Platz
+});
+
+// ---------- Priorität und Alterung (Ticket #15) ----------
+
+const T0 = Date.UTC(2026, 11, 1, 8, 0, 0);
+const at = (min: number) => new Date(T0 + min * 60_000).toISOString();
+const job = (repo: string, issue: number, kind: JobKind, waitingSinceMin: number) =>
+  ({ repo, issue, kind, waitingSince: at(waitingSinceMin) });
+
+test("Priorität: im selben Repo kommt eine Abnahme vor einer gleich lange wartenden neuen Prüfung mit kleinerer Nummer", () => {
+  const p = plan(input({ maxParallel: 1, now: at(10),
+    candidates: [job("a/a", 1, "check", 0), job("a/a", 5, "accept", 0)] }));
+  assert.deepEqual(started(p), ["a/a#5"]);
+});
+
+/**
+ * Ein Repo, ein Platz, alle 30 Minuten endet der laufende Job und der Platz wird neu vergeben.
+ * `arrivals(round)` liefert die in diesem Durchlauf neu nachrückenden Aufträge (wartend ab jetzt).
+ * Liefert je Issue den Durchlauf seines Starts.
+ */
+function simulateKinds(initial: ReturnType<typeof job>[], arrivals: (round: number, next: () => number) => [JobKind][], rounds: number) {
+  let queue = [...initial];
+  const startedIn: Record<number, number> = {};
+  let n = 1000;
+  for (let round = 1; round <= rounds; round++) {
+    const minute = round * 30;
+    for (const [kind] of arrivals(round, () => n++)) queue.push(job("a/a", n++, kind, minute));
+    const p = plan(input({ maxParallel: 1, now: at(minute), candidates: queue }));
+    for (const c of p.start) { startedIn[c.issue] = round; queue = queue.filter((q) => q !== c); }
+  }
+  return startedIn;
+}
+
+test("Alterung: Abnahme und Rückläufer verhungern nicht, wenn ständig neue Prüfungen nachrücken", () => {
+  // Vor ihnen warten schon drei ältere neue Prüfungen (kleinere Nummern), pro Durchlauf kommen zwei weitere dazu
+  const startedIn = simulateKinds(
+    [job("a/a", 1, "check", -60), job("a/a", 2, "check", -60), job("a/a", 3, "check", -60),
+      job("a/a", 10, "accept", 0), job("a/a", 11, "rework", 0)],
+    () => [["check"], ["check"]], 20);
+  assert.deepEqual([startedIn[10], startedIn[11]], [1, 2]); // laufende Arbeit wird zuerst abgeschlossen
+});
+
+test("Alterung: neue Prüfung kommt spätestens nach 4 Stunden Wartezeit dran, auch wenn ständig Abnahmen und Bauaufträge nachrücken", () => {
+  const startedIn = simulateKinds([job("a/a", 1, "check", 0)], () => [["accept"], ["build"]], 30);
+  // Neue Abnahmen haben 240 Minuten Vorsprung: ab Minute 240 ist die Prüfung älter als jeder Neuzugang.
+  // Ältere Abnahmen aus der Warteschlange dürfen noch vorher, also Start spätestens ein paar Durchläufe nach Minute 240.
+  assert.ok(startedIn[1], "Prüfung startet überhaupt");
+  assert.ok(startedIn[1] * 30 >= 240, `nicht vor Ablauf des Vorsprungs (Minute ${startedIn[1] * 30})`);
+  assert.ok(startedIn[1] * 30 <= 240 + 30, `spätestens einen Durchlauf nach 4 Stunden (Minute ${startedIn[1] * 30})`);
+});
+
+test("Wartezeit: bleibt über Durchläufe (und Neustarts) erhalten, solange Art gleich bleibt; Phasenwechsel ordnet neu ein", () => {
+  // Durchlauf 1: Issue 5 wird als neue Prüfung entdeckt
+  let w = trackWaiting({}, [{ repo: "a/a", issue: 5, kind: "check" }], at(0), ["a/a"]);
+  assert.deepEqual(w, { "a/a#5": { kind: "check", since: at(0) } });
+  // Neustart: der Zustand kommt aus der Datei, die Wartezeit läuft weiter
+  w = trackWaiting(JSON.parse(JSON.stringify(w)), [{ repo: "a/a", issue: 5, kind: "check" }], at(90), ["a/a"]);
+  assert.equal(w["a/a#5"].since, at(0));
+  // Prüfung lief und hat freigegeben → jetzt Bau: neue Art, Wartezeit beginnt mit der neuen Phase
+  w = trackWaiting(w, [{ repo: "a/a", issue: 5, kind: "build" }], at(200), ["a/a"]);
+  assert.deepEqual(w["a/a#5"], { kind: "build", since: at(200) });
+  // Nach dem Wechsel wird mit der Regel der neuen Art eingeordnet: Bau (60 min Vorsprung) vor einer 30 min älteren Prüfung
+  const p = plan(input({ maxParallel: 1, now: at(210), candidates: [
+    { repo: "a/a", issue: 1, kind: "check" as JobKind, waitingSince: at(170) },
+    { repo: "a/a", issue: 5, kind: "build" as JobKind, waitingSince: w["a/a#5"].since }] }));
+  assert.deepEqual(started(p), ["a/a#5"]);
+  // Abnahme → Rückläufer: wieder neue Art, gleiche Stufe (240 min), Einordnung ab dem Wechsel
+  w = trackWaiting({ "a/a#5": { kind: "accept", since: at(0) } }, [{ repo: "a/a", issue: 5, kind: "rework" }], at(300), ["a/a"]);
+  assert.deepEqual(w["a/a#5"], { kind: "rework", since: at(300) });
+});
+
+test("Wartezeit: Aufträge, die keine Kandidaten mehr sind, fallen heraus; Repos ohne Antwort (Fehler) bleiben unangetastet", () => {
+  const prev = { "a/a#1": { kind: "check" as JobKind, since: at(0) }, "b/b#2": { kind: "build" as JobKind, since: at(0) } };
+  const w = trackWaiting(prev, [], at(60), ["a/a"]); // b/b ist in diesem Durchlauf fehlgeschlagen
+  assert.deepEqual(w, { "b/b#2": prev["b/b#2"] });
+});
+
+test("Improve: bekommt nur einen Platz, der nach allen regulären Aufträgen frei bleibt", () => {
+  // Zwei freie Plätze, ein Kandidat → ein Platz bleibt für Improve
+  assert.equal(plan(input({ maxParallel: 2, candidates: [cand("a/a", 1)] })).spare, 1);
+  // Alle Plätze an reguläre Aufträge vergeben → nichts für Improve
+  assert.equal(plan(input({ maxParallel: 2, candidates: [cand("a/a", 1), cand("b/b", 2), cand("c/c", 3)] })).spare, 0);
+  // Ein Kandidat wartet nur am Projektlimit: der freie Platz bleibt trotzdem für ihn reserviert, kein Improve
+  const repoLimited = plan(input({ maxParallel: 3, maxParallelPerRepo: 1, running: [{ repo: "a/a", issue: 1 }],
+    candidates: [cand("a/a", 2)] }));
+  assert.deepEqual(repoLimited.waiting.map((w) => w.reason), ["repo-limit"]);
+  assert.equal(repoLimited.spare, 0);
+  // Ein laufendes Improve belegt einen globalen Platz: für reguläre Aufträge und für ein zweites Improve
+  const busy = plan(input({ maxParallel: 2, otherBusy: 1, candidates: [cand("a/a", 1), cand("b/b", 2)] }));
+  assert.deepEqual(started(busy), ["a/a#1"]);
+  assert.equal(busy.spare, 0);
+  // Gesenktes Limit (mehr laufend als erlaubt): nie negativ
+  assert.equal(plan(input({ maxParallel: 1, running: [{ repo: "a/a", issue: 1 }, { repo: "b/b", issue: 2 }] })).spare, 0);
 });

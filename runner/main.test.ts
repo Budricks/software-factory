@@ -405,3 +405,33 @@ test("Vergabe: Reihum-Reihenfolge übersteht einen Neustart (letzter Start je Re
   const r = await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { maxParallel: 1, dataDir });
   assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["c/d#8"]);
 });
+
+test("Priorität: Wartezeit kommt aus dem Datenordner und übersteht einen Neustart", async () => {
+  // Ohne gespeicherte Wartezeit gewinnt der Bau (#8, 60 min Vorsprung) gegen die neue Prüfung (#7)
+  const fresh = await tickRepos({ "a/b": [{ number: 7, status: "new" }, { number: 8 }] }, [], { maxParallel: 1 });
+  assert.deepEqual(fresh.logs.find((l) => l.event === "plan").start, ["a/b#8"]);
+  const saved = JSON.parse(readFileSync(join(fresh.config.dataDir, "waiting-since.json"), "utf8"));
+  assert.deepEqual(Object.keys(saved).sort(), ["a/b#7", "a/b#8"]);
+  assert.equal(saved["a/b#7"].kind, "check");
+  assert.equal(saved["a/b#8"].kind, "build");
+  // Nach einem Neustart: die Prüfung wartet laut Datei schon 5 Stunden → Alterung, sie kommt vor dem Bau
+  const dataDir = tmp();
+  const fiveHoursAgo = new Date(Date.now() - 5 * 3600_000).toISOString();
+  writeFileSync(join(dataDir, "waiting-since.json"), JSON.stringify({ "a/b#7": { kind: "check", since: fiveHoursAgo } }));
+  const r = await tickRepos({ "a/b": [{ number: 7, status: "new" }, { number: 8 }] }, [], { maxParallel: 1, dataDir });
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["a/b#7"]);
+  assert.equal(JSON.parse(readFileSync(join(dataDir, "waiting-since.json"), "utf8"))["a/b#7"].since, fiveHoursAgo);
+});
+
+test("Improve: startet nicht, solange ein regulärer Auftrag wartet (auch nur am Projektlimit)", async () => {
+  const requested = (dataDir: string) => { writeFileSync(join(dataDir, "improve-requested"), ""); return dataDir; };
+  // Platz frei, aber a/b#8 wartet am Projektlimit → Anforderung bleibt liegen
+  const blocked = await tickRepos({ "a/b": [{ number: 7, status: "working" }, { number: 8 }] }, [{ repo: "a/b", issue: 7 }],
+    { maxParallel: 3, maxParallelPerRepo: 1, factoryRepo: "x/factory", dataDir: requested(tmp()) });
+  assert.deepEqual(blocked.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#8", reason: "repo-limit" }]);
+  assert.ok(existsSync(join(blocked.config.dataDir, "improve-requested")), "Improve wurde nicht versucht");
+  // Gegenprobe: nichts wartet → Improve wird versucht (Anforderung verbraucht)
+  const idle = await tickRepos({ "a/b": [{ number: 7, status: "working" }] }, [{ repo: "a/b", issue: 7 }],
+    { maxParallel: 3, maxParallelPerRepo: 1, factoryRepo: "x/factory", dataDir: requested(tmp()) });
+  assert.ok(!existsSync(join(idle.config.dataDir, "improve-requested")), "Improve wurde versucht");
+});
