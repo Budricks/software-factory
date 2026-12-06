@@ -147,8 +147,8 @@ Bis zu acht Läufe gleichzeitig, höchstens zwei je Repository. Der Planer ist d
 darf erst gesetzt werden, wenn beides vorliegt:
 
 1. **Belastungsnachweis auf dem echten Host:** Der Testplan in [docs/belastungsbericht.md](belastungsbericht.md),
-   Abschnitt 6, ist für die Zielstufe gelaufen und die Stufe gilt nach 6.4 als tragfähig (alle Container
-   `exit=0 oom=false`, kein Abbruchkriterium aus 6.3). Für 8 Plätze nennt der Bericht als Richtwert einen Host mit
+   Abschnitt 6, ist für die Zielstufe gelaufen und die Stufe gilt nach diesem Plan tragfähig (alle Container erfolgreich,
+   keine OOM-Kills und kein Abbruchkriterium). Für 8 Plätze nennt der Bericht als Richtwert einen Host mit
    ≥ 8 vCPU / 32 GB; auf dem KVM 2 (2 vCPU / 8 GB) bleibt es bei 2.
 2. **Ausdrückliche Freigabe durch den Betreiber,** schriftlich festgehalten (z. B. als Kommentar am Issue oder in den
    Betriebsnotizen) mit Host, gemessener Stufe und Datum.

@@ -175,14 +175,14 @@ async function runLevel(slots: number, w: Workload, jobsPerSlot: number, base: s
   let pending: Job[] = Array.from({ length: total }, (_, i) => ({ id: i + 1, issue: i + 1, repo: repos[i % repoCount] }));
   const running: Job[] = [];
   const lastStarted: Record<string, string> = {};
-  let maxConcurrent = 0, maxPerRepo = 0, seq = 0, startedOrder: string[] = [], waitReasons = { "global-limit": 0, "repo-limit": 0 } as Record<string, number>;
+  let maxConcurrent = 0, maxPerRepo = 0, seq = 0, startedOrder: string[] = [], waitReasons = { "global-limit": 0, "repo-limit": 0, "next-round": 0, dependency: 0 };
   const results: (ChildResult & { job: Job; seconds: number })[] = [];
 
   const oomBefore = oomKills();
   const cgCpuBefore = cgCpuUsec();
   const cpuBefore = procStatCpu();
-  const samples: { rss: number; procs: number; cgMem: number | null }[] = [];
-  const sample = () => { const t = processTree(process.pid); samples.push({ rss: t.rssBytes, procs: t.count, cgMem: cgNum("memory.current") }); };
+  const samples: { rss: number; procs: number; cgMem: number | null; cgTasks: number | null }[] = [];
+  const sample = () => { const t = processTree(process.pid); samples.push({ rss: t.rssBytes, procs: t.count, cgMem: cgNum("memory.current"), cgTasks: cgNum("pids.current") }); };
   const timer = setInterval(sample, 100);
   const t0 = performance.now();
 
@@ -220,6 +220,7 @@ async function runLevel(slots: number, w: Workload, jobsPerSlot: number, base: s
   const jobSeconds = results.map((r) => r.seconds).sort((a, b) => a - b);
   const jobCpu = results.reduce((s, r) => s + (r.report?.cpuSeconds ?? 0), 0);
   const pidsMax = cgNum("pids.max");
+  const cgTasks = samples.flatMap((s) => s.cgTasks === null ? [] : [s.cgTasks]);
   const peakProcs = Math.max(...samples.map((s) => s.procs));
 
   return {
@@ -229,8 +230,8 @@ async function runLevel(slots: number, w: Workload, jobsPerSlot: number, base: s
       total, completed: results.length - failed.length, failed: failed.length,
       killedBySignal: failed.filter((r) => r.signal).map((r) => r.signal),
       failedSubAgents: results.reduce((s, r) => s + (r.report?.failedSubs ?? 0), 0),
-      oomKills: oomBefore !== null && oomAfter !== null ? oomAfter - oomBefore : failed.filter((r) => r.signal === "SIGKILL").length,
-      oomSource: oomBefore !== null ? "cgroup memory.events oom_kill" : "SIGKILL-Zählung",
+      oomKills: oomBefore !== null && oomAfter !== null ? oomAfter - oomBefore : null,
+      oomSource: oomBefore !== null && oomAfter !== null ? "cgroup memory.events oom_kill" : null,
     },
     scheduler: { maxConcurrent, maxConcurrentPerRepo: maxPerRepo, startOrder: startedOrder, waitingObservations: waitReasons },
     runtime: {
@@ -251,7 +252,7 @@ async function runLevel(slots: number, w: Workload, jobsPerSlot: number, base: s
       cgroupPeakCurrentBytes: cgMem.length ? Math.max(...cgMem) : null,
       samples: samples.length,
     },
-    processes: { peak: peakProcs, pidsMax, containerPidsLimitInRunner: 4096 },
+    processes: { peak: peakProcs, cgroupPeakTasks: cgTasks.length ? Math.max(...cgTasks) : null, pidsMax, containerPidsLimitInRunner: 4096 },
   };
 }
 
@@ -283,6 +284,7 @@ async function main() {
       process.stderr.write(`Stufe ${slots}: ${slots * jobsPerSlot} Jobs …\n`);
       const level = await runLevel(slots, w, jobsPerSlot, base);
       result.levels.push(level);
+      if (level.jobs.failed || level.jobs.oomKills) { process.exitCode = 1; break; }
       process.stderr.write(`Stufe ${slots}: ${level.runtime.wallSeconds}s, Spitze ${(level.memory.peakTreeRssBytes / 2 ** 30).toFixed(2)} GiB, ` +
         `${level.cpu.avgCoresUsedByJobs} Kerne, ${level.jobs.failed} Fehler\n`);
     } finally {

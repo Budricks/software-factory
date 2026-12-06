@@ -31,6 +31,8 @@ test("Kurzlauf mit 2 Plätzen schreibt maschinenlesbare Messwerte und hält die 
     // Vergabe über den Planer: nie mehr als die Plätze, nie mehr als 2 je Repo.
     assert.equal(level.scheduler.maxConcurrent, 2);
     assert.ok(level.scheduler.maxConcurrentPerRepo <= 2);
+    assert.ok(Number.isInteger(level.scheduler.waitingObservations["next-round"]));
+    if (level.processes.pidsMax !== null) assert.ok(level.processes.cgroupPeakTasks >= level.processes.peak);
     // Unteragenten-Stellvertreter liefen tatsächlich als eigene Prozesse.
     assert.ok(level.processes.peak >= 2 + 2 * level.workload.subAgents);
     assert.ok(level.memory.peakTreeRssBytes > 0);

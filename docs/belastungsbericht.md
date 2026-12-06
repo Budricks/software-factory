@@ -1,6 +1,6 @@
 # Belastungsbericht: 2, 4 oder 8 Agent-Plätze
 
-Stand: 2026-12-06 · Ticket #18 (Spec #4) · Rohdaten: [`belastungsbericht-messung.json`](belastungsbericht-messung.json)
+Stand: 2026-12-06 · Messung in #25 für Ticket #18 (Spec #4) · Rohdaten: [`belastungsbericht-messung.json`](belastungsbericht-messung.json)
 
 > **Wichtigste Einschränkung vorweg.** Gemessen wurde im Factory-Baucontainer, **nicht auf dem Produktionshost**
 > (Hostinger KVM 2, 2 vCPU / 8 GB RAM) und **nicht mit echten Docker-Containern je Job**. Die Jobs sind synthetisch
@@ -28,7 +28,7 @@ node --experimental-strip-types scripts/load-test.ts --levels 2,4,8 --out docs/b
   nur Zufallsdaten in ein frisches Temp-Verzeichnis, das danach gelöscht wird.
 - Messung: Prozessbaum des Skripts alle 100 ms über `/proc/<pid>/stat` (RSS, Prozessanzahl), CPU-Zeit je Prozess
   (`process.cpuUsage`, von den Jobs gemeldet), Host-CPU aus `/proc/stat`, cgroup `cpu.stat`, `memory.current`,
-  OOM aus cgroup `memory.events` (`oom_kill`), Prozessgrenze aus cgroup `pids.max`.
+  OOM aus cgroup `memory.events` (`oom_kill`), Task-Anzahl und -Grenze aus cgroup `pids.current` und `pids.max`.
 
 ## 2. Messumgebung
 
@@ -40,9 +40,9 @@ node --experimental-strip-types scripts/load-test.ts --levels 2,4,8 --out docs/b
 | cgroup `pids.max` | 4 096; `ulimit -u` unbegrenzt |
 | Node / Kernel | v26.13.1 / 6.8.0-117-generic |
 | Isolation | **ein** Container (Factory-Baucontainer), alle Jobs als Prozesse darin, kein Docker je Job |
-| Nebenlast | Host wird geteilt (Load vor dem Lauf 3,4–7,6 aus früheren Läufen/anderen Diensten), nicht kontrollierbar |
+| Nebenlast | Host wird geteilt (Load vor dem Lauf 4,97 / 5,90 / 3,58 zu Beginn), nicht kontrollierbar |
 
-Zwei Wiederholungen direkt hintereinander lagen bei allen Werten innerhalb von ±1 %.
+Die Tabelle zeigt einen frischen 2/4/8-Lauf im Baucontainer von #25; Nebenlast und CPU-Anteil können schwanken.
 
 ## 3. Ergebnisse je Stufe
 
@@ -50,26 +50,27 @@ Zwei Wiederholungen direkt hintereinander lagen bei allen Werten innerhalb von �
 |---|---|---|---|
 | Jobs (gesamt / fertig / Fehler) | 4 / 4 / 0 | 8 / 8 / 0 | 16 / 16 / 0 |
 | OOM-Kills (cgroup) | 0 | 0 | 0 |
-| Gesamtlaufzeit | 20,4 s | 32,2 s | 53,7 s |
-| Durchsatz | 11,8 Jobs/min | 14,9 Jobs/min | 17,9 Jobs/min |
-| Laufzeit je Job (Median) | 10,2 s | 16,0 s | 26,8 s |
-| CPU-Zeit der Jobs gesamt | 104 CPU-s | 213 CPU-s | 426 CPU-s |
-| genutzte Kerne (Ø) | 5,1 von 8 | 6,6 von 8 | 7,9 von 8 |
-| Host-CPU belegt (Ø) | 64 % | 84 % | **99,5 %** |
-| RAM Prozessbaum Ø | 1,78 GiB | 4,00 GiB | 8,70 GiB |
-| RAM Prozessbaum Spitze | 2,57 GiB | 5,19 GiB | **10,29 GiB** |
-| cgroup `memory.current` Spitze | 2,72 GiB | 5,22 GiB | 9,81 GiB |
-| größter Einzelprozess (maxRSS) | 0,47 GiB | 0,49 GiB | 0,47 GiB |
-| Prozesse Spitze / Grenze | 8 / 4 096 | 16 / 4 096 | 32 / 4 096 |
+| Gesamtlaufzeit | 23,07 s | 36,30 s | 65,30 s |
+| Durchsatz | 10,40 Jobs/min | 13,22 Jobs/min | 14,70 Jobs/min |
+| Laufzeit je Job (Median) | 11,60 s | 17,89 s | 32,17 s |
+| CPU-Zeit der Jobs gesamt | 107,15 CPU-s | 215,54 CPU-s | 432,67 CPU-s |
+| genutzte Kerne (Ø) | 4,64 | 5,94 | 6,63 |
+| Host-CPU belegt (Ø) | 74,82 % | 91,02 % | 98,87 % |
+| RAM Prozessbaum Ø | 1,80 GiB | 3,99 GiB | 8,46 GiB |
+| RAM Prozessbaum Spitze | 2,58 GiB | 5,15 GiB | 10,29 GiB |
+| cgroup `memory.current` Spitze | 2,50 GiB | 4,85 GiB | 9,57 GiB |
+| größter Einzelprozess (maxRSS) | 0,47 GiB | 0,47 GiB | 0,47 GiB |
+| Jobprozesse Spitze | 8 | 16 | 32 |
+| cgroup Tasks Spitze / Grenze | 77 / 4096 | 133 / 4096 | 245 / 4096 |
 | Planer: höchstens gleichzeitig (gesamt / je Repo) | 2 / 1 | 4 / 2 | 8 / 2 |
 
 Beobachtungen:
 
 - **RAM wächst linear**: ≈ 1,3 GiB Spitze je synthetischem Job, unabhängig von der Stufe. Es gibt keinen
   Mengenrabatt – acht Jobs brauchen achtmal so viel.
-- **CPU ist der Engpass, sobald die Kerne voll sind.** Ab Stufe 4 steigt der Durchsatz kaum noch (14,9 → 17,9 Jobs/min),
-  die Laufzeit je Job aber stark (10 s → 27 s). Mehr Plätze machen hier nicht schneller, nur jeden Job langsamer.
-- **Prozessgrenzen** sind weit entfernt: 4 Prozesse je Job gegen 4 096 je Container (`--pids-limit 4096`).
+- **CPU ist der Engpass, sobald die Kerne voll sind.** Ab Stufe 4 steigt der Durchsatz kaum noch (13,22 → 14,70 Jobs/min),
+  die Laufzeit je Job aber stark (11,60 s → 32,17 s). Mehr Plätze machen hier nicht schneller, nur jeden Job langsamer.
+- **Prozessgrenzen** wurden in dieser Messung nicht ausgeschöpft: 245 cgroup-Tasks einschließlich Threads bei einem Limit von 4 096.
 - **Planer unter Last:** Globales Limit und Projektlimit wurden in jeder Stufe exakt eingehalten, alle Repos wurden
   reihum bedient (Startreihenfolge in den Rohdaten, `scheduler.startOrder`).
 
@@ -114,67 +115,79 @@ Verfügung, auch 4 × 3 GB nicht. Ob es trotzdem reicht, hängt von der tatsäch
 Vorbehalte: synthetische Last statt echter Agent-Läufe; ein Container statt Docker je Job; 8 statt 2 Kerne; geteilter
 Host mit nicht kontrollierbarer Nebenlast; keine Vorschau, kein Caddy, kein Runner gleichzeitig gemessen.
 
-## 6. Testplan für den Betreiber auf dem echten Host
+## 6. Testplan für den Betreiber
 
-Läuft **als Betreiber direkt auf dem Host** (SSH, root), nicht aus der Factory heraus. Kein Docker-Socket wird in einen
-Container gereicht. Die Test-Container haben **kein Netz** (`--network none`) und dieselben Limits wie Agent-Container
-(`runner/main.ts`, `agentLimits`). Zeitbedarf ≈ 15 Minuten. Am besten in einem ruhigen Zeitfenster ohne laufende
-Agent-Jobs; der Runner muss dafür nicht gestoppt werden, laufende Jobs zählen dann aber mit.
+**Nur auf einem isolierten Testhost** mit vergleichbarer Hardware, Docker, cgroup v2 und repräsentativer
+Nebenlast (z. B. Vorschau und Reverse Proxy ohne Produktionszugänge). Nicht auf dem produktiven Checkout oder
+mit parallelen produktiven Factory-Jobs testen. Keine Host-Mounts, kein Docker-Socket im Testcontainer, kein Netz.
+Verwende einen separaten Checkout des zu prüfenden Commit und eine lokal vorhandene, geprüfte Job-Image-ID.
 
-### 6.1 Vorbereitung und Ausgangslage
+Vor jeder Stufe Basiswerte sichern: `nproc; free -m; swapon --show; cat /proc/pressure/{memory,cpu}; docker stats --no-stream`.
+Nur mit ausreichend Reserve für die erwartete Last beginnen (Richtwert **1,3 GiB × N zusätzlich** plus mindestens
+1,5 GiB freie Reserve). Bei geringerem Spielraum gilt die Stufe als nicht nachgewiesen, nicht als bestanden.
+Zuerst `N=2`; nur nach erfolgreicher Auswertung mit `N=4`, dann `N=8` wiederholen.
 
-```sh
-cd /opt/software-factory && git fetch && git checkout <SHA-mit-diesem-Bericht>   # nur Lesen, kein Neustart
-nproc; free -m; swapon --show
-cat /proc/pressure/memory /proc/pressure/cpu
-docker ps --format '{{.Names}}\t{{.Status}}' ; docker stats --no-stream
-docker run --rm --entrypoint node software-factory-job:latest --version
-```
-
-Erwartet: `nproc` = 2, `free -m` zeigt `available` ≥ 5 000 MB ohne laufende Agent-Jobs, Node-Version ≥ v22.6.
-**Nicht starten**, wenn `available` < 4 000 MB oder bereits Agent-Container (`sf-…`) laufen, die nicht unterbrochen
-werden dürfen.
-
-### 6.2 Messung je Stufe (N = 2, danach 4, nur bei Erfolg 8)
-
-```sh
-N=2   # danach 4, danach 8
-OUT=/tmp/sf-load-$N; rm -rf "$OUT"; mkdir -p "$OUT"; chmod 777 "$OUT"
-( while true; do date +%T; free -m | sed -n 2p; cat /proc/pressure/memory | head -1;
-  docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.PIDs}}' --filter label=sf-load=1; sleep 2; done ) > "$OUT/monitor.log" 2>&1 &
-MON=$!
-for i in $(seq 1 $N); do
-  docker run -d --name sf-load-$i --label sf-load=1 --network none \
-    --memory 3g --memory-swap 3g --pids-limit 4096 --shm-size 1g \
-    -v /opt/software-factory:/src:ro -v "$OUT":/out --entrypoint node software-factory-job:latest \
-    --experimental-strip-types /src/scripts/load-test.ts --levels 1 --jobs-per-slot 2 --out /out/job-$i.json
+```bash
+set -euo pipefail
+N=2
+SHA=$(git rev-parse HEAD)  # im separaten Testcheckout
+IMAGE=$(docker image inspect --format '{{.Id}}' software-factory-job:latest)
+OUT=$(mktemp -d)
+printf 'SHA=%s\nIMAGE=%s\nN=%s\n' "$SHA" "$IMAGE" "$N" > "$OUT/context.txt"
+printf 'Ergebnisse: %s\n' "$OUT"
+names=()
+cleanup() { if ((${#names[@]})); then docker rm -f "${names[@]}" >/dev/null || true; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for ((i=1; i<=N; i++)); do
+  name=$(docker create --network none --memory 3g --memory-swap 3g --pids-limit 4096 --shm-size 1g \
+    --entrypoint bash "$IMAGE" -c 'cd /tmp/sf-load-src && exec timeout 600 node --experimental-strip-types scripts/load-test.ts --levels 1')
+  names+=("$name")
+  git archive --prefix=sf-load-src/ "$SHA" scripts/load-test.ts runner/scheduler.ts | docker cp - "$name":/tmp
 done
-docker wait $(docker ps -aq --filter label=sf-load=1)
-kill $MON
-for i in $(seq 1 $N); do docker inspect -f '{{.Name}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' sf-load-$i; done
-for f in "$OUT"/job-*.json; do node -e 'const l=require(process.argv[1]).levels[0];console.log(l.jobs.completed,l.jobs.failed,l.runtime.wallSeconds,(l.memory.peakTreeRssBytes/2**30).toFixed(2)+"GiB",l.processes.peak)' "$f"; done
-dmesg -T | grep -iE 'out of memory|oom-kill' | tail
-docker rm $(docker ps -aq --filter label=sf-load=1)
+printf '%s\n' "${names[@]}" > "$OUT/containers.txt"
+start=$SECONDS
+for name in "${names[@]}"; do docker start "$name" >/dev/null; done
+while :; do
+  {
+    date -Is; free -m; cat /proc/pressure/{memory,cpu}
+    docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.PIDs}}'
+  } >> "$OUT/monitor.log" 2>&1
+  awk '/MemAvailable:/ { exit !($2 >= 1536000) }' /proc/meminfo || { echo 'Zu wenig Hostreserve'; exit 1; }
+  awk '/^full / { split($2,a,"="); exit !(a[2] <= 5) }' /proc/pressure/memory || { echo 'Speicherdruck'; exit 1; }
+  active=0
+  for name in "${names[@]}"; do
+    state=$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$name")
+    case "$state" in
+      'true 0 false') active=1 ;;
+      'false 0 false') docker logs "$name" > "$OUT/$name.json" 2> "$OUT/$name.log" ;;
+      *) docker logs "$name" > "$OUT/$name.json" 2> "$OUT/$name.log"; echo "$name: $state"; exit 1 ;;
+    esac
+    printf '%s %s\n' "$name" "$state" >> "$OUT/states.log"
+  done
+  ((active)) || break
+  ((SECONDS - start < 620)) || exit 1
+  sleep 1
+done
+printf 'wallSeconds=%s\n' "$((SECONDS - start))" >> "$OUT/context.txt"
+for f in "$OUT"/*.json; do
+  jq -e '.levels[0] | .jobs.completed == 2 and .jobs.failed == 0 and .jobs.oomKills == 0' "$f" >/dev/null
+done
 ```
 
-Erwartet je Container: `exit=0 oom=false`, Ausgabe `2 0 <Sekunden> ~1.3GiB 4` (2 Jobs fertig, 0 Fehler).
-In `monitor.log`: `available` bleibt ≥ 1 500 MB, `some avg10` von `/proc/pressure/memory` bleibt unter 10.
-Kein neuer `dmesg`-Eintrag zu OOM. Laufzeit je Stufe notieren: Steigt sie von N = 2 auf N = 4 um mehr als das Doppelte,
-ist die CPU der Engpass.
+Erwartet: N JSON-Dateien mit je zwei fertigen Jobs; `monitor.log`, `states.log` und `context.txt` dokumentieren den
+Versuch. Die Stufe misst Containerressourcen einzeln; der integrierte Planer wird im Mehrprozesslauf aus Abschnitt 1
+geprüft. Prozessbaum-RSS summiert ggf. gemeinsam genutzte Seiten. Für den Vergleich mit `pids.max` zählt
+`processes.cgroupPeakTasks` (inkl. Threads), nicht die Anzahl der Jobprozesse. Fehlende cgroup-Werte sind unbekannt,
+kein Nullbefund. Der Stufendurchsatz ergibt sich aus `2 × N / wallSeconds × 60` (Jobs/min, inklusive Monitoring).
 
-### 6.3 Abbruchkriterien (sofort aufräumen)
+Zusätzlich während des Laufs Nebenlast, Vorschau und Host beobachten. **Mit Strg+C abbrechen**, falls Swap laufend
+wächst, ein Host-OOM neu im Kerneljournal auftaucht, die Vorschau ausfällt oder andere Dienste deutlich langsamer
+werden. Der Trap räumt ausschließlich die eigenen Testcontainer auf. Keine nächsthöhere Stufe bei Abbruch, Fehler,
+OOM, nicht ausreichender RAM-Reserve oder unvertretbarer Laufzeit. Eine bestandene synthetische Stufe ist ein
+Messwert, **keine** automatische Betriebsfreigabe.
 
-Abbrechen mit `docker rm -f $(docker ps -aq --filter label=sf-load=1); kill $MON`, sobald eines eintritt:
-
-- `free -m`: `available` < 1 000 MB oder Swap-Nutzung steigt laufend,
-- `/proc/pressure/memory`: `full avg10` > 5,
-- ein Container mit `oom=true`, `exit` ≠ 0 oder ein OOM-Eintrag in `dmesg`,
-- Runner oder Caddy reagieren nicht mehr (`systemctl is-active software-factory`, Vorschau-URL lädt nicht),
-- ein echter Agent-Job läuft deutlich langsamer oder bricht ab.
-
-### 6.4 Auswertung
-
-Die Stufe N gilt als **tragfähig**, wenn alle Container `exit=0 oom=false` melden, kein Abbruchkriterium greift
-und `available` mit Reserve für Vorschau (1,5 GB) und einen echten Build über 1 GB bleibt. Weil die synthetische Last
-leichter ist als ein echter Lauf mit `next build`, gilt: **Tragfähig im Testplan ist notwendig, aber nicht hinreichend.**
-Danach `maxParallel` höchstens auf diese Stufe setzen, mit echten Läufen beobachten, Rückweg siehe Abschnitt 5.
+Prüfgrenze in #25: Der Einzellauf aus einem entpackten Git-Archiv wurde lokal mit `--levels 1 --workload tiny`
+geprüft (zwei Jobs, kein Fehler). Docker-CLI und Docker-Socket fehlen im Baucontainer; der Docker- und
+Nebenlastteil des Betreiberplans bleibt dort ungetestet.

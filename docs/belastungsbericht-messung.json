@@ -1,5 +1,5 @@
 {
-  "startedAt": "2026-12-06T08:23:34.460Z",
+  "startedAt": "2026-12-06T12:10:19.112Z",
   "environment": {
     "nproc": 8,
     "cpuModel": "unknown",
@@ -11,14 +11,14 @@
       "memorySwapMax": "0",
       "cpuMax": "max 100000",
       "pidsMax": "4096",
-      "memoryCurrentAtStart": 386256896
+      "memoryCurrentAtStart": 139497472
     },
     "ulimitProcesses": "Max processes unlimited unlimited processes ",
     "containerPidsLimitInRunner": 4096,
     "loadavgAtStart": [
-      7.59,
-      5.15,
-      2.62
+      4.97,
+      5.9,
+      3.58
     ]
   },
   "levels": [
@@ -50,36 +50,39 @@
         "startOrder": [
           "synthetic/repo-1#1",
           "synthetic/repo-2#2",
-          "synthetic/repo-1#3",
-          "synthetic/repo-2#4"
+          "synthetic/repo-2#4",
+          "synthetic/repo-1#3"
         ],
         "waitingObservations": {
-          "global-limit": 3,
-          "repo-limit": 0
+          "global-limit": 0,
+          "repo-limit": 0,
+          "next-round": 3,
+          "dependency": 0
         }
       },
       "runtime": {
-        "wallSeconds": 20.39,
-        "jobsPerMinute": 11.77,
-        "jobSecondsMin": 10.13,
-        "jobSecondsMedian": 10.17,
-        "jobSecondsMax": 10.25
+        "wallSeconds": 23.07,
+        "jobsPerMinute": 10.4,
+        "jobSecondsMin": 11.19,
+        "jobSecondsMedian": 11.6,
+        "jobSecondsMax": 11.61
       },
       "cpu": {
-        "jobCpuSeconds": 104.48,
-        "avgCoresUsedByJobs": 5.12,
-        "hostBusyPercent": 64.49,
-        "cgroupAvgCores": 5.15
+        "jobCpuSeconds": 107.15,
+        "avgCoresUsedByJobs": 4.64,
+        "hostBusyPercent": 74.82,
+        "cgroupAvgCores": 4.66
       },
       "memory": {
-        "avgTreeRssBytes": 1915990723,
-        "peakTreeRssBytes": 2763042816,
-        "peakSingleProcessMaxRssBytes": 500592640,
-        "cgroupPeakCurrentBytes": 2921902080,
-        "samples": 198
+        "avgTreeRssBytes": 1930008774,
+        "peakTreeRssBytes": 2770550784,
+        "peakSingleProcessMaxRssBytes": 502611968,
+        "cgroupPeakCurrentBytes": 2683494400,
+        "samples": 229
       },
       "processes": {
         "peak": 8,
+        "cgroupPeakTasks": 77,
         "pidsMax": 4096,
         "containerPidsLimitInRunner": 4096
       }
@@ -120,32 +123,35 @@
           "synthetic/repo-2#8"
         ],
         "waitingObservations": {
-          "global-limit": 6,
-          "repo-limit": 4
+          "global-limit": 0,
+          "repo-limit": 2,
+          "next-round": 8,
+          "dependency": 0
         }
       },
       "runtime": {
-        "wallSeconds": 32.22,
-        "jobsPerMinute": 14.9,
-        "jobSecondsMin": 15.85,
-        "jobSecondsMedian": 15.95,
-        "jobSecondsMax": 16.31
+        "wallSeconds": 36.3,
+        "jobsPerMinute": 13.22,
+        "jobSecondsMin": 17.13,
+        "jobSecondsMedian": 17.89,
+        "jobSecondsMax": 18.69
       },
       "cpu": {
-        "jobCpuSeconds": 213.36,
-        "avgCoresUsedByJobs": 6.62,
-        "hostBusyPercent": 83.8,
-        "cgroupAvgCores": 6.7
+        "jobCpuSeconds": 215.54,
+        "avgCoresUsedByJobs": 5.94,
+        "hostBusyPercent": 91.02,
+        "cgroupAvgCores": 5.95
       },
       "memory": {
-        "avgTreeRssBytes": 4298666814,
-        "peakTreeRssBytes": 5573292032,
-        "peakSingleProcessMaxRssBytes": 524328960,
-        "cgroupPeakCurrentBytes": 5600919552,
-        "samples": 317
+        "avgTreeRssBytes": 4286430832,
+        "peakTreeRssBytes": 5524557824,
+        "peakSingleProcessMaxRssBytes": 506052608,
+        "cgroupPeakCurrentBytes": 5212483584,
+        "samples": 359
       },
       "processes": {
         "peak": 16,
+        "cgroupPeakTasks": 133,
         "pidsMax": 4096,
         "containerPidsLimitInRunner": 4096
       }
@@ -186,40 +192,43 @@
           "synthetic/repo-3#8",
           "synthetic/repo-4#9",
           "synthetic/repo-5#10",
-          "synthetic/repo-2#12",
           "synthetic/repo-3#13",
-          "synthetic/repo-4#14",
           "synthetic/repo-1#11",
+          "synthetic/repo-2#12",
           "synthetic/repo-5#15",
+          "synthetic/repo-4#14",
           "synthetic/repo-1#16"
         ],
         "waitingObservations": {
-          "global-limit": 16,
-          "repo-limit": 20
+          "global-limit": 0,
+          "repo-limit": 22,
+          "next-round": 14,
+          "dependency": 0
         }
       },
       "runtime": {
-        "wallSeconds": 53.74,
-        "jobsPerMinute": 17.86,
-        "jobSecondsMin": 25.54,
-        "jobSecondsMedian": 26.82,
-        "jobSecondsMax": 28.08
+        "wallSeconds": 65.3,
+        "jobsPerMinute": 14.7,
+        "jobSecondsMin": 29.78,
+        "jobSecondsMedian": 32.17,
+        "jobSecondsMax": 35.44
       },
       "cpu": {
-        "jobCpuSeconds": 425.51,
-        "avgCoresUsedByJobs": 7.92,
-        "hostBusyPercent": 99.5,
-        "cgroupAvgCores": 7.94
+        "jobCpuSeconds": 432.67,
+        "avgCoresUsedByJobs": 6.63,
+        "hostBusyPercent": 98.87,
+        "cgroupAvgCores": 6.64
       },
       "memory": {
-        "avgTreeRssBytes": 9342282938,
-        "peakTreeRssBytes": 11046375424,
-        "peakSingleProcessMaxRssBytes": 504381440,
-        "cgroupPeakCurrentBytes": 10535342080,
-        "samples": 529
+        "avgTreeRssBytes": 9085808222,
+        "peakTreeRssBytes": 11050131456,
+        "peakSingleProcessMaxRssBytes": 504672256,
+        "cgroupPeakCurrentBytes": 10280120320,
+        "samples": 638
       },
       "processes": {
         "peak": 32,
+        "cgroupPeakTasks": 245,
         "pidsMax": 4096,
         "containerPidsLimitInRunner": 4096
       }
