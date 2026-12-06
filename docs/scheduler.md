@@ -154,14 +154,13 @@ darf erst gesetzt werden, wenn beides vorliegt:
 
 1. **Belastungsnachweis auf dem echten Host:** Der Testplan in [docs/belastungsbericht.md](belastungsbericht.md),
    Abschnitt 6, ist für die Zielstufe gelaufen und die Stufe gilt nach diesem Plan tragfähig (alle Container erfolgreich,
-   keine OOM-Kills und kein Abbruchkriterium). Für 8 Plätze nennt der Bericht als Richtwert einen Host mit
-   ≥ 8 vCPU / 32 GB; auf dem KVM 2 (2 vCPU / 8 GB) bleibt es bei 2.
+   keine OOM-Kills und kein Abbruchkriterium). Die Messung auf dem Mac Studio und der Colima-VM `factory`
+   steht aus; produktiv bleibt es bei zwei Plätzen.
 2. **Ausdrückliche Freigabe durch den Betreiber,** schriftlich festgehalten (z. B. als Kommentar am Issue oder in den
    Betriebsnotizen) mit Host, gemessener Stufe und Datum.
 
 Erhöhung schrittweise: zuerst `maxParallelPerRepo: 2` bei `maxParallel: 2` (ändert nur die Verteilung), dann
-`maxParallel` 3 → 4 → … bis höchstens zur nachgewiesenen Stufe. Nach jedem Schritt einige Tage `factory-stats`,
-`free -m` und `dmesg -T | grep -i oom` beobachten.
+`maxParallel` 3 → 4 → … bis höchstens zur nachgewiesenen Stufe. Nach jedem Schritt mehrere Tage `factory-stats`, macOS-Speicherdruck und VM-Reserve bzw. OOM-Zähler beobachten.
 
 **Anbieter und Budgets:** Die Limits regeln nur, wie viele Container gleichzeitig laufen. Planer und Limits wählen
 keinen Anbieter, wechseln ihn nicht und erhöhen keine Anbieterbudgets oder -limits (Nachweis:
@@ -175,7 +174,7 @@ vor einer Erhöhung prüfen.
    (oder auf den vorherigen Wert setzen).
 2. Nichts weiter nötig: Der nächste Durchlauf liest die Datei neu. Ein `systemctl restart software-factory` ist
    unschädlich, falls gewünscht; laufende Job-Container überleben ihn und werden über `docker ps` wieder gezählt.
-3. Im Log prüfen: `plan`-Einträge zeigen wartende Aufträge mit `global-limit` bzw. `repo-limit`, bis die Zahl der
+3. Im Log prüfen: `plan:result`-Einträge zeigen wartende Aufträge mit `global-limit` bzw. `repo-limit`, bis die Zahl der
    laufenden Jobs unter das neue Limit gefallen ist.
 
 ### Verhalten beim Senken im laufenden Betrieb

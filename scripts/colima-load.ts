@@ -1,0 +1,329 @@
+// Betreiberwerkzeug für eine bestehende lokale Colima-VM. Keine Runner-Steuerung.
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { cpus, homedir, totalmem } from 'node:os';
+import { resolve, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { counter } from './colima-load-job.ts';
+
+const GiB = 2 ** 30;
+const perJob = 2.5 * GiB;
+const wallSeconds = 240;
+const label = 'sf.load-test';
+const isId = (s: string) => /^[0-9a-f]{64}$/.test(s);
+const uuid = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/;
+type Container = { ID: string; Names: string; Labels: string; State: string };
+type Meter = { bytes: number; cores: number; free: number; pressure: number; swapOut: number; cpu: number[] };
+export type Sample = { mac: Meter; vm: Meter & { oom: number; boot: string }; containers: Container[]; at?: string };
+type Job = { id: string; start: number; end: number; tests: { tests: number; pass: number; fail: number; skipped: number };
+  cpuUsec: number; memoryPeak: number; pidsPeak: number; oom: number; memoryHits: number; pidsHits: number; syntheticJobs: number };
+
+export function activeFactory(labels: Record<string, string>) {
+  return labels['software-factory'] === '1' || labels['sf.improve'] === '1' || labels['sf.netcheck'] === '1' || labels.name === 'sf-improve';
+}
+const labelsOf = (s: string) => Object.fromEntries(s.split(',').map(label => label.split('=', 2)));
+
+export function guard(s: Sample, base: Sample, starting: number) {
+  if (s.containers.some(c => activeFactory({ ...labelsOf(c.Labels), name: c.Names }))) throw new Error('Factory-/Improve-/Netzcheck-Container aktiv');
+  if (s.vm.boot !== base.vm.boot || s.vm.bytes !== base.vm.bytes || s.vm.cores !== base.vm.cores) throw new Error('VM gewechselt');
+  if (s.mac.bytes < 64 * GiB || s.mac.cores < 16 || s.vm.bytes < 26 * GiB || s.vm.cores < 8) throw new Error('Host-/VM-Profil kleiner als dokumentiert');
+  if (s.mac.pressure !== 1 || s.vm.pressure > 1) throw new Error('Speicherdruck auf macOS oder VM');
+  if (s.mac.free < 8 * GiB + starting * perJob || s.vm.free < 3 * GiB + starting * perJob) throw new Error('Mac-/VM-RAM-Reserve unzureichend');
+  if (s.vm.oom !== base.vm.oom || s.vm.swapOut !== base.vm.swapOut || s.mac.swapOut !== base.mac.swapOut) throw new Error('OOM-/Swap-Zähler verändert');
+}
+
+export function proveWave(jobs: Job[], n: number) {
+  if (jobs.length !== n || new Set(jobs.map(j => j.id)).size !== n) throw new Error('Falsche Anzahl eindeutiger Container');
+  for (const j of jobs) {
+    if (j.syntheticJobs !== 1 || j.tests.fail !== 0 || !Number.isSafeInteger(j.tests.pass) || j.tests.pass <= 0 ||
+        !Number.isSafeInteger(j.tests.skipped) || j.tests.skipped < 0 || j.tests.tests !== j.tests.pass + j.tests.skipped ||
+        ![j.cpuUsec, j.memoryPeak, j.pidsPeak, j.start, j.end].every(v => Number.isSafeInteger(v) && v > 0) ||
+        j.memoryPeak >= perJob || j.pidsPeak >= 4096 || j.oom !== 0 || j.memoryHits !== 0 || j.pidsHits !== 0) {
+      throw new Error(`Job oder Grenzmessung nicht bestanden: ${j.id}`);
+    }
+  }
+  const overlapMs = Math.min(...jobs.map(j => j.end)) - Math.max(...jobs.map(j => j.start));
+  if (overlapMs < 1000) throw new Error('Gleichzeitige Arbeit nicht nachgewiesen');
+  return overlapMs;
+}
+
+const stageShell = `
+set -eu
+mkdir /tmp/src
+cd /tmp/src
+tar -xf -
+if [ "$1" = probe ]; then
+  for tool in git jq mkfifo; do command -v "$tool" >/dev/null; done
+  ((BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))
+else
+  printf 'bereit\\n'
+  while [ ! -f /tmp/sf-load-release ]; do sleep 0.2; done
+fi
+exec node --experimental-strip-types scripts/colima-load-job.ts "$1"
+`;
+
+export function containerArgs(image: string, token: string, name: string, probe: boolean) {
+  return ['create', '-i', '--pull=never', '--name', name, '--label', `${label}=${token}`, '--log-driver=json-file',
+    '--log-opt=max-size=1m', '--no-healthcheck', '--read-only', '--network=none', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+    '--user=1001:1001', '--memory=2560m', '--memory-swap=2560m', '--pids-limit=4096', '--cgroupns=private', '--shm-size=1g',
+    '--tmpfs', '/tmp:rw,nosuid,nodev,size=768m,mode=1777', '--entrypoint=/usr/bin/env', image,
+    '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/tmp', 'TMPDIR=/tmp', 'LANG=C', 'timeout', '--kill-after=5s', `${probe ? 30 : wallSeconds}s`,
+    'bash', '-c', stageShell, 'sf-load', probe ? 'probe' : 'job'];
+}
+
+const env = { PATH: process.env.PATH, HOME: homedir(), LANG: 'C', LC_ALL: 'C' };
+function command(bin: string, args: string[], timeout = 6500, input?: Buffer) {
+  return new Promise<Buffer>((ok, fail) => {
+    const child = execFile(bin, args, { env, timeout, encoding: 'buffer', maxBuffer: 32 * 2 ** 20 }, (err, out, stderr) => {
+      if (err) fail(new Error(`${bin} ${args[0]}: ${err.code ?? err.signal ?? 'Fehler'} ${stderr.toString().slice(-2000)}`)); else ok(out);
+    });
+    child.stdin?.on('error', () => { /* Exitstatus/Protokoll entscheiden, auch bei EPIPE. */ });
+    child.stdin?.end(input);
+  });
+}
+const text = async (bin: string, args: string[]) => (await command(bin, args)).toString().trim();
+const match = (text: string, re: RegExp, source: string) => {
+  const m = re.exec(text);
+  if (!m) throw new Error(`Messquelle unlesbar: ${source}`);
+  return m;
+};
+
+export function parseMac(v: string, pressure: string, bytes: number, cores: ReturnType<typeof cpus>): Meter {
+  const page = Number(match(v, /page size of (\d+) bytes/, 'vm_stat Seitengröße')[1]);
+  const pages = (name: string) => Number(match(v, new RegExp(`^${name}:\\s+(\\d+)\\.$`, 'm'), name)[1]);
+  return { bytes, cores: cores.length, free: page * (pages('Pages free')), pressure: counter(`pressure ${pressure}`, 'pressure'),
+    swapOut: pages('Swapouts'), cpu: cores.reduce(([total, idle], { times }) => [total + Object.values(times).reduce((a, b) => a + b, 0), idle + times.idle], [0, 0]) };
+}
+
+export function parseVM(v: string): Sample['vm'] {
+  const kib = (name: string) => Number(match(v, new RegExp(`^${name}:\\s+(\\d+) kB$`, 'm'), name)[1]);
+  const cpu = match(v, /^cpu\s+((?:\d+ +){3,}\d+) *$/m, '/proc/stat').at(1)!.trim().split(/ +/).map(Number);
+  return { bytes: kib('MemTotal') * 1024, free: kib('MemAvailable') * 1024, cores: (v.match(/^cpu\d+ /gm) ?? []).length,
+    pressure: Number(match(v, /^full avg10=(\d+\.\d+) /m, 'VM memory PSI')[1]), boot: match(v, uuid, 'VM boot_id')[0],
+    swapOut: counter(v, 'pswpout'), oom: counter(v, 'oom_kill'), cpu: [cpu.slice(0, 8).reduce((a, b) => a + b, 0), cpu[3]] };
+}
+
+function busy(now: number[], then: number[]) {
+  const total = now[0] - then[0], idle = now[1] - then[1];
+  if (!(total > 0 && idle >= 0 && idle <= total)) throw new Error('CPU-Zähler nicht auswertbar');
+  return 100 * (1 - idle / total);
+}
+
+type Watch = { check: () => void; close: () => void };
+// Der laufende Stream schließt die Lücke zwischen ps-Stichproben (auch kurzlebige Jobs).
+export function watch(socketPath: string): Promise<Watch> {
+  return new Promise((ok, fail) => {
+    let fault = '';
+    const lost = (why: string) => { fault ||= why; fail(new Error(fault)); };
+    const filters = encodeURIComponent(JSON.stringify({ type: { container: true }, event: { start: true, unpause: true, restart: true } }));
+    const req = request({ socketPath, path: `/events?filters=${filters}` }, res => {
+      clearTimeout(timer);
+      if (res.statusCode !== 200) { lost(`Docker-Events HTTP ${res.statusCode}`); res.destroy(); return; }
+      const lines = createInterface({ input: res });
+      lines.on('error', () => lost('Docker-Eventstream fehlerhaft'));
+      lines.on('line', line => {
+        try {
+          const event = JSON.parse(line);
+          if (event.Type !== 'container' || typeof event.Actor?.Attributes?.name !== 'string') throw new Error('unlesbar');
+          if (activeFactory(event.Actor.Attributes)) lost(`Factory-Start während der Messung: ${event.Actor.Attributes.name}`);
+        } catch { lost('Docker-Event unlesbar'); }
+      });
+      res.on('close', () => lost('Docker-Eventstream unterbrochen'));
+      res.on('error', () => lost('Docker-Eventstream fehlerhaft'));
+      ok({ check: () => { if (fault) throw new Error(fault); }, close: () => req.destroy() });
+    });
+    const timer = setTimeout(() => { lost('Docker-Eventstream nicht verfügbar'); req.destroy(); }, 6500);
+    req.on('error', () => { clearTimeout(timer); lost('Docker-Events nicht erreichbar'); });
+    req.end();
+  });
+}
+
+function options(args: string[]) {
+  const keys = ['--socket', '--sha', '--image', '--out'];
+  if (args.length !== 9 || new Set(args).size !== 9 || !args.includes('--isolated-window')) throw new Error('Aufruf: --socket PFAD --sha SHA --image sha256:ID --out NEUER_ORDNER --isolated-window');
+  const opts = Object.fromEntries(keys.map(k => [k, args[args.indexOf(k) + 1]]));
+  if (keys.some(k => !args.includes(k) || !opts[k] || opts[k].startsWith('--')) ||
+      !/^[0-9a-f]{40}$/.test(opts['--sha']) || !/^sha256:[a-f0-9]{64}$/.test(opts['--image'])) throw new Error('Vollständige Git-SHA, Image-ID und Pfade erforderlich');
+  return { socket: opts['--socket'], sha: opts['--sha'], image: opts['--image'], out: resolve(opts['--out']) };
+}
+
+type IO = { docker: (args: string[]) => Promise<string>; attach: (id: string) => Promise<string>;
+  snapshot: () => Promise<Sample>; check: () => void; pause: (ms: number) => Promise<void> };
+
+export async function runWave(io: IO, image: string, token: string, n: number, base: Sample, observe: (s: Sample) => void, ids: string[] = []) {
+  const read = async (starting: number) => {
+    io.check();
+    const s = await io.snapshot(); observe(s); io.check(); guard(s, base, starting);
+    return s;
+  };
+  const initial = await read(n);
+  await io.pause(2000);
+  const idle = await read(n);
+  if (busy(idle.mac.cpu, initial.mac.cpu) > 80 || busy(idle.vm.cpu, initial.vm.cpu) > 80) throw new Error('CPU-Ausgangsreserve unter 20 %');
+  for (let i = 0; i < n; i++) {
+    io.check();
+    const id = await io.docker(containerArgs(image, token, `sf-load-${token}-${i}`, false));
+    if (!isId(id)) throw new Error('Ungültige Container-ID');
+    ids.push(id);
+  }
+  const before = await read(n);
+  const start = performance.now();
+  const attaches = ids.map(id => {
+    const result: { done: boolean; error?: string; out?: string } = { done: false };
+    void io.attach(id).then(out => { result.done = true; result.out = out; }, err => { result.done = true; result.error = String(err); });
+    return result;
+  });
+  const check = () => {
+    io.check();
+    if (performance.now() - start > wallSeconds * 1000) throw new Error('Wellenzeitlimit überschritten');
+    const failed = attaches.findIndex(a => a.error);
+    if (failed >= 0) throw new Error(`${ids[failed]}: ${attaches[failed].error}`);
+  };
+  while (true) {
+    await read(0); check();
+    if (attaches.some(a => a.done)) throw new Error('Arbeitscontainer vor Barriere beendet');
+    const logs = await Promise.all(ids.map(id => io.docker(['logs', id])));
+    if (logs.every(log => log === 'bereit')) break;
+    await io.pause(1000);
+  }
+  check();
+  const release = await Promise.allSettled(ids.map(id => io.docker(['exec', id, '/usr/bin/touch', '/tmp/sf-load-release'])));
+  if (release.some(r => r.status === 'rejected')) throw new Error('Arbeitsbarriere konnte nicht freigegeben werden');
+  while (true) {
+    await read(0); check();
+    if (attaches.every(a => a.done)) break;
+    await io.pause(1000);
+  }
+  const states = await Promise.all(ids.map(id => io.docker(['inspect', '--format', '{{json .State}}', id]).then(JSON.parse)));
+  const jobs = ids.map((id, i) => {
+    const s = states[i];
+    if (s.Status !== 'exited' || s.OOMKilled !== false || s.ExitCode !== 0) throw new Error(`${id}: ${JSON.stringify(s)}`);
+    const out = attaches[i].out?.split('\n');
+    if (out?.length !== 2 || out[0] !== 'bereit') throw new Error(`Fehlender Jobabschluss: ${id}`);
+    return { ...JSON.parse(out[1]), id } as Job;
+  });
+  const after = await read(0);
+  const overlapMs = proveWave(jobs, n);
+  const seconds = (performance.now() - start) / 1000;
+  return { jobs, overlapMs, concurrent: n, seconds, jobsPerMinute: n * 60 / seconds, macBusyPercent: busy(after.mac.cpu, before.mac.cpu), vmBusyPercent: busy(after.vm.cpu, before.vm.cpu) };
+}
+
+async function main() {
+  const opts = options(process.argv.slice(2));
+  mkdirSync(opts.out, { mode: 0o700 });
+  const token = randomUUID();
+  const stages: { slots: number; status: string; reason?: string; waves: { samples: Sample[]; ids: string[]; diagnostics?: unknown; result?: Awaited<ReturnType<typeof runWave>> }[] }[] =
+    [2, 4, 8].map(slots => ({ slots, status: 'nicht nachgewiesen', waves: [] }));
+  const report = { schema: 1, ...opts, token, profile: 'factory', startedAt: new Date().toISOString(), limits: { perJob, wallSeconds, pids: 4096 },
+    status: 'nicht nachgewiesen', reason: '', stages, context: {} as Record<string, unknown> };
+  const save = () => {
+    writeFileSync(join(opts.out, 'report.tmp'), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
+    renameSync(join(opts.out, 'report.tmp'), join(opts.out, 'report.json'));
+  };
+  save();
+  let current: typeof stages[number] | undefined;
+  let watcher: Watch | undefined;
+  let stop = '';
+  const interrupt = (signal: string) => { stop ||= signal; };
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
+  let socket = '';
+  const docker = (args: string[]) => text('docker', ['--host', `unix://${socket}`, ...args]);
+  let owns = false;
+  const list = async (all: boolean, filters: string[] = []) => {
+    const out = await docker(['ps', ...(all ? ['-a'] : []), '--no-trunc', '--format', '{{json .}}', ...filters]);
+    return out ? out.split('\n').map(line => {
+      const c = JSON.parse(line);
+      if (!isId(c.ID) || !['Names', 'Labels', 'State'].every(k => typeof c[k] === 'string')) throw new Error('Docker-Containerliste unlesbar');
+      const safeLabels = Object.entries(labelsOf(c.Labels)).filter(([key, value]) =>
+        (key === label && value === token) || (['software-factory', 'sf.improve', 'sf.netcheck', 'sf.preview'].includes(key) && value === '1'));
+      return { ID: c.ID, Names: c.Names, Labels: safeLabels.map(pair => pair.join('=')).join(','), State: c.State } as Container;
+    }) : [];
+  };
+  const cleanup = async () => {
+    if (!owns) return;
+    const filter = ['--filter', `label=${label}=${token}`];
+    const rows = await list(true, filter);
+    for (const c of rows) {
+      if (labelsOf(c.Labels)[label] !== token || !new RegExp(`^sf-load-${token}-(?:probe|[0-7])$`).test(c.Names)) throw new Error('Cleanup: Besitz nicht bestätigt');
+    }
+    if (rows.length) await docker(['rm', '-f', ...rows.map(c => c.ID)]);
+    if ((await list(true, filter)).length) throw new Error('Cleanup unvollständig');
+    owns = false;
+  };
+  const check = () => { if (stop) throw new Error(`Abbruch: ${stop}`); watcher?.check(); };
+  try {
+    if (process.platform !== 'darwin' || !opts.socket.startsWith('/')) throw new Error('Nur macOS mit absolutem Colima-Socketpfad');
+    socket = realpathSync(opts.socket);
+    if (socket !== realpathSync(join(homedir(), '.colima', 'factory', 'docker.sock')) || !lstatSync(socket).isSocket()) throw new Error('Nicht der lokale Colima-Socket des Profils factory');
+    const sha = await text('git', ['rev-parse', 'HEAD']);
+    if (sha !== opts.sha || await text('git', ['status', '--porcelain', '--untracked-files=no'])) throw new Error('Sauberer Checkout auf der angegebenen SHA erforderlich');
+    const inspected = JSON.parse(await docker(['image', 'inspect', opts.image]));
+    if (inspected.length !== 1 || inspected[0].Id !== opts.image || !inspected[0].Config || Object.keys(inspected[0].Config.Volumes ?? {}).length) throw new Error('Lokales Image nicht eindeutig oder deklariert Volumes');
+    const archive = await command('git', ['archive', '--format=tar', opts.sha, 'runner', 'image', 'scripts', 'workflows', 'playbooks', 'docs', '.factory', 'factory.config.example.json']);
+    const vm = () => text('colima', ['ssh', '--profile', 'factory', '--', 'cat', '/proc/sys/kernel/random/boot_id', '/proc/meminfo', '/proc/pressure/memory', '/proc/vmstat', '/proc/stat']);
+    const snapshot = async () => {
+      const [v, pressure, mac, containers] = await Promise.all([vm(), text('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level']),
+        text('/usr/bin/vm_stat', []), list(true, ['--filter', 'status=running', '--filter', 'status=paused', '--filter', 'status=restarting'])]);
+      return { vm: parseVM(v), mac: parseMac(mac, pressure, totalmem(), cpus()), containers, at: new Date().toISOString() };
+    };
+    watcher = await watch(socket);
+    const base = await snapshot(); report.context.baseline = base; save();
+    guard(base, base, 0); check();
+    await sleep(2000);
+    const next = await snapshot(); guard(next, base, 0); check();
+    const baselineCpu = { mac: busy(next.mac.cpu, base.mac.cpu), vm: busy(next.vm.cpu, base.vm.cpu) };
+    report.context.baselineBusyPercent = baselineCpu;
+    if (baselineCpu.mac > 80 || baselineCpu.vm > 80) throw new Error('CPU-Ausgangsreserve unter 20 %');
+    guard(next, base, 1);
+    const attach = async (id: string) => (await command('docker', ['--host', `unix://${socket}`, 'start', '-ai', id], (wallSeconds + 10) * 1000, archive)).toString().trim();
+    owns = true;
+    const probeId = await docker(containerArgs(opts.image, token, `sf-load-${token}-probe`, true));
+    if (!isId(probeId)) throw new Error('Probe-ID unlesbar');
+    check();
+    const probe = JSON.parse(await attach(probeId));
+    if (probe.boot !== base.vm.boot || !probe.node || !probe.arch) throw new Error('Docker und SSH messen nicht dieselbe VM oder Probe fehlt');
+    report.context.probe = probe;
+    await cleanup();
+    for (const stage of stages) {
+      current = stage;
+      for (let i = 0; i < 2; i++) {
+        const entry: typeof stage.waves[number] = { samples: [], ids: [] }; stage.waves.push(entry);
+        owns = true;
+        try {
+          entry.result = await runWave({ docker, attach, snapshot, check, pause: sleep }, opts.image, token, stage.slots, base, s => {
+            entry.samples.push(s); save();
+          }, entry.ids);
+        } catch (err) {
+          await cleanup().catch(e => { entry.diagnostics = { cleanup: String(e) }; });
+          throw err;
+        }
+        await cleanup(); check(); save();
+        await sleep(2000);
+      }
+      const after = await snapshot(); guard(after, base, 0); check();
+      stage.status = 'bestanden'; save();
+    }
+    report.status = 'bestanden';
+  } catch (e) {
+    report.reason = String(e);
+    report.status = current ? 'nicht bestanden' : 'nicht nachgewiesen';
+    if (current) { current.status = report.status; current.reason = report.reason; }
+  } finally {
+    try { await cleanup(); check(); }
+    catch (e) {
+      report.reason += `; Abschluss: ${String(e)}`;
+      if (report.status === 'bestanden') report.status = 'nicht bestanden';
+    } finally { watcher?.close(); }
+    save();
+    console.log(`${report.status}: ${join(opts.out, 'report.json')}`);
+    if (report.status !== 'bestanden') { console.error(report.reason); process.exitCode = 1; }
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  main().catch(e => { console.error(String(e)); process.exitCode = 1; });
+}

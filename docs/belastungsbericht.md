@@ -2,11 +2,9 @@
 
 Stand: 2026-12-06 · Messung in #25 für Ticket #18 (Spec #4) · Rohdaten: [`belastungsbericht-messung.json`](belastungsbericht-messung.json)
 
-> **Wichtigste Einschränkung vorweg.** Gemessen wurde im Factory-Baucontainer, **nicht auf dem Produktionshost**
-> (Hostinger KVM 2, 2 vCPU / 8 GB RAM) und **nicht mit echten Docker-Containern je Job**. Die Jobs sind synthetisch
-> (keine Modellaufrufe, kein echter `next build`). Dieser Bericht ist deshalb **kein Betriebsnachweis** für eine
-> Erhöhung von `maxParallel`. Er liefert Größenordnungen, prüft den Planer unter Last und enthält unten einen
-> ausführbaren Testplan, mit dem der Betreiber die Messung auf dem echten Host nachholt.
+> **Messgrenze.** Die Zahlen der Abschnitte 1–3 stammen aus einem Factory-Baucontainer. Die synthetischen
+> Jobs liefen als getrennte Prozesse in **einem** Container. Der Nachweis mit acht getrennten Containern
+> auf dem Betreiberhost ist offen. Diese Zahlen allein rechtfertigen keine Erhöhung von `maxParallel`.
 
 ## 1. Was gemessen wurde
 
@@ -74,120 +72,99 @@ Beobachtungen:
 - **Planer unter Last:** Globales Limit und Projektlimit wurden in jeder Stufe exakt eingehalten, alle Repos wurden
   reihum bedient (Startreihenfolge in den Rohdaten, `scheduler.startOrder`).
 
-## 4. Übertragung auf den Produktionshost (Schätzung)
+## 4. Tatsächliche Betriebsumgebung
 
-Hostinger KVM 2: **2 vCPU, 8 GB RAM**, laut Einrichtung ohne Swap-Vorgabe. Grobe Abschätzung des festen Bedarfs:
+Laut Betreiberangabe vom 06.12.2026 läuft die Factory auf einem **Mac Studio mit 64 GiB RAM und 16 CPU-Kernen**.
+Das bestehende Colima-Profil **`factory`** meldete **8 vCPU und 29 365 805 056 Byte RAM (~27,35 GiB)**.
+Andere Dienste und VMs laufen parallel. Diese Angaben beschreiben die Ausstattung, nicht die freie Reserve.
+Aktuelle freie Ressourcen, Druck, Swap, VM-Kernel, Image-Kompatibilität und Nebenlast sind bis zur Messung offen.
+Docker-RAM-Grenzen sind keine Reservierungen; die VM, macOS und andere Dienste brauchen unabhängig davon Luft.
 
-| Posten | Schätzung |
-|---|---|
-| Ubuntu, systemd, dockerd/containerd, journald | 0,7–1,0 GB |
-| Runner (`bun run runner/main.ts`) | 0,1–0,2 GB |
-| Caddy (`sf-caddy`) | ≈ 0,05 GB |
-| Vorschau-Container (`preview.max` = 1, Limit `preview.memory` = 1 500 MiB) | bis 1,5 GB |
-| Reserve für Seitencache/Docker-Builds der Job-Images | ≈ 0,5–1,0 GB |
-| **Summe fest** | **≈ 2,9–3,8 GB** |
+## 5. Folgerung
 
-Für Agent-Container bleiben damit **≈ 4–5 GB**. Je Agent-Container gilt `containerMemory` = 3 GB als **Obergrenze,
-nicht als Reservierung**; Docker-Limits sind überbuchbar. 8 × 3 GB = 24 GB stehen auf diesem Host **nicht** zur
-Verfügung, auch 4 × 3 GB nicht. Ob es trotzdem reicht, hängt von der tatsächlichen Spitze echter Läufe ab
-(Claude Code + Unteragenten + `next build`/Tests). Die synthetischen 1,3 GiB je Job sind dafür nur eine Untergrenze.
+Produktiv bleibt es bei **zwei Plätzen**, ohne Änderung von Limits, Runner oder Anbieterbudgets. Die CPU war im
+Baucontainer bei acht synthetischen Jobs nahezu ausgelastet. Die Einzelprozessmessung ist weder ein Nachweis für
+getrennte Container noch eine Vorhersage für Agenten, große Projekt-Builds oder gleichzeitig laufende VMs.
+Der nachfolgende Test liefert einen Lastnachweis für diese konkrete Testarbeit und Umgebung, keine automatische
+Freigabe. Der Rückweg ist im [Scheduler-Dokument](scheduler.md) beschrieben.
 
-- **RAM:** Mit 1,3 GiB je Job passen rechnerisch 3 Jobs; mit realistischen Build-Spitzen von 2–3 GB nur 1–2
-  gleichzeitig in der Spitze. Läuft der Host-RAM voll, greift der **globale OOM-Killer**, der auch Runner, Caddy oder
-  die Vorschau treffen kann – das Containerlimit schützt davor nicht.
-- **CPU:** Ein synthetischer Job braucht ≈ 26 CPU-Sekunden. Auf 2 vCPU liegt der Höchstdurchsatz damit bei
-  ≈ 4–5 solcher Jobs pro Minute, egal wie viele Plätze. Echte Läufe warten den Großteil der Zeit auf das Modell
-  (wenig CPU), Builds und Tests kommen aber stoßweise und gleichzeitig – dann teilen sich alle Läufe 2 Kerne.
-- **Prozesse:** unkritisch (Limit je Container 4 096, Vorschau 2 048).
+## 6. Betreiberlauf: macOS + bestehendes Colima-Profil `factory`
 
-## 5. Empfehlung (mit Vorbehalten)
+**Nur im Betreiberkanal am Mac**, nie im Factory-Worker. Voraussetzungen: Node ≥ 23.6, Git, Docker-CLI, Colima,
+vorhandenes Linux-Factory-Job-Image mit Bash ≥ 4.4, UID 1001, Node ≥ 23.6, Git, jq und mkfifo. Kein Pull, Build,
+Install, neuer Colima-Start, Runner-Neustart oder Konfigurationswechsel. Image und finaler Checkout müssen
+vertrauenswürdig und frei von eingebetteten Zugangsdaten sein. Den Test **nicht** in einem unsicheren oder nicht
+beobachtbaren Betriebsfenster starten. Vorher im Betreiberkanal lesend prüfen, dass keine Factory-Aktivität oder
+Image-Arbeit ansteht und dass eine unbeabsichtigte kurze Überlappung tolerierbar ist. Normale Jobs werden weder
+angehalten noch gesperrt. Falls selbst ein kurzes Zeitfenster bis zum Erkennen und Abbruch nicht tolerierbar ist,
+ist dieser Test am gemeinsamen Socket **nicht nachgewiesen**; dafür wäre ein separat vereinbartes isoliertes Fenster
+mit garantierter Auftragsruhe nötig. Die Option `--isolated-window` bestätigt diese Betreiberprüfung, nicht eine
+technische Sperre des Runners.
 
-1. **KVM 2 (2 vCPU / 8 GB): bei `maxParallel` = 2 bleiben.** Die Messung gibt keinen Hinweis, dass 4 oder 8 auf
-   diesem Host sicher sind; die RAM-Rechnung spricht dagegen.
-2. **4 Plätze** nur nach dem Testplan unten auf dem echten Host und nur, wenn alle Abbruchkriterien eingehalten sind –
-   eher nach Ausbau auf ≥ 4 vCPU / 16 GB.
-3. **8 Plätze** erst auf einem deutlich größeren Host (Richtwert ≥ 8 vCPU / 32 GB) **und** nach erneutem Testplan
-   mit Stufe 8. Ggf. `containerMemory` und `maxParallelPerRepo` = 2 beibehalten.
-4. Erhöhung nur schrittweise (2 → 3 → 4 …), jeweils einige Tage `factory-stats` und `free -m`/`dmesg` beobachten.
-   Rückweg: `maxParallel` in `/etc/software-factory/config.json` wieder auf 2 setzen; laufende Jobs laufen weiter,
-   es starten nur keine neuen über dem Limit.
-
-Vorbehalte: synthetische Last statt echter Agent-Läufe; ein Container statt Docker je Job; 8 statt 2 Kerne; geteilter
-Host mit nicht kontrollierbarer Nebenlast; keine Vorschau, kein Caddy, kein Runner gleichzeitig gemessen.
-
-## 6. Testplan für den Betreiber
-
-**Nur auf einem isolierten Testhost** mit vergleichbarer Hardware, Docker, cgroup v2 und repräsentativer
-Nebenlast (z. B. Vorschau und Reverse Proxy ohne Produktionszugänge). Nicht auf dem produktiven Checkout oder
-mit parallelen produktiven Factory-Jobs testen. Keine Host-Mounts, kein Docker-Socket im Testcontainer, kein Netz.
-Verwende einen separaten Checkout des zu prüfenden Commit und eine lokal vorhandene, geprüfte Job-Image-ID.
-
-Vor jeder Stufe Basiswerte sichern: `nproc; free -m; swapon --show; cat /proc/pressure/{memory,cpu}; docker stats --no-stream`.
-Nur mit ausreichend Reserve für die erwartete Last beginnen (Richtwert **1,3 GiB × N zusätzlich** plus mindestens
-1,5 GiB freie Reserve). Bei geringerem Spielraum gilt die Stufe als nicht nachgewiesen, nicht als bestanden.
-Zuerst `N=2`; nur nach erfolgreicher Auswertung mit `N=4`, dann `N=8` wiederholen.
+**Reine Lesevorprüfungen** (in einem separaten, sauberen Checkout auf der unabhängig abgenommenen SHA; Variablen
+`SHA` und `IMAGE` auf genau die bestätigten vollständigen IDs setzen):
 
 ```bash
-set -euo pipefail
-N=2
-SHA=$(git rev-parse HEAD)  # im separaten Testcheckout
-IMAGE=$(docker image inspect --format '{{.Id}}' software-factory-job:latest)
-OUT=$(mktemp -d)
-printf 'SHA=%s\nIMAGE=%s\nN=%s\n' "$SHA" "$IMAGE" "$N" > "$OUT/context.txt"
-printf 'Ergebnisse: %s\n' "$OUT"
-names=()
-cleanup() { if ((${#names[@]})); then docker rm -f "${names[@]}" >/dev/null || true; fi; }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-for ((i=1; i<=N; i++)); do
-  name=$(docker create --network none --memory 3g --memory-swap 3g --pids-limit 4096 --shm-size 1g \
-    --entrypoint bash "$IMAGE" -c 'cd /tmp/sf-load-src && exec timeout 600 node --experimental-strip-types scripts/load-test.ts --levels 1')
-  names+=("$name")
-  git archive --prefix=sf-load-src/ "$SHA" scripts/load-test.ts runner/scheduler.ts | docker cp - "$name":/tmp
-done
-printf '%s\n' "${names[@]}" > "$OUT/containers.txt"
-start=$SECONDS
-for name in "${names[@]}"; do docker start "$name" >/dev/null; done
-while :; do
-  {
-    date -Is; free -m; cat /proc/pressure/{memory,cpu}
-    docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.PIDs}}'
-  } >> "$OUT/monitor.log" 2>&1
-  awk '/MemAvailable:/ { exit !($2 >= 1536000) }' /proc/meminfo || { echo 'Zu wenig Hostreserve'; exit 1; }
-  awk '/^full / { split($2,a,"="); exit !(a[2] <= 5) }' /proc/pressure/memory || { echo 'Speicherdruck'; exit 1; }
-  active=0
-  for name in "${names[@]}"; do
-    state=$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$name")
-    case "$state" in
-      'true 0 false') active=1 ;;
-      'false 0 false') docker logs "$name" > "$OUT/$name.json" 2> "$OUT/$name.log" ;;
-      *) docker logs "$name" > "$OUT/$name.json" 2> "$OUT/$name.log"; echo "$name: $state"; exit 1 ;;
-    esac
-    printf '%s %s\n' "$name" "$state" >> "$OUT/states.log"
-  done
-  ((active)) || break
-  ((SECONDS - start < 620)) || exit 1
-  sleep 1
-done
-printf 'wallSeconds=%s\n' "$((SECONDS - start))" >> "$OUT/context.txt"
-for f in "$OUT"/*.json; do
-  jq -e '.levels[0] | .jobs.completed == 2 and .jobs.failed == 0 and .jobs.oomKills == 0' "$f" >/dev/null
-done
+SOCKET="$HOME/.colima/factory/docker.sock"
+# SHA=40-stellige finale, unabhängig abgenommene PR-SHA
+# IMAGE=sha256:… (vollständige ID des vorhandenen, für die Factory verwendeten Job-Images)
+git rev-parse HEAD; git status --short
+colima status --profile factory
+colima ssh --profile factory -- cat /proc/meminfo /proc/pressure/memory /proc/sys/kernel/random/boot_id
+/usr/sbin/sysctl hw.memsize hw.logicalcpu kern.memorystatus_vm_pressure_level
+/usr/bin/vm_stat
+docker --host "unix://$SOCKET" image inspect --format '{{.Id}} {{.Architecture}}' "$IMAGE"
+docker --host "unix://$SOCKET" ps -a --filter status=running --filter status=paused --filter status=restarting \
+  --format '{{.Names}} {{.State}} {{.Label "software-factory"}} {{.Label "sf.improve"}} {{.Label "sf.netcheck"}}'
 ```
 
-Erwartet: N JSON-Dateien mit je zwei fertigen Jobs; `monitor.log`, `states.log` und `context.txt` dokumentieren den
-Versuch. Die Stufe misst Containerressourcen einzeln; der integrierte Planer wird im Mehrprozesslauf aus Abschnitt 1
-geprüft. Prozessbaum-RSS summiert ggf. gemeinsam genutzte Seiten. Für den Vergleich mit `pids.max` zählt
-`processes.cgroupPeakTasks` (inkl. Threads), nicht die Anzahl der Jobprozesse. Fehlende cgroup-Werte sind unbekannt,
-kein Nullbefund. Der Stufendurchsatz ergibt sich aus `2 × N / wallSeconds × 60` (Jobs/min, inklusive Monitoring).
+Keine laufenden/pausierten/neustartenden Factory-, Improve- oder Netzcheck-Container; sonst **nicht starten**.
+Die aktive Nebenlast nicht stoppen. Den ausdrücklich angegebenen Socket nicht durch einen Kontext oder Remote-Host
+ersetzen. Wenn Profil/Socketeigentümer oder Image unklar sind, erst im Betreiberkanal bestätigen lassen.
 
-Zusätzlich während des Laufs Nebenlast, Vorschau und Host beobachten. **Mit Strg+C abbrechen**, falls Swap laufend
-wächst, ein Host-OOM neu im Kerneljournal auftaucht, die Vorschau ausfällt oder andere Dienste deutlich langsamer
-werden. Der Trap räumt ausschließlich die eigenen Testcontainer auf. Keine nächsthöhere Stufe bei Abbruch, Fehler,
-OOM, nicht ausreichender RAM-Reserve oder unvertretbarer Laufzeit. Eine bestandene synthetische Stufe ist ein
-Messwert, **keine** automatische Betriebsfreigabe.
+**Exakter Aufruf** (der Ausgabeordner darf noch nicht existieren):
 
-Prüfgrenze in #25: Der Einzellauf aus einem entpackten Git-Archiv wurde lokal mit `--levels 1 --workload tiny`
-geprüft (zwei Jobs, kein Fehler). Docker-CLI und Docker-Socket fehlen im Baucontainer; der Docker- und
-Nebenlastteil des Betreiberplans bleibt dort ungetestet.
+```bash
+node --experimental-strip-types scripts/colima-load.ts \
+  --socket "$SOCKET" --sha "$SHA" --image "$IMAGE" \
+  --out "$HOME/factory-last-${SHA}-$(date +%Y%m%d-%H%M%S)" --isolated-window
+```
+
+- Der Helfer überprüft Checkout, lokale Image-ID und Socket, beobachtet Docker-Start-/Restart-/Unpause-Ereignisse
+  und fragt zusätzlich Containerzustände ab. Lesbare Telemetrie und ausreichende Reserven sind Voraussetzung.
+  Ein kurzlebiger, netzloser Probecontainer bestätigt VM-Boot-ID und cgroup-v2-Messquellen (`memory.peak`,
+  `pids.peak`, `cpu.stat` und Eventzähler) sowie lokale Werkzeuge. Fehlende Kernelwerte sind keine Nullmessung;
+  keine Änderung von VM oder Kernel für diesen Auftrag.
+- **2, 4 und 8 getrennte Container, je zwei Wellen.** Vor jeder Welle mindestens 20 % gemessene CPU-Ausgangsreserve
+  in beiden Systemen. macOS: `vm_stat`-Freiliste, ohne Annahme über reclaimbaren Cache; VM: `MemAvailable`.
+  Vor Start muss zusätzlich zur Reserve (Mac 8 GiB, VM 3 GiB) das volle Wellenlimit (N × 2,5 GiB) verfügbar sein.
+  Das ist bewusst konservativ; auch Cache oder andere aktive VMs können zur Ablehnung führen. Während der Arbeit
+  gelten die genannten Reserven ohne nochmalige Addition des Wellenlimits. Abbruch bei macOS-Speicherdruck ungleich
+  normal (`1`), VM Memory PSI `full avg10` > 1 %, verändertem VM-OOM-/Swap- oder Mac-Swapout-Zähler, Verlust einer
+  Messquelle oder Factory-Start. Die Beobachtung ist keine atomare Aufnahmeblockade. Bei Auswirkungen auf andere
+  Dienste zusätzlich manuell mit Strg+C abbrechen.
+- Je Job: 2,5 GiB ohne Swap, 4096 Tasks, 240 s Laufzeit plus 5 s Killfrist, 768 MiB temporäres `/tmp`.
+  Nur interne tmpfs/Containerdateisysteme, keine Host-Mounts oder Secrets, keine Netzverbindung nach außen. Über
+  stdin kommt ein Git-Archiv der festgelegten SHA; keine Daten aus dem laufenden Betrieb. Nach einer Startbarriere
+  laufen lokale Repo-Tests (Runner, OpenAI-Worker, Phasen und Skripte) parallel zu einem Standard-Synthesejob mit
+  drei Unterprozessen. Lokale Loopback-Testattrappen sind keine Modell-API-Aufrufe. Dieses Repo hat keinen App-Build;
+  repräsentativ sind die echten Tests und synthetische Datei-/CPU-Arbeit, nicht Browser-, Fremdprojekt- oder
+  Modelllast. Der separate Root-Test bleibt als UID 1001 übersprungen.
+- Bei Abbruch räumt der Helfer nur Container mit seinem zufälligen Lauf-Label **und** seinem passenden Namen
+  anhand der IDs auf; keine globale Bereinigung. Bei Docker-Ausfall begrenzt zusätzlich der Timeout im Testcontainer
+  die Arbeit. Wenn Cleanup fehlschlägt, nur die im Bericht bezeichnete Laufmarke per `docker ps -a --filter
+  label=sf.load-test=<token>` am selben Socket prüfen; vor manueller Entfernung Namen und IDs abgleichen.
+
+**Ergebnis:** `report.json` enthält Kontext (SHA, Image, VM, Baseline/Nebenlast), die Container-IDs, Zeitreihen der
+Host-/VM-Reserve, Druck-, CPU- und Swap-/OOM-Zähler, je erfolgreich abgeschlossener Welle Durchsatz und Überlappung
+sowie je Job TAP-Zahlen, CPU-Zeit, cgroup-RAM- und Task-Spitzen und Grenzereignisse. Ganzsystem-CPU enthält Nebenlast;
+Spitzen pro Container sind nicht notwendig gleichzeitig. Unvollständige Wellen zeigen vorhandene Stichproben und
+Abbruchursache, nicht geschätzte Jobabschlüsse. Keine Aussage zur Latenz einzelner anderer Dienste aus den Summen
+ableiten. Nur bei zwei vollständigen Wellen pro Stufe, jeweils mindestens 1 s gemeinsamer Arbeitszeit aller N Jobs,
+grünen Tests und ohne Grenzverletzung, Fehlschlag oder Cleanup-Fehler lautet das Gesamtergebnis **bestanden** (Exit 0).
+Ein Abbruch oder Fehler während der Stufen ist **nicht bestanden**; eine fehlende/gescheiterte Vorprüfung ist
+**nicht nachgewiesen**. Beides liefert Exit ≠ 0; nicht begonnene Folgestufen bleiben **nicht nachgewiesen**.
+
+Im Factory-Worker werden Helfer und Negativfälle mit Attrappen und die lokalen Repo-Tests geprüft; die Mac-/Colima-
+Ausführung bleibt bis zum Betreiberlauf offen. Erst der Betreiberbericht mit **bestandener Stufe 8** liefert den
+hier geforderten Acht-Container-Nachweis. Betriebsfreigabe und Merge bleiben getrennte Entscheidungen.
