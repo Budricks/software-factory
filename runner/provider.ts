@@ -20,8 +20,12 @@ export type Usage = {
   cacheWriteTokens: number | null;
 };
 
-/** Grobe Fehlerart eines vom Anbieter gemeldeten Fehlers. */
-export type ErrorKind = "access" | "rate_limit" | "model" | "api" | "timeout" | "other";
+/**
+ * Grobe Fehlerart eines vom Anbieter gemeldeten Fehlers.
+ * `budget` = Guthaben/Kontingent erschöpft → der Runner pausiert den Auftrag (runner/pause.ts) statt ihn als fehlgeschlagen zu markieren.
+ * `request` = ungültige Anfrage (nicht wiederholbar). Klassen des OpenAI-Arbeiters: image/openai-worker/errors.ts.
+ */
+export type ErrorKind = "access" | "budget" | "model" | "request" | "rate_limit" | "api" | "timeout" | "other";
 
 /** Einheitliches Ergebnis eines beendeten Laufs, unabhängig vom Anbieter. Unbekannt = null. */
 export type RunResult = {

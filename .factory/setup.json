@@ -1,6 +1,7 @@
 {
   "install": "true",
   "checks": {
-    "runner-tests": "node --experimental-strip-types --test runner/"
+    "runner-tests": "node --experimental-strip-types --test runner/",
+    "openai-worker-tests": "node --experimental-strip-types --test image/openai-worker/"
   }
 }

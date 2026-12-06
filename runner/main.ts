@@ -10,6 +10,7 @@ import {
 import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
+import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 
 export { readJobFile };
 
@@ -63,6 +64,7 @@ const STATUS: Record<string, { name: string; color: string; description: string 
   review: { name: "Review", color: "PINK", description: "PR und Vorschau sind bereit, du bist dran" },
   done: { name: "Fertig", color: "GREEN", description: "Gemergt" },
   failed: { name: "Fehlgeschlagen", color: "RED", description: "Technisch hängen geblieben, Kommentar startet neuen Versuch" },
+  paused: { name: "Pausiert", color: "YELLOW", description: "Guthaben/Kontingent beim Anbieter erschöpft, weiter nur mit factory-resume" },
 };
 const STEPS: Record<string, string> = { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" };
 // Alte Labels (vor dem neuen Status-Modell) → neue
@@ -127,7 +129,9 @@ export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]")
+    // OpenAI-Schlüssel (sk-…, sk-proj-…, sk-svcacct-…), z. B. vom Server in Fehlermeldungen zurückgespiegelt
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[Zugangsdaten entfernt]");
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
@@ -449,7 +453,9 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
   const ended = !problem;
-  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
+  // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts)
+  const failStage = failureStage(result, reason);
+  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : failStage;
 
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
@@ -483,6 +489,13 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
+    if (failStage === "paused") {
+      await setStage(c.repo, issue, "paused");
+      await syncBoard(cfg, issue.url, "paused");
+      await comment(c.repo, c.issue, `paused:${c.phase}`, pauseNotice(c.phase, provider.label, detail));
+      await docker(["rm", "-f", c.name]).catch(() => {});
+      return;
+    }
     await setStage(c.repo, issue, "failed");
     await syncBoard(cfg, issue.url, "failed");
     await comment(c.repo, c.issue, `failed:${c.phase}`,
@@ -787,6 +800,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let mode: Mode = "new";
     let prUrl: string | undefined;
     let lost = false;
+    let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
     const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
     if (current === "new") phase = "check";
@@ -802,6 +816,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
+    else if (current === "paused") {
+      // Nur ein ausdrückliches `factory-resume` einer berechtigten Person setzt fort (runner/pause.ts)
+      const d = decidePaused(humanCommentsSinceFactory(cfg, issue), marker);
+      if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
+    }
     else if (answered && current === "review") {
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
@@ -812,6 +831,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
     if (!(await net.ok())) { slots.free = 0; continue; }
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
+    // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird)
+    if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${phase}`, resumeNotice({ ...resume, phase }));
 
     if (phase === "accept") {
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;

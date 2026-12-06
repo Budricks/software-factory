@@ -4,10 +4,11 @@
 //   node image/openai-worker/main.ts --model <m> --prompt-file /work/prompt.md [--instructions-file <f>] \
 //     [--work-dir /work/repo] [--base-url <url>] [--result-file /work/openai-result.json] [--log-file /work/openai.jsonl] \
 //     [--max-steps N] [--max-duration-s S] [--tool-timeout-s S] [--max-tool-output ZEICHEN] [--max-tokens N] \
-//     [--tool-wrapper '<JSON-Array>'] [--pass-env NAME ...] --key-stdin   < schlüssel
+//     [--max-retries N] [--request-timeout-s S] [--tool-wrapper '<JSON-Array>'] [--pass-env NAME ...] --key-stdin   < schlüssel
 //
 // Der Schlüssel kommt ausschließlich über stdin (erste Zeile), nie über Argumente oder die Umgebung (#9).
-// Exit-Codes: 0 = erfolgreich, 1 = Lauf mit Fehler/Grenze beendet (Ergebnisdatei geschrieben), 2 = Aufruf-/Startfehler.
+// Exit-Codes: 0 = erfolgreich, 1 = Lauf mit Fehler/Grenze beendet (Ergebnisdatei geschrieben, auch bei fehlendem Schlüssel),
+// 2 = Aufruf-/Startfehler.
 
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -42,6 +43,7 @@ async function main() {
         "result-file": { type: "string" }, "log-file": { type: "string" },
         "max-steps": { type: "string" }, "max-duration-s": { type: "string" }, "tool-timeout-s": { type: "string" },
         "max-tool-output": { type: "string" }, "max-tokens": { type: "string" },
+        "max-retries": { type: "string" }, "request-timeout-s": { type: "string" },
         "tool-wrapper": { type: "string" }, "pass-env": { type: "string", multiple: true },
         "key-stdin": { type: "boolean" },
       },
@@ -57,7 +59,7 @@ async function main() {
   try { baseUrl = resolveBaseUrl(values["base-url"]); } catch (e) { die((e as Error).message); }
 
   const apiKey = (await readStdin()).split(/\r?\n/)[0].trim();
-  if (!apiKey) die("kein Schlüssel auf stdin erhalten");
+  // Leerer Schlüssel: runWorker schreibt eine Ergebnisdatei (errorKind access) ohne API-Aufruf, damit der Runner eine klare Meldung hat
   delete process.env.OPENAI_API_KEY; // falls doch vorhanden: nicht weiterreichen
 
   let wrapperPrefix: string[] = [];
@@ -83,6 +85,8 @@ async function main() {
       toolTimeoutMs: num(values["tool-timeout-s"], "tool-timeout-s", DEFAULT_LIMITS.toolTimeoutMs, 1000),
       maxToolOutputChars: num(values["max-tool-output"], "max-tool-output", DEFAULT_LIMITS.maxToolOutputChars),
       maxTotalTokens: num(values["max-tokens"], "max-tokens", DEFAULT_LIMITS.maxTotalTokens),
+      maxRetries: values["max-retries"] === "0" ? 0 : num(values["max-retries"], "max-retries", DEFAULT_LIMITS.maxRetries),
+      requestTimeoutMs: num(values["request-timeout-s"], "request-timeout-s", DEFAULT_LIMITS.requestTimeoutMs, 1000),
     },
   });
   process.stdout.write(`openai-worker: ${result.isError ? `Fehler (${result.errorKind})` : "fertig"} nach ${result.turns} Schritten\n`);

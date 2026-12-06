@@ -6,14 +6,29 @@
 // prüfbar, und es gibt keine Abhängigkeit von `previous_response_id`-Lebensdauern bei Wiederaufnahmen.
 // Damit Reasoning-Modelle ihre Denkschritte über `store: false` hinweg behalten, fordern wir
 // `include: ["reasoning.encrypted_content"]` an und reichen die Reasoning-Elemente unverändert zurück.
+// Beleg (abgerufen 2026-12-06, https://developers.openai.com/api/reference/resources/responses/methods/create):
+// `store` „optional boolean or null (default: true)“; `include`-Wert `reasoning.encrypted_content` „enables reasoning
+// items to be used in multi-turn conversations when using the Responses API statelessly (like when the `store`
+// parameter is set to `false`, or when an organization is enrolled in the zero data retention program)“.
 //
 // Grenzen (jede mit benannter Abbruchursache `stopReason`): maxSteps → "max_steps", maxDurationMs → "timeout",
 // maxTotalTokens → "token_budget". Zeit pro Werkzeug (toolTimeoutMs) und Ausgabelänge pro Werkzeugergebnis
 // (maxToolOutputChars) beenden den Lauf nicht, sondern werden dem Modell im Werkzeugergebnis gemeldet.
+//
+// API-Fehler (#8, Klassen und Belege in errors.ts): Nicht wiederholt werden 401/403 (access), unbekanntes Modell (model),
+// erschöpftes Guthaben/Kontingent (budget → der Runner pausiert den Auftrag) und ungültige Anfragen (request).
+// Begrenzt wiederholt (höchstens maxRetries pro Schritt, exponentieller Backoff mit Jitter, `Retry-After` hat Vorrang,
+// nie über das Laufzeitbudget hinaus) werden 429-Rate-Limits, 408/409/5xx, Netzwerk-Timeouts eines Aufrufs
+// (requestTimeoutMs), abgebrochene Verbindungen und beschädigte Antworten (kein JSON, keine output-Liste).
+// Wiederholungen zählen nicht als Schritt (`turns`), sondern in `retries`.
+// Alle Meldungen werden vor dem Schreiben von Schlüsseln bereinigt (`scrub`), auch wenn der Server sie zurückspiegelt.
 
 import { appendFileSync, writeFileSync } from "node:fs";
+import { backoffMs, classifyHttpError, retryAfterMs, scrub, type ErrorKind } from "./errors.ts";
 import { buildToolEnv, createExecutor, type CommandExecutor } from "./exec.ts";
 import { executeTool, TOOL_DEFINITIONS, truncate } from "./tools.ts";
+
+export type { ErrorKind };
 
 export type Limits = {
   maxSteps: number;           // API-Aufrufe pro Lauf
@@ -21,9 +36,14 @@ export type Limits = {
   toolTimeoutMs: number;      // pro Werkzeugaufruf
   maxToolOutputChars: number; // pro Werkzeugergebnis
   maxTotalTokens: number;     // Tokenbudget (input + output, summiert über alle Aufrufe)
+  maxRetries: number;         // Wiederholungen pro Schritt bei vorübergehenden Fehlern
+  retryBaseDelayMs: number;   // erste Backoff-Stufe
+  retryMaxDelayMs: number;    // Obergrenze einer Backoff-Stufe (Retry-After des Servers darf darüber liegen)
+  requestTimeoutMs: number;   // Zeitgrenze eines einzelnen API-Aufrufs (Netzwerk-Timeout → Wiederholung)
 };
 export const DEFAULT_LIMITS: Limits = {
   maxSteps: 200, maxDurationMs: 80 * 60_000, toolTimeoutMs: 10 * 60_000, maxToolOutputChars: 20_000, maxTotalTokens: 5_000_000,
+  maxRetries: 4, retryBaseDelayMs: 2_000, retryMaxDelayMs: 60_000, requestTimeoutMs: 10 * 60_000,
 };
 
 export type WorkerOptions = {
@@ -39,6 +59,8 @@ export type WorkerOptions = {
   toolEnv?: Record<string, string>; // vollständige Werkzeug-Umgebung; Standard: buildToolEnv(process.env)
   logFile?: string;            // Verlauf als JSONL (ohne Schlüssel)
   resultFile?: string;         // RunResult als JSON
+  sleep?: (ms: number) => Promise<void>; // injizierbar, damit Tests nicht wirklich warten
+  now?: () => number;                    // injizierbare Uhr (ms), gilt für Laufzeitbudget und Backoff
 };
 
 // Ergebnisformat = `RunResult` des Anbietervertrags (runner/provider.ts, #5), strukturell gleich gehalten statt
@@ -51,8 +73,6 @@ export type Usage = {
   cacheReadTokens: number | null; cacheWriteTokens: number | null; // Cache-Schreiben meldet OpenAI nicht → null
   reasoningTokens: number | null; totalTokens: number | null;
 };
-/** Grobe Fehlerart wie im Anbietervertrag (#5). */
-export type ErrorKind = "access" | "rate_limit" | "model" | "api" | "timeout" | "other";
 /** Benannte Ursache, warum der Lauf endete. */
 export type StopReason = "completed" | "max_steps" | "timeout" | "token_budget" | "api_error" | "incomplete" | "bad_response";
 export type RunResult = {
@@ -66,11 +86,19 @@ export type RunResult = {
   errorKind?: ErrorKind;
   errTail: string;
   stopReason: StopReason;
+  retries: number;             // Wiederholungen nach vorübergehenden API-Fehlern (zusätzliche Aufrufe)
 };
 
 const ERROR_KIND: Record<Exclude<StopReason, "completed">, ErrorKind> = {
   max_steps: "other", token_budget: "other", incomplete: "other", timeout: "timeout", api_error: "api", bad_response: "api",
 };
+
+/** Ergebnis eines einzelnen API-Aufrufs: Antwort oder klassifizierter Fehler. */
+type Attempt =
+  | { ok: true; resp: any }
+  | { ok: false; kind: ErrorKind; retry: boolean; stopReason: Exclude<StopReason, "completed">; message: string; waitMs: number | null };
+
+const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const DEFAULT_BASE_URL = "https://api.openai.com";
 
@@ -122,38 +150,83 @@ function outputText(resp: any): string {
 }
 
 export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
-  const started = Date.now();
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? realSleep;
+  const started = now();
   const limits: Limits = { ...DEFAULT_LIMITS, ...(opts.limits ?? {}) };
   const baseUrl = resolveBaseUrl(opts.baseUrl);
   const deadline = started + limits.maxDurationMs;
   const exec = opts.exec ?? createExecutor(opts.wrapperPrefix ?? []);
   const toolEnv = opts.toolEnv ?? buildToolEnv(process.env);
+  const clean = (t: string) => scrub(t, opts.apiKey);
   const log = (ev: Record<string, unknown>) => {
-    if (opts.logFile) appendFileSync(opts.logFile, JSON.stringify({ t: new Date().toISOString(), ...ev }) + "\n");
+    if (opts.logFile) appendFileSync(opts.logFile, clean(JSON.stringify({ t: new Date().toISOString(), ...ev })) + "\n");
   };
 
   const acc: Acc = { input: 0, cached: 0, output: 0, reasoning: 0, total: 0, unknown: false };
   const input: any[] = [{ role: "user", content: opts.prompt }];
   let turns = 0;
+  let retries = 0;
   let reportedModel: string | null = null;
   let lastText = "";
 
-  const finish = (stopReason: StopReason, resultText: string): RunResult => {
+  const finish = (stopReason: StopReason, text: string, kind?: ErrorKind): RunResult => {
     const isError = stopReason !== "completed";
+    const resultText = clean(text);
     const result: RunResult = {
-      isError, resultText, turns, durationMs: Date.now() - started,
+      isError, resultText, turns, durationMs: now() - started,
       usage: finalUsage(acc, turns), costUsd: null, reportedModel,
-      ...(stopReason !== "completed" ? { errorKind: ERROR_KIND[stopReason] } : {}),
+      ...(stopReason !== "completed" ? { errorKind: kind ?? ERROR_KIND[stopReason] } : {}),
       errTail: isError ? resultText.slice(-1500) : "",
-      stopReason,
+      stopReason, retries,
     };
     log({ type: "result", ...result });
     if (opts.resultFile) writeFileSync(opts.resultFile, JSON.stringify(result, null, 2) + "\n");
     return result;
   };
-  const fail = (reason: Exclude<StopReason, "completed">, text: string) => finish(reason, text);
+  const fail = (reason: Exclude<StopReason, "completed">, text: string, kind?: ErrorKind) => finish(reason, text, kind);
 
   log({ type: "start", model: opts.model, baseUrl, limits });
+  if (!opts.apiKey) {
+    return fail("api_error", "Zugang fehlt: Der OpenAI-Schlüssel fehlt (leer). Es wurde keine Anfrage gesendet.", "access");
+  }
+
+  /** Ein einzelner API-Aufruf, klassifiziert. Wirft nie. */
+  const attempt = async (body: unknown, step: number): Promise<Attempt> => {
+    const timeoutMs = Math.max(1, Math.min(deadline - now(), limits.requestTimeoutMs));
+    const transient = (kind: ErrorKind, stopReason: Exclude<StopReason, "completed">, message: string): Attempt =>
+      ({ ok: false, kind, retry: true, stopReason, message, waitMs: null });
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(`${baseUrl}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${opts.apiKey}` },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      text = await res.text();
+    } catch (e: any) {
+      if (e?.name === "TimeoutError") return transient("timeout", "timeout", `Zeitüberschreitung des API-Aufrufs (nach ${timeoutMs} ms)`);
+      return transient("api", "api_error", `Verbindung abgebrochen oder API nicht erreichbar: ${e?.cause?.code ?? e?.message ?? e}`);
+    }
+    if (!res.ok) {
+      let err: any = null;
+      try { err = JSON.parse(text)?.error ?? null; } catch {}
+      const serverMsg = clean(typeof err?.message === "string" ? err.message : text.slice(0, 500));
+      const c = classifyHttpError(res.status, err);
+      const code = typeof err?.code === "string" ? `, ${err.code}` : "";
+      log({ type: "api_error", step, status: res.status, code: err?.code ?? null, kind: c.kind, retry: c.retry, message: serverMsg });
+      return { ok: false, kind: c.kind, retry: c.retry, stopReason: "api_error",
+        message: `${c.label} (HTTP ${res.status}${code}): ${serverMsg}`, waitMs: retryAfterMs(res.headers.get("retry-after"), now()) };
+    }
+    let resp: any;
+    try { resp = JSON.parse(text); } catch {
+      return transient("api", "bad_response", "API-Antwort ist kein gültiges JSON (beschädigt oder unvollständig übertragen)");
+    }
+    if (!resp || typeof resp !== "object" || !Array.isArray(resp.output)) return transient("api", "bad_response", "API-Antwort ohne output-Liste");
+    return { ok: true, resp };
+  };
 
   while (true) {
     if (turns >= limits.maxSteps) {
@@ -162,8 +235,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     if (acc.total >= limits.maxTotalTokens) {
       return fail("token_budget", `Abbruch: Tokenbudget erschöpft (${acc.total} von ${limits.maxTotalTokens} Tokens).`);
     }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms).`);
+    if (deadline - now() <= 0) return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms).`);
 
     const body = {
       model: opts.model, instructions: opts.instructions, input, tools: TOOL_DEFINITIONS,
@@ -172,32 +244,21 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     turns++;
     log({ type: "request", step: turns, inputItems: input.length });
     let resp: any;
-    try {
-      const res = await fetch(`${baseUrl}/v1/responses`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${opts.apiKey}` },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(remaining),
-      });
-      const text = await res.text();
-      if (!res.ok) {
-        let msg = text.slice(0, 500);
-        try { msg = JSON.parse(text)?.error?.message ?? msg; } catch {}
-        log({ type: "api_error", step: turns, status: res.status, message: msg });
-        return fail("api_error", `API-Fehler ${res.status}: ${msg}`);
+    for (let n = 0; ; n++) {
+      const a = await attempt(body, turns);
+      if (a.ok) { resp = a.resp; break; }
+      if (now() >= deadline) {
+        return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms) während des API-Aufrufs. Letzter Fehler: ${a.message}`);
       }
-      try { resp = JSON.parse(text); } catch {
-        return fail("bad_response", "API-Antwort ist kein gültiges JSON");
+      if (!a.retry) return fail(a.stopReason, a.message, a.kind);
+      if (n >= limits.maxRetries) return fail(a.stopReason, `${a.message} – nach ${n} Wiederholungen aufgegeben.`, a.kind);
+      const wait = a.waitMs ?? backoffMs(n, limits.retryBaseDelayMs, limits.retryMaxDelayMs);
+      if (now() + wait >= deadline) {
+        return fail(a.stopReason, `${a.message} – keine Wiederholung: Wartezeit ${wait} ms überschreitet das Laufzeitbudget.`, a.kind);
       }
-    } catch (e: any) {
-      if (e?.name === "TimeoutError" || Date.now() >= deadline) {
-        return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms) während des API-Aufrufs.`);
-      }
-      return fail("api_error", `API nicht erreichbar: ${e?.cause?.code ?? e?.message ?? e}`);
-    }
-
-    if (!resp || typeof resp !== "object" || !Array.isArray(resp.output)) {
-      return fail("bad_response", "API-Antwort ohne output-Liste");
+      retries++;
+      log({ type: "retry", step: turns, retry: retries, waitMs: wait, kind: a.kind, message: a.message });
+      await sleep(wait);
     }
     if (typeof resp.model === "string") reportedModel = resp.model;
     addUsage(acc, resp.usage);
@@ -217,15 +278,15 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     // Antwortelemente unverändert anhängen, dann je call_id das Ergebnis (Reihenfolge wie vom Modell geliefert)
     input.push(...resp.output);
     for (const call of calls) {
-      const left = deadline - Date.now();
+      const left = deadline - now();
       if (left <= 0) return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms) während der Werkzeuge.`);
-      const t0 = Date.now();
+      const t0 = now();
       const r = await executeTool(String(call.name), String(call.arguments ?? ""), {
         workDir: opts.workDir, exec, toolEnv,
         toolTimeoutMs: Math.min(limits.toolTimeoutMs, left), maxOutputChars: limits.maxToolOutputChars,
       });
       log({ type: "tool", step: turns, call_id: call.call_id, name: call.name, arguments: truncate(String(call.arguments ?? ""), 2000),
-        ok: r.ok, ms: Date.now() - t0, output: truncate(r.output, 2000) });
+        ok: r.ok, ms: now() - t0, output: truncate(r.output, 2000) });
       input.push({ type: "function_call_output", call_id: call.call_id, output: r.output });
     }
   }
