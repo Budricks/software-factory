@@ -176,6 +176,18 @@ Diese Tests werden in der normalen Testumgebung übersprungen und laufen mit `im
 - **Testbetrieb ohne root:** Dort laufen alle Prozesse unter einer UID; geprüft wird nur die Filterung (Umgebung, stdin statt Argumente,
   Neustart ohne Schlüssel), nicht die UID-Trennung. Die gehört vor jedem Rollout einmal mit `image/zugangstrennung-pruefen.sh` geprüft.
 - **Schlüssel im Arbeiter-Speicher:** Er liegt im Speicher des root-Prozesses; nur root (bzw. `CAP_SYS_PTRACE`, nicht vergeben) könnte ihn lesen.
+- **Testschalter `OPENAI_WORKER_TEST_MODE`** im Entrypoint erlaubt eine abweichende Basis-URL (nur lokal) und ein eigenes Playbook.
+  Setzbar ist er nur über die Container-Umgebung, also über den Runner; der Runner setzt ihn nie, auch nicht, wenn er selbst ihn in
+  seiner Umgebung hat (abgesichert in `runner/limits.test.ts`). Wer Docker auf dem Host bedienen kann, könnte ihn setzen (siehe oben).
+
+**Weitere Restgrenzen:**
+
+- **Budget-Pause nur für OpenAI.** Pausieren (statt Fehlschlag) setzt die Fehlerart `budget` voraus. Claude Code meldet keine Fehlerart;
+  ein erschöpftes Claude-Kontingent bleibt ein normaler Fehlschlag.
+- **Korrektur einer abgelehnten Auswahl:** Die abgelehnte Angabe steht weiter im Issue und würde wieder gelesen. Den alten Kommentar
+  (bzw. die Zeilen im Issue-Text) **bearbeiten oder löschen** und danach einen neuen Kommentar schreiben; nur eine zusätzliche
+  richtige Angabe ergibt einen Widerspruch.
+- **Prüftore erkennen, verhindern nicht:** Siehe „Phasen mit OpenAI“; für Claude-Läufe gibt es sie noch nicht.
 
 ## Verbrauchsausweis
 
