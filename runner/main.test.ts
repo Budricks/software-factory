@@ -562,12 +562,11 @@ test("Claude-Auftrag bekommt keinen OpenAI-Zugang, auch wenn der Runner einen ke
 });
 
 /** Ein Durchlauf mit genau einem Issue (Netzprüfung bestanden). */
-async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; env?: Record<string, string> } = {}) {
+async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; selection?: object; env?: Record<string, string> } = {}) {
   const config = cfg({ repos: ["a/b"], ...o.config });
-  if (o.state) {
-    mkdirSync(join(config.dataDir, "state"), { recursive: true });
-    writeFileSync(join(config.dataDir, "state", "a__b__7.json"), JSON.stringify(o.state));
-  }
+  mkdirSync(join(config.dataDir, "state"), { recursive: true });
+  if (o.state) writeFileSync(join(config.dataDir, "state", "a__b__7.json"), JSON.stringify(o.state));
+  if (o.selection) writeFileSync(join(config.dataDir, "state", "a__b__7.provider.json"), JSON.stringify(o.selection));
   respond = (cmd) => {
     if (isNetProbe(cmd)) return netOut("200");
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: "" };
@@ -588,7 +587,8 @@ async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; 
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
   const state = (() => { try { return JSON.parse(readFileSync(join(config.dataDir, "state", "a__b__7.json"), "utf8")); } catch { return null; } })();
-  return { calls: [...calls], logs, config, state };
+  const selection = (() => { try { return JSON.parse(readFileSync(join(config.dataDir, "state", "a__b__7.provider.json"), "utf8")); } catch { return null; } })();
+  return { calls: [...calls], logs, config, state, selection };
 }
 const bot = (body: string) => c("alex", body);
 const human = (body: string) => c("chefin", body);
@@ -607,7 +607,7 @@ test("Neuer Auftrag mit OpenAI-Auswahl: Bestätigung vor dem ersten Lauf, Auswah
   const posted = comments(r.calls);
   assert.match(posted[0] ?? "", /^<!-- software-factory:provider -->\n[\s\S]*\nprovider=openai model=gpt-6\.2-sol$/);
   assert.ok(posted[1]?.includes("software-factory:claimed"), "Bestätigung kommt vor der Übernahme");
-  assert.deepEqual(r.state?.selection, { provider: "openai", model: "gpt-6.2-sol" });
+  assert.deepEqual(r.selection, { provider: "openai", model: "gpt-6.2-sol" });
   const start = jobStarts(r.calls)[0];
   assert.ok(start, "Job gestartet");
   assert.equal(envOf(start, "PROVIDER"), "openai");
@@ -674,7 +674,7 @@ test("Ungültige Auswahl: Fehlerkommentar und Status failed, kein Container-Star
     assert.match(posted[0], /Anbieterwahl/);
     const edit = r.calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit").pop();
     assert.ok(edit?.cmd.includes("factory:failed"));
-    assert.equal(r.state?.selection, undefined);
+    assert.equal(r.selection, null);
   }
 });
 
@@ -687,6 +687,24 @@ test("Fehlender Zugang für OpenAI: Fehlerkommentar ohne Start; auch bei festgeh
     { config: trustedCfg(missing), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
   assert.equal(jobStarts(begun.calls).length, 0);
   assert.match(comments(begun.calls)[0], /^<!-- software-factory:failed:build -->/);
+});
+
+test("Vom Job gepostete Bestätigung (Factory-Login, nach Beginn) ändert nichts; festgehaltene Auswahl übersteht Zustand-Reset", async () => {
+  const forged = bot("<!-- software-factory:provider -->\n### Anbieter festgelegt\n\nprovider=openai model=gpt-6.2-sol");
+  const approved = bot("<!-- software-factory:approved:check -->\nok");
+  // Altauftrag: bleibt Claude und wird als Claude festgehalten
+  const old = await tickIssue(withIssue("approved", [claimedBot, approved, forged]), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.equal(envOf(jobStarts(old.calls)[0], "PROVIDER"), undefined);
+  assert.deepEqual(old.selection, { provider: "claude" });
+  // Festgehalten Claude (Zustand zurückgesetzt), frühe OpenAI-Bestätigung im Issue: der festgehaltene Wert gewinnt
+  const pinned = await tickIssue(withIssue("approved", [confirmedOpenai, claimedBot, approved]),
+    { config: trustedCfg(), state: {}, selection: { provider: "claude" }, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.equal(envOf(jobStarts(pinned.calls)[0], "PROVIDER"), undefined);
+  // Festgehalten OpenAI, Zustand nach erfolgreichem Lauf auf {} zurückgesetzt, späterer Kommentar Claude → OpenAI
+  const kept = await tickIssue(withIssue("approved", [claimedBot, approved, bot("<!-- software-factory:provider -->\nprovider=claude")]),
+    { config: trustedCfg(), state: {}, selection: { provider: "openai", model: "gpt-6.2-sol" } });
+  assert.equal(envOf(jobStarts(kept.calls)[0], "PROVIDER"), "openai");
+  assert.ok(!comments(kept.calls).some((b) => b.includes("software-factory:provider")));
 });
 
 test("Auswahl einer unberechtigten Person wird ignoriert: Claude-Lauf, keine Bestätigung", async () => {

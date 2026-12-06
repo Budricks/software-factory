@@ -106,8 +106,8 @@ export type Decision =
 
 /**
  * Welcher Anbieter für den nächsten Lauf gilt. Reihenfolge:
- * 1. Bestätigungskommentar der Factory (Quelle der Wahrheit, übersteht das Zurücksetzen des Runner-Zustands)
- * 2. Auswahl im Runner-Zustand (Bestätigung fehlt → wird nachgeholt)
+ * 1. Im Runner festgehaltene Auswahl (eigene Datei, bleibt bis zum Abschluss „done“; gewinnt gegen jeden Kommentar)
+ * 2. Bestätigungskommentar der Factory, aber nur wenn er vor dem ersten Lauf liegt (spätere könnte der Job gepostet haben)
  * 3. Auftrag hat schon begonnen → Altauftrag → Claude wie bisher
  * 4. Neuer Auftrag → Angaben berechtigter Personen auswerten
  * Danach immer: Zugang des gewählten Anbieters prüfen. Fehler → kein Start, kein Fallback.
@@ -116,13 +116,19 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
   const factory = issue.comments.filter(ctx.isFactory);
   let sel: ProviderSelection | null = null;
   let confirm = false;
-  const confirmation = factory.find((c) => c.body.includes(PROVIDER_MARK));
-  if (confirmation) {
-    sel = parseConfirmation(confirmation.body);
-    if (!sel) return { kind: "error", message: "Der Bestätigungskommentar zur Anbieterwahl ist nicht lesbar." };
-  } else if (ctx.state.selection) {
+  // Der Job arbeitet mit dem Token des Factory-Logins und könnte selbst einen Bestätigungskommentar posten.
+  // Deshalb zählt eine Bestätigung nur, wenn sie vor dem ersten Lauf liegt, d. h. vor dem ersten sonstigen
+  // Factory-Statuskommentar (claimed, question, failed, …; abgelehnte Anbieterwahl zählt nicht als Lauf).
+  const firstRun = factory.findIndex((c) => !c.body.includes(PROVIDER_MARK) && !c.body.includes(PROVIDER_ERROR_MARK));
+  const earlyConfirmation = factory.find((c, i) => c.body.includes(PROVIDER_MARK) && (firstRun < 0 || i < firstRun));
+  const anyConfirmation = factory.some((c) => c.body.includes(PROVIDER_MARK));
+  if (ctx.state.selection) {
+    // Festgehaltener Wert des Runners gewinnt gegen jeden Kommentar; Bestätigung nur nachholen, wenn noch keine da ist
     sel = ctx.state.selection;
-    confirm = true;
+    confirm = !anyConfirmation;
+  } else if (earlyConfirmation) {
+    sel = parseConfirmation(earlyConfirmation.body);
+    if (!sel) return { kind: "error", message: "Der Bestätigungskommentar zur Anbieterwahl ist nicht lesbar." };
   } else {
     const claimed = factory.some((c) => c.body.includes(CLAIMED_MARK));
     const selectionRejected = factory.some((c) => c.body.includes(PROVIDER_ERROR_MARK));

@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
-import { DEFAULT_SELECTION, getProvider, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
+import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
@@ -150,7 +150,7 @@ export function redact(text: string): string {
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
-type IssueState = { lostRetries?: number; /** Festgehaltene Anbieterwahl (zusätzlich zum Bestätigungskommentar) */ selection?: ProviderSelection };
+type IssueState = { lostRetries?: number; /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */ selection?: ProviderSelection };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
@@ -158,6 +158,21 @@ function getState(cfg: Config, repo: string, n: number): IssueState {
 function setState(cfg: Config, repo: string, n: number, s: IssueState) {
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
   writeFileSync(stateFile(cfg, repo, n), JSON.stringify(s));
+}
+
+// Festgehaltene Anbieterwahl in eigener Datei: setState/finish()/lostJob setzen den Zustand zurück, die Auswahl
+// bleibt aber bis zum Abschluss („done“) bestehen. Sie gewinnt gegen jeden späteren Kommentar (runner/selection.ts).
+const selectionFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.provider.json`);
+export function getSelection(cfg: Config, repo: string, n: number): ProviderSelection | undefined {
+  try {
+    const v = JSON.parse(readFileSync(selectionFile(cfg, repo, n), "utf8"));
+    if (v && isProviderId(v.provider)) return typeof v.model === "string" ? { provider: v.provider, model: v.model } : { provider: v.provider };
+  } catch {}
+  return getState(cfg, repo, n).selection; // Altbestand
+}
+function setSelection(cfg: Config, repo: string, n: number, sel: ProviderSelection) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  writeFileSync(selectionFile(cfg, repo, n), JSON.stringify(sel));
 }
 
 // ---------- GitHub ----------
@@ -482,7 +497,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const failStage = failureStage(result, reason);
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : failStage;
   // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
-  const requestedModel = c.model ?? getState(cfg, c.repo, c.issue).selection?.model
+  const requestedModel = c.model ?? getSelection(cfg, c.repo, c.issue)?.model
     ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
   const estimate = estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
   const usageReport = {
@@ -814,6 +829,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
+      rmSync(selectionFile(cfg, repo, issue.number), { force: true });
       log("job:done", { repo, issue: issue.number });
     }
   }
@@ -871,7 +887,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
     // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
     const decision = decideSelection({
-      cfg, env: process.env, status: current, state: getState(cfg, repo, issue.number),
+      cfg, env: process.env, status: current, state: { selection: getSelection(cfg, repo, issue.number) },
       trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
     }, issue);
     if (decision.kind === "error") {
@@ -888,9 +904,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (decision.confirm) {
       // Vor dem ersten Lauf: Bestätigung im Issue (Quelle der Wahrheit) und im Runner-Zustand festhalten
       await comment(repo, issue.number, "provider", confirmationBody(sel));
-      setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), selection: sel });
       log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
     }
+    // Auswahl festhalten (auch Claude bei Altaufträgen), damit spätere Kommentare sie nicht mehr ändern
+    const stored = getSelection(cfg, repo, issue.number);
+    if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
     // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
     if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${phase}`, resumeNotice({ ...resume, phase }));
 

@@ -80,13 +80,19 @@ factory-model: gpt-6.2-sol
 - Mehrere Angaben sind erlaubt, solange sie gleich sind. Unterschiedliche Anbieter oder Modelle sind ein Widerspruch.
 
 **Bestätigung und Festhalten.** Vor dem ersten Lauf schreibt die Factory einen Kommentar mit dem Marker `<!-- software-factory:provider -->`
-und der maschinenlesbaren Zeile `provider=openai model=<modell>` (bzw. `provider=claude`) und speichert die Auswahl im Runner-Zustand
-(`state/<repo>__<n>.json`, Feld `selection`). Quelle der Wahrheit ist der Bestätigungskommentar (nur vom Factory-Login); der Runner-Zustand wird
-nach einem erfolgreichen Lauf geleert. Ab dann gilt die Auswahl für Prüfung, Bau, Abnahme und jede Wiederaufnahme (Antwort, Änderungswunsch,
+und der maschinenlesbaren Zeile `provider=openai model=<modell>` (bzw. `provider=claude`). Beim Start hält der Runner die Auswahl
+außerdem in einer eigenen Datei fest (`state/<repo>__<n>.provider.json`); auch Altaufträge werden dort als Claude festgehalten.
+Diese Datei wird beim Zurücksetzen des Runner-Zustands (erfolgreicher Lauf, verlorener Job) nicht gelöscht, sondern erst beim Abschluss
+(„Fertig“). Ab dann gilt die Auswahl für Prüfung, Bau, Abnahme und jede Wiederaufnahme (Antwort, Änderungswunsch,
 Retry, Rework). Spätere Kommentare, Änderungen am Issue-Text oder Labels wechseln einen begonnenen Auftrag nicht.
 
-**Altaufträge.** Hat ein Auftrag schon begonnen (Übernahme-Kommentar `claimed` vorhanden oder Status nicht „Neu“) und gibt es keine
-festgehaltene Auswahl, läuft er mit Claude wie bisher.
+**Fälschungsschutz.** Der Job arbeitet mit dem GitHub-Token des Factory-Logins und könnte selbst einen Kommentar mit dem
+Bestätigungsmarker posten. Deshalb gilt: (1) Die festgehaltene Datei gewinnt gegen jeden Kommentar. (2) Fehlt sie (z. B. neuer Runner-Host),
+zählt ein Bestätigungskommentar nur, wenn er **vor dem ersten Lauf** liegt, also vor dem ersten sonstigen Factory-Statuskommentar
+(`claimed`, Rückfrage, Fehler …; eine abgelehnte Anbieterwahl zählt nicht als Lauf). Spätere Bestätigungen werden ignoriert.
+
+**Altaufträge.** Hat ein Auftrag schon begonnen (Übernahme-Kommentar `claimed` vorhanden oder Status nicht „Neu“) und gibt es weder
+festgehaltene Auswahl noch eine Bestätigung vor dem ersten Lauf, läuft er mit Claude wie bisher.
 
 **Ablehnung ohne Fallback.** Ungültige Werte, Widersprüche, unbekannte Anbieter, nicht freigegebene Modelle oder ein fehlender Zugang
 (bei OpenAI: Zugangsdatei fehlt, ist nicht lesbar, leer, ein Symlink oder hat Rechte offener als 0600) führen **vor** jedem Container-Start zu einem Fehlerkommentar

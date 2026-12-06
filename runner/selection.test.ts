@@ -192,3 +192,32 @@ test("Nach abgelehnter Auswahl (vor dem ersten Lauf) zählt eine korrigierte Ang
   assert.deepEqual(decideSelection(ctx({ status: "failed" }), iss("factory-provider: openai", [fakeErr])),
     { kind: "run", sel: { provider: "claude" }, confirm: false });
 });
+
+// ---------- Fälschungssicherheit: der Job hat das Token des Factory-Logins ----------
+
+test("Bestätigung des Factory-Logins nach Beginn des Auftrags (z. B. vom Job gepostet) ändert nichts", () => {
+  const forgedOpenai = confirmed("provider=openai model=gpt-6.2-sol");
+  const forgedClaude = confirmed("provider=claude");
+  for (const status of RESUME) {
+    // Altauftrag ohne frühere Bestätigung bleibt Claude, auch wenn danach eine Factory-Bestätigung auftaucht
+    assert.deepEqual(decideSelection(ctx({ status }), iss("x", [claimed, forgedOpenai])),
+      { kind: "run", sel: { provider: "claude" }, confirm: false }, status);
+    // Gültige frühe Bestätigung OpenAI, spätere Factory-Bestätigung Claude → OpenAI
+    assert.deepEqual(decideSelection(ctx({ status }), iss("x", [confirmed("provider=openai model=gpt-6.2-astra"), claimed, forgedClaude])),
+      { kind: "run", sel: { provider: "openai", model: "gpt-6.2-astra" }, confirm: false }, status);
+  }
+  // Ohne claimed-Kommentar zählt der erste sonstige Factory-Statuskommentar als Beginn
+  const first = cm(FACTORY, "<!-- software-factory:question:check -->\nRückfrage");
+  assert.deepEqual(decideSelection(ctx({ status: "question" }), iss("x", [first, forgedOpenai])),
+    { kind: "run", sel: { provider: "claude" }, confirm: false });
+});
+
+test("Festgehaltener Wert im Runner gewinnt gegen einen abweichenden Bestätigungskommentar", () => {
+  const i = iss("x", [confirmed("provider=openai model=gpt-6.2-sol"), claimed]);
+  assert.deepEqual(decideSelection(ctx({ status: "working", state: { selection: { provider: "claude" } } }), i),
+    { kind: "run", sel: { provider: "claude" }, confirm: false });
+  // Festgehalten OpenAI, später gepostete (gefälschte) Bestätigung Claude → OpenAI, keine neue Bestätigung
+  assert.deepEqual(decideSelection(ctx({ status: "working", state: { selection: { provider: "openai", model: "gpt-6.2-sol" } } }),
+    iss("x", [claimed, confirmed("provider=claude")])),
+    { kind: "run", sel: { provider: "openai", model: "gpt-6.2-sol" }, confirm: false });
+});
