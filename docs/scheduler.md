@@ -113,3 +113,69 @@ Regeln:
 - `dependency`-Aufträge zählen nicht als wartende Warteschlange: Sie halten Improve nicht auf (`Plan.spare`) und
   bekommen keine Wartemarke für die Alterung.
 - Ältere Boards bekommen die Schritte „Wartet: …“ beim Start des Runners automatisch ergänzt.
+
+## Start- und Rückwegkonfiguration
+
+Die Limits stehen in `/etc/software-factory/config.json` (Felder siehe
+[Server-Anleitung, Abschnitt 12](hostinger-vps-setup.md#12-einstellungen)). Der Runner liest die Datei in jedem
+Durchlauf neu; eine Änderung wirkt spätestens nach einem Abfrageintervall (`pollSeconds`), auch ohne Neustart.
+
+### Aktuelle Werte (produktiv und in `factory.config.example.json`)
+
+| Feld                 | Wert          | Wirkung |
+|----------------------|---------------|---------|
+| `maxParallel`        | `2`           | Höchstens zwei Agent-Läufe gleichzeitig über alle Repos, Improve eingeschlossen. |
+| `maxParallelPerRepo` | nicht gesetzt | Kein eigenes Projektlimit; ein einzelnes Repo darf beide Plätze nutzen. Die Plätze werden trotzdem reihum vergeben. |
+
+Diese Werte bleiben, bis die Aktivierungsbedingung unten erfüllt ist.
+
+### Zielprofil 8 / 2
+
+```json
+{ "maxParallel": 8, "maxParallelPerRepo": 2 }
+```
+
+Bis zu acht Läufe gleichzeitig, höchstens zwei je Repository. Der Planer ist dafür getestet (`runner/scheduler.test.ts`,
+„Zielprofil 8 global / 2 je Repo“). **Das Zielprofil ist ein Ziel, keine Freigabe.** Es ist nicht voreingestellt und
+darf erst gesetzt werden, wenn beides vorliegt:
+
+1. **Belastungsnachweis auf dem echten Host:** Der Testplan in [docs/belastungsbericht.md](belastungsbericht.md),
+   Abschnitt 6, ist für die Zielstufe gelaufen und die Stufe gilt nach 6.4 als tragfähig (alle Container
+   `exit=0 oom=false`, kein Abbruchkriterium aus 6.3). Für 8 Plätze nennt der Bericht als Richtwert einen Host mit
+   ≥ 8 vCPU / 32 GB; auf dem KVM 2 (2 vCPU / 8 GB) bleibt es bei 2.
+2. **Ausdrückliche Freigabe durch den Betreiber,** schriftlich festgehalten (z. B. als Kommentar am Issue oder in den
+   Betriebsnotizen) mit Host, gemessener Stufe und Datum.
+
+Erhöhung schrittweise: zuerst `maxParallelPerRepo: 2` bei `maxParallel: 2` (ändert nur die Verteilung), dann
+`maxParallel` 3 → 4 → … bis höchstens zur nachgewiesenen Stufe. Nach jedem Schritt einige Tage `factory-stats`,
+`free -m` und `dmesg -T | grep -i oom` beobachten.
+
+**Anbieter und Budgets:** Die Limits regeln nur, wie viele Container gleichzeitig laufen. Planer und Limits wählen
+keinen Anbieter, wechseln ihn nicht und erhöhen keine Anbieterbudgets oder -limits (Nachweis:
+`runner/scheduler.test.ts`, „Anbieter bleiben unberührt …“ und „Planer hängt an keinem Anbieter-, Budget- oder
+Limitmodul …“). Mehr Plätze verbrauchen aber schneller das Kontingent des jeweiligen Abos bzw. API-Schlüssels; das
+vor einer Erhöhung prüfen.
+
+### Rückweg
+
+1. In `/etc/software-factory/config.json` `maxParallel` wieder auf `2` setzen und `maxParallelPerRepo` entfernen
+   (oder auf den vorherigen Wert setzen).
+2. Nichts weiter nötig: Der nächste Durchlauf liest die Datei neu. Ein `systemctl restart software-factory` ist
+   unschädlich, falls gewünscht; laufende Job-Container überleben ihn und werden über `docker ps` wieder gezählt.
+3. Im Log prüfen: `plan`-Einträge zeigen wartende Aufträge mit `global-limit` bzw. `repo-limit`, bis die Zahl der
+   laufenden Jobs unter das neue Limit gefallen ist.
+
+### Verhalten beim Senken im laufenden Betrieb
+
+- **Laufende Jobs werden nie wegen eines Limits abgebrochen.** Sie laufen bis zu ihrem normalen Ende (oder
+  `jobTimeoutMinutes`).
+- Solange mehr Jobs laufen als das neue Limit erlaubt, startet **nichts Neues**, auch kein Improve. Erst wenn die Zahl
+  der laufenden Jobs unter das neue globale bzw. Projektlimit fällt, werden wieder Plätze vergeben (Test „Gesenkte
+  Limits …“ in `runner/scheduler.test.ts`).
+- Wartende Aufträge zeigen in dieser Zeit `global-limit` bzw. `repo-limit` im Log und als Board-Schritt
+  (siehe „Wartegründe“). Ihre Wartezeit läuft weiter, die Reihenfolge nach der Senkung folgt der normalen Alterung.
+- Beim Senken von 8 auf 2 kann es also bis zu einer Joblaufzeit (typisch 20–90 Minuten, höchstens
+  `jobTimeoutMinutes`) dauern, bis tatsächlich nur noch 2 Läufe aktiv sind. Ist das zu lang (z. B. bei Speicherdruck),
+  einzelne Läufe von Hand stoppen (`docker stop sf-…`). Der Runner wertet sie dann wie einen mit Fehler beendeten Lauf
+  aus (`factory:failed`); weiter geht es wie nach jedem Fehler mit einem Kommentar am Issue, sobald wieder Platz frei
+  ist. Deshalb nur im Notfall.

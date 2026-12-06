@@ -280,6 +280,8 @@ Nach Änderungen: `systemctl restart software-factory`.
 
 Der Standard `maxParallel: 2` passt zum KVM 2: zwei Läufe mit je bis zu 3 GB plus eine Vorschau. Mehr Parallelität braucht mehr Arbeitsspeicher und verbraucht vor allem schneller deine Claude-Limits. Mit einem Pro-Abo ist `1` die sicherere Wahl.
 
+Höhere Werte (Zielprofil `maxParallel: 8` / `maxParallelPerRepo: 2`) erst nach Belastungsnachweis auf deinem Host und ausdrücklicher Freigabe. Aktivierung, Rückweg und was beim Senken im laufenden Betrieb passiert: [docs/scheduler.md, „Start- und Rückwegkonfiguration“](scheduler.md#start--und-rückwegkonfiguration).
+
 ## 13. Absichern
 
 - **Firewall:** Erlaube nur SSH und die Vorschau-Ports:

@@ -238,3 +238,29 @@ test("Wartegrund Abhängigkeit/Antwort: wird nie gestartet und hält Improve nic
   assert.deepEqual(reasons(p), { "a/a#1": "dependency" });
   assert.equal(p.spare, 3);
 });
+
+test("Anbieter bleiben unberührt: der Planer reicht Kandidaten unverändert durch und wählt, ändert oder ergänzt keinen Anbieter", () => {
+  // Kandidaten mit Feldern, wie sie eine Anbieterwahl (#3) anhängen könnte; eingefroren, damit jede Änderung wirft.
+  type WithProvider = Candidate & { provider: string; budget: { maxRuns: number } };
+  const mk = (repo: string, issue: number, provider: string): WithProvider =>
+    Object.freeze({ repo, issue, provider, budget: Object.freeze({ maxRuns: 3 }) });
+  const candidates = [mk("a/a", 1, "anthropic"), mk("a/a", 2, "openai"), mk("a/a", 3, "anthropic"), mk("b/b", 4, "openai")];
+  const before = structuredClone(candidates);
+
+  // Zielprofil 8/2: mehr Plätze ändern nichts an Anbieter oder Budget
+  const p = plan({ repos: ["a/a", "b/b"], candidates, running: [], maxParallel: 8, maxParallelPerRepo: 2 });
+
+  assert.deepEqual(candidates, before, "Eingaben unverändert");
+  const out = [...p.start, ...p.waiting.map((w) => w.candidate)];
+  assert.equal(out.length, candidates.length, "kein Kandidat erfunden oder verloren");
+  for (const c of out) assert.ok(candidates.includes(c), `${c.repo}#${c.issue} ist dasselbe Objekt wie übergeben`);
+  assert.deepEqual(p.start.map((c) => [c.issue, c.provider]), [[1, "anthropic"], [4, "openai"], [2, "openai"]]);
+  assert.deepEqual(p.waiting.map((w) => [w.candidate.issue, w.candidate.provider, w.reason]), [[3, "anthropic", "repo-limit"]]);
+});
+
+test("Planer hängt an keinem Anbieter-, Budget- oder Limitmodul der Anbieterwahl", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const src = await readFile(new URL("./scheduler.ts", import.meta.url), "utf8");
+  const imports = [...src.matchAll(/^\s*import\b[^;]*?from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
+  assert.deepEqual(imports, [], "scheduler.ts bleibt rein und importiert nichts");
+});
