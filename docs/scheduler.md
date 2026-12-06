@@ -82,8 +82,12 @@ Zuordnung: `jobKind(phase, mode)` in `runner/scheduler.ts`; die Werte stehen in 
   genau einen Container-Namen, also höchstens einen aktiven Lauf.
 - **Gesenktes Limit.** Laufende Jobs werden nie wegen eines Limits abgebrochen. Neue Jobs starten erst, wenn weniger
   Jobs laufen als das neue globale bzw. Projektlimit erlaubt.
-- **Entferntes Label.** Der Job wird gestoppt und zählt in diesem Durchlauf nicht mehr als laufend; der Platz ist genau
-  einmal frei.
+- **Vollständige Kandidatenliste.** Pro Repo liest der Runner die offenen Issues mit Factory-Label über alle Seiten
+  der GitHub-Repository-Abfrage (nicht über die begrenzte GitHub-Suche). Schlägt eine Seite fehl, gibt es für dieses Repo
+  in diesem Durchlauf keine Teilvergabe.
+- **Stopp nur nach Bestätigung.** Fehlt ein laufender Auftrag in der Liste, fragt der Runner das Issue einzeln ab.
+  Nur bestätigter Labelentzug oder ein bestätigtes geschlossenes Issue lösen den Stopp aus. Bei unklarer Sicht oder
+  fehlgeschlagenem Stopp zählt der Container weiter, solange Docker ihn als laufend meldet.
 - **Verlorene Läufe** werden wie bisher höchstens einmal automatisch neu gestartet, danach `failed`.
 - **Sub-Issues** bekommen nie einen eigenen Lauf; sie gehören zum Lauf ihres Elternauftrags.
 

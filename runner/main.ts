@@ -239,10 +239,59 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] 
   return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
 }
 
+// Repository-Verbindung statt GitHub-Suche: `gh issue list --label` nutzt die auf 1000 Treffer begrenzte Suche.
+const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: String!, $label: String!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    issues(first: 100, after: $endCursor, states: OPEN, labels: [$label], orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title body url author { login } parent { number }
+        labels(first: 100) { nodes { name } }
+        comments(first: 100) { nodes { author { login } body createdAt } }
+        blockedBy(first: 50) { totalCount nodes { state } }
+      }
+    }
+  }
+}`;
+
+type IssuePage = {
+  nodes: (Omit<Issue, "labels" | "comments"> & { labels: { nodes: Issue["labels"] }; comments: { nodes: Comment[] } })[];
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+};
+
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
-  // Ältere gh-Versionen ohne parent oder blockedBy dürfen nicht ungeprüft Tickets starten.
-  return JSON.parse(await gh(["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json",
-    "number,title,body,url,labels,comments,parent,author,blockedBy"]));
+  const [owner, name] = repo.split("/");
+  const issues = new Map<number, Issue>();
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  for (;;) {
+    const response = JSON.parse(await gh(["api", "graphql", "-f", `query=${OPEN_ISSUES_QUERY}`,
+      "-f", `owner=${owner}`, "-f", `repo=${name}`, "-f", `label=${cfg.label}`, ...(cursor ? ["-f", `endCursor=${cursor}`] : [])]));
+    const page: IssuePage | undefined = response.data?.repository?.issues;
+    // Keine Teilmenge zur Vergabe freigeben, wenn eine Folgeseite oder die Cursor-Angabe fehlt.
+    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error("Unvollständige GitHub-Issue-Seite");
+    }
+    for (const { labels, comments, ...issue } of page.nodes) {
+      issues.set(issue.number, { ...issue, labels: labels.nodes, comments: comments.nodes });
+    }
+    if (!page.pageInfo.hasNextPage) return [...issues.values()];
+    cursor = page.pageInfo.endCursor;
+    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Ungültiger GitHub-Issue-Cursor");
+    cursors.add(cursor);
+  }
+}
+
+async function confirmedStopReason(cfg: Config, repo: string, n: number): Promise<string | undefined> {
+  try {
+    const { state, labels } = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "state,labels"]));
+    if (state === "CLOSED") return "Issue geschlossen";
+    // gh liefert höchstens 100 Labels. Eine abgeschnittene Liste beweist keinen Labelentzug.
+    if (state === "OPEN" && Array.isArray(labels) && labels.length < 100 &&
+        labels.every((l) => typeof l?.name === "string" && l.name !== cfg.label)) return "Label entfernt";
+  } catch (e) {
+    log("job:issue-unconfirmed", { repo, issue: n, error: redact(String(e)) });
+  }
 }
 
 async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
@@ -889,15 +938,16 @@ type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince
 async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; blocked: StartCandidate[] }> {
   const candidates: StartCandidate[] = [];
   const blocked: StartCandidate[] = []; // warten auf Antwort: nur für Wartegrund in Log und Board, starten nie
-  const issues: Issue[] = (await listOpenIssues(cfg, repo))
-    // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
-    .filter((i) => !i.parent);
-  issues.sort((a, b) => a.number - b.number); // älteste zuerst
-  const openNumbers = new Set(issues.map((i) => i.number));
+  const listed = await listOpenIssues(cfg, repo);
+  const openNumbers = new Set(listed.map((i) => i.number));
+  // Sub-Issues sind keine Kandidaten. Ihr Ausschluss ist aber kein Grund, einen Altjob zu stoppen.
+  const issues = listed.filter((i) => !i.parent).sort((a, b) => a.number - b.number);
 
-  // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
+  // Ein fehlender Listeneintrag allein rechtfertigt keinen Stopp (z. B. bei Änderungen während der Paginierung).
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
-    log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
+    const reason = await confirmedStopReason(cfg, repo, c.issue);
+    if (!reason) continue;
+    log("job:stopped", { repo, issue: c.issue, reason });
     await docker(["kill", c.name]).catch(() => {});
     await docker(["rm", "-f", c.name]).catch(() => {});
   }
@@ -925,7 +975,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
 
   for (const issue of issues) {
     const status = stageOf(issue);
-    const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
+    const running = containers.find((c) => c.repo === repo && c.issue === issue.number);
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;

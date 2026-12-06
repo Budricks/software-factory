@@ -153,6 +153,14 @@ const calls: Call[] = [];
 let headSha = "abc1234";
 /** Optionale Antwort pro Aufruf (Vorrang vor den Standardantworten), z. B. für Docker-Netzprüfung und Issue-Listen */
 let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
+const ghField = (cmd: string[], key: string) => cmd.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
+const isOpenIssues = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryOpenIssues"));
+const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCursor: string | null = null) => ({
+  out: JSON.stringify({ data: { repository: { issues: {
+    nodes: issues.map((i) => ({ ...i, labels: { nodes: i.labels }, comments: { nodes: i.comments } })),
+    pageInfo: { hasNextPage: endCursor !== null, endCursor },
+  } } } }),
+});
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -338,7 +346,8 @@ async function tickWithNet(net: (n: number) => { out: string; code?: number }, o
     if (isNetProbe(cmd)) return net(++probes);
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: o.runningElsewhere && cmd.includes("label=software-factory=1") ? "sf-x-y-9\n" : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify(other) };
-    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("closed") ? [] : [approved]) };
+    if (isOpenIssues(cmd)) return issuePage([approved]);
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: "[]" };
     return undefined;
   };
   const logs: string[] = [];
@@ -586,7 +595,8 @@ async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; 
     if (own) return own;
     if (isNetProbe(cmd)) return netOut("200");
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: "" };
-    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("closed") ? [] : [i]) };
+    if (isOpenIssues(cmd)) return issuePage([i]);
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: "[]" };
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("merged") ? [] : [{ number: 1, url: "https://x/pull/1", state: "OPEN" }]) };
     if (cmd[0] === "gh" && cmd[1] === "auth") return { out: "ghs_test\n" };
     return undefined;
@@ -966,15 +976,15 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
       return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": r.repo, "sf.issue": String(r.issue), "sf.phase": "build" } },
         State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
     }
-    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
-      if (cmd.includes("closed")) return { out: "[]" };
-      const list = issues[cmd[cmd.indexOf("-R") + 1]] ?? [];
-      return { out: JSON.stringify(list.map((i) => ({
+    if (isOpenIssues(cmd)) {
+      const repo = `${ghField(cmd, "owner")}/${ghField(cmd, "repo")}`;
+      return issuePage((issues[repo] ?? []).map((i) => ({
         ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
-        url: issueUrl(cmd[cmd.indexOf("-R") + 1], i.number),
-        labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
-      }))) };
+        url: issueUrl(repo, i.number),
+        labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
+      })));
     }
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) return { out: "[]" };
     return undefined;
   };
   const logs: string[] = [];
@@ -1035,6 +1045,8 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     failStart: (_repo: string, _issue: number) => false,
     /** Container, die beim Auflisten noch fehlen (z. B. gerade von einem zweiten Runner-Prozess gestartet) */
     hidden: new Set<string>(),
+    issueDetails: new Map<string, { state: string; labels: { name: string }[] }>(),
+    githubPageError: false,
     failStop: false,
     startDespiteError: false,
     starts: [] as string[], kills: [] as string[], logs: [] as any[],
@@ -1068,14 +1080,21 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       if ((w.failStop || !cmd.includes("-f")) && containers.get(n)?.running) return { out: "Container läuft", code: 1 };
       containers.delete(n); return { out: "" };
     }
-    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
-      if (cmd.includes("closed")) return { out: "[]" };
-      const list = issues[cmd[cmd.indexOf("-R") + 1]] ?? [];
-      return { out: JSON.stringify(list.map((i) => ({
-        ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
-        labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
-      }))) };
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view" && cmd.includes("state,labels")) {
+      const detail = w.issueDetails.get(`${cmd[cmd.indexOf("-R") + 1]}#${cmd[3]}`);
+      return detail ? { out: JSON.stringify(detail) } : { out: "Issue nicht lesbar", code: 1 };
     }
+    if (isOpenIssues(cmd)) {
+      const repo = `${ghField(cmd, "owner")}/${ghField(cmd, "repo")}`;
+      const list = issues[repo] ?? [];
+      const offset = Number(ghField(cmd, "endCursor") ?? 0);
+      if (w.githubPageError && offset > 0) return { out: "GitHub-Seitenabfrage fehlgeschlagen", code: 1 };
+      return issuePage(list.slice(offset, offset + 100).map((i) => ({
+        ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
+        labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
+      })), offset + 100 < list.length ? String(offset + 100) : null);
+    }
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) return { out: "[]" };
     return undefined;
   };
   /** Ein Durchlauf oder mehrere gleichzeitig laufende */
@@ -1202,9 +1221,54 @@ test("Störfall: Projektlimit gesenkt: laufende Jobs laufen weiter, das Repo sta
   assert.deepEqual(s.w.starts, ["c/d#21", "a/b#20"]);
 });
 
+test("Issue-Paginierung: mehr als 100 Issues, gesunder Altjob bleibt und ältere Arbeit wird eingeplant", async () => {
+  const s = world({ "a/b": [
+    ...Array.from({ length: 100 }, (_, i) => ({ number: 102 - i, status: "approved" })),
+    { number: 2, status: "approved" }, { number: 1, status: "working" },
+  ] }, [{ repo: "a/b", issue: 1 }], { maxParallel: 2 });
+  await s.ticks();
+  assert.deepEqual(calls.filter((x) => isOpenIssues(x.cmd)).map((x) => ghField(x.cmd, "endCursor")), [undefined, "100"]);
+  assert.deepEqual(s.w.kills, []);
+  assert.deepEqual(s.w.starts, ["a/b#2"]);
+  assert.deepEqual(s.running(), ["a/b#1", "a/b#2"]);
+});
+
+test("Ausgelassener Altjob: offen mit Label oder nicht lesbar belegt weiter seinen Platz", async () => {
+  const s = world({ "a/b": [{ number: 7 }] }, [{ repo: "a/b", issue: 5 }], { maxParallel: 1 });
+  s.w.issueDetails.set("a/b#5", { state: "OPEN", labels: [{ name: "factory" }] });
+  await s.ticks();
+  assert.ok(calls.some(({ cmd }) => cmd.slice(0, 4).join(" ") === "gh issue view 5"));
+  assert.deepEqual(s.w.kills, []);
+  assert.deepEqual(s.w.starts, []);
+  s.w.issueDetails.delete("a/b#5"); // Einzelabfrage schlägt fehl
+  await s.ticks();
+  assert.deepEqual(s.w.kills, []);
+  assert.deepEqual(s.w.starts, []);
+  assert.deepEqual(s.running(), ["a/b#5"]);
+});
+
+test("Fehler auf Folgeseite: keine Teilvergabe im betroffenen Repo, Altjob belegt weiter seinen Platz", async () => {
+  const s = world({ "a/b": Array.from({ length: 101 }, (_, i) => ({ number: i + 2 })), "c/d": [{ number: 1 }, { number: 2 }] },
+    [{ repo: "a/b", issue: 1 }], { maxParallel: 2 });
+  s.w.githubPageError = true;
+  await s.ticks();
+  assert.deepEqual(s.w.kills, []);
+  assert.deepEqual(s.w.starts, ["c/d#1"]);
+  assert.deepEqual(s.running(), ["a/b#1", "c/d#1"]);
+});
+
+test("Bestätigt geschlossenes Issue stoppt den zugehörigen Lauf auch mit Factory-Label", async () => {
+  const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 5 }]);
+  s.w.issueDetails.set("a/b#5", { state: "CLOSED", labels: [{ name: "factory" }] });
+  await s.ticks();
+  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.running(), []);
+});
+
 test("Störfall: entferntes Label stoppt den Job, der freie Platz wird genau einmal gezählt", async () => {
   const s = world({ "a/b": [{ number: 6, status: "working" }, { number: 7 }, { number: 8 }] },
     [{ repo: "a/b", issue: 5 }, { repo: "a/b", issue: 6 }], { maxParallel: 2 }); // #5 hat sein Label verloren
+  s.w.issueDetails.set("a/b#5", { state: "OPEN", labels: [{ name: "factory:working" }] });
   await s.ticks();
   assert.deepEqual(s.w.kills, [s.name({ repo: "a/b", issue: 5 })]);
   assert.deepEqual(s.w.starts, ["a/b#7"]); // genau ein Platz wurde frei, nicht zwei
@@ -1217,7 +1281,9 @@ test("Störfall: entferntes Label stoppt den Job, der freie Platz wird genau ein
 test("Störfall: fehlgeschlagener Label-Stopp gibt keinen noch belegten Platz frei", async () => {
   const s = world({ "a/b": [{ number: 7 }] }, [{ repo: "a/b", issue: 5 }], { maxParallel: 1 });
   s.w.failStop = true;
+  s.w.issueDetails.set("a/b#5", { state: "OPEN", labels: [] });
   await s.ticks();
+  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
   assert.deepEqual(s.w.starts, []);
   assert.deepEqual(s.running(), ["a/b#5"]);
 });
@@ -1244,6 +1310,7 @@ test("Störfall: ein verlorener Lauf wird höchstens einmal automatisch neu gest
 
 test("Störfall: ein gestoppter Lauf (Label entfernt und wieder gesetzt) wird höchstens einmal neu gestartet", async () => {
   const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7 }], { maxParallel: 2 });
+  s.w.issueDetails.set("a/b#7", { state: "OPEN", labels: [] });
   await s.ticks();
   assert.deepEqual(s.w.kills, [s.name({ repo: "a/b", issue: 7 })]);
   s.issues["a/b"] = [{ number: 7, status: "working" }];
@@ -1430,8 +1497,8 @@ test("Board: verlorener Lauf ohne weiteren Versuch bleibt auf „Fehlgeschlagen�
 test("Integration: Anbieterwahl läuft am Startpunkt des Planers; eine abgelehnte Wahl gibt den Platz im selben Durchlauf weiter", async () => {
   await freshBoard();
   const r = await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { project, maxParallel: 1, allowedUsers: ["chefin"] }, (cmd) => {
-    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && !cmd.includes("closed") && cmd.includes("a/b")) {
-      return { out: JSON.stringify([{ ...withIssue("new", [], "Bitte bauen\n\nfactory-provider: gibtsnicht"), number: 7, url: issueUrl("a/b", 7) }]) };
+    if (isOpenIssues(cmd) && ghField(cmd, "owner") === "a" && ghField(cmd, "repo") === "b") {
+      return issuePage([{ ...withIssue("new", [], "Bitte bauen\n\nfactory-provider: gibtsnicht"), number: 7, url: issueUrl("a/b", 7) }]);
     }
     return boardRespond(cmd);
   });
