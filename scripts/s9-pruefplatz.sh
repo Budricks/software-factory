@@ -5,8 +5,9 @@ umask 077
 export LC_ALL=C
 ulimit -c 0
 
-if [[ $# -lt 3 || $# -gt 4 || ! ${2:-} =~ ^[0-9a-f]{40}$ || ( $# == 4 && $4 != --build-only ) ]]; then
-  echo 'Aufruf (nur offline): bash s9-pruefplatz.sh <lokales Git-Repo> <volle PR-Head-SHA> <neuer Belegordner> [--build-only]' >&2
+if [[ ! ${2:-} =~ ^[0-9a-f]{40}$ ]] ||
+   ! [[ ( $# == 4 && $4 == --build-only ) || ( $# == 5 && $4 == --validated-build ) ]]; then
+  echo 'Aufruf (nur offline): bash s9-pruefplatz.sh <lokales Git-Repo> <volle PR-Head-SHA> <neuer Belegordner> {--build-only | --validated-build <Stufe-1-status.txt>}' >&2
   exit 2
 fi
 repo=$1 sha=$2 mode=${4:-}
@@ -19,7 +20,7 @@ run=s9-${scratch##*-}
 tag="s9-pruefplatz:$run"
 result=incomplete stage=archiv
 build_exit=not-run test_exit=not-run cleanup_exit=0
-archive_sha256=unavailable image=unavailable revision=unavailable
+archive_sha256=unavailable image=unavailable revision=unavailable expected_image=unavailable
 owns_tag=0 test_started=0
 
 # Keine Zugangsdaten, Docker-Kontexte, Proxies oder Buildx-Zielwahl vom Aufrufer erben.
@@ -60,7 +61,7 @@ finish() {
   rm -rf -- "$scratch" || cleanup_exit=1
   if (( cleanup_exit != 0 )); then result=incomplete; stage=bereinigung; rc=1; fi
   printf '%s\n' "result=$result" "stage=$stage" "commit=$sha" "archive_sha256=$archive_sha256" \
-    "image=$image" "revision=$revision" "container_label=io.software-factory.s9=$run" "image_tag=$tag" \
+    "image=$image" "expected_image=$expected_image" "revision=$revision" "container_label=io.software-factory.s9=$run" "image_tag=$tag" \
     "build_exit=$build_exit" "test_exit=$test_exit" "cleanup_exit=$cleanup_exit" >"$out/status.tmp" &&
     mv -- "$out/status.tmp" "$out/status.txt" || rc=1
   printf 'S-9: %s (%s). Beleg: %s\n' "$result" "$stage" "$out"
@@ -77,6 +78,37 @@ archive_sha256=$(sha256sum <"$scratch/source.tar")
 archive_sha256=${archive_sha256%% *}
 tar -xf "$scratch/source.tar" -C "$scratch/src"
 cmp -- "$0" "$scratch/src/scripts/s9-pruefplatz.sh"
+
+if [[ $mode == --validated-build ]]; then
+  stage=freigabebindung
+  # Privates, vom Betreiber geprüftes Stufe-1-Protokoll als Daten lesen, nie ausführen.
+  [[ -f $5 && ! -L $5 ]]
+  bounded 5s head -c 4097 -- "$5" >"$scratch/validated-status"
+  [[ $(wc -c <"$scratch/validated-status") -le 4096 ]]
+  expected_image=$(awk -v sha="$sha" -v archive="$archive_sha256" '
+    BEGIN {
+      want["result"] = "build-only-complete"; want["stage"] = "build-validiert"
+      want["commit"] = sha; want["revision"] = sha; want["archive_sha256"] = archive
+      want["build_exit"] = "0"; want["test_exit"] = "not-run"; want["cleanup_exit"] = "0"
+    }
+    {
+      sep = index($0, "=")
+      if (!sep) next
+      key = substr($0, 1, sep - 1); value = substr($0, sep + 1)
+      if (key in want) {
+        if (++seen[key] != 1 || ("x" value) != ("x" want[key])) invalid = 1
+      } else if (key == "image") {
+        if (++images != 1 || length(value) != 71 || value !~ /^sha256:[0-9a-f]+$/) invalid = 1
+        image = value
+      }
+    }
+    END {
+      for (key in want) if (!seen[key]) invalid = 1
+      if (invalid || images != 1) exit 1
+      print image
+    }
+  ' "$scratch/validated-status") || { expected_image=unavailable; exit 1; }
+fi
 
 stage=build-vorpruefung
 # Leeres Ergebnis nötig, bevor der Lauf diesen Tag zur Bereinigung beansprucht.
@@ -104,6 +136,8 @@ if [[ $mode == --build-only ]]; then
   result=build-only-complete
   exit 0
 fi
+# Nie einen Root-Container aus einem anderen als dem in Stufe 1 geprüften Image starten.
+[[ $image == "$expected_image" ]]
 
 stage=uid-test
 # Bereinigte Umgebung auch für die Phase, in der das archivierte Testskript Docker aufruft.

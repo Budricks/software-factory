@@ -68,6 +68,7 @@ printf '%s\\n' "$*" >> calls
 mode=$(cat mode)
 [[ $DOCKER_HOST == unix:///var/run/docker.sock && ! -v GH_TOKEN && ! -v HTTPS_PROXY && ! -v DOCKER_CONTEXT ]]
 id=sha256:${'a'.repeat(64)}
+if [[ $mode == anderes-image ]]; then id=sha256:${'b'.repeat(64)}; fi
 case "$1 $2" in
   'build --pull=false')
     [[ $* == *'--network=default'* && $* == *'--platform=linux/amd64'* ]]; ctx="\${!#}"
@@ -98,13 +99,32 @@ TAP
 esac
 `);
   chmodSync(docker, 0o700);
-  return { out, sha, run(expected = sha, ...option: string[]) {
-    const r = spawnSync('bash', [paket, repo, expected, out, ...option], { encoding: 'utf8', timeout: 15000,
+  const validation = join(dir, 'build-validierung');
+  const status = join(validation, 'status.txt');
+  const calls = join(bin, 'calls');
+  function invoke(output: string, expected: string, ...option: string[]) {
+    rmSync(calls, { force: true });
+    const r = spawnSync('bash', [paket, repo, expected, output, ...option], { encoding: 'utf8', timeout: 15000,
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_TOKEN: 'nur-nachbau',
         HTTPS_PROXY: 'nur-nachbau', DOCKER_CONTEXT: 'verboten' } });
     assert.ifError(r.error);
-    return { ...r, calls: existsSync(join(bin, 'calls')) ? readFileSync(join(bin, 'calls'), 'utf8') : '',
-      report: existsSync(join(out, 'status.txt')) ? readFileSync(join(out, 'status.txt'), 'utf8') : '' };
+    return { ...r, calls: existsSync(calls) ? readFileSync(calls, 'utf8') : '',
+      report: existsSync(join(output, 'status.txt')) ? readFileSync(join(output, 'status.txt'), 'utf8') : '' };
+  }
+  function validate() {
+    writeFileSync(join(bin, 'mode'), 'ok');
+    const r = invoke(validation, sha, '--build-only');
+    writeFileSync(join(bin, 'mode'), mode);
+    return r;
+  }
+  return { out, sha, status, validate, invoke, run(expected = sha, ...option: string[]) {
+    if (option.length) return invoke(out, expected, ...option);
+    if (!existsSync(status) && mode !== 'geaenderter-launcher' && expected === sha) {
+      const r = validate();
+      assert.equal(r.status, 0, r.stderr);
+      assert.doesNotMatch(r.calls, /^run /m);
+    }
+    return invoke(out, expected, '--validated-build', status);
   } };
 }
 
@@ -120,7 +140,53 @@ test('S-9-Paket: Archiv, Build, vollständige Image-ID, Test und eigene Bereinig
   assert.match(readFileSync(join(f.out, 'test.tap'), 'utf8'), /# skipped 0/);
   const again = f.run();
   assert.notEqual(again.status, 0);
-  assert.equal(again.calls, r.calls, 'Belegordner nicht überschreiben');
+  assert.equal(again.calls, '', 'Belegordner nicht überschreiben');
+  assert.equal(again.report, r.report);
+});
+
+test('S-9-Paket: Stufe 2 stoppt bei anderer Image-ID vor dem Root-Aufruf', t => {
+  const f = fixture(t, 'anderes-image');
+  const validated = f.validate();
+  assert.equal(validated.status, 0, validated.report);
+  assert.doesNotMatch(validated.calls, /^run /m);
+  const r = f.run();
+  assert.notEqual(r.status, 0);
+  assert.match(r.report, /^result=incomplete\nstage=imagebindung$/m);
+  assert.match(r.report, /^image=sha256:b{64}$/m);
+  assert.match(r.report, /^expected_image=sha256:a{64}$/m);
+  assert.match(r.report, /^test_exit=not-run$/m);
+  assert.match(r.calls, /^image rm s9-pruefplatz:/m);
+  assert.doesNotMatch(r.calls, /^(run |container )/m);
+  assert.equal(existsSync(join(f.out, 'test.tap')), false);
+});
+
+test('S-9-Paket: kein Root-Aufruf ohne gültigen Stufe-1-Beleg', t => {
+  const ohneModus = fixture(t);
+  const usage = ohneModus.invoke(ohneModus.out, ohneModus.sha);
+  assert.equal(usage.status, 2);
+  assert.equal(usage.calls, '');
+  for (const variant of ['fehlt', 'ohne-ID', 'Kurz-ID', 'doppelte-ID', 'falscher-Commit', 'falsches-Archiv', 'Cleanup-Fehler']) {
+    const f = fixture(t);
+    if (variant !== 'fehlt') {
+      assert.equal(f.validate().status, 0);
+      const status = readFileSync(f.status, 'utf8');
+      const changed = {
+        'ohne-ID': status.replace(/^image=.*\n/m, ''),
+        'Kurz-ID': status.replace(/^image=.*$/m, 'image=sha256:aaaa'),
+        'doppelte-ID': status.replace(/^image=.*$/m, '$&\n$&'),
+        'falscher-Commit': status.replace(/^commit=.*$/m, `commit=${'0'.repeat(40)}`),
+        'falsches-Archiv': status.replace(/^archive_sha256=.*$/m, `archive_sha256=${'0'.repeat(64)}`),
+        'Cleanup-Fehler': status.replace('cleanup_exit=0', 'cleanup_exit=1'),
+      }[variant];
+      assert.ok(changed);
+      writeFileSync(f.status, changed);
+    }
+    const r = f.invoke(f.out, f.sha, '--validated-build', f.status);
+    assert.notEqual(r.status, 0, variant);
+    assert.match(r.report, /^result=incomplete\nstage=freigabebindung$/m);
+    assert.match(r.report, /^test_exit=not-run$/m);
+    assert.equal(r.calls, '', variant);
+  }
 });
 
 const tapFehler = ['skip', 'ohne-root', 'fehlendes-ergebnis', 'duplikat', 'ohne-header', 'ohne-plan',
