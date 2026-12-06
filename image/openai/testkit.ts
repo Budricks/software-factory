@@ -53,6 +53,7 @@ case "$1" in
     case "$2" in
       user) case "$*" in *login*) echo bot ;; *) echo 1 ;; esac ;;
       repos/*/git/ref/heads/*) git --git-dir "$BARE" rev-parse --verify -q "refs/heads/\${2#*/git/ref/heads/}" || exit 1 ;;
+      repos/a/b) case "$*" in *default_branch*) echo main ;; *) exit 1 ;; esac ;;
       *) exit 1 ;;
     esac ;;
   repo)

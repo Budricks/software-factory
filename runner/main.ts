@@ -401,7 +401,7 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
  * Zugang/Container-Umgebung (containerEnv wirft z. B. bei fehlender Schlüsseldatei) und bei OpenAI die Ausgangswerte
  * der Prüftore (Hash des Issue-Texts, SHA des Standardzweigs). Fehler → Meldung, kein Start.
  */
-async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection): Promise<{ error: string } | { guard?: GuardStart }> {
+export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection): Promise<{ error: string } | { guard?: GuardStart }> {
   try { getProvider(sel.provider).containerEnv(cfg, sel, process.env); } catch (e) { return { error: (e as Error).message }; }
   if (sel.provider !== "openai") return {};
   let defaultBranch = "", defaultSha = "";
@@ -411,6 +411,13 @@ async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderS
   } catch {}
   if (!defaultBranch || !defaultSha) return { error: "Der Standardzweig des Repos ist nicht ermittelbar; ohne ihn sind die Prüftore des OpenAI-Laufs nicht möglich." };
   return { guard: { issueBodyHash: hashText(issue.body ?? ""), defaultBranch, defaultSha } };
+}
+
+/** Startwerte der Prüftore festhalten (nur OpenAI); ohne Werte eine alte Datei entfernen. */
+export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardStart) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  if (guard) writeFileSync(guardFile(cfg, repo, n), JSON.stringify(guard));
+  else rmSync(guardFile(cfg, repo, n), { force: true });
 }
 
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
@@ -436,9 +443,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
 
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", "-f", name]).catch(() => {});
-  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
-  if (guard) writeFileSync(guardFile(cfg, repo, issue.number), JSON.stringify(guard));
-  else rmSync(guardFile(cfg, repo, issue.number), { force: true });
+  recordGuard(cfg, repo, issue.number, guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
   await docker(args, { ...processEnv, GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });

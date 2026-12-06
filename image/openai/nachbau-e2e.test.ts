@@ -15,7 +15,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeApi, respond, functionCall, message, type ScriptStep, type FakeRequest } from "../openai-worker/fake-api.ts";
-import { buildPrompt, dockerRunArgs, finish, type Config } from "../../runner/main.ts";
+import { buildPrompt, dockerRunArgs, finish, preflight, recordGuard, type Config } from "../../runner/main.ts";
 import { bareRepo, fakeGh, git, IMAGE_BIN, REPO_ROOT, refOf, runEntrypoint, type FakeGh } from "./testkit.ts";
 
 const isRoot = process.getuid?.() === 0;
@@ -75,6 +75,11 @@ test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit d
   async function phase(p: Phase, script: ScriptStep[], prUrl?: string) {
     for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(jobDir, f), { force: true });
     writeFileSync(join(jobDir, "prompt.md"), buildPrompt(cfg, "a/b", issue as any, p, "new", prUrl));
+    // Wie launch(): Vorabprüfung (Prüftor-Startwerte: Issue-Text wie von gh geliefert, Standardzweig) und festhalten
+    const ghIssue = JSON.parse(spawnSync(join(gh.bin, "gh"), ["issue", "view", "7", "-R", "a/b", "--json", "body"], { encoding: "utf8" }).stdout);
+    const pre = await preflight(cfg, "a/b", { ...issue, body: ghIssue.body } as any, { provider: "openai", model: "gpt-test" });
+    assert.ok(!("error" in pre), JSON.stringify(pre));
+    recordGuard(cfg, "a/b", 7, "guard" in pre ? pre.guard : undefined);
     const { args, processEnv } = dockerRunArgs(cfg, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: p, mode: "new", dir: jobDir, scen: scenDir, image: cfg.image },
       { provider: "openai", model: "gpt-test" }, {});
     const env: Record<string, string> = {};
@@ -175,6 +180,9 @@ test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit d
   assert.notEqual(refOf(bare, "refs/heads/factory/7"), verify.sha);
   writeFileSync(join(jobDir, "status.json"), savedStatus);
   writeFileSync(join(jobDir, "verify.json"), savedVerify);
+  const ghIssue = JSON.parse(spawnSync(join(gh.bin, "gh"), ["issue", "view", "7", "-R", "a/b", "--json", "body"], { encoding: "utf8" }).stdout);
+  const pre = await preflight(cfg, "a/b", { ...issue, body: ghIssue.body } as any, { provider: "openai", model: "gpt-test" });
+  recordGuard(cfg, "a/b", 7, "guard" in pre ? pre.guard : undefined);
   const rejected = await evaluate("build");
   assert.equal(rejected.status, "failed");
   assert.match(gh.comments(), /Die Checks liefen auf `[0-9a-f]{7}`, gepusht ist aber/);
