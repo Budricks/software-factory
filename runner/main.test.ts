@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -213,6 +213,32 @@ test("Nicht bestandene letzte Abnahme wird nicht als bestanden gezählt", async 
   assert.equal(r.metric.status, "unresolved");
 });
 
+test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", async () => {
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  let r;
+  try {
+    r = await finishRun("accept", { "status.json": '{"status":"review"}', "claude.err": "warnung",
+      "claude.jsonl": result({ num_turns: 4, duration_ms: 150000, total_cost_usd: 0.25 }) });
+  } finally { console.log = orig; }
+  const { t, ...metric } = r.metric;
+  assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus" });
+  const dataDir = join(r.dir, "..", "..");
+  const runsDir = join(dataDir, "runs");
+  const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.deepEqual(runs, { repo: "a/b", issue: 7, phase: "accept", mode: "new", exitCode: 0, status: "review", problem: null,
+    reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung" });
+  const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
+  assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
+    status: "review", problem: null, minutes: 3, turns: 4, costUsd: 0.25 });
+});
+
+test("Claude-Lauf mit CLI-Fehler: Grund nennt Claude Code wie bisher", async () => {
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ is_error: true }) }, 1);
+  assert.ok(r.failedComment.includes("Claude Code wurde mit einem Fehler beendet (Exit-Code 1)."));
+});
+
 test("Zeitüberschreitung wird als Fehlschlag mit Grund erfasst", async () => {
   const r = await finishRun("build", { "status.json": '{"status":"working","step":"implementing"}' }, 137, "Zeitlimit von 90 Minuten überschritten.");
   assert.equal(r.metric.status, "failed");
@@ -341,4 +367,40 @@ test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbra
   // Gegenprobe: mit Netz wird der verlorene Lauf gezählt (der Start selbst scheitert im Test am chown)
   const ok = await tickWithNet(() => netOut("200"), { status: "working", marker: "approved:check" });
   assert.equal(JSON.parse(readFileSync(join(ok.config.dataDir, "state", "a__b__7.json"), "utf8")).lostRetries, 1);
+});
+
+// ---------- Container-Start ohne Anbieterangabe (Regression: Claude byte-gleich wie vorher) ----------
+
+import { dockerRunArgs } from "./main.ts";
+
+const runArgs = (phase: "check" | "build" | "accept", env: Record<string, string | undefined>) =>
+  dockerRunArgs(cfg({ model: "opus", workflow: "pocock", containerMemory: "3g" }), {
+    name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", dir: "/data/jobs/a__b__7", scen: "/data/scenarios/a__b__7", image: "img:1",
+  }, undefined, env);
+
+test("Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-Naht", () => {
+  const { args } = runArgs("build", { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-x" });
+  assert.deepEqual(args, [
+    "run", "-d", "--name", "sf-a-b-7",
+    "--label", "software-factory=1", "--label", "sf.repo=a/b", "--label", "sf.issue=7", "--label", "sf.phase=build", "--label", "sf.mode=new",
+    "--memory", "3g", "--memory-swap", "3g", "--pids-limit", "4096", "--shm-size", "1g",
+    "-e", "REPO=a/b", "-e", "ISSUE=7", "-e", "BRANCH=factory/7",
+    "-e", "MODEL=opus", "-e", "WORKFLOW=pocock", "-e", "PHASE=build", "-e", "MODE=new",
+    "-e", "GH_TOKEN", "-e", "CLAUDE_CODE_OAUTH_TOKEN",
+    "-v", "/data/jobs/a__b__7:/work",
+    "img:1",
+  ]);
+});
+
+test("Ohne Anbieterangabe: API-Key als Auth-Variable, wenn kein OAuth-Token gesetzt ist; Werte nie in der Kommandozeile", () => {
+  const { args, processEnv } = runArgs("check", { ANTHROPIC_API_KEY: "sk-ant-api03-geheim" });
+  assert.ok(args.includes("ANTHROPIC_API_KEY"));
+  assert.ok(!args.includes("CLAUDE_CODE_OAUTH_TOKEN"));
+  assert.ok(!args.join(" ").includes("geheim"));
+  assert.deepEqual(processEnv, {});
+  // Szenarien: Prüfung schreibt, Abnahme liest nur, Bau sieht sie nicht
+  assert.deepEqual(args.slice(args.indexOf("-v"), -1), ["-v", "/data/jobs/a__b__7:/work", "-v", "/data/scenarios/a__b__7:/scenarios"]);
+  const acc = runArgs("accept", { CLAUDE_CODE_OAUTH_TOKEN: "x", ANTHROPIC_API_KEY: "y" }).args;
+  assert.deepEqual(acc.slice(acc.indexOf("-v"), -1), ["-v", "/data/jobs/a__b__7:/work", "-v", "/data/scenarios/a__b__7:/scenarios:ro"]);
+  assert.ok(acc.includes("CLAUDE_CODE_OAUTH_TOKEN") && !acc.includes("ANTHROPIC_API_KEY"));
 });
