@@ -8,7 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
-import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type Plan, type WaitReason, type WaitingState } from "./scheduler.ts";
+import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
@@ -288,7 +288,7 @@ async function confirmedStopReason(cfg: Config, repo: string, n: number): Promis
     if (state === "CLOSED") return "Issue geschlossen";
     // gh liefert höchstens 100 Labels. Eine abgeschnittene Liste beweist keinen Labelentzug.
     if (state === "OPEN" && Array.isArray(labels) && labels.length < 100 &&
-        labels.every((l) => typeof l?.name === "string" && l.name !== cfg.label)) return "Label entfernt";
+        labels.every((l) => typeof l?.name === "string" && l.name.toLowerCase() !== cfg.label.toLowerCase())) return "Label entfernt";
   } catch (e) {
     log("job:issue-unconfirmed", { repo, issue: n, error: redact(String(e)) });
   }
@@ -1157,23 +1157,18 @@ async function tickOnce(cfg: Config) {
   for (const c of candidates) c.waitingSince = waits[jobKey(c)]?.since;
   const otherBusy = improving ? 1 : 0;
   const tried = new Set<StartCandidate>();
-  const launched = new Set<StartCandidate>();
-  let spare = 0;
-  let startFailed = false; // ein Kandidat mit Startfehler wartet weiter und hält Improve auf, wie jeder wartende Auftrag
-  let firstPlan: Plan<StartCandidate> | null = null;
+  const resolved = new Set<StartCandidate>(); // Starttor hat den Status bereits geändert; nicht mehr wartend
+  let startFailed = false;
+  const hadFree = running.length + otherBusy < cfg.maxParallel;
   for (let first = true; ; first = false) {
-    const planned = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), blocked, running, otherBusy,
+    const planned = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), running, otherBusy,
       maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
-    spare = planned.spare;
-    if (first) {
-      firstPlan = planned;
-      if (candidates.length || blocked.length) {
-        log("plan", { start: planned.start.map(jobKey), waiting: planned.waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason })) });
-      }
-    }
+    if (first && (candidates.length || blocked.length)) log("plan", { start: planned.start.map(jobKey) });
     const c = planned.start[0];
     if (!c) break;
     tried.add(c);
+    // Die Docker-Liste kann nach einem früheren Fehlstart bereits aktualisiert worden sein.
+    if (running.some((r) => jobKey(r) === jobKey(c))) continue;
     // Läuft der Container doch schon (nach dem Auflisten aufgetaucht), belegt er den Platz; nie ersetzen oder doppelt starten
     if (await jobRunning(c.repo, c.issue)) {
       log("job:already-running", { repo: c.repo, issue: c.issue });
@@ -1185,8 +1180,7 @@ async function tickOnce(cfg: Config) {
     try {
       // Kein Start, aber Status schon selbst gesetzt (Anbieterwahl abgelehnt oder verlorener Lauf → failed):
       // nicht als gestartet zählen, das Board aber auch nicht auf die alte Spalte zurücksetzen
-      if (!(await c.start())) { launched.add(c); continue; }
-      launched.add(c);
+      if (!(await c.start())) { resolved.add(c); continue; }
       running.push(c);
       lastStarted[c.repo] = new Date().toISOString();
       writeStateJson(cfg, LAST_STARTED_FILE, lastStarted);
@@ -1196,7 +1190,6 @@ async function tickOnce(cfg: Config) {
       startFailed = true;
       if (await jobRunning(c.repo, c.issue)) {
         running.push(c);
-        launched.add(c);
       } else {
         // Ohne -f: auch bei einem unklaren Inspect-Ergebnis niemals einen laufenden Job löschen.
         await docker(["rm", containerName(c.repo, c.issue)]).catch(() => {});
@@ -1209,13 +1202,30 @@ async function tickOnce(cfg: Config) {
     }
   }
 
-  // Wartegründe wie im Log (erste Planung) aufs Board, nur bei Änderung
-  if (firstPlan) await showWaitReasons(cfg, firstPlan, launched, seenRepos);
-
-  // Improve nur auf Plätzen, die nach allen regulären Aufträgen übrig bleiben (Plan.spare der letzten Planung).
-  // Die Neuplanung nach einem Startfehler lässt den gescheiterten Kandidaten weg; er wartet trotzdem → kein Improve.
+  // Erst nach der Neuvergabe berichten. Ein fehlgeschlagener Start ohne Container wartet weiter; ein
+  // nachgerückter oder erst jetzt entdeckter laufender Auftrag wartet nicht (auch nicht auf dem Board).
   const free = cfg.maxParallel - running.length - otherBusy;
-  await maybeImprove(cfg, improving || startFailed ? 0 : Math.min(free, spare), net).catch((e) => log("improve:error", { error: String(e) }));
+  const live = new Set(running.map(jobKey));
+  const load = new Map<string, number>();
+  for (const r of running) load.set(r.repo, (load.get(r.repo) ?? 0) + 1);
+  const waiting: { candidate: StartCandidate; reason: WaitReason }[] = [];
+  for (const c of candidates) {
+    if (live.has(jobKey(c)) || resolved.has(c)) continue;
+    const atRepoLimit = (load.get(c.repo) ?? 0) >= (cfg.maxParallelPerRepo ?? Infinity);
+    // Ohne Startversuch kann die faire Auswahl der Grund sein. Nach einem Fehlstart zählt dagegen
+    // die nun tatsächlich verfügbare Kapazität. Bei freiem Platz wird erst im nächsten Poll erneut versucht.
+    const reason = atRepoLimit ? "repo-limit" : free <= 0 && (!hadFree || tried.has(c)) ? "global-limit" : "next-round";
+    waiting.push({ candidate: c, reason });
+  }
+  const regularWaiting = waiting.length > 0;
+  for (const c of blocked) if (!live.has(jobKey(c))) waiting.push({ candidate: c, reason: "dependency" });
+  if (candidates.length || blocked.length) {
+    log("plan:result", { waiting: waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason })) });
+  }
+  await showWaitReasons(cfg, waiting, seenRepos);
+
+  // Improve belegt keinen Platz, den ein regulärer Auftrag im nächsten Durchlauf brauchen könnte.
+  await maybeImprove(cfg, improving || startFailed || regularWaiting ? 0 : free, net).catch((e) => log("improve:error", { error: String(e) }));
 }
 
 // Kleine JSON-Zustandsdateien im Datenordner (Wartebeginn, Wartegründe, letzter Start je Repo). Fehlt oder kaputt: leer.
@@ -1234,17 +1244,14 @@ const LAST_STARTED_FILE = "last-started.json";
 // erzeugen so auch nach einem Neustart keine Board-Aufrufe. Wartegründe gehen nie als Issue-Kommentar raus.
 const WAIT_REASONS_FILE = "wait-reasons.json";
 
-async function showWaitReasons(cfg: Config, firstPlan: Plan<StartCandidate>, handled: Set<StartCandidate>, seenRepos: string[]) {
+async function showWaitReasons(cfg: Config, waiting: { candidate: StartCandidate; reason: WaitReason }[], seenRepos: string[]) {
   const prev = readStateJson<Record<string, string>>(cfg, WAIT_REASONS_FILE);
   const next: Record<string, string> = {};
   for (const [key, v] of Object.entries(prev)) if (!seenRepos.includes(repoOfKey(key))) next[key] = v;
-  for (const { candidate: c, reason } of firstPlan.waiting) {
-    if (handled.has(c)) continue; // nach einem Startfehler doch noch nachgerückt und gestartet
+  for (const { candidate: c, reason } of waiting) {
     const key = jobKey(c), shown = `${c.status}:${reason}`;
     if (prev[key] === shown || await syncBoard(cfg, c.url, c.status, undefined, reason)) next[key] = shown;
   }
-  // Eingeplant, aber nicht gestartet (Netz, Startfehler, lief schon): kein Wartegrund, Spalte bleibt, kein Fortschritt
-  for (const c of firstPlan.start) if (!handled.has(c)) await syncBoard(cfg, c.url, c.status);
   if (JSON.stringify(next) !== JSON.stringify(prev)) writeStateJson(cfg, WAIT_REASONS_FILE, next);
 }
 

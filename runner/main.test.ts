@@ -1004,7 +1004,7 @@ test("Vergabe: Kandidaten aller Repos zählen, ein Repo ohne laufenden Job kommt
   assert.deepEqual(r.attempted, ["c/d#8"]);
   const planned = r.logs.find((l) => l.event === "plan");
   assert.deepEqual(planned.start, ["c/d#8"]);
-  assert.deepEqual(planned.waiting, [{ job: "a/b#7", reason: "next-round" }]);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "next-round" }]);
 });
 
 test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidaten", async () => {
@@ -1014,13 +1014,13 @@ test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidate
     "c/d": [{ number: 6 }],
   }, [], { maxParallel: 8 });
   assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["c/d#6"]);
-  assert.deepEqual(r.logs.find((l) => l.event === "plan").waiting, []);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, []);
 });
 
 test("Vergabe: offene GitHub-Abhängigkeit blockiert, geschlossene nicht", async () => {
   const r = await tickRepos({ "a/b": [{ number: 7, blockers: ["OPEN"] }, { number: 8, blockers: ["CLOSED"] }] }, [], { maxParallel: 2 });
   assert.deepEqual(r.attempted, ["a/b#8"]);
-  assert.deepEqual(r.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#7", reason: "dependency" }]);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "dependency" }]);
 });
 
 test("Vergabe: Reihum-Reihenfolge übersteht einen Neustart (letzter Start je Repo liegt im Datenordner)", async () => {
@@ -1091,11 +1091,12 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       if (w.githubPageError && offset > 0) return { out: "GitHub-Seitenabfrage fehlgeschlagen", code: 1 };
       return issuePage(list.slice(offset, offset + 100).map((i) => ({
         ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
+        url: issueUrl(repo, i.number),
         labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
       })), offset + 100 < list.length ? String(offset + 100) : null);
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) return { out: "[]" };
-    return undefined;
+    return boardRespond(cmd);
   };
   /** Ein Durchlauf oder mehrere gleichzeitig laufende */
   const ticks = async (n = 1, conf2: Config = conf) => {
@@ -1110,12 +1111,20 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
 }
 
 test("Störfall: schlägt ein Start fehl, ist der Platz im selben Durchlauf frei und der Auftrag kommt später wieder dran", async () => {
-  const s = world({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { maxParallel: 1 });
+  await freshBoard();
+  const s = world({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { maxParallel: 1, project });
   s.w.failStart = (repo) => repo === "a/b";
   await s.ticks();
   assert.deepEqual(s.w.starts, ["a/b#7", "c/d#8"]); // der Platz von a/b#7 geht im selben Durchlauf an c/d#8
   assert.deepEqual(s.running(), ["c/d#8"]);
   assert.ok(s.w.logs.some((l) => l.event === "job:start-failed" && l.repo === "a/b" && l.issue === 7));
+  assert.deepEqual(s.w.logs.filter((l) => l.waiting).map((l) => [l.event, l.waiting]), [
+    ["plan:result", [{ job: "a/b#7", reason: "global-limit" }]],
+  ]);
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: globales Limit"]);
+  assert.ok(boardCalls(calls, "c/d", 8).includes("S:In Arbeit"));
+  assert.ok(boardCalls(calls, "c/d", 8).every((o) => !o.startsWith("T:Wartet")));
+  assert.ok(!ghWrites(calls).some(({ cmd }) => cmd[3] === "7" && cmd.includes("a/b")));
   // a/b#7 zählt nicht als gestartet: Sobald wieder Platz ist und der Start klappt, kommt es dran
   s.containers.delete(s.name({ repo: "c/d", issue: 8 }));
   s.issues["c/d"] = [];
@@ -1179,7 +1188,7 @@ test("Störfall: nach einem Runner-Neustart zählen laufende Container gegen glo
   assert.deepEqual(s.w.starts, ["e/f#1"]); // a/b ist am Projektlimit, der letzte freie Platz geht an e/f (c/d: nächste Runde)
   assert.equal(s.w.kills.length, 0);
   assert.ok(!existsSync(join(s.conf.dataDir, "state", "a__b__7.json")), "laufender Auftrag gilt nicht als verloren");
-  const planned = s.w.logs.find((l) => l.event === "plan");
+  const planned = s.w.logs.find((l) => l.event === "plan:result");
   assert.deepEqual(planned.waiting, [{ job: "a/b#10", reason: "repo-limit" }, { job: "c/d#4", reason: "next-round" }]);
 });
 
@@ -1354,7 +1363,7 @@ test("Improve: startet nicht, solange ein regulärer Auftrag wartet (auch nur am
   // Platz frei, aber a/b#8 wartet am Projektlimit → Anforderung bleibt liegen
   const blocked = await tickRepos({ "a/b": [{ number: 7, status: "working" }, { number: 8 }] }, [{ repo: "a/b", issue: 7 }],
     { maxParallel: 3, maxParallelPerRepo: 1, factoryRepo: "x/factory", dataDir: requested(tmp()) });
-  assert.deepEqual(blocked.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#8", reason: "repo-limit" }]);
+  assert.deepEqual(blocked.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#8", reason: "repo-limit" }]);
   assert.ok(existsSync(join(blocked.config.dataDir, "improve-requested")), "Improve wurde nicht versucht");
   // Gegenprobe: nichts wartet → Improve wird versucht (Anforderung verbraucht)
   const idle = await tickRepos({ "a/b": [{ number: 7, status: "working" }] }, [{ repo: "a/b", issue: 7 }],
@@ -1411,7 +1420,7 @@ test("Wartegrund: steht im Log und als Schritt auf dem Board, nur bei Änderung 
   // Der einzige Platz ist durch c/d#8 belegt → a/b#7 wartet am globalen Limit
   const elsewhere = () => tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, boardRespond);
   const first = await elsewhere();
-  assert.deepEqual(first.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#7", reason: "global-limit" }]);
+  assert.deepEqual(first.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "global-limit" }]);
   assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: globales Limit"]);
   assert.equal(ghWrites(calls).filter((x) => x.cmd.includes("comment")).length, 0, "kein Issue-Kommentar für Wartegründe");
 
@@ -1421,7 +1430,7 @@ test("Wartegrund: steht im Log und als Schritt auf dem Board, nur bei Änderung 
   resetBoardCache();
   const again = await elsewhere();
   assert.deepEqual(boardCalls(calls, "a/b", 7), []);
-  assert.ok(again.logs.some((l) => l.event === "plan"), "Log-Eintrag trotzdem in jedem Durchlauf");
+  assert.ok(again.logs.some((l) => l.event === "plan:result"), "Log-Eintrag trotzdem in jedem Durchlauf");
 
   // Grund ändert sich: jetzt läuft a/b#6 → Projektlimit, genau ein neuer Schritt
   await tickRepos({ "a/b": [{ number: 6, status: "working" }, { number: 7 }] }, [{ repo: "a/b", issue: 6 }], conf, boardRespond);
@@ -1462,7 +1471,7 @@ test("Wartegrund Antwort: Rückfrage ohne Antwort steht als Abhängigkeit/Antwor
   await freshBoard();
   const r = await tickRepos({ "a/b": [{ number: 1, status: "question", comments: [] }] }, [], { project, maxParallel: 2 }, boardRespond);
   assert.deepEqual(r.attempted, []);
-  assert.deepEqual(r.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#1", reason: "dependency" }]);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#1", reason: "dependency" }]);
   assert.deepEqual(boardCalls(calls, "a/b", 1), ["add", "S:Rückfrage", "T:Wartet: Abhängigkeit/Antwort"]);
 });
 
@@ -1477,7 +1486,9 @@ test("Freier Platz ohne gestarteten Job setzt keinen Fortschritts- oder Erfolgss
   assert.equal(ghWrites(calls).length, 0, "kein Label-Wechsel, kein Kommentar");
   const progress = ["S:In Prüfung", "S:In Arbeit", "S:Abnahme", "S:Review", "S:Fertig"];
   const written = boardCalls(calls, "a/b", 7);
-  assert.ok(!written.some((o) => progress.includes(o) || o.startsWith("T:")), String(written));
+  assert.ok(!written.some((o) => progress.includes(o)), String(written));
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "next-round" }]);
+  assert.ok(written.includes("T:Wartet: nächste Runde"));
 });
 
 test("Board: verlorener Lauf ohne weiteren Versuch bleibt auf „Fehlgeschlagen“, nicht auf der alten Spalte", async () => {

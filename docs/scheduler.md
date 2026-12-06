@@ -95,15 +95,17 @@ Zuordnung: `jobKind(phase, mode)` in `runner/scheduler.ts`; die Werte stehen in 
 
 Bekommt ein Auftrag in einem Durchlauf keinen Platz, nennt der Runner genau **einen** Grund. Er steht
 
-- im Runner-Log: ein Eintrag `plan` je Durchlauf, z. B.
-  `{"event":"plan","start":["c/d#8"],"waiting":[{"job":"a/b#7","reason":"next-round"}]}`;
+- im Runner-Log: `plan` nennt die zunächst eingeplanten Starts. Erst `plan:result` nennt die Wartegründe nach allen
+  Startversuchen und Neuvergaben, z. B. `{"event":"plan:result","waiting":[{"job":"a/b#7","reason":"global-limit"}]}`.
+  Ein gestarteter Ersatzauftrag taucht dort nicht als wartend auf; Starts und Fehlschläge stehen in `job:started` und
+  `job:start-failed`;
 - auf dem Board als **Schritt** des Items („Wartet: …“), in der Spalte, in der das Issue gerade steht.
 
 | Grund (`reason`) | Board-Schritt                  | Bedeutung                                                                                                   | Was hilft |
 |------------------|--------------------------------|-------------------------------------------------------------------------------------------------------------|-----------|
-| `global-limit`   | Wartet: globales Limit         | Schon vor der Vergabe waren alle globalen Plätze (`maxParallel`) belegt, durch Jobs oder Improve.           | Abwarten, bis ein Job endet. |
+| `global-limit`   | Wartet: globales Limit         | Alle globalen Plätze (`maxParallel`) waren bereits belegt oder wurden nach dem fehlgeschlagenen Startversuch anderweitig belegt. | Abwarten, bis ein Job endet. |
 | `repo-limit`     | Wartet: Projektlimit           | Das Repo hat bereits `maxParallelPerRepo` laufende Jobs. Hat Vorrang vor den anderen Gründen.               | Abwarten, bis ein Job dieses Repos endet. |
-| `next-round`     | Wartet: nächste Runde          | Es waren Plätze frei, sie gingen aber nach Reihum-Regel bzw. Priorität an andere Aufträge.                  | Nichts: der Auftrag rückt in einem folgenden Durchlauf nach (siehe „Priorität und Alterung“). |
+| `next-round`     | Wartet: nächste Runde          | Andere Aufträge kamen bei der fairen Vergabe zuerst, oder trotz freiem Platz kam kein Start zustande und der Runner versucht es erst in der nächsten Runde erneut. | Abwarten; bei wiederholten Ausfällen `job:start-failed` bzw. `net:down` prüfen. |
 | `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Offene GitHub-Abhängigkeit, Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Blocker schließen, auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
 
 Regeln:
@@ -115,11 +117,11 @@ Regeln:
 - **Start.** Sobald der Job startet, setzt der Runner die Spalte des Jobs und leert den Schritt; danach zeigt das Board
   den normalen Schritt des Jobs (Architektur, Umsetzung, Tests). Der Eintrag in `wait-reasons.json` fällt weg.
 - **Freier Platz ist kein Fortschritt.** Ist ein Auftrag eingeplant, startet aber nicht (z. B. kein Netz im Container,
-  Startfehler), bleibt er in seiner Spalte ohne Schritt. Spalte und Label wechseln erst, wenn ein Job wirklich gestartet
-  ist bzw. ein Tor bestanden wurde.
-- Der Runner benötigt eine GitHub CLI mit `gh issue list --json parent,blockedBy` (geprüft mit 2.106.0).
+  Startfehler), bleibt er mit seinem Wartegrund in derselben Spalte. Ein Fortschrittsstatus setzt einen erfolgreichen
+  Start oder ein bestandenes Tor voraus.
+- Die GitHub-GraphQL-Abfrage benötigt die Felder `parent` und `blockedBy` (mit `gh` 2.106.0 geprüft).
   Eine fehlgeschlagene Repo-Abfrage startet dort keine Jobs. Nicht vollständig gelistete Abhängigkeiten blockieren vorsorglich.
-- `dependency`-Aufträge zählen nicht als wartende Warteschlange: Sie halten Improve nicht auf (`Plan.spare`) und
+- `dependency`-Aufträge zählen nicht als wartende Warteschlange: Sie halten Improve nicht auf und
   bekommen keine Wartemarke für die Alterung.
 - Ältere Boards bekommen die Schritte „Wartet: …“ beim Start des Runners automatisch ergänzt (einmalig, nur wenn
   Schritte fehlen). Die vorhandenen Schritte behalten dabei ihre IDs, gesetzte Werte auf den Items bleiben also stehen;
