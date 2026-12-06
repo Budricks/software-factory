@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
+import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
 
 export { readJobFile };
 
@@ -42,10 +43,17 @@ export type Config = {
    * Standard: an, ohne Neustart. restartCommand: einmaliger Neustart der Docker-VM pro Ausfall, z. B. ["colima", "restart", "factory"].
    */
   netCheck?: { enabled?: boolean; restartCommand?: string[] };
+  /** OpenAI-Modelle, die ein Issue wählen darf, und das Standardmodell. Leer/fehlend: OpenAI-Auswahl wird abgelehnt. */
+  openai?: { models?: string[]; defaultModel?: string };
+  /** Datei mit dem OpenAI-Schlüssel (Standard: /etc/software-factory/openai.key) */
+  openaiKeyFile?: string;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
-type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
+type Issue = {
+  number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
+  parent?: { number: number } | null; author?: { login: string } | null;
+};
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
@@ -136,7 +144,7 @@ export function redact(text: string): string {
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
-type IssueState = { lostRetries?: number };
+type IssueState = { lostRetries?: number; /** Festgehaltene Anbieterwahl (zusätzlich zum Bestätigungskommentar) */ selection?: ProviderSelection };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
@@ -174,6 +182,7 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
   for (let i = issue.comments.length - 1; i >= 0; i--) {
     if (!isFactoryComment(issue.comments[i])) continue;
     const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
+    if (m?.[1] === "provider") continue; // Bestätigung der Anbieterwahl ist kein Status
     if (m) return { status: m[1], phase: m[2] as Phase | undefined };
   }
   return null;
@@ -198,12 +207,13 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] 
 
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
   const args = ["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json"];
-  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent"])); }
+  // author: Eine Anbieterwahl im Issue-Text zählt nur, wenn der Autor berechtigt ist
+  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent,author"])); }
   catch (e) {
     // Ältere GitHub CLI kennt das Feld "parent" noch nicht
     if (!String(e).includes("parent")) throw e;
     log("gh:no-parent-field", { hint: "GitHub CLI aktualisieren (ab 2.94), sonst werden Sub-Issues nicht erkannt" });
-    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments"]));
+    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,author"]));
   }
 }
 
@@ -380,7 +390,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await docker(["rm", "-f", name]).catch(() => {});
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
   await docker(args, { ...processEnv, GH_TOKEN: ghToken });
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name });
+  log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
 }
 
 /**
@@ -399,6 +409,8 @@ export function dockerRunArgs(
   const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   // Nur abweichende Anbieter bekommen ein Label; fehlt es, wertet finish() den Lauf als Claude-Lauf aus
   const providerLabel = sel.provider === "claude" ? [] : ["--label", `sf.provider=${sel.provider}`];
+  // Der Job erfährt den Anbieter über PROVIDER; fehlt die Variable, ist es Claude (wie bisher)
+  const providerEnv = sel.provider === "claude" ? [] : ["-e", `PROVIDER=${sel.provider}`];
   return {
     args: [
       "run", "-d", "--name", name,
@@ -407,7 +419,7 @@ export function dockerRunArgs(
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
-      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
+      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv,
       "-e", "GH_TOKEN", ...p.env.flatMap((e) => ["-e", e]), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
       "-v", `${dir}:/work`, ...scenarioMount,
       job.image,
@@ -831,7 +843,30 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
     if (!(await net.ok())) { slots.free = 0; continue; }
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
-    // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird)
+
+    // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
+    const decision = decideSelection({
+      cfg, env: process.env, status: current, state: getState(cfg, repo, issue.number),
+      trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
+    }, issue);
+    if (decision.kind === "error") {
+      log("selection:error", { repo, issue: issue.number, error: decision.message });
+      await setStage(repo, issue, "failed");
+      await syncBoard(cfg, issue.url, "failed");
+      await comment(repo, issue.number, `failed:${phase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
+        `**Grund:** ${redact(decision.message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
+        `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
+        `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
+      continue;
+    }
+    const sel = decision.sel;
+    if (decision.confirm) {
+      // Vor dem ersten Lauf: Bestätigung im Issue (Quelle der Wahrheit) und im Runner-Zustand festhalten
+      await comment(repo, issue.number, "provider", confirmationBody(sel));
+      setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), selection: sel });
+      log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
+    }
+    // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
     if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${phase}`, resumeNotice({ ...resume, phase }));
 
     if (phase === "accept") {
@@ -839,9 +874,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const reworks = reworksSinceApproval(issue);
       const last = reworks >= cfg.maxReworks;
       await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`);
+        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel);
     } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl);
+      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, sel);
     }
     slots.free--;
   }

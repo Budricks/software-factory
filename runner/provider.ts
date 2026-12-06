@@ -1,7 +1,8 @@
 // Anbietervertrag: Wie ein Agent-Lauf eines Anbieters gestartet und ausgewertet wird.
 // Der Runner kennt nur diesen Vertrag; was anbieterspezifisch ist (Zugang, Modell, Ergebnisdateien), steckt im Adapter.
-// Claude ist die erste und derzeit einzige Implementierung. Beschreibung: docs/providers.md
+// Claude ist die erste Implementierung; OpenAI ist im Runner gewählt und geprüft, im Job aber noch nicht angebunden. Beschreibung: docs/providers.md
 
+import { accessSync, constants, statSync } from "node:fs";
 import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
 import type { Config } from "./main.ts";
@@ -66,7 +67,7 @@ export type Provider = {
   /** Benötigter Zugang (Namen der Umgebungsvariablen bzw. Dateien), für Doku und Meldungen */
   requiredAccess: string[];
   /** Prüft den Zugang vor dem Start. null = in Ordnung, sonst die Fehlermeldung. */
-  checkAccess(env: Env): string | null;
+  checkAccess(env: Env, cfg?: Config): string | null;
   containerEnv(cfg: Config, sel: ProviderSelection, env?: Env): ContainerEnv;
   readResult(jobDir: string): RunResult;
 };
@@ -110,7 +111,44 @@ const claude: Provider = {
   },
 };
 
-const PROVIDERS: Partial<Record<ProviderId, Provider>> = { claude };
+/** Ablageort des OpenAI-Schlüssels, falls die Config `openaiKeyFile` nicht setzt. */
+export const DEFAULT_OPENAI_KEY_FILE = "/etc/software-factory/openai.key";
+export const openaiKeyFile = (cfg?: Config) => cfg?.openaiKeyFile || DEFAULT_OPENAI_KEY_FILE;
+
+// OpenAI: Der Runner wählt, prüft den Zugang und startet den Job mit PROVIDER=openai und dem bestätigten Modell.
+// Den Arbeiter im Job, die Schlüsselübergabe (#9) und die Ergebnisauswertung (#7) ergänzen eigene Tickets;
+// bis dahin bricht der Job mit klarer Meldung ab (image/entrypoint.sh), nie still mit Claude.
+const openai: Provider = {
+  id: "openai",
+  label: "OpenAI-Arbeiter",
+  requiredAccess: ["openaiKeyFile"],
+  checkAccess(_env, cfg) {
+    const file = openaiKeyFile(cfg);
+    try {
+      if (!statSync(file).isFile()) return `OpenAI-Zugangsdatei ${file} ist keine normale Datei.`;
+      accessSync(file, constants.R_OK);
+    } catch {
+      return `OpenAI-Zugangsdatei ${file} fehlt oder ist nicht lesbar (Config: openaiKeyFile).`;
+    }
+    return null;
+  },
+  containerEnv: (cfg, sel) => ({
+    model: sel.model ?? cfg.openai?.defaultModel ?? "",
+    env: [],
+    args: [],
+    processEnv: {},
+  }),
+  readResult(jobDir) {
+    return {
+      isError: false, resultText: null, turns: null, durationMs: null, usage: null, costUsd: null, reportedModel: null,
+      errTail: readJobFile(join(jobDir, "openai.err"), 1500) ?? "",
+    };
+  },
+};
+
+const PROVIDERS: Partial<Record<ProviderId, Provider>> = { claude, openai };
+
+export const isProviderId = (v: string): v is ProviderId => v === "claude" || v === "openai";
 
 /** Anbieter aus einer gespeicherten Angabe (z. B. Container-Label). Fehlt sie, ist es Claude. */
 export const providerOf = (labels: { [k: string]: unknown } | undefined): ProviderId =>

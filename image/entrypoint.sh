@@ -1,12 +1,29 @@
 #!/usr/bin/env bash
 # Startet einen Factory-Job: Repo holen, Branch auschecken, Claude Code mit Playbook laufen lassen.
-# Erwartet: REPO, ISSUE, BRANCH, MODEL, WORKFLOW, GH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN (oder ANTHROPIC_API_KEY)
+# Erwartet: REPO, ISSUE, BRANCH, MODEL, WORKFLOW, GH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN (oder ANTHROPIC_API_KEY),
+# optional PROVIDER (claude = Standard; openai ist noch nicht angebunden und wird abgelehnt)
 # und /work/prompt.md (vom Runner geschrieben).
 set -euo pipefail
 
 log() { echo "[factory] $*"; }
 
 : "${REPO:?}" "${ISSUE:?}" "${BRANCH:?}"
+
+# Anbieter dieses Laufs (vom Runner bestätigt). Nicht gesetzt = Claude wie bisher. Alles andere wird abgelehnt,
+# bevor irgendetwas startet: kein stiller Wechsel zu Claude. Die Meldung landet in der Fehlerdatei, die der Runner auswertet.
+PROVIDER="${PROVIDER-claude}"
+WORK_DIR="${FACTORY_WORK:-/work}"
+reject_provider() {
+  echo "[factory] $2" >&2
+  echo "$2" >> "$WORK_DIR/$1" 2>/dev/null || true
+  exit 3
+}
+case "$PROVIDER" in
+  claude) ;;
+  openai) reject_provider openai.err "Anbieter OpenAI ist in diesem Job-Image noch nicht angebunden. Der Lauf wird abgebrochen, ohne auf Claude auszuweichen." ;;
+  *) reject_provider claude.err "Unbekannter Anbieter '$(printf '%s' "$PROVIDER" | tr -cd 'a-zA-Z0-9._-' | cut -c1-40)'. Erlaubt: claude, openai. Der Lauf wird abgebrochen." ;;
+esac
+
 MODEL="${MODEL:-opus}"
 export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept = unabhängige Abnahme
 WORKFLOW="${WORKFLOW:-starter-kit}"
