@@ -27,7 +27,7 @@ test("Ein wartendes Repo ohne laufenden Job bekommt den Platz vor einem bereits 
     candidates: [cand("a/a", 2), cand("a/a", 3), cand("c/c", 9)],
   }));
   assert.deepEqual(started(p), ["c/c#9", "a/a#2"]);
-  assert.deepEqual(p.waiting.map((w) => [w.candidate.issue, w.reason]), [[3, "global-limit"]]);
+  assert.deepEqual(p.waiting.map((w) => [w.candidate.issue, w.reason]), [[3, "next-round"]]);
 });
 
 /**
@@ -100,7 +100,7 @@ test("Zielprofil 8 global / 2 je Repo: beide Limits gelten gleichzeitig", () => 
 test("Ohne Projektlimit nutzt ein einzelnes Repo alle globalen Plätze (bisheriges Verhalten)", () => {
   const p = plan(input({ maxParallel: 2, candidates: [cand("a/a", 1), cand("a/a", 2), cand("a/a", 3)] }));
   assert.deepEqual(started(p), ["a/a#1", "a/a#2"]);
-  assert.deepEqual(p.waiting.map((w) => w.reason), ["global-limit"]);
+  assert.deepEqual(p.waiting.map((w) => w.reason), ["next-round"]);
 });
 
 test("Gesenkte Limits: mehr laufende Jobs als erlaubt startet nichts Neues, auch nicht durch Improve", () => {
@@ -205,4 +205,36 @@ test("Improve: bekommt nur einen Platz, der nach allen regulären Aufträgen fre
   assert.equal(busy.spare, 0);
   // Gesenktes Limit (mehr laufend als erlaubt): nie negativ
   assert.equal(plan(input({ maxParallel: 1, running: [{ repo: "a/a", issue: 1 }, { repo: "b/b", issue: 2 }] })).spare, 0);
+});
+
+// ---------- Wartegründe (siehe docs/scheduler.md, „Wartegründe“) ----------
+
+const reasons = (p: { waiting: { candidate: Candidate; reason: string }[] }) =>
+  Object.fromEntries(p.waiting.map((w) => [`${w.candidate.repo}#${w.candidate.issue}`, w.reason]));
+
+test("Wartegrund: genau ein Grund je nicht gestartetem Kandidaten – globales Limit, Projektlimit, nächste Runde, Abhängigkeit/Antwort", () => {
+  // Alle Plätze schon vor der Vergabe belegt → globales Limit (bzw. Projektlimit, wenn das Repo selbst voll ist)
+  const full = plan(input({
+    maxParallel: 2, maxParallelPerRepo: 1, running: [{ repo: "a/a", issue: 1 }, { repo: "b/b", issue: 2 }],
+    candidates: [cand("a/a", 3), cand("c/c", 4)],
+  }));
+  assert.deepEqual(started(full), []);
+  assert.deepEqual(reasons(full), { "a/a#3": "repo-limit", "c/c#4": "global-limit" });
+
+  // Plätze waren frei, gingen aber fair an andere → nächste faire Runde; Bekannte, nicht startfähige → Abhängigkeit/Antwort
+  const round = plan(input({
+    maxParallel: 3, running: [{ repo: "a/a", issue: 1 }],
+    candidates: [cand("a/a", 2), cand("a/a", 3), cand("c/c", 9)],
+    blocked: [cand("b/b", 5)],
+  }));
+  assert.deepEqual(started(round), ["c/c#9", "a/a#2"]);
+  assert.deepEqual(reasons(round), { "a/a#3": "next-round", "b/b#5": "dependency" });
+  assert.equal(round.waiting.length, 2, "kein Kandidat doppelt");
+});
+
+test("Wartegrund Abhängigkeit/Antwort: wird nie gestartet und hält Improve nicht auf", () => {
+  const p = plan(input({ maxParallel: 4, blocked: [cand("a/a", 1)], candidates: [cand("b/b", 2)] }));
+  assert.deepEqual(started(p), ["b/b#2"]);
+  assert.deepEqual(reasons(p), { "a/a#1": "dependency" });
+  assert.equal(p.spare, 3);
 });

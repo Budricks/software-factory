@@ -63,3 +63,33 @@ Zuordnung: `jobKind(phase, mode)` in `runner/scheduler.ts`; die Werte stehen in 
   Begründung: Improve läuft lange; sobald im betroffenen Repo ein Job endet, wäre der globale Platz sonst durch Improve
   belegt und der reguläre Auftrag müsste weiter warten. Die Improve-Anforderung (`improve-requested` bzw. das
   `everyDays`-Intervall) bleibt bestehen und wird ausgeführt, sobald die Warteschlange leer ist.
+
+## Wartegründe
+
+Bekommt ein Auftrag in einem Durchlauf keinen Platz, nennt der Runner genau **einen** Grund. Er steht
+
+- im Runner-Log: ein Eintrag `plan` je Durchlauf, z. B.
+  `{"event":"plan","start":["c/d#8"],"waiting":[{"job":"a/b#7","reason":"next-round"}]}`;
+- auf dem Board als **Schritt** des Items („Wartet: …“), in der Spalte, in der das Issue gerade steht.
+
+| Grund (`reason`) | Board-Schritt                  | Bedeutung                                                                                                   | Was hilft |
+|------------------|--------------------------------|-------------------------------------------------------------------------------------------------------------|-----------|
+| `global-limit`   | Wartet: globales Limit         | Schon vor der Vergabe waren alle globalen Plätze (`maxParallel`) belegt, durch Jobs oder Improve.           | Abwarten, bis ein Job endet. |
+| `repo-limit`     | Wartet: Projektlimit           | Das Repo hat bereits `maxParallelPerRepo` laufende Jobs. Hat Vorrang vor den anderen Gründen.               | Abwarten, bis ein Job dieses Repos endet. |
+| `next-round`     | Wartet: nächste Runde          | Es waren Plätze frei, sie gingen aber nach Reihum-Regel bzw. Priorität an andere Aufträge.                  | Nichts: der Auftrag rückt in einem folgenden Durchlauf nach (siehe „Priorität und Alterung“). |
+| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
+
+Regeln:
+
+- **Nur bei Änderung.** Der zuletzt geschriebene Grund je Auftrag steht in `dataDir/wait-reasons.json`
+  (`{"owner/repo#12": "approved:global-limit"}`, Spalte und Grund). Gleicher Grund in derselben Spalte → kein
+  Board-Aufruf, auch nicht nach einem Neustart des Runners. Das Log nennt den Grund trotzdem in jedem Durchlauf.
+- **Kein Issue-Kommentar.** Wartegründe erscheinen nie als Kommentar und ändern kein Status-Label.
+- **Start.** Sobald der Job startet, setzt der Runner die Spalte des Jobs und leert den Schritt; danach zeigt das Board
+  den normalen Schritt des Jobs (Architektur, Umsetzung, Tests). Der Eintrag in `wait-reasons.json` fällt weg.
+- **Freier Platz ist kein Fortschritt.** Ist ein Auftrag eingeplant, startet aber nicht (z. B. kein Netz im Container,
+  Startfehler), bleibt er in seiner Spalte ohne Schritt. Spalte und Label wechseln erst, wenn ein Job wirklich gestartet
+  ist bzw. ein Tor bestanden wurde.
+- `dependency`-Aufträge zählen nicht als wartende Warteschlange: Sie halten Improve nicht auf (`Plan.spare`) und
+  bekommen keine Wartemarke für die Alterung.
+- Ältere Boards bekommen die Schritte „Wartet: …“ beim Start des Runners automatisch ergänzt.

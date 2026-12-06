@@ -27,14 +27,21 @@ export function jobKind(phase: string, mode: string): JobKind {
 export type Candidate = { repo: string; issue: number; kind?: JobKind; waitingSince?: string };
 /** Ein laufender Job (Container), zählt gegen globales und Projektlimit. */
 export type RunningJob = { repo: string; issue: number };
-/** Warum ein Kandidat in diesem Durchlauf nicht startet. */
-export type WaitReason = "global-limit" | "repo-limit";
+/**
+ * Warum ein Auftrag in diesem Durchlauf nicht startet (genau ein Grund je Auftrag, Bedeutung: docs/scheduler.md, „Wartegründe“).
+ * global-limit: schon vor der Vergabe alle globalen Plätze belegt · repo-limit: sein Repo hat das Projektlimit erreicht ·
+ * next-round: es gab freie Plätze, die gingen aber nach Fairness/Priorität an andere · dependency: bekannt, aber nicht
+ * startfähig (wartet auf Antwort oder Abhängigkeit).
+ */
+export type WaitReason = "global-limit" | "repo-limit" | "next-round" | "dependency";
 
 export type PlanInput<C extends Candidate> = {
   /** Konfigurierte Repositories; ihre Reihenfolge entscheidet nur bei vollständigem Gleichstand. */
   repos: string[];
   /** Startfähige Aufträge aller Repos. Die Reihenfolge je Repo bestimmt der Planer (Priorität und Alterung). */
   candidates: C[];
+  /** Bekannte, aber nicht startfähige Aufträge (warten auf Antwort/Abhängigkeit). Starten nie, zählen nicht für `spare`. */
+  blocked?: C[];
   running: RunningJob[];
   /** Weitere belegte globale Plätze ohne Repo (z. B. ein laufender Verbesserungs-Lauf). */
   otherBusy?: number;
@@ -62,6 +69,7 @@ export function plan<C extends Candidate>(input: PlanInput<C>): Plan<C> {
   const load = new Map<string, number>();
   for (const r of input.running) load.set(r.repo, (load.get(r.repo) ?? 0) + 1);
   let free = input.maxParallel - input.running.length - (input.otherBusy ?? 0);
+  const hadFree = free > 0;
 
   // Innerhalb eines Repos: kleinste effektive Wartemarke zuerst (Priorität und Alterung), dann älteste Issue-Nummer
   const now = input.now ? Date.parse(input.now) : 0;
@@ -98,10 +106,13 @@ export function plan<C extends Candidate>(input: PlanInput<C>): Plan<C> {
   const waiting: Plan<C>["waiting"] = [];
   for (const [repo, rest] of queues) {
     for (const candidate of rest) {
-      waiting.push({ candidate, reason: (load.get(repo) ?? 0) >= perRepo ? "repo-limit" : "global-limit" });
+      const reason = (load.get(repo) ?? 0) >= perRepo ? "repo-limit" : hadFree ? "next-round" : "global-limit";
+      waiting.push({ candidate, reason });
     }
   }
-  return { start, waiting, spare: waiting.length ? 0 : Math.max(0, free) };
+  const spare = waiting.length ? 0 : Math.max(0, free);
+  for (const candidate of input.blocked ?? []) waiting.push({ candidate, reason: "dependency" });
+  return { start, waiting, spare };
 }
 
 /** Dauerhaft gespeicherte Wartemarken (dataDir/waiting-since.json), Schlüssel `repo#issue`. */

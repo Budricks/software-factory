@@ -345,15 +345,19 @@ test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbra
 
 // ---------- Faire Vergabe über alle Repos (Docker und GitHub simuliert) ----------
 
+const issueUrl = (repo: string, n: number) => `https://github.com/${repo}/issues/${n}`;
 type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[] };
 /**
  * Ein Durchlauf über mehrere Repos. `issues` je Repo, `running` sind laufende Job-Container.
  * Ein versuchter Start ist am angelegten Job-Ordner erkennbar (der Start selbst kann im Test am chown scheitern).
  */
-async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: string; issue: number }[], config: Partial<Config>) {
+async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: string; issue: number }[], config: Partial<Config>,
+  more?: (cmd: string[]) => { out: string; code?: number } | undefined) {
   const conf = cfg({ repos: Object.keys(issues), netCheck: { enabled: false }, ...config });
   const name = (r: { repo: string; issue: number }) => `sf-${r.repo.replace("/", "-")}-${r.issue}`;
   respond = (cmd) => {
+    const m = more?.(cmd);
+    if (m) return m;
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? running.map(name).join("\n") : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const r = running.find((x) => name(x) === cmd[2])!;
@@ -365,6 +369,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
       const list = issues[cmd[cmd.indexOf("-R") + 1]] ?? [];
       return { out: JSON.stringify(list.map((i) => ({
         ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
+        url: issueUrl(cmd[cmd.indexOf("-R") + 1], i.number),
         labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null,
       }))) };
     }
@@ -386,7 +391,7 @@ test("Vergabe: Kandidaten aller Repos zählen, ein Repo ohne laufenden Job kommt
   assert.deepEqual(r.attempted, ["c/d#8"]);
   const planned = r.logs.find((l) => l.event === "plan");
   assert.deepEqual(planned.start, ["c/d#8"]);
-  assert.deepEqual(planned.waiting, [{ job: "a/b#7", reason: "global-limit" }]);
+  assert.deepEqual(planned.waiting, [{ job: "a/b#7", reason: "next-round" }]);
 });
 
 test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidaten", async () => {
@@ -434,4 +439,91 @@ test("Improve: startet nicht, solange ein regulärer Auftrag wartet (auch nur am
   const idle = await tickRepos({ "a/b": [{ number: 7, status: "working" }] }, [{ repo: "a/b", issue: 7 }],
     { maxParallel: 3, maxParallelPerRepo: 1, factoryRepo: "x/factory", dataDir: requested(tmp()) });
   assert.ok(!existsSync(join(idle.config.dataDir, "improve-requested")), "Improve wurde versucht");
+});
+
+// ---------- Wartegründe auf dem Board (GitHub-Projekt simuliert) ----------
+
+import { initBoard, resetBoardCache } from "./main.ts";
+
+// Board mit allen Spalten und Schritten; Options-IDs sind lesbar: "S:<Spalte>", "T:<Schritt>". Item-ID = "item:<url>".
+const boardRespond = (cmd: string[]) => {
+  if (cmd[0] !== "gh" || cmd[1] !== "project") return undefined;
+  if (cmd[2] === "view") return { out: JSON.stringify({ id: "P", title: "Board" }) };
+  if (cmd[2] === "field-list") {
+    const opts = (p: string, names: string[]) => names.map((n) => ({ id: `${p}:${n}`, name: n }));
+    return { out: JSON.stringify({ fields: [
+      { id: "F-status", name: "Status", options: opts("S", ["Neu", "In Prüfung", "Rückfrage", "Abgelehnt", "Freigegeben", "In Arbeit", "Abnahme", "Review", "Fertig", "Fehlgeschlagen"]) },
+      { id: "F-step", name: "Schritt", options: opts("T", ["Architektur", "Umsetzung", "Tests", "Wartet: globales Limit", "Wartet: Projektlimit", "Wartet: nächste Runde", "Wartet: Abhängigkeit/Antwort"]) },
+    ] }) };
+  }
+  if (cmd[2] === "item-add") return { out: JSON.stringify({ id: `item:${cmd[cmd.indexOf("--url") + 1]}` }) };
+  return { out: "" };
+};
+const project = { owner: "o", number: 1 };
+/** Board-Aufrufe für ein Issue: gesetzte Option je item-edit ("clear" fürs Leeren), "add" für item-add. */
+function boardCalls(cs: Call[], repo: string, n: number) {
+  const url = issueUrl(repo, n);
+  return cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "project" &&
+    (x.cmd.includes(`item:${url}`) || (x.cmd[2] === "item-add" && x.cmd.includes(url))))
+    .map((x) => x.cmd[2] === "item-add" ? "add" : x.cmd.includes("--clear") ? "clear" : x.cmd[x.cmd.indexOf("--single-select-option-id") + 1]);
+}
+async function freshBoard() {
+  respond = boardRespond;
+  await initBoard(cfg({ project }));
+  respond = null;
+  resetBoardCache();
+}
+
+test("Wartegrund: steht im Log und als Schritt auf dem Board, nur bei Änderung geschrieben (auch nach Neustart)", async () => {
+  await freshBoard();
+  const dataDir = tmp();
+  const conf = { project, dataDir, maxParallel: 1, maxParallelPerRepo: 1 };
+  // Der einzige Platz ist durch c/d#8 belegt → a/b#7 wartet am globalen Limit
+  const elsewhere = () => tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, boardRespond);
+  const first = await elsewhere();
+  assert.deepEqual(first.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#7", reason: "global-limit" }]);
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: globales Limit"]);
+  assert.equal(ghWrites(calls).filter((x) => x.cmd.includes("comment")).length, 0, "kein Issue-Kommentar für Wartegründe");
+
+  // Gleicher Grund im nächsten Durchlauf und nach einem Neustart des Runners (Speicher leer) → kein Board-Aufruf
+  await elsewhere();
+  assert.deepEqual(boardCalls(calls, "a/b", 7), []);
+  resetBoardCache();
+  const again = await elsewhere();
+  assert.deepEqual(boardCalls(calls, "a/b", 7), []);
+  assert.ok(again.logs.some((l) => l.event === "plan"), "Log-Eintrag trotzdem in jedem Durchlauf");
+
+  // Grund ändert sich: jetzt läuft a/b#6 → Projektlimit, genau ein neuer Schritt
+  await tickRepos({ "a/b": [{ number: 6, status: "working" }, { number: 7 }] }, [{ repo: "a/b", issue: 6 }], conf, boardRespond);
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: Projektlimit"]);
+
+  // Job läuft: Wartegrund verschwindet, der normale Schritt des Jobs steht auf dem Board
+  const jobDir = join(dataDir, "jobs", "a__b__7");
+  mkdirSync(jobDir, { recursive: true });
+  writeFileSync(join(jobDir, "status.json"), '{"status":"working","step":"implementing"}');
+  await tickRepos({ "a/b": [{ number: 7, status: "working" }] }, [{ repo: "a/b", issue: 7 }], conf, boardRespond);
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["S:In Arbeit", "T:Umsetzung"]);
+  assert.ok(!("a/b#7" in JSON.parse(readFileSync(join(dataDir, "wait-reasons.json"), "utf8"))));
+});
+
+test("Wartegrund Antwort: Rückfrage ohne Antwort steht als Abhängigkeit/Antwort auf dem Board und startet nicht", async () => {
+  await freshBoard();
+  const r = await tickRepos({ "a/b": [{ number: 1, status: "question", comments: [] }] }, [], { project, maxParallel: 2 }, boardRespond);
+  assert.deepEqual(r.attempted, []);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#1", reason: "dependency" }]);
+  assert.deepEqual(boardCalls(calls, "a/b", 1), ["add", "S:Rückfrage", "T:Wartet: Abhängigkeit/Antwort"]);
+});
+
+test("Freier Platz ohne gestarteten Job setzt keinen Fortschritts- oder Erfolgsstatus", async () => {
+  await freshBoard();
+  resetNetState();
+  // Platz frei, a/b#7 ist eingeplant, aber der Start unterbleibt (kein Netz im Container)
+  const r = await tickRepos({ "a/b": [{ number: 7 }] }, [], { project, maxParallel: 2, netCheck: {} },
+    (cmd) => isNetProbe(cmd) ? netOut("000") : boardRespond(cmd));
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["a/b#7"]);
+  assert.ok(!r.logs.some((l) => l.event === "job:started"));
+  assert.equal(ghWrites(calls).length, 0, "kein Label-Wechsel, kein Kommentar");
+  const progress = ["S:In Prüfung", "S:In Arbeit", "S:Abnahme", "S:Review", "S:Fertig"];
+  const written = boardCalls(calls, "a/b", 7);
+  assert.ok(!written.some((o) => progress.includes(o) || o.startsWith("T:")), String(written));
 });
