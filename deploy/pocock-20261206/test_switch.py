@@ -19,6 +19,10 @@ NEW_IMAGE = 'sha256:' + 'd' * 64
 
 
 class SwitchTests(unittest.TestCase):
+    def test_docker_host_is_fixed_independent_of_root_context(self):
+        self.assertEqual(sw.DOCKER, ['/opt/homebrew/bin/docker', '--host',
+                                    'unix:///Users/thomasswiderski/.colima/factory/docker.sock'])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = Path(self.tmp.name).resolve()

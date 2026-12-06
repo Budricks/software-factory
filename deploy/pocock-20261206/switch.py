@@ -19,7 +19,7 @@ import tempfile
 REPO = Path('/Users/thomasswiderski/software-factory')
 CONFIG = REPO / 'config/config.json'
 SERVICE = 'system/de.rt-holding.software-factory'
-DOCKER = ['/opt/homebrew/bin/docker', '--context', 'colima-factory']
+DOCKER = ['/opt/homebrew/bin/docker', '--host', 'unix:///Users/thomasswiderski/.colima/factory/docker.sock']
 GIT = ['/usr/bin/git', '-C', str(REPO)]
 LOCK = Path('/var/run/factory-pocock-switch.lock')
 SHA = re.compile(r'[0-9a-f]{40}\Z')
