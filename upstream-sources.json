@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "sources": [
+    {
+      "id": "factory",
+      "repository": "AlexPEClub/software-factory",
+      "ref": "main",
+      "kind": "fork-base",
+      "baseline": "65d11b6ec0340c46f2ce0927f6cb6d004481676c"
+    },
+    {
+      "id": "pocock",
+      "repository": "mattpocock/skills",
+      "ref": "main",
+      "kind": "build-pin",
+      "baseline": "dockerfile:MATT_SKILLS_REF"
+    },
+    {
+      "id": "starter-kit",
+      "repository": "AlexPEClub/ai-coding-starter-kit",
+      "ref": "main",
+      "kind": "reference-only",
+      "baseline": "21a97bb597aab7f0376fe82eb7db9e7e17d455c3"
+    },
+    {
+      "id": "template",
+      "repository": "AlexPEClub/factory-template",
+      "ref": "main",
+      "kind": "template-only",
+      "baseline": "e44c850e3130636d0d3574d1aa407a7d9a2c76ff"
+    }
+  ]
+}
