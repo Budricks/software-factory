@@ -27,6 +27,8 @@ import { appendFileSync, writeFileSync } from "node:fs";
 import { backoffMs, classifyHttpError, retryAfterMs, scrub, type ErrorKind } from "./errors.ts";
 import { buildToolEnv, createExecutor, type CommandExecutor } from "./exec.ts";
 import { executeTool, TOOL_DEFINITIONS, truncate } from "./tools.ts";
+import { chatRequest, chatResponse } from "./chat.ts";
+import { loopbackOrigin, MODEL_ALIAS } from "../selfhosted/profile.ts";
 
 export type { ErrorKind };
 
@@ -47,6 +49,7 @@ export const DEFAULT_LIMITS: Limits = {
 };
 
 export type WorkerOptions = {
+  protocol?: "responses" | "vllm";
   baseUrl?: string;            // Pflicht im Testmodus; sonst https://api.openai.com
   apiKey: string;
   model: string;
@@ -163,7 +166,9 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   const sleep = opts.sleep ?? realSleep;
   const started = now();
   const limits: Limits = { ...DEFAULT_LIMITS, ...(opts.limits ?? {}) };
-  const baseUrl = resolveBaseUrl(opts.baseUrl);
+  const chat = opts.protocol === "vllm";
+  const baseUrl = chat ? loopbackOrigin(opts.baseUrl) : resolveBaseUrl(opts.baseUrl);
+  if (chat && opts.model !== MODEL_ALIAS) throw new Error("Selfhosting-Modell nicht freigegeben.");
   const deadline = started + limits.maxDurationMs;
   const exec = opts.exec ?? createExecutor(opts.wrapperPrefix ?? []);
   const toolEnv = opts.toolEnv ?? buildToolEnv(process.env);
@@ -175,9 +180,10 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   };
 
   const acc: Acc = { input: 0, cached: 0, output: 0, reasoning: 0, total: 0, parts: 0, unknownParts: 0 };
-  const input: any[] = [{ role: "user", content: opts.prompt }];
+  const input: any[] = [{ role: "user", content: chat ? clean(opts.prompt) : opts.prompt }];
   let turns = 0;
   let retries = 0;
+  let uncountedChatAttempts = 0;
   let reportedModel: string | null = null;
   let lastText = "";
 
@@ -186,8 +192,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     const resultText = clean(text);
     const result: RunResult = {
       isError, resultText, turns, durationMs: now() - started,
-      usage: finalUsage(acc), usageComplete: acc.parts > 0 && acc.unknownParts === 0,
-      usageParts: acc.parts, usageUnknownParts: acc.unknownParts, costUsd: null, reportedModel,
+      usage: finalUsage(acc), usageComplete: acc.parts > 0 && acc.unknownParts === 0 && uncountedChatAttempts === 0,
+      usageParts: acc.parts + uncountedChatAttempts, usageUnknownParts: acc.unknownParts + uncountedChatAttempts, costUsd: null, reportedModel,
       ...(stopReason !== "completed" ? { errorKind: kind ?? ERROR_KIND[stopReason] } : {}),
       errTail: isError ? resultText.slice(-1500) : "",
       stopReason, retries,
@@ -212,7 +218,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     let res: Response;
     let text: string;
     try {
-      res = await fetch(`${baseUrl}/v1/responses`, {
+      res = await fetch(`${baseUrl}${chat ? '/v1/chat/completions' : '/v1/responses'}`, {
+        ...(chat ? { redirect: 'manual' } as const : {}),
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${opts.apiKey}` },
         body: JSON.stringify(body),
@@ -222,6 +229,9 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     } catch (e: any) {
       if (e?.name === "TimeoutError") return transient("timeout", "timeout", `Zeitüberschreitung des API-Aufrufs (nach ${timeoutMs} ms)`);
       return transient("api", "api_error", `Verbindung abgebrochen oder API nicht erreichbar: ${e?.cause?.code ?? e?.message ?? e}`);
+    }
+    if (chat && res.status >= 300 && res.status < 400) {
+      return { ok: false, kind: 'request', retry: false, stopReason: 'api_error', message: 'Selfhosting-Weiterleitung blockiert.', waitMs: null };
     }
     if (!res.ok) {
       let err: any = null;
@@ -237,6 +247,10 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     try { resp = JSON.parse(text); } catch {
       return transient("api", "bad_response", "API-Antwort ist kein gültiges JSON (beschädigt oder unvollständig übertragen)");
     }
+    if (chat) {
+      const parsed = chatResponse(resp, opts.model, opts.apiKey);
+      return parsed ? { ok: true, resp: parsed } : transient('api', 'bad_response', 'Ungültige vLLM-Chat-Antwort');
+    }
     if (!resp || typeof resp !== "object" || !Array.isArray(resp.output)) return transient("api", "bad_response", "API-Antwort ohne output-Liste");
     return { ok: true, resp };
   };
@@ -250,7 +264,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     }
     if (deadline - now() <= 0) return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms).`);
 
-    const body = {
+    const body = chat ? chatRequest(opts.model, clean(opts.instructions), input) : {
       model: opts.model, instructions: opts.instructions, input, tools: TOOL_DEFINITIONS,
       parallel_tool_calls: true, store: false, include: ["reasoning.encrypted_content"],
     };
@@ -260,6 +274,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     for (let n = 0; ; n++) {
       const a = await attempt(body, turns);
       if (a.ok) { resp = a.resp; break; }
+      if (chat) uncountedChatAttempts++;
       if (now() >= deadline) {
         return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms) während des API-Aufrufs. Letzter Fehler: ${a.message}`);
       }

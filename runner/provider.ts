@@ -9,10 +9,12 @@ import { readJobFile } from "./jobfile.ts";
 import type { Config } from "./main.ts";
 import { fromClaudeUsage, fromWorkerUsage, type Usage } from "./usage.ts";
 
-export type ProviderId = "claude" | "openai";
+import { MODEL_ALIAS, simulationEndpoint } from "../image/selfhosted/profile.ts";
+
+export type ProviderId = "claude" | "openai" | "selfhosted";
 
 /** Auswahl für einen Lauf. Ohne Angabe gilt Claude mit dem Modell aus der Config. */
-export type ProviderSelection = { provider: ProviderId; model?: string };
+export type ProviderSelection = { provider: ProviderId; model?: string; endpoint?: string };
 export const DEFAULT_SELECTION: ProviderSelection = { provider: "claude" };
 
 /** Verbrauch eines Laufs, normalisiert (Zählweise siehe usage.ts). Was der Anbieter nicht meldet, ist null (unbekannt), nie 0. */
@@ -196,9 +198,23 @@ const openai: Provider = {
   },
 };
 
-const PROVIDERS: Partial<Record<ProviderId, Provider>> = { claude, openai };
+const selfhosted: Provider = {
+  id: "selfhosted", label: "Selfhosting-Arbeiter (Simulation)", requiredAccess: [],
+  checkAccess(_env, cfg) {
+    try { simulationEndpoint(cfg?.selfhosted); return null; } catch (e) { return (e as Error).message; }
+  },
+  containerEnv(cfg, sel) {
+    const endpoint = simulationEndpoint(cfg.selfhosted);
+    if (sel.model !== MODEL_ALIAS || sel.endpoint !== endpoint) throw new Error("Selfhosting-Modell oder festgehaltener Endpoint nicht freigegeben.");
+    return { model: MODEL_ALIAS, env: [], processEnv: {}, args: ["--user", "0:0", "--cap-drop", "ALL",
+      "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL", "--security-opt", "no-new-privileges", "-e", `SELFHOSTED_ENDPOINT=${endpoint}`] };
+  },
+  readResult: openai.readResult, // Gemeinsames Worker-Ergebnisformat und gleiche Dateinamen; kein Responses-Aufruf.
+};
 
-export const isProviderId = (v: string): v is ProviderId => v === "claude" || v === "openai";
+const PROVIDERS: Record<ProviderId, Provider> = { claude, openai, selfhosted };
+
+export const isProviderId = (v: string): v is ProviderId => v === "claude" || v === "openai" || v === "selfhosted";
 
 /** Anbieter aus einer gespeicherten Angabe (z. B. Container-Label). Fehlt sie, ist es Claude; ein unbekannter Wert ist ein Fehler. */
 export function providerOf(labels: { [k: string]: unknown } | undefined): ProviderId {

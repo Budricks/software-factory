@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { buildToolEnv } from "./exec.ts";
 import { DEFAULT_LIMITS, resolveBaseUrl, runWorker } from "./worker.ts";
+import { loopbackOrigin, MODEL_ALIAS, SIMULATION_KEY } from "../selfhosted/profile.ts";
 
 function die(msg: string): never {
   process.stderr.write(`openai-worker: ${msg}\n`);
@@ -42,7 +43,7 @@ async function main() {
     ({ values } = parseArgs({
       options: {
         "model": { type: "string" }, "prompt-file": { type: "string" }, "instructions-file": { type: "string" },
-        "work-dir": { type: "string" }, "base-url": { type: "string" },
+        "work-dir": { type: "string" }, "base-url": { type: "string" }, "vllm-simulation": { type: "boolean" },
         "result-file": { type: "string" }, "log-file": { type: "string" },
         "max-steps": { type: "string" }, "max-duration-s": { type: "string" }, "tool-timeout-s": { type: "string" },
         "max-tool-output": { type: "string" }, "max-tokens": { type: "string" },
@@ -60,10 +61,12 @@ async function main() {
   // Keine Vorgabepfade unter /work: der Aufrufer (Entrypoint, Tests) nennt alle Schreibziele ausdrücklich.
   for (const o of ["work-dir", "result-file", "log-file"]) if (!values[o]) die(`--${o} fehlt`);
 
+  const chat = values["vllm-simulation"] === true;
   let baseUrl: string;
-  try { baseUrl = resolveBaseUrl(values["base-url"]); } catch (e) { die((e as Error).message); }
+  try { baseUrl = chat ? loopbackOrigin(values["base-url"]) : resolveBaseUrl(values["base-url"]); } catch (e) { die((e as Error).message); }
+  if (chat && values.model !== MODEL_ALIAS) die("Selfhosting-Modell nicht freigegeben");
 
-  const apiKey = (await readStdin()).split(/\r?\n/)[0].trim();
+  const apiKey = chat ? SIMULATION_KEY : (await readStdin()).split(/\r?\n/)[0].trim();
   // Leerer Schlüssel: runWorker schreibt eine Ergebnisdatei (errorKind access) ohne API-Aufruf, damit der Runner eine klare Meldung hat
   delete process.env.OPENAI_API_KEY; // falls doch vorhanden: nicht weiterreichen
 
@@ -92,7 +95,7 @@ async function main() {
   const read = (f: string) => { try { return readFileSync(f, "utf8"); } catch (e) { die(`${f} nicht lesbar: ${(e as NodeJS.ErrnoException).code}`); } };
 
   const result = await runWorker({
-    baseUrl, apiKey, model: values.model,
+    baseUrl, apiKey, model: values.model, ...(chat ? { protocol: 'vllm' as const } : {}),
     prompt: read(values["prompt-file"]),
     instructions: values["instructions-file"] ? read(values["instructions-file"]) : "",
     workDir: values["work-dir"],

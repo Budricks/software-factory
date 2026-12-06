@@ -13,6 +13,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeApi, respond, functionCall, message } from "./fake-api.ts";
+import { MODEL_ALIAS, SIMULATION_KEY } from "../selfhosted/profile.ts";
 
 const isRoot = process.getuid?.() === 0;
 const ENTRYPOINT = join(import.meta.dirname, "..", "entrypoint.sh");
@@ -162,4 +163,36 @@ test("Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen
     assert.equal(r.calls, 0, bad);
     assert.match(readFileSync(join(r.work, "openai.err"), "utf8"), /Ungültige Grenzen/, bad);
   }
+});
+
+test("Selfhosting-Entrypoint: Chat statt Responses, Phasenanweisung und keine weitergereichten Zugänge",
+  { skip: isRoot && !hasPwuser ? "als root nur im Job-Image (Nutzer pwuser fehlt)" : false }, async t => {
+  const d = mkdtempSync(join(tmpdir(), "sf-entry-chat-"));
+  const work = join(d, "work"), home = join(d, "home");
+  for (const x of [work, home]) mkdirSync(x);
+  if (isRoot) for (const x of [d, work, home]) chmodSync(x, 0o777);
+  writeFileSync(join(work, "prompt.md"), "Nur lokal prüfen.");
+  writeFileSync(join(d, "playbook.md"), "Test-Playbook.");
+  const bin = fakeBin(d, bareRepo(d));
+  const chat = (message: object, finish_reason: string) => ({ model: MODEL_ALIAS, choices: [{ index: 0, finish_reason, message: { role: "assistant", ...message } }] });
+  const api = await startFakeApi([
+    chat({ content: null, tool_calls: [{ id: "check-env", type: "function", function: {
+      name: "run_command", arguments: JSON.stringify({ command: 'test -z "$SELFHOSTED_MODEL_KEY$RUNPOD_API_KEY$OPENAI_API_KEY"' }),
+    } }] }, "tool_calls"),
+    chat({ content: "fertig" }, "stop"),
+  ], "/v1/chat/completions");
+  t.after(() => api.close());
+  const r = await run({ PATH: `${bin}:${process.env.PATH}`, HOME: home, FACTORY_WORK: work,
+    REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: MODEL_ALIAS, PHASE: "accept", MODE: "new", WORKFLOW: "pocock",
+    PROVIDER: "selfhosted", GH_TOKEN: "ghs_synthetisch", SELFHOSTED_ENDPOINT: api.baseUrl,
+    OPENAI_WORKER_TEST_MODE: "1", OPENAI_BASE_URL: "http://127.0.0.1:1", FACTORY_PLAYBOOK: join(d, "playbook.md"),
+    SELFHOSTED_MODEL_KEY: KEY, RUNPOD_API_KEY: KEY, OPENAI_API_KEY: KEY,
+  });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(api.calls, 2);
+  const [first, second] = api.requests;
+  assert.equal(first.headers.authorization, `Bearer ${SIMULATION_KEY}`);
+  assert.match(first.body.messages[1].content, /Anweisung für diesen Lauf: Abnahme/);
+  assert.match(second.body.messages.at(-1).content, /exit_code: 0/);
+  assert.doesNotMatch([r.out, first.rawBody, second.rawBody, readFileSync(join(work, "openai.jsonl"), "utf8")].join("\n"), new RegExp(KEY.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });

@@ -16,7 +16,7 @@ export type CommandResult = { exitCode: number | null; signal: string | null; st
 export type CommandExecutor = (spec: CommandSpec) => Promise<CommandResult>;
 
 /** Namen, die nie in eine Werkzeug-Umgebung gelangen, egal was konfiguriert ist. */
-const FORBIDDEN_ENV = /^(OPENAI_API_KEY|OPENAI_.*KEY.*|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)$/i;
+const FORBIDDEN_ENV = /^(OPENAI_.*KEY.*|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|RUNPOD_.*|SELFHOSTED_.*)$/i;
 
 /**
  * Baut die Umgebung für Werkzeuge: feste Grundwerte + ausdrücklich freigegebene Namen aus `source`.

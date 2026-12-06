@@ -40,7 +40,7 @@ export type FakeApi = {
 const isReply = (x: any): x is FakeReply =>
   x && typeof x === "object" && !("output" in x) && ("status" in x || "body" in x || "raw" in x || "delayMs" in x || "destroy" in x || "partial" in x);
 
-export async function startFakeApi(script: ScriptStep[]): Promise<FakeApi> {
+export async function startFakeApi(script: ScriptStep[], expectedPath = "/v1/responses"): Promise<FakeApi> {
   const requests: FakeRequest[] = [];
   let next = 0;
   const server = createServer((req, res) => {
@@ -53,7 +53,7 @@ export async function startFakeApi(script: ScriptStep[]): Promise<FakeApi> {
       const fr: FakeRequest = { method: req.method ?? "", path: req.url ?? "", headers: req.headers, body, rawBody };
       requests.push(fr);
       let reply: FakeReply;
-      if (fr.method !== "POST" || fr.path !== "/v1/responses") {
+      if (fr.method !== "POST" || fr.path !== expectedPath) {
         reply = { status: 404, body: { error: { message: `Nachbau kennt ${fr.method} ${fr.path} nicht`, code: "not_found" } } };
       } else if (next >= script.length) {
         reply = { status: 500, body: { error: { message: "Skript des Nachbaus erschöpft", code: "fake_script_exhausted" } } };
