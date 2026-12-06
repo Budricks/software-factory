@@ -249,6 +249,15 @@ test("fehlender Verbrauch bleibt unbekannt (null), nie 0", async () => {
   });
 });
 
+test("fehlende Cache-/Reasoning-Angabe in einem Aufruf bleibt unbekannt (null), nicht 0", async () => {
+  const bare = { input_tokens: 50, output_tokens: 5, total_tokens: 55 };
+  await withApi([respond([functionCall("list_files", { path: "." })], { usage: usage(100, 10, { cached: 20, reasoning: 3 }) }),
+    respond([message("ok")], { usage: bare as any })], async (api, work) => {
+    const r = await runWorker(base(api, work));
+    assert.deepEqual(r.usage, { inputTokens: 150, outputTokens: 15, cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null, totalTokens: 165 });
+  });
+});
+
 test("unvollständige Antwort endet mit Ursache incomplete", async () => {
   await withApi([respond([message("halb")], { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } })], async (api, work) => {
     const r = await runWorker(base(api, work));

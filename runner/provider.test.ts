@@ -41,7 +41,7 @@ test("Claude: Ergebnis aus der letzten Zeile von claude.jsonl im einheitlichen F
   writeFileSync(join(d, "claude.err"), "warnung");
   assert.deepEqual(claude.readResult(d), {
     isError: false, resultText: "fertig", turns: 12, durationMs: 125000, costUsd: 1.5,
-    usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 5, cacheWriteTokens: 7 },
+    usage: { inputTokens: 112, cachedInputTokens: 5, cacheWriteTokens: 7, outputTokens: 20, reasoningTokens: null, totalTokens: 132 },
     reportedModel: "claude-opus-4-1", errTail: "warnung",
   });
 });
@@ -84,4 +84,31 @@ test("OpenAI: Abbruchmeldung des Jobs (openai.err) erreicht die Auswertung; kein
   assert.match(r.errTail, /noch nicht angebunden/);
   assert.equal(r.usage, null);
   assert.equal(r.costUsd, null);
+});
+
+test("OpenAI: Ergebnis aus openai-result.json (Arbeiter-Format) im einheitlichen Format", () => {
+  const d = tmp();
+  writeFileSync(join(d, "openai-result.json"), JSON.stringify({
+    isError: true, resultText: "Abbruch: Tokenbudget erschöpft", turns: 4, durationMs: 9000,
+    usage: { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 1000, cacheWriteTokens: null, reasoningTokens: 200, totalTokens: 1500 },
+    costUsd: null, reportedModel: "gpt-test-2026", errorKind: "other", errTail: "Abbruch: Tokenbudget erschöpft", stopReason: "token_budget",
+  }));
+  writeFileSync(join(d, "openai.err"), "stderr des Arbeiters");
+  assert.deepEqual(getProvider("openai").readResult(d), {
+    isError: true, resultText: "Abbruch: Tokenbudget erschöpft", turns: 4, durationMs: 9000, costUsd: null,
+    usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 },
+    reportedModel: "gpt-test-2026", errorKind: "other", errTail: "stderr des Arbeiters\nAbbruch: Tokenbudget erschöpft",
+  });
+});
+
+test("OpenAI: kaputte Ergebnisdatei → unbekannt, Fehlerausgabe aus openai.err; unbekannte Fehlerart wird nicht übernommen", () => {
+  const d = tmp();
+  writeFileSync(join(d, "openai-result.json"), "{kaputt");
+  writeFileSync(join(d, "openai.err"), "abgestürzt");
+  const r = getProvider("openai").readResult(d);
+  assert.deepEqual(r, { isError: false, resultText: null, turns: null, durationMs: null, usage: null, costUsd: null, reportedModel: null, errTail: "abgestürzt" });
+  writeFileSync(join(d, "openai-result.json"), JSON.stringify({ isError: true, errorKind: "erfunden", costUsd: 5 }));
+  const r2 = getProvider("openai").readResult(d);
+  assert.equal(r2.errorKind, "other");
+  assert.equal(r2.costUsd, null, "Die Responses API meldet keine Kosten; ein Betrag in der Datei wird nicht als Abrechnung übernommen");
 });

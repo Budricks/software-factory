@@ -90,7 +90,8 @@ export function resolveBaseUrl(baseUrl: string | undefined, env: NodeJS.ProcessE
   return (baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
 }
 
-type Acc = { input: number; cached: number; output: number; reasoning: number; total: number; unknown: boolean };
+// cached/reasoning: null, sobald ein Aufruf den Anteil nicht meldet (unbekannt statt 0)
+type Acc = { input: number; cached: number | null; output: number; reasoning: number | null; total: number; unknown: boolean };
 
 function addUsage(acc: Acc, u: any) {
   if (!u || typeof u !== "object" || typeof u.input_tokens !== "number" || typeof u.output_tokens !== "number") {
@@ -99,8 +100,9 @@ function addUsage(acc: Acc, u: any) {
   }
   acc.input += u.input_tokens;
   acc.output += u.output_tokens;
-  acc.cached += u.input_tokens_details?.cached_tokens ?? 0;
-  acc.reasoning += u.output_tokens_details?.reasoning_tokens ?? 0;
+  const cached = u.input_tokens_details?.cached_tokens, reasoning = u.output_tokens_details?.reasoning_tokens;
+  acc.cached = acc.cached !== null && typeof cached === "number" ? acc.cached + cached : null;
+  acc.reasoning = acc.reasoning !== null && typeof reasoning === "number" ? acc.reasoning + reasoning : null;
   acc.total += typeof u.total_tokens === "number" ? u.total_tokens : u.input_tokens + u.output_tokens;
 }
 

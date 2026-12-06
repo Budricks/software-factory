@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
+import { estimateCost, type Pricing } from "./usage.ts";
 
 export { readJobFile };
 
@@ -46,6 +47,11 @@ export type Config = {
   openai?: { models?: string[]; defaultModel?: string };
   /** Datei mit dem OpenAI-Schlüssel (Standard: /etc/software-factory/openai.key) */
   openaiKeyFile?: string;
+  /**
+   * Preistabelle für Kostenschätzungen (USD je 1 Mio. Tokens) je Modellname, mit Quelle und Stand.
+   * Fehlt sie oder das Modell, bleibt die Schätzung unbekannt. Beschreibung: docs/providers.md (Verbrauchsausweis)
+   */
+  pricing?: Pricing;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -53,7 +59,7 @@ type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
   parent?: { number: number } | null; author?: { login: string } | null;
 };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -291,6 +297,12 @@ const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
 const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
 
+/** MODEL aus der Container-Umgebung (nur dieser Wert wird gelesen, keine Zugangswerte). */
+const modelOf = (env: unknown): string | undefined => {
+  const e = Array.isArray(env) ? env.find((x) => typeof x === "string" && x.startsWith("MODEL=")) : undefined;
+  return e ? e.slice("MODEL=".length) || undefined : undefined;
+};
+
 async function listContainers(): Promise<Container[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Container[] = [];
@@ -301,6 +313,7 @@ async function listContainers(): Promise<Container[]> {
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
       provider: providerOf(info.Config.Labels),
+      model: modelOf(info.Config.Env),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -462,6 +475,17 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
   const ended = !problem;
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
+  // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
+  const requestedModel = c.model ?? getState(cfg, c.repo, c.issue).selection?.model
+    ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
+  const estimate = estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
+  const usageReport = {
+    provider: provider.id, requestedModel, reportedModel: result.reportedModel,
+    job: `${c.repo}#${c.issue}`, runId: `${c.name}@${c.startedAt}`,
+    usage: result.usage, costEstimateUsd: estimate?.costEstimateUsd ?? null,
+    ...(estimate ? { priceModel: estimate.priceModel, priceSource: estimate.priceSource, priceDate: estimate.priceDate } : {}),
+    ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+  };
 
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
@@ -477,7 +501,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
       result: result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
-      turns: result.turns, costUsd: result.costUsd, errTail,
+      turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
@@ -485,7 +509,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.turns, costUsd: result.costUsd, model: cfg.model,
+    // model: bei Claude wie bisher das Config-Modell; bei anderen Anbietern das angeforderte Modell
+    turns: result.turns, costUsd: result.costUsd, model: provider.id === "claude" ? cfg.model : requestedModel, ...usageReport,
   }) + "\n");
 
   if (ended) {

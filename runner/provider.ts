@@ -6,6 +6,7 @@ import { accessSync, constants, statSync } from "node:fs";
 import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
 import type { Config } from "./main.ts";
+import { fromClaudeUsage, fromWorkerUsage, type Usage } from "./usage.ts";
 
 export type ProviderId = "claude" | "openai";
 
@@ -13,16 +14,12 @@ export type ProviderId = "claude" | "openai";
 export type ProviderSelection = { provider: ProviderId; model?: string };
 export const DEFAULT_SELECTION: ProviderSelection = { provider: "claude" };
 
-/** Verbrauch eines Laufs. Was der Anbieter nicht meldet, ist null (unbekannt), nie 0. */
-export type Usage = {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cacheReadTokens: number | null;
-  cacheWriteTokens: number | null;
-};
+/** Verbrauch eines Laufs, normalisiert (Zählweise siehe usage.ts). Was der Anbieter nicht meldet, ist null (unbekannt), nie 0. */
+export type { Usage };
 
 /** Grobe Fehlerart eines vom Anbieter gemeldeten Fehlers. */
 export type ErrorKind = "access" | "rate_limit" | "model" | "api" | "timeout" | "other";
+const ERROR_KINDS: string[] = ["access", "rate_limit", "model", "api", "timeout", "other"];
 
 /** Einheitliches Ergebnis eines beendeten Laufs, unabhängig vom Anbieter. Unbekannt = null. */
 export type RunResult = {
@@ -88,7 +85,6 @@ const claude: Provider = {
     let r: any = {};
     const tail = readJobFile(join(jobDir, "claude.jsonl"), 500_000) ?? "";
     try { r = JSON.parse(tail.trim().split("\n").pop() ?? "") ?? {}; } catch {}
-    const u = r.usage && typeof r.usage === "object" ? r.usage : null;
     const isError = !!r.is_error;
     return {
       isError,
@@ -96,10 +92,7 @@ const claude: Provider = {
       turns: num(r.num_turns),
       durationMs: num(r.duration_ms),
       costUsd: num(r.total_cost_usd),
-      usage: u && {
-        inputTokens: num(u.input_tokens), outputTokens: num(u.output_tokens),
-        cacheReadTokens: num(u.cache_read_input_tokens), cacheWriteTokens: num(u.cache_creation_input_tokens),
-      },
+      usage: fromClaudeUsage(r.usage),
       reportedModel: r.modelUsage && typeof r.modelUsage === "object" ? Object.keys(r.modelUsage)[0] ?? null : null,
       ...(isError ? { errorKind: "other" as const } : {}),
       errTail: readJobFile(join(jobDir, "claude.err"), 1500) ?? "",
@@ -135,9 +128,26 @@ const openai: Provider = {
     processEnv: {},
   }),
   readResult(jobDir) {
+    // Der Arbeiter schreibt sein Ergebnis nach openai-result.json (image/openai-worker/worker.ts); fehlt die Datei
+    // oder ist sie kaputt, ist alles unbekannt und nur die Fehlerausgabe (openai.err) bleibt.
+    const err = readJobFile(join(jobDir, "openai.err"), 1500) ?? "";
+    let r: any = null;
+    try { r = JSON.parse(readJobFile(join(jobDir, "openai-result.json"), 200_000) ?? ""); } catch {}
+    if (!r || typeof r !== "object") {
+      return { isError: false, resultText: null, turns: null, durationMs: null, usage: null, costUsd: null, reportedModel: null, errTail: err };
+    }
+    const isError = r.isError === true;
+    const workerTail = typeof r.errTail === "string" ? r.errTail : "";
     return {
-      isError: false, resultText: null, turns: null, durationMs: null, usage: null, costUsd: null, reportedModel: null,
-      errTail: readJobFile(join(jobDir, "openai.err"), 1500) ?? "",
+      isError,
+      resultText: typeof r.resultText === "string" ? r.resultText : null,
+      turns: num(r.turns),
+      durationMs: num(r.durationMs),
+      usage: fromWorkerUsage(r.usage),
+      costUsd: null, // Die Responses API meldet keine Kosten; Schätzungen stehen getrennt (usage.ts, estimateCost)
+      reportedModel: typeof r.reportedModel === "string" ? r.reportedModel : null,
+      ...(isError ? { errorKind: ERROR_KINDS.includes(r.errorKind) ? r.errorKind as ErrorKind : "other" as const } : {}),
+      errTail: [err, workerTail].filter(Boolean).join("\n").slice(-1500),
     };
   },
 };

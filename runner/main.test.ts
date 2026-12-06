@@ -170,14 +170,15 @@ let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | n
   },
 };
 
-async function finishRun(phase: "check" | "build" | "accept", files: Record<string, string>, exitCode = 0, reason?: string) {
-  const config = cfg();
+async function finishRun(phase: "check" | "build" | "accept", files: Record<string, string>, exitCode = 0, reason?: string,
+  extra: { container?: Record<string, unknown>; config?: Partial<Config> } = {}) {
+  const config = cfg(extra.config);
   const dir = join(config.dataDir, "jobs", "a__b__7");
   mkdirSync(dir, { recursive: true });
   for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
   calls.length = 0;
   await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
-    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode }, reason);
+    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
   const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
   const failedComment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
   return { metric, failedComment, dir };
@@ -222,16 +223,62 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
     r = await finishRun("accept", { "status.json": '{"status":"review"}', "claude.err": "warnung",
       "claude.jsonl": result({ num_turns: 4, duration_ms: 150000, total_cost_usd: 0.25 }) });
   } finally { console.log = orig; }
+  // Bisherige Felder mit bisherigen Werten …
+  const legacy = ["repo", "issue", "phase", "mode", "status", "exitCode", "seconds", "turns", "costUsd", "model"];
+  assert.deepEqual(Object.fromEntries(legacy.map((k) => [k, r.metric[k]])),
+    { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus" });
+  // … plus Verbrauchsausweis (#10); ohne gemeldeten Verbrauch und ohne Preistabelle: unbekannt
   const { t, ...metric } = r.metric;
-  assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus" });
+  assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus",
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, costEstimateUsd: null });
   const dataDir = join(r.dir, "..", "..");
   const runsDir = join(dataDir, "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.deepEqual(runs, { repo: "a/b", issue: 7, phase: "accept", mode: "new", exitCode: 0, status: "review", problem: null,
-    reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung" });
+    reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, costEstimateUsd: null });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
   assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
     status: "review", problem: null, minutes: 3, turns: 4, costUsd: 0.25 });
+});
+
+test("Claude-Lauf: Verbrauch normalisiert, gemeldetes Modell, gemeldete Kosten getrennt von der Schätzung", async () => {
+  const pricing = { "test-claude": { inputPerMTok: 3, cachedInputPerMTok: 0.3, cacheWritePerMTok: 3.75, outputPerMTok: 15, source: "Testdaten", date: "2026-12-06" } };
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ total_cost_usd: 1.25, modelUsage: { "test-claude": {} },
+    usage: { input_tokens: 100_000, output_tokens: 10_000, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 200_000 } }) },
+    0, undefined, { container: { model: "sonnet" }, config: { pricing } });
+  assert.equal(r.metric.model, "opus", "model bleibt wie bisher das Config-Modell");
+  assert.equal(r.metric.requestedModel, "sonnet");
+  assert.equal(r.metric.reportedModel, "test-claude");
+  assert.deepEqual(r.metric.usage, { inputTokens: 1_300_000, cachedInputTokens: 1_000_000, cacheWriteTokens: 200_000, outputTokens: 10_000, reasoningTokens: null, totalTokens: 1_310_000 });
+  assert.equal(r.metric.costUsd, 1.25);
+  assert.equal(r.metric.costEstimateUsd, 1.5);
+  assert.equal(r.metric.priceSource, "Testdaten");
+  assert.equal(r.metric.priceDate, "2026-12-06");
+});
+
+test("OpenAI-Lauf: Anbieter, angefordertes und gemeldetes Modell, Verbrauch und Ergebnis in Metrik und Runs-Datei", async () => {
+  const res = JSON.stringify({ isError: false, resultText: "fertig", turns: 3, durationMs: 60000, costUsd: null, reportedModel: "gpt-test-2026-05-01",
+    usage: { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 1000, cacheWriteTokens: null, reasoningTokens: 200, totalTokens: 1500 }, errTail: "", stopReason: "completed" });
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}', "openai-result.json": res }, 0, undefined,
+    { container: { provider: "openai", model: "gpt-test" }, config: { openai: { models: ["gpt-test"], defaultModel: "gpt-test" } } });
+  const { t, ...metric } = r.metric;
+  assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "check", mode: "new", status: "approved", exitCode: 0, seconds: 300, turns: 3, costUsd: null,
+    model: "gpt-test", provider: "openai", requestedModel: "gpt-test", reportedModel: "gpt-test-2026-05-01", job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z",
+    usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 }, costEstimateUsd: null });
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.equal(runs.provider, "openai");
+  assert.equal(runs.reportedModel, "gpt-test-2026-05-01");
+  assert.equal(runs.result, "fertig");
+  assert.equal(runs.usage.reasoningTokens, 200);
+});
+
+test("OpenAI-Lauf ohne festgehaltenes Modell am Container: angefordert = Standardmodell der Config", async () => {
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}' }, 0, undefined,
+    { container: { provider: "openai" }, config: { openai: { models: ["m1"], defaultModel: "m1" } } });
+  assert.equal(r.metric.requestedModel, "m1");
+  assert.equal(r.metric.usage, null);
 });
 
 test("Claude-Lauf mit CLI-Fehler: Grund nennt Claude Code wie bisher", async () => {

@@ -41,12 +41,15 @@ Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt [Anbieterwahl je A
 | `errorKind` | Nur bei Fehler: `access`, `rate_limit`, `model`, `api`, `timeout` oder `other` |
 | `resultText` | Abschlusstext des Agenten (ungeschwärzt; der Runner schwärzt vor jeder Veröffentlichung) |
 | `turns`, `durationMs` | Anzahl Runden und Laufzeit laut Anbieter |
-| `usage` | Tokens: `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens` |
+| `usage` | Tokens, normalisiert (siehe [Verbrauchsausweis](#verbrauchsausweis)) |
 | `costUsd` | Nur ein **tatsächlich gemeldeter** Betrag, nie geschätzt |
 | `reportedModel` | Modell laut Anbieter |
 | `errTail` | Ende der Fehlerausgabe (ungeschwärzt) |
 
 Was ein Anbieter nicht meldet, ist `null` (unbekannt), nie `0`.
+
+Der OpenAI-Adapter liest `/work/openai-result.json` des Arbeiters (`image/openai-worker/`); fehlt sie oder ist sie kaputt, ist alles
+unbekannt und nur `/work/openai.err` bleibt als Fehlerausgabe. `costUsd` ist bei OpenAI immer `null` (die Responses API meldet keine Kosten).
 
 Aus dem Ergebnis schreibt der Runner wie bisher die Log-Zeile `job:finished`, die Metrikzeile in `metrics.jsonl`, die Runs-Datei unter `runs/`
 und bei Fehlschlag den Fehlerkommentar im Issue.
@@ -108,6 +111,53 @@ Vorschlag in `factory.config.example.json` (Beleg: offizielle Modellübersicht h
 `gpt-6.2-astra` („If you're not sure where to start, use GPT-6.2 Astra, our flagship model for complex reasoning and coding.“) als Standard,
 zusätzlich `gpt-6.2-sol` („Our go-to model for everyday work, from coding to powering agents at scale.“). Laut Seite unterstützen beide
 Function Calling und die Responses API. Vor der Aktivierung erneut gegen die Modellübersicht prüfen.
+
+## Verbrauchsausweis
+
+Jeder Lauf weist in der Metrikzeile (`metrics.jsonl`) und in der Runs-Datei (`runs/*.json`) aus:
+
+| Feld | Bedeutung |
+|---|---|
+| `provider` | `claude` oder `openai` |
+| `requestedModel` | angefordertes Modell (`MODEL` des Containers; sonst festgehaltene Auswahl, sonst Config) |
+| `reportedModel` | Modell laut Anbieter (Claude: erstes Modell aus `modelUsage`; OpenAI: `model` der letzten Antwort) |
+| `phase`, `mode`, `status` | Phase, Art des Laufs und Ergebnis wie bisher (`failed` bei Fehlschlag), bei Fehler zusätzlich `errorKind` |
+| `job`, `runId` | Auftrag (`<repo>#<issue>`) und Lauf (`<container>@<Startzeit>`) |
+| `usage` | normalisierter Verbrauch (unten) oder `null` |
+| `costUsd` | **vom Anbieter gemeldeter** Betrag (nur Claude: `total_cost_usd`, bei Abo-Login ein API-Preis-Gegenwert) |
+| `costEstimateUsd` | **Schätzung** aus der Preistabelle des Betreibers, sonst `null`; dazu `priceModel`, `priceSource`, `priceDate` |
+
+Bisherige Felder (`turns`, `costUsd`, `model`, …) bleiben unverändert; `model` ist bei Claude wie bisher das Config-Modell.
+
+**Normalisierung** (`runner/usage.ts`). Einheitliche Zählweise für alle Anbieter: `inputTokens` ist die gesamte Eingabe **einschließlich**
+Cache, `cachedInputTokens` (aus dem Cache gelesen) und `cacheWriteTokens` (in den Cache geschrieben) sind Anteile davon; `outputTokens` ist
+die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Anteil davon; `totalTokens` = Eingabe + Ausgabe.
+- OpenAI (Responses-`usage`): `input_tokens` enthält die gecachten Tokens bereits (`input_tokens_details.cached_tokens`),
+  `output_tokens` das Reasoning (`output_tokens_details.reasoning_tokens`). Cache-Schreiben meldet OpenAI nicht → `null`.
+- Claude: `input_tokens` enthält den Cache **nicht**; die Eingabe ist `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
+  (fehlt ein Anteil, ist die Eingabe unbekannt). Reasoning meldet Claude nicht getrennt → `null`. Bei mehreren Claude-Aufrufen
+  (Workflow `pocock`) summiert die Gesamtzeile in `image/entrypoint.sh` die `usage`-Felder; fehlt ein Feld bei einem Aufruf, ist es `null`.
+
+**Unbekannt bleibt unbekannt.** Fehlende Werte sind `null`, nie 0. Summen über mehrere Aufrufe oder Läufe eines Auftrags (Wiederaufnahmen)
+bilden die Summe der bekannten Werte und sind mit `complete: false` gekennzeichnet, sobald ein Teil fehlt (dann ist die Summe eine Untergrenze).
+Ein Feld, das ein Anbieter grundsätzlich nicht meldet (z. B. Reasoning bei Claude), bleibt `null`, ohne die Summe unvollständig zu machen.
+
+**Kostenschätzung nur mit Preistabelle.** Im Code stehen keine Preise. Der Betreiber kann in der Config eine Tabelle pflegen
+(USD je 1 Mio. Tokens, Schlüssel = Modellname wie gemeldet oder wie angefordert):
+
+```
+"pricing": {
+  "<modell>": { "inputPerMTok": <USD>, "cachedInputPerMTok": <USD>, "cacheWritePerMTok": <USD>, "outputPerMTok": <USD>,
+                "source": "<URL der offiziellen Preisseite>", "date": "<Stand, JJJJ-MM-TT>" }
+}
+```
+
+Einträge ohne `source` oder `date` werden ignoriert. Es wird nur geschätzt, wenn alle nötigen Werte bekannt sind (gecachte Eingabe nur mit
+`cachedInputPerMTok`, Cache-Schreiben nur mit `cacheWritePerMTok`); sonst ist `costEstimateUsd` `null`. Reasoning wird als Ausgabe berechnet.
+Eine Schätzung ist keine Abrechnung und wird nie in `costUsd` geschrieben.
+
+**Auswertung.** `factory-stats` zeigt Läufe, Modelle, Tokens, gemeldete Kosten und Schätzung **je Anbieter** (`--json`: Feld `anbieter`).
+Altzeilen ohne `provider` zählen als Claude, ohne `usage` als „unbekannt“. Teilsummen erscheinen als „mind. …“ bzw. „unvollständig“.
 
 ## Einen Anbieter ergänzen
 
