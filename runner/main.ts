@@ -14,6 +14,7 @@ import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecis
 import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
+import type { OpenaiLimits } from "./limits.ts";
 
 export { readJobFile };
 
@@ -46,7 +47,7 @@ export type Config = {
    */
   netCheck?: { enabled?: boolean; restartCommand?: string[] };
   /** OpenAI-Modelle, die ein Issue wählen darf, und das Standardmodell. Leer/fehlend: OpenAI-Auswahl wird abgelehnt. */
-  openai?: { models?: string[]; defaultModel?: string };
+  openai?: { models?: string[]; defaultModel?: string; /** Grenzen je Lauf (runner/limits.ts); fehlt: Standardwerte des Arbeiters */ limits?: OpenaiLimits };
   /** Datei mit dem OpenAI-Schlüssel (Standard: /etc/software-factory/openai.key) */
   openaiKeyFile?: string;
   /**

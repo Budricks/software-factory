@@ -72,6 +72,26 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
     EXTRA+=(--pass-env FACTORY_SCENARIOS)
   fi
 
+  # Grenzen aus der Config (Runner: OPENAI_LIMITS, JSON, runner/limits.ts). jq prüft Typ und Wert (ganze Zahlen) und
+  # erzeugt die Optionen als einzelne Zeilen; nichts davon wird als Shell-Code ausgewertet. Ungültig → Abbruch vor dem Start.
+  LIMIT_ARGS=()
+  if [ -n "${OPENAI_LIMITS:-}" ]; then
+    LIMITS_OUT=$(printf '%s' "$OPENAI_LIMITS" | jq -r '
+      def n(min): if type == "number" and . == floor and . >= min and . <= 1000000000 then . else error("ungültiger Wert") end;
+      if type != "object" then error("kein Objekt") else . end
+      | to_entries[]
+      | .key as $k | (.value | n(if $k == "maxRetries" then 0 else 1 end)) as $v
+      | if $k == "maxSteps" then "--max-steps", $v
+        elif $k == "maxDurationMinutes" then "--max-duration-s", $v * 60
+        elif $k == "toolTimeoutMinutes" then "--tool-timeout-s", $v * 60
+        elif $k == "maxToolOutputChars" then "--max-tool-output", $v
+        elif $k == "maxTotalTokens" then "--max-tokens", $v
+        elif $k == "maxRetries" then "--max-retries", $v
+        else error("unbekannte Grenze") end' 2>/dev/null) \
+      || reject_provider openai.err "Ungültige Grenzen in OPENAI_LIMITS (erwartet: JSON-Objekt mit ganzen Zahlen, siehe docs/openai-betrieb.md). Der Lauf wird abgebrochen."
+    [ -z "$LIMITS_OUT" ] || mapfile -t LIMIT_ARGS <<< "$LIMITS_OUT"
+  fi
+
   set +e
   "${DROP[@]}" env FACTORY_STAGE=prepare bash "$0"; CODE=$?
   set -e
@@ -100,7 +120,7 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   printf '%s\n' "$OPENAI_KEY" | node --experimental-strip-types --no-warnings "$WORKER" \
     --model "$MODEL" --prompt-file "$WORK_DIR/openai-auftrag.md" --instructions-file "$WORK_DIR/openai-anweisungen.md" --work-dir "$WORK_DIR/repo" \
     --result-file "$WORK_DIR/openai-result.json" --log-file "$WORK_DIR/openai.jsonl" \
-    --tool-wrapper "$WRAPPER" "${FILE_USER[@]}" "${EXTRA[@]}" \
+    --tool-wrapper "$WRAPPER" "${FILE_USER[@]}" "${EXTRA[@]}" "${LIMIT_ARGS[@]}" \
     --pass-env GH_TOKEN --pass-env REPO --pass-env ISSUE --pass-env BRANCH --pass-env MODEL --pass-env WORKFLOW \
     --pass-env PHASE --pass-env MODE --pass-env PROVIDER --pass-env FACTORY_WORK --pass-env NODE_PATH \
     --pass-env PLAYWRIGHT_BROWSERS_PATH --pass-env FACTORY_DEFAULT_BRANCH --key-stdin \

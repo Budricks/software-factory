@@ -121,3 +121,36 @@ test("OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends
     assert.equal(execFileSync("git", ["-c", "safe.directory=*", "branch", "--show-current"], { cwd: join(work, "repo") }).toString().trim(), "factory/7");
   } finally { await api.close(); }
 });
+
+test("Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen vor dem Start ab",
+  { skip: isRoot && !hasPwuser ? "als root nur im Job-Image (Nutzer pwuser fehlt)" : false }, async () => {
+  const d = mkdtempSync(join(tmpdir(), "sf-entry-limits-"));
+  const bin = fakeBin(d, bareRepo(d));
+  writeFileSync(join(d, "playbook.md"), "Playbook.");
+  const loop = () => respond([functionCall("list_files", { path: "." })]);
+  const once = async (limits: string) => {
+    const work = mkdtempSync(join(d, "work-")), home = mkdtempSync(join(d, "home-"));
+    if (isRoot) for (const x of [d, work, home]) chmodSync(x, 0o777);
+    writeFileSync(join(work, "prompt.md"), "Schau dich um.");
+    const api = await startFakeApi([loop, loop, loop, loop]);
+    try {
+      const r = await run({
+        PATH: `${bin}:${process.env.PATH}`, HOME: home, FACTORY_WORK: work,
+        REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: "gpt-test", PHASE: "build", MODE: "new", WORKFLOW: "starter-kit",
+        PROVIDER: "openai", GH_TOKEN: "ghs_synthetisch", OPENAI_API_KEY: KEY, OPENAI_LIMITS: limits,
+        OPENAI_WORKER_TEST_MODE: "1", OPENAI_BASE_URL: api.baseUrl, FACTORY_PLAYBOOK: join(d, "playbook.md"),
+      });
+      return { r, work, calls: api.calls };
+    } finally { await api.close(); }
+  };
+  const ok = await once('{"maxSteps":2,"maxDurationMinutes":5,"maxRetries":0}');
+  assert.equal(ok.r.code, 1, ok.r.out);
+  assert.equal(JSON.parse(readFileSync(join(ok.work, "openai-result.json"), "utf8")).stopReason, "max_steps");
+  assert.equal(ok.calls, 2);
+  for (const bad of ['{"maxSteps":"2; touch /tmp/x"}', '{"maxSteps":0}', '{"maxSchritte":3}', '[1]', 'kaputt']) {
+    const r = await once(bad);
+    assert.equal(r.r.code, 3, bad);
+    assert.equal(r.calls, 0, bad);
+    assert.match(readFileSync(join(r.work, "openai.err"), "utf8"), /Ungültige Grenzen/, bad);
+  }
+});

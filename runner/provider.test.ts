@@ -98,7 +98,7 @@ test("OpenAI-Zugangsdatei: Rechte offener als 0600 werden abgelehnt, 0600 und 04
 
 test("OpenAI-Container: Schlüssel nur als Name für -e, Wert nur in der Prozessumgebung; kein Claude-Zugang; Root ohne Capabilities außer SETUID/SETGID/KILL", () => {
   const openai = getProvider("openai");
-  const cfg = { model: "opus", openai: { models: ["m1", "m2"], defaultModel: "m1" }, openaiKeyFile: keyFileWith(0o600) } as any;
+  const cfg = { model: "opus", jobTimeoutMinutes: 90, openai: { models: ["m1", "m2"], defaultModel: "m1" }, openaiKeyFile: keyFileWith(0o600) } as any;
   const ce = openai.containerEnv(cfg, { provider: "openai", model: "m2" }, { CLAUDE_CODE_OAUTH_TOKEN: "t", ANTHROPIC_API_KEY: "k" });
   assert.equal(ce.model, "m2");
   assert.deepEqual(ce.env, ["OPENAI_API_KEY"]);

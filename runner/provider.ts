@@ -2,6 +2,7 @@
 // Der Runner kennt nur diesen Vertrag; was anbieterspezifisch ist (Zugang, Modell, Ergebnisdateien), steckt im Adapter.
 // Claude ist die erste Implementierung, OpenAI die zweite (Arbeiter im Job-Image). Beschreibung: docs/providers.md
 
+import { limitsEnv, validateOpenaiLimits } from "./limits.ts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
@@ -151,6 +152,9 @@ const openai: Provider = {
   containerEnv(cfg, sel) {
     const r = readOpenaiKey(cfg);
     if ("error" in r) throw new Error(r.error);
+    const limitsError = validateOpenaiLimits(cfg.openai?.limits, cfg.jobTimeoutMinutes);
+    if (limitsError) throw new Error(limitsError);
+    const limits = limitsEnv(cfg.openai?.limits);
     return {
       model: sel.model ?? cfg.openai?.defaultModel ?? "",
       env: ["OPENAI_API_KEY"],
@@ -158,7 +162,9 @@ const openai: Provider = {
       // die Prozessgruppe eines Werkzeugs, das als pwuser läuft (ohne KILL verweigert der Kernel das Signal an eine fremde UID).
       // Kein CHOWN/DAC_OVERRIDE/FOWNER: alles, was in /work schreibt, läuft als pwuser. no-new-privileges verträgt sich damit
       // (Rechte werden nur abgegeben, nie per execve gewonnen; setpriv setzt no_new_privs für die Werkzeuge ohnehin selbst).
-      args: ["--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL", "--security-opt", "no-new-privileges"],
+      args: ["--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL", "--security-opt", "no-new-privileges",
+        // Grenzen des Arbeiters (nicht geheim, validierte Ganzzahlen); der Entrypoint übersetzt sie mit jq in --max-*-Optionen
+        ...(limits ? ["-e", `OPENAI_LIMITS=${limits}`] : [])],
       processEnv: { OPENAI_API_KEY: r.key },
     };
   },

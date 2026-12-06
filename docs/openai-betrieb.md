@@ -118,8 +118,8 @@ Zitate: [providers.md – Config](providers.md#config). **Vor der Aktivierung er
 
 ## Grenzen eines Laufs
 
-Jeder OpenAI-Lauf (eine Phase: Prüfung, Bau oder Abnahme) hat feste Grenzen im Arbeiter. Standardwerte aus `DEFAULT_LIMITS` in
-`image/openai-worker/worker.ts`; `image/entrypoint.sh` übergibt keine abweichenden Werte, es gelten also diese:
+Jeder OpenAI-Lauf (eine Phase: Prüfung, Bau oder Abnahme) hat Grenzen im Arbeiter. Standardwerte aus `DEFAULT_LIMITS` in
+`image/openai-worker/worker.ts`; die ersten sechs lassen sich über die Config ändern (siehe unten):
 
 | Grenze | Standard | Bei Erreichen |
 |---|---|---|
@@ -135,9 +135,27 @@ Jeder OpenAI-Lauf (eine Phase: Prüfung, Bau oder Abnahme) hat feste Grenzen im 
 Zusätzlich gilt wie für jeden Lauf das Zeitlimit des Runners (`jobTimeoutMinutes`, Standard 90): Danach stoppt der Runner den Container
 und meldet einen Fehlschlag. Das Arbeiter-Limit von 80 Minuten liegt bewusst darunter, damit der Arbeiter selbst sauber endet.
 
-Die Arbeiter-Grenzen lassen sich nur über Kommandozeilen-Optionen des Arbeiters ändern (`--max-steps`, `--max-duration-s`,
-`--tool-timeout-s`, `--max-tool-output`, `--max-tokens`, `--max-retries`, `--request-timeout-s`), **nicht** über die Config; dafür
-müsste `image/entrypoint.sh` angepasst und das Image neu gebaut werden. Welche Fehler wiederholt werden und welche nicht:
+**In der Config einstellen** (`openai.limits`, alle Angaben optional; fehlt eine, gilt der Standard):
+
+```json
+"openai": {
+  "models": ["gpt-6.2-sol"], "defaultModel": "gpt-6.2-sol",
+  "limits": { "maxSteps": 150, "maxDurationMinutes": 60, "toolTimeoutMinutes": 10,
+              "maxToolOutputChars": 20000, "maxTotalTokens": 3000000, "maxRetries": 4 }
+}
+```
+
+- Alle Werte sind ganze Zahlen ≥ 1 (`maxRetries` ≥ 0; 0 = keine Wiederholung). Unbekannte Schlüssel sind ein Fehler.
+- `maxDurationMinutes` (bzw. der Standard 80) muss **kleiner** als `jobTimeoutMinutes` sein; `toolTimeoutMinutes` darf nicht größer als die
+  Laufzeit sein.
+- Ungültige Werte: Der Runner startet keinen OpenAI-Lauf, sondern schreibt einen Fehlerkommentar (wie bei einer abgelehnten Anbieterwahl).
+  Claude-Läufe sind nicht betroffen.
+- Weitergabe: Der Runner setzt im OpenAI-Container die nicht-geheime Variable `OPENAI_LIMITS` (JSON, nur gesetzte Werte);
+  `image/entrypoint.sh` übersetzt sie mit `jq` in die Optionen `--max-steps`, `--max-duration-s`, `--tool-timeout-s`, `--max-tool-output`,
+  `--max-tokens`, `--max-retries` und bricht bei ungültigem Inhalt vor dem Start ab (Exit-Code 3, Meldung in `openai.err`).
+- Backoff und Timeout je API-Aufruf bleiben fest (nur als Arbeiter-Option `--request-timeout-s`).
+
+Welche Fehler wiederholt werden und welche nicht:
 [providers.md – Fehlerarten](providers.md#fehlerarten-errorkind). Es gibt nie einen Wechsel auf einen anderen Anbieter.
 
 Die Grenzen begrenzen einen **Lauf**, nicht den ganzen Auftrag und nicht die Rechnung. Ein hartes Ausgabenlimit setzt man bei OpenAI
@@ -301,7 +319,7 @@ OpenAI-Aufträge** starten keinen weiteren Lauf mehr (die festgehaltene Auswahl 
   Host, Kernel-/Container-Ausbruch): [providers.md – Zugangstrennung und Restrisiken](providers.md#zugangstrennung-und-restrisiken).
 - Die UID-Trennung ist nur als root prüfbar und wird in den normalen Tests übersprungen; deshalb `image/zugangstrennung-pruefen.sh` vor jedem Rollout.
 - OpenAI-Kosten sind nur über die Abrechnung im OpenAI-Konto verbindlich; die Factory schätzt höchstens mit einer selbst gepflegten Preistabelle.
-- Die Grenzen gelten je Lauf und sind nicht über die Config einstellbar.
+- Die Grenzen gelten je Lauf (nicht je Auftrag); einstellbar über `openai.limits`, eine Änderung gilt ab dem nächsten Lauf.
 - Modellnamen und Fehlercodes stammen aus der OpenAI-Doku mit Stand 06.12.2026 und können sich ändern.
 - Der Verbesserungs-Lauf und der Runner-Start bleiben an Claude gebunden.
 
