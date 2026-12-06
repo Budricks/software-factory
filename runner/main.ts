@@ -63,6 +63,7 @@ export type Config = {
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
+  blockedBy?: { nodes: { state: string }[]; totalCount: number };
   parent?: { number: number } | null; author?: { login: string } | null;
 };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string };
@@ -239,15 +240,9 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] 
 }
 
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
-  const args = ["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json"];
-  // author: Eine Anbieterwahl im Issue-Text zählt nur, wenn der Autor berechtigt ist
-  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent,author"])); }
-  catch (e) {
-    // Ältere GitHub CLI kennt das Feld "parent" noch nicht
-    if (!String(e).includes("parent")) throw e;
-    log("gh:no-parent-field", { hint: "GitHub CLI aktualisieren (ab 2.94), sonst werden Sub-Issues nicht erkannt" });
-    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,author"]));
-  }
+  // Ältere gh-Versionen ohne parent oder blockedBy dürfen nicht ungeprüft Tickets starten.
+  return JSON.parse(await gh(["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json",
+    "number,title,body,url,labels,comments,parent,author,blockedBy"]));
 }
 
 async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
@@ -940,6 +935,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (!status) { await setStage(repo, issue, "new"); }
     const current = stageOf(issue)!;
     if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
+
+    const deps = issue.blockedBy;
+    if (deps && (deps.totalCount > deps.nodes.length || deps.nodes.some((d) => d.state !== "CLOSED"))) {
+      blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
+      continue;
+    }
 
     // Was als Nächstes zu tun ist
     let phase: Phase | null = null;

@@ -100,7 +100,7 @@ Bekommt ein Auftrag in einem Durchlauf keinen Platz, nennt der Runner genau **ei
 | `global-limit`   | Wartet: globales Limit         | Schon vor der Vergabe waren alle globalen Plätze (`maxParallel`) belegt, durch Jobs oder Improve.           | Abwarten, bis ein Job endet. |
 | `repo-limit`     | Wartet: Projektlimit           | Das Repo hat bereits `maxParallelPerRepo` laufende Jobs. Hat Vorrang vor den anderen Gründen.               | Abwarten, bis ein Job dieses Repos endet. |
 | `next-round`     | Wartet: nächste Runde          | Es waren Plätze frei, sie gingen aber nach Reihum-Regel bzw. Priorität an andere Aufträge.                  | Nichts: der Auftrag rückt in einem folgenden Durchlauf nach (siehe „Priorität und Alterung“). |
-| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
+| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Offene GitHub-Abhängigkeit, Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Blocker schließen, auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
 
 Regeln:
 
@@ -113,6 +113,8 @@ Regeln:
 - **Freier Platz ist kein Fortschritt.** Ist ein Auftrag eingeplant, startet aber nicht (z. B. kein Netz im Container,
   Startfehler), bleibt er in seiner Spalte ohne Schritt. Spalte und Label wechseln erst, wenn ein Job wirklich gestartet
   ist bzw. ein Tor bestanden wurde.
+- Der Runner benötigt eine GitHub CLI mit `gh issue list --json parent,blockedBy` (geprüft mit 2.106.0).
+  Eine fehlgeschlagene Repo-Abfrage startet dort keine Jobs. Nicht vollständig gelistete Abhängigkeiten blockieren vorsorglich.
 - `dependency`-Aufträge zählen nicht als wartende Warteschlange: Sie halten Improve nicht auf (`Plan.spare`) und
   bekommen keine Wartemarke für die Alterung.
 - Ältere Boards bekommen die Schritte „Wartet: …“ beim Start des Runners automatisch ergänzt (einmalig, nur wenn

@@ -947,7 +947,8 @@ test("OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlg
 // ---------- Faire Vergabe über alle Repos (Docker und GitHub simuliert) ----------
 
 const issueUrl = (repo: string, n: number) => `https://github.com/${repo}/issues/${n}`;
-type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[] };
+type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[]; blockers?: string[] };
+const blockersOf = (i: FakeIssue) => ({ totalCount: i.blockers?.length ?? 0, nodes: (i.blockers ?? []).map((state) => ({ state })) });
 /**
  * Ein Durchlauf über mehrere Repos. `issues` je Repo, `running` sind laufende Job-Container.
  * Ein versuchter Start ist am angelegten Job-Ordner erkennbar (der Start selbst kann im Test am chown scheitern).
@@ -971,7 +972,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
       return { out: JSON.stringify(list.map((i) => ({
         ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
         url: issueUrl(cmd[cmd.indexOf("-R") + 1], i.number),
-        labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null,
+        labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
       }))) };
     }
     return undefined;
@@ -1004,6 +1005,12 @@ test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidate
   }, [], { maxParallel: 8 });
   assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["c/d#6"]);
   assert.deepEqual(r.logs.find((l) => l.event === "plan").waiting, []);
+});
+
+test("Vergabe: offene GitHub-Abhängigkeit blockiert, geschlossene nicht", async () => {
+  const r = await tickRepos({ "a/b": [{ number: 7, blockers: ["OPEN"] }, { number: 8, blockers: ["CLOSED"] }] }, [], { maxParallel: 2 });
+  assert.deepEqual(r.attempted, ["a/b#8"]);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").waiting, [{ job: "a/b#7", reason: "dependency" }]);
 });
 
 test("Vergabe: Reihum-Reihenfolge übersteht einen Neustart (letzter Start je Repo liegt im Datenordner)", async () => {
@@ -1066,7 +1073,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       const list = issues[cmd[cmd.indexOf("-R") + 1]] ?? [];
       return { out: JSON.stringify(list.map((i) => ({
         ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
-        labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null,
+        labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
       }))) };
     }
     return undefined;
