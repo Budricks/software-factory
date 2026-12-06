@@ -4,10 +4,14 @@
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
 import {
-  appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
+  appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import { readJobFile } from "./jobfile.ts";
+import { DEFAULT_SELECTION, getProvider, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
+
+export { readJobFile };
 
 export type Config = {
   repos: string[];
@@ -41,7 +45,7 @@ export type Config = {
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[]; parent?: { number: number } | null };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -106,26 +110,6 @@ const docker = (args: string[], env?: Record<string, string>, timeoutMs?: number
 // ---------- Dateien aus Job-Ordnern ----------
 // Der Container kann in seinem Job-Ordner beliebige Dateien anlegen, auch Symlinks auf Dateien des Servers.
 // Der Runner läuft als root: Er liest und schreibt dort deshalb nur normale Dateien und folgt keinen Links.
-
-/** Liest eine normale Datei (keine Symlinks, keine Geräte oder Pipes). Bei großen Dateien das Ende. */
-export function readJobFile(path: string, maxBytes = 1_000_000): string | null {
-  let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { return null; }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) return null;
-    const len = Math.min(st.size, maxBytes);
-    const start = st.size - len;
-    const buf = Buffer.alloc(len);
-    let off = 0;
-    while (off < len) {
-      const n = readSync(fd, buf, off, len - off, start + off);
-      if (n <= 0) break;
-      off += n;
-    }
-    return buf.subarray(0, off).toString("utf8");
-  } finally { closeSync(fd); }
-}
 
 /** Legt eine Datei neu an (ein vorhandener Link wird entfernt, nicht verfolgt) und übergibt sie dem Container-Nutzer. */
 export function writeJobFile(path: string, content: string, uid = CONTAINER_UID, gid = uid) {
@@ -306,6 +290,7 @@ async function listContainers(): Promise<Container[]> {
       name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
+      provider: providerOf(info.Config.Labels),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -366,7 +351,8 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
   return tag;
 }
 
-async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string) {
+async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
+  sel: ProviderSelection = DEFAULT_SELECTION) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -383,24 +369,47 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const scen = scenarioDir(cfg, repo, issue.number);
   mkdirSync(scen, { recursive: true });
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
-  const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   await setStage(repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["rm", "-f", name]).catch(() => {});
-  await docker([
-    "run", "-d", "--name", name,
-    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
-    ...agentLimits(cfg),
-    "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
-    "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
-    "-v", `${dir}:/work`, ...scenarioMount,
-    await imageFor(cfg, repo),
-  ], { GH_TOKEN: ghToken });
+  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
+  await docker(args, { ...processEnv, GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name });
+}
+
+/**
+ * Argumente für `docker run` eines Agent-Laufs und zusätzliche Werte für die Prozessumgebung des docker-Aufrufs.
+ * Anbieterspezifisches (Modell, Zugang, Container-Optionen) kommt aus dem Anbietervertrag (provider.ts).
+ * Ohne Anbieterangabe: Claude, Argumente exakt wie vor der Anbieter-Naht.
+ */
+export function dockerRunArgs(
+  cfg: Config,
+  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string },
+  sel: ProviderSelection = DEFAULT_SELECTION,
+  env: Env = process.env,
+): { args: string[]; processEnv: Record<string, string> } {
+  const { name, repo, issue, phase, mode, dir, scen } = job;
+  const p = getProvider(sel.provider).containerEnv(cfg, sel, env);
+  const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
+  // Nur abweichende Anbieter bekommen ein Label; fehlt es, wertet finish() den Lauf als Claude-Lauf aus
+  const providerLabel = sel.provider === "claude" ? [] : ["--label", `sf.provider=${sel.provider}`];
+  return {
+    args: [
+      "run", "-d", "--name", name,
+      "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
+      ...providerLabel,
+      ...agentLimits(cfg),
+      ...p.args,
+      "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
+      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`,
+      "-e", "GH_TOKEN", ...p.env.flatMap((e) => ["-e", e]), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
+      "-v", `${dir}:/work`, ...scenarioMount,
+      job.image,
+    ],
+    processEnv: p.processEnv,
+  };
 }
 
 /** Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün und ist die Spec unverändert? */
@@ -427,9 +436,8 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
-  let result: any = {};
-  const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
-  try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
+  const provider = getProvider(c.provider);
+  const result = provider.readResult(dir);
 
   const endStates: Record<Phase, string[]> = {
     check: ["approved", "question", "rejected", "failed"],
@@ -438,17 +446,17 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   };
   let problem = reason ?? null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
-  if (!problem && (c.exitCode !== 0 || result.is_error)) problem = `Claude Code wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
+  if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
   const ended = !problem;
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
 
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
-    minutes: result.duration_ms ? Math.round(result.duration_ms / 60000) : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null,
+    minutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
+    turns: result.turns, costUsd: result.costUsd,
   });
-  const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
+  const errTail = redact(result.errTail);
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   try {
     const runsDir = join(cfg.dataDir, "runs");
@@ -456,8 +464,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
-      result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
-      turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, errTail,
+      result: result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
+      turns: result.turns, costUsd: result.costUsd, errTail,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
@@ -465,13 +473,13 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model,
+    turns: result.turns, costUsd: result.costUsd, model: cfg.model,
   }) + "\n");
 
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
   } else {
-    let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
+    let detail = result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
@@ -856,8 +864,9 @@ async function tick(cfg: Config) {
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
-  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY) {
-    log("config:error", { error: "Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt" });
+  const accessError = getProvider("claude").checkAccess(process.env);
+  if (accessError) {
+    log("config:error", { error: accessError });
     process.exit(1);
   }
   if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
