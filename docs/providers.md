@@ -121,7 +121,7 @@ Jeder Lauf weist in der Metrikzeile (`metrics.jsonl`) und in der Runs-Datei (`ru
 | `provider` | `claude` oder `openai` |
 | `requestedModel` | angefordertes Modell (`MODEL` des Containers; sonst festgehaltene Auswahl, sonst Config) |
 | `reportedModel` | Modell laut Anbieter (Claude: erstes Modell aus `modelUsage`; OpenAI: `model` der letzten Antwort) |
-| `phase`, `mode`, `status` | Phase, Art des Laufs und Ergebnis wie bisher (`failed` bei Fehlschlag), bei Fehler zusätzlich `errorKind` |
+| `phase`, `mode`, `status` | Phase, Art des Laufs und Ergebnis wie bisher (`failed` bei Fehlschlag, `paused` bei Budgetfehler), bei Fehler zusätzlich `errorKind` |
 | `job`, `runId` | Auftrag (`<repo>#<issue>`) und Lauf (`<container>@<Startzeit>`) |
 | `usage` | normalisierter Verbrauch (unten) oder `null` |
 | `costUsd` | **vom Anbieter gemeldeter** Betrag (nur Claude: `total_cost_usd`, bei Abo-Login ein API-Preis-Gegenwert) |
