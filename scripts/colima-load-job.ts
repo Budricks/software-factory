@@ -25,12 +25,13 @@ function meters() {
 function node(args: string[]) {
   return new Promise<string>((ok, fail) => {
     const child = spawn(process.execPath, ['--experimental-strip-types', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let tail = '';
-    const keep = (d: Buffer) => { tail = (tail + d.toString()).slice(-32_768); };
-    child.stdout.on('data', keep);
-    child.stderr.on('data', keep);
+    let stdout = '', stderr = '';
+    // TAP und JSON stehen auf stdout; Fortschritt auf stderr ist kein Teil des Protokolls.
+    child.stdout.setEncoding('utf8').on('data', (text: string) => { stdout = (stdout + text).slice(-32_768); });
+    child.stderr.setEncoding('utf8').on('data', (text: string) => { stderr = (stderr + text).slice(-5000); });
     child.on('error', fail);
-    child.on('close', (code, signal) => code === 0 ? ok(tail) : fail(new Error(`Node: ${code ?? signal}\n${tail.slice(-5000)}`)));
+    child.on('close', (code, signal) => code === 0 ? ok(stdout) :
+      fail(new Error(`Node: ${code ?? signal}\nstdout:\n${stdout.slice(-5000)}\nstderr:\n${stderr}`)));
   });
 }
 
