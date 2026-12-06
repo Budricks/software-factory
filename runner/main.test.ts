@@ -1028,6 +1028,8 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     failStart: (_repo: string, _issue: number) => false,
     /** Container, die beim Auflisten noch fehlen (z. B. gerade von einem zweiten Runner-Prozess gestartet) */
     hidden: new Set<string>(),
+    failStop: false,
+    startDespiteError: false,
     starts: [] as string[], kills: [] as string[], logs: [] as any[],
   };
   const handler = (cmd: string[]): { out: string; code?: number } | undefined => {
@@ -1044,8 +1046,8 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       const repo = cmd.find((a) => a.startsWith("sf.repo="))!.slice(8);
       const n = Number(cmd.find((a) => a.startsWith("sf.issue="))!.slice(9));
       w.starts.push(`${repo}#${n}`);
+      if (!w.failStart(repo, n) || w.startDespiteError) containers.set(name({ repo, issue: n }), { repo, issue: n, running: true });
       if (w.failStart(repo, n)) return { out: "docker: Fehler beim Start", code: 125 };
-      containers.set(name({ repo, issue: n }), { repo, issue: n, running: true });
       return { out: "id\n" };
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("--add-label")) {
@@ -1053,8 +1055,12 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       if (i) i.status = cmd[cmd.indexOf("--add-label") + 1].slice("factory:".length);
       return { out: "" };
     }
-    if (cmd[0] === "docker" && cmd[1] === "kill") { w.kills.push(cmd[2]); return { out: "" }; }
-    if (cmd[0] === "docker" && cmd[1] === "rm") { containers.delete(cmd[cmd.length - 1]); return { out: "" }; }
+    if (cmd[0] === "docker" && cmd[1] === "kill") { w.kills.push(cmd[2]); return w.failStop ? { out: "Stop fehlgeschlagen", code: 1 } : { out: "" }; }
+    if (cmd[0] === "docker" && cmd[1] === "rm") {
+      const n = cmd[cmd.length - 1];
+      if ((w.failStop || !cmd.includes("-f")) && containers.get(n)?.running) return { out: "Container läuft", code: 1 };
+      containers.delete(n); return { out: "" };
+    }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
       if (cmd.includes("closed")) return { out: "[]" };
       const list = issues[cmd[cmd.indexOf("-R") + 1]] ?? [];
@@ -1199,6 +1205,23 @@ test("Störfall: entferntes Label stoppt den Job, der freie Platz wird genau ein
   assert.ok(s.w.logs.some((l) => l.event === "job:stopped" && l.issue === 5));
   await s.ticks();
   assert.deepEqual(s.w.starts, ["a/b#7"]);
+});
+
+test("Störfall: fehlgeschlagener Label-Stopp gibt keinen noch belegten Platz frei", async () => {
+  const s = world({ "a/b": [{ number: 7 }] }, [{ repo: "a/b", issue: 5 }], { maxParallel: 1 });
+  s.w.failStop = true;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, []);
+  assert.deepEqual(s.running(), ["a/b#5"]);
+});
+
+test("Störfall: ein Docker-Startfehler mit tatsächlich laufendem Container gibt den Platz nicht frei", async () => {
+  const s = world({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { maxParallel: 1 });
+  s.w.failStart = () => true;
+  s.w.startDespiteError = true;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  assert.deepEqual(s.running(), ["a/b#7"]);
 });
 
 test("Störfall: ein verlorener Lauf wird höchstens einmal automatisch neu gestartet", async () => {

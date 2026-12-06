@@ -466,7 +466,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  await docker(["rm", "-f", name]).catch(() => {});
+  await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
   await docker(args, { ...processEnv, GH_TOKEN: ghToken });
@@ -891,10 +891,9 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
 type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; start: () => Promise<boolean> };
 
 /** Pflege eines Repos (Stoppen, Labels, Fertig, Board, Vorschau) und Einsammeln der startfähigen Aufträge. Startet selbst nichts. */
-async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; blocked: StartCandidate[]; stopped: string[] }> {
+async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; blocked: StartCandidate[] }> {
   const candidates: StartCandidate[] = [];
   const blocked: StartCandidate[] = []; // warten auf Antwort: nur für Wartegrund in Log und Board, starten nie
-  const stopped: string[] = [];
   const issues: Issue[] = (await listOpenIssues(cfg, repo))
     // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
     .filter((i) => !i.parent);
@@ -906,7 +905,6 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
     await docker(["kill", c.name]).catch(() => {});
     await docker(["rm", "-f", c.name]).catch(() => {});
-    stopped.push(c.name);
   }
 
   // Alte Labels aus der ersten Version umstellen
@@ -1040,7 +1038,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   }
 
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
-  return { candidates, blocked, stopped };
+  return { candidates, blocked };
 }
 
 /** Läuft für diesen Auftrag gerade ein Job-Container? Fragt Docker direkt, unabhängig von der Liste des Durchlaufs. */
@@ -1085,7 +1083,6 @@ async function tickOnce(cfg: Config) {
   // 2. Alle Repos pflegen und ihre startfähigen Aufträge einsammeln. Ein fehlerhaftes Repo darf die anderen nicht blockieren.
   const candidates: StartCandidate[] = [];
   const blocked: StartCandidate[] = [];
-  const stopped = new Set<string>();
   const seenRepos: string[] = [];
   for (const repo of cfg.repos) {
     try {
@@ -1093,7 +1090,6 @@ async function tickOnce(cfg: Config) {
       seenRepos.push(repo);
       candidates.push(...r.candidates);
       blocked.push(...r.blocked);
-      r.stopped.forEach((n) => stopped.add(n));
     } catch (e) { log("repo:error", { repo, error: String(e) }); }
   }
 
@@ -1101,7 +1097,7 @@ async function tickOnce(cfg: Config) {
   // Belegt ist ein Platz nur durch einen tatsächlich laufenden Container (aus `docker ps`, nie hochgezählt).
   // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
   // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
-  const running: { repo: string; issue: number }[] = containers.filter((c) => !stopped.has(c.name));
+  const running = (await listContainers()).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
   const lastStarted = readStateJson<Record<string, string>>(cfg, LAST_STARTED_FILE);
   // Wartebeginn je Auftrag aus dem Datenordner fortschreiben (Priorität und Alterung, siehe docs/scheduler.md)
   const now = new Date().toISOString();
@@ -1147,7 +1143,18 @@ async function tickOnce(cfg: Config) {
       // Platz zurückgeben: nicht als gestartet zählen, halb angelegten Container entfernen; das Issue kommt später wieder dran
       log("job:start-failed", { repo: c.repo, issue: c.issue, error: redact(String(e)) });
       startFailed = true;
-      if (!(await jobRunning(c.repo, c.issue))) await docker(["rm", "-f", containerName(c.repo, c.issue)]).catch(() => {});
+      if (await jobRunning(c.repo, c.issue)) {
+        running.push(c);
+        launched.add(c);
+      } else {
+        // Ohne -f: auch bei einem unklaren Inspect-Ergebnis niemals einen laufenden Job löschen.
+        await docker(["rm", containerName(c.repo, c.issue)]).catch(() => {});
+        // Docker muss die freie Kapazität bestätigen, bevor ein weiterer Start versucht wird.
+        // Erfolgreiche Starts in diesem Durchlauf bleiben aber bis zum nächsten Poll reserviert.
+        for (const live of (await listContainers()).filter((j) => j.running)) {
+          if (!running.some((j) => jobKey(j) === jobKey(live))) running.push(live);
+        }
+      }
     }
   }
 
@@ -1157,7 +1164,7 @@ async function tickOnce(cfg: Config) {
   // Improve nur auf Plätzen, die nach allen regulären Aufträgen übrig bleiben (Plan.spare der letzten Planung).
   // Die Neuplanung nach einem Startfehler lässt den gescheiterten Kandidaten weg; er wartet trotzdem → kein Improve.
   const free = cfg.maxParallel - running.length - otherBusy;
-  await maybeImprove(cfg, startFailed ? 0 : Math.min(free, spare), net).catch((e) => log("improve:error", { error: String(e) }));
+  await maybeImprove(cfg, improving || startFailed ? 0 : Math.min(free, spare), net).catch((e) => log("improve:error", { error: String(e) }));
 }
 
 // Kleine JSON-Zustandsdateien im Datenordner (Wartebeginn, Wartegründe, letzter Start je Repo). Fehlt oder kaputt: leer.
