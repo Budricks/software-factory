@@ -48,7 +48,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { parseVM, parseMac, runWave, watch, requireHostWindow, isolatedDocker, main } from './colima-load.ts';
-import { tapSummary } from './colima-load-job.ts';
 
 test('Betreibermessung: Freiliste ist keine Hostreserve; separate Entscheidung und volles Gastbudget', () => {
   const mac = { ...parseMac('Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10892.\nPages inactive: 1859986.\nFile-backed pages: 1437243.\nSwapouts: 7.', '1', 64 * GiB, []), cores: 16 };
@@ -159,7 +158,8 @@ test('Wellenablauf mit Attrappe: eigene IDs, Startbarriere, keine Freigabe nach 
     }, `sha256:${'a'.repeat(64)}`, 'token', 2, sample, () => {}, ids, evidence);
     if (interrupt !== 'nein') {
       await assert.rejects(result, /Factory-Start/);
-      assert.equal(log.filter(a => a[0] === 'exec' || a[0] === 'inspect').length, 0);
+      assert.equal(log.filter(a => a[0] === 'exec').length, 0);
+      assert.equal(log.filter(a => a[0] === 'inspect').length, interrupt === 'vor Barriere' ? 2 : 0);
       assert.deepEqual(evidence.map(j => j.id), ids);
       assert.ok(evidence.every(j => j.result === undefined && j.status === (interrupt === 'vor Attach' ? 'nicht nachgewiesen' : 'unterbrochen')));
     } else {
@@ -171,15 +171,8 @@ test('Wellenablauf mit Attrappe: eigene IDs, Startbarriere, keine Freigabe nach 
   }
 });
 
-test('TAP-Nachweis benötigt den vollständigen Testabschluss', () => {
-  const tap = '# tests 4\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 1\n# todo 0';
-  assert.deepEqual(tapSummary(tap), { tests: 4, pass: 3, fail: 0, skipped: 1 });
-  assert.throws(() => tapSummary(tap.replace('cancelled 0', 'cancelled 1')));
-  assert.throws(() => tapSummary('# pass 3'));
-});
-
 test('CLI-Abschluss entfernt private Docker-Konfiguration nach Cleanup und erhält partielle Wellen im JSON', async t => {
-  for (const mode of ['ohne Zustimmung', 'Factory-Start', 'Cleanup-Fehler', 'gemischte Welle']) await t.test(mode, async t => {
+  for (const mode of ['ohne Zustimmung', 'Factory-Start', 'Cleanup-Fehler', 'gemischte Welle', 'Wellenabbruch']) await t.test(mode, async t => {
     const home = mkdtempSync(join(tmpdir(), 'sf-load-cli-test-'));
     t.after(() => rmSync(home, { recursive: true, force: true }));
     const personal = '{"proxies":{"default":{"httpProxy":"http://test:synthetisch@invalid"}}}\n';
@@ -217,7 +210,7 @@ test('CLI-Abschluss entfernt private Docker-Konfiguration nach Cleanup und erhä
           case 'image': return reply([{ Id: image, Config: {} }]);
           case 'ps': {
             if (params.some(s => s.startsWith('label='))) return reply([...containers.values()].map(c => JSON.stringify(c)).join('\n'));
-            if (made && mode !== 'gemischte Welle') return reply({ ID: 'f'.repeat(64), Names: 'sf-real', Labels: 'software-factory=1', State: 'running' });
+            if (made && !['gemischte Welle', 'Wellenabbruch'].includes(mode)) return reply({ ID: 'f'.repeat(64), Names: 'sf-real', Labels: 'software-factory=1', State: 'running' });
             return reply('');
           }
           case 'create': {
@@ -231,11 +224,16 @@ test('CLI-Abschluss entfernt private Docker-Konfiguration nach Cleanup und erhä
             if (containers.get(id)?.Names.endsWith('-probe')) return reply({ boot, node: 'v26', arch: 'arm64' });
             return new Promise((ok, fail) => pending.set(id, { ok, fail }));
           }
-          case 'logs': return reply('bereit');
+          case 'logs': {
+            if (params[0] !== '--tail') return reply('bereit');
+            const summary = { kind: 'test-summary', counts: { tests: 270, pass: 260, fail: 9, skipped: 1, cancelled: 0, todo: 0 }, omitted: 0, durationMs: 6099 };
+            return reply(['bereit', 'UNGEFILTERTER PROXY', JSON.stringify({ kind: 'test-failure', file: 'runner/main.test.ts',
+              line: 17, type: 'testCodeFailure', code: 'EROFS', secret: 'UNGEFILTERTER PROXY' }), JSON.stringify(summary)].join('\n'));
+          }
           case 'exec': {
             const id = params[0];
-            if (id.startsWith('2')) pending.get(id)!.ok(reply(`bereit\n${JSON.stringify(raw)}`));
-            else pending.get(id)!.fail(new Error('Tests fehlgeschlagen'));
+            if (id.startsWith('2') && mode === 'gemischte Welle') pending.get(id)!.ok(reply(`bereit\n${JSON.stringify(raw)}`));
+            else if (id.startsWith('3')) pending.get(id)!.fail(new Error('Tests fehlgeschlagen'));
             return reply('');
           }
           case 'inspect': return reply({ Status: 'exited', ExitCode: params.at(-1)?.startsWith('2') ? 0 : 1, OOMKilled: false });
@@ -258,12 +256,16 @@ test('CLI-Abschluss entfernt private Docker-Konfiguration nach Cleanup und erhä
     assert.equal(existsSync(config), false);
     assert.equal(watcherClosed, true);
     assert.equal(readFileSync(personalConfig, 'utf8'), personal);
-    if (mode === 'gemischte Welle') {
+    if (['gemischte Welle', 'Wellenabbruch'].includes(mode)) {
       assert.equal(report.status, 'nicht bestanden');
       const wave = report.stages[0].waves[0];
       assert.equal(wave.result, undefined);
-      assert.deepEqual(wave.jobs.map(j => [j.id[0], j.status]), [['2', 'bestanden'], ['3', 'nicht bestanden']]);
-      assert.deepEqual(wave.jobs[0].result.tests, raw.tests);
+      assert.deepEqual(wave.jobs.map(j => [j.id[0], j.status]), [['2', mode === 'gemischte Welle' ? 'bestanden' : 'unterbrochen'], ['3', 'nicht bestanden']]);
+      if (mode === 'gemischte Welle') assert.deepEqual(wave.jobs[0].result.tests, raw.tests);
+      else assert.equal(wave.jobs[0].diagnostics.failures[0].code, 'EROFS');
+      assert.equal(wave.jobs[1].diagnostics.summary.counts.fail, 9);
+      assert.equal(wave.jobs[1].diagnostics.container.exitCode, 1);
+      assert.doesNotMatch(JSON.stringify(report), /UNGEFILTERTER PROXY/);
       assert.match(wave.jobs[1].reason, /Tests fehlgeschlagen/);
       assert.equal(wave.jobs[1].result, undefined);
       assert.equal(removed.length, 3);

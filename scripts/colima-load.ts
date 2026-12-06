@@ -8,6 +8,7 @@ import { resolve, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { counter } from './colima-load-job.ts';
+import { diagnostic, failureLimit } from './colima-test-reporter.ts';
 
 const GiB = 2 ** 30;
 const perJob = 2.5 * GiB;
@@ -87,7 +88,10 @@ const env = { PATH: process.env.PATH, HOME: homedir(), LANG: 'C', LC_ALL: 'C' };
 function command(bin: string, args: string[], timeout = 6500, input?: Buffer) {
   return new Promise<Buffer>((ok, fail) => {
     const child = execFile(bin, args, { env, timeout, encoding: 'buffer', maxBuffer: 32 * 2 ** 20 }, (err, out, stderr) => {
-      if (err) fail(new Error(`${bin} ${args[0]}: ${err.code ?? err.signal ?? 'Fehler'} ${stderr.toString().slice(-2000)}`)); else ok(out);
+      if (!err) { ok(out); return; }
+      const verb = bin === 'docker' ? args[4] : args[0];
+      const details = bin === 'docker' && ['start', 'inspect', 'logs'].includes(verb) ? '' : ` ${stderr.toString().slice(-2000)}`;
+      fail(new Error(`${bin} ${verb}: ${err.code ?? err.signal ?? 'Fehler'}${details}`));
     });
     child.stdin?.on('error', () => { /* Exitstatus/Protokoll entscheiden, auch bei EPIPE. */ });
     child.stdin?.end(input);
@@ -175,9 +179,35 @@ function options(args: string[]) {
 type IO = { docker: (args: string[]) => Promise<string>; attach: (id: string) => Promise<string>;
   snapshot: () => Promise<Sample>; check: () => void; pause: (ms: number) => Promise<void> };
 
-type JobEvidence = { id: string; status: 'bestanden' | 'nicht bestanden' | 'unterbrochen' | 'nicht nachgewiesen'; reason?: string; result?: Job };
+type Diagnostics = Awaited<ReturnType<typeof failedDiagnostics>>;
+type JobEvidence = { id: string; status: 'bestanden' | 'nicht bestanden' | 'unterbrochen' | 'nicht nachgewiesen'; reason?: string; result?: Job; diagnostics?: Diagnostics };
 
 type Attach = { done: boolean; error?: string; out?: string };
+
+function testRecord(line: string) {
+  if (line.length > 1024) return;
+  try { return diagnostic(JSON.parse(line)); } catch { /* Unbekannte oder unvollständige Zeile nicht übernehmen. */ }
+}
+
+async function failedDiagnostics(io: IO, id: string) {
+  const [logs, inspection] = await Promise.allSettled([
+    io.docker(['logs', '--tail', String(failureLimit + 4), id]),
+    io.docker(['inspect', '--format', '{{json .State}}', id]),
+  ]);
+  const records = logs.status === 'fulfilled' ? logs.value.split('\n').slice(-(failureLimit + 4)).map(testRecord) : [];
+  let container = null;
+  if (inspection.status === 'fulfilled') {
+    try {
+      const { Status, ExitCode, OOMKilled } = JSON.parse(inspection.value);
+      if (['created', 'running', 'paused', 'restarting', 'removing', 'exited', 'dead'].includes(Status) &&
+          Number.isSafeInteger(ExitCode) && ExitCode >= 0 && ExitCode <= 255 && typeof OOMKilled === 'boolean') {
+        container = { state: Status as string, exitCode: Status === 'exited' || Status === 'dead' ? ExitCode as number : null, oomKilled: OOMKilled as boolean };
+      }
+    } catch { /* Status bleibt unbekannt. */ }
+  }
+  return { container, logsReadable: logs.status === 'fulfilled',
+    failures: records.filter(r => r?.kind === 'test-failure').slice(0, failureLimit), summary: records.findLast(r => r?.kind === 'test-summary') ?? null };
+}
 
 async function jobEvidence(io: IO, id: string, a?: Attach): Promise<JobEvidence> {
   if (!a) return { id, status: 'nicht nachgewiesen', reason: 'Attach nicht gestartet' };
@@ -187,12 +217,18 @@ async function jobEvidence(io: IO, id: string, a?: Attach): Promise<JobEvidence>
   try { state = JSON.parse(await io.docker(['inspect', '--format', '{{json .State}}', id])); }
   catch (err) { return { id, status: 'nicht nachgewiesen', reason: `Containerstatus nicht belegbar: ${String(err)}` }; }
   if (state?.Status !== 'exited' || state.OOMKilled !== false || state.ExitCode !== 0) {
-    return { id, status: 'nicht bestanden', reason: `Kein erfolgreicher Containerabschluss: ${JSON.stringify(state)}` };
+    return { id, status: 'nicht bestanden', reason: 'Kein erfolgreicher Containerabschluss' };
   }
   try {
     const out = a.out?.split('\n');
-    if (out?.length !== 2 || out[0] !== 'bereit') throw new Error('Fehlender Jobabschluss');
-    const result = { ...JSON.parse(out[1]), id } as Job;
+    if (!out || out[0] !== 'bereit' || out.length < 2 || out.length > 3) throw new Error('Fehlender Jobabschluss');
+    const summary = out.length === 3 ? testRecord(out[1]) : undefined;
+    if (out.length === 3 && (summary?.kind !== 'test-summary' || summary.counts.fail || summary.counts.cancelled || summary.counts.todo || summary.omitted)) {
+      throw new Error('Testabschluss unvollständig oder nicht grün');
+    }
+    let result: Job;
+    try { result = { ...JSON.parse(out.at(-1)!), id }; }
+    catch { throw new Error('Jobabschluss unlesbar'); }
     checkJob(result);
     return { id, status: 'bestanden', result };
   } catch (err) { return { id, status: 'nicht bestanden', reason: String(err) }; }
@@ -201,10 +237,15 @@ async function jobEvidence(io: IO, id: string, a?: Attach): Promise<JobEvidence>
 export async function runWave(io: IO, image: string, token: string, n: number, base: Sample, observe: (s: Sample) => void,
     ids: string[] = [], evidence: JobEvidence[] = []) {
   const attaches = new Map<string, Attach>();
-  // Daten vor dem Entfernen der Container einsammeln. Nur bereits abgeschlossene
-  // Attaches werden ausgewertet; auf laufende Jobs wird beim Abbruch nicht gewartet.
+  // Vor dem Cleanup nur belegte Einzelabschlüsse werten. Bei Abbruch zusätzlich
+  // die letzte begrenzte Momentaufnahme holen, ohne auf laufende Attaches zu warten.
   const collect = async () => {
-    evidence.push(...await Promise.all(ids.map(id => jobEvidence(io, id, attaches.get(id)))));
+    evidence.push(...await Promise.all(ids.map(async id => {
+      const attach = attaches.get(id);
+      const job = await jobEvidence(io, id, attach);
+      if (attach && job.status !== 'bestanden') job.diagnostics = await failedDiagnostics(io, id);
+      return job;
+    })));
   };
   const read = async (starting: number) => {
     io.check();
@@ -281,7 +322,7 @@ export async function main(args: string[], io = runtime) {
   const token = randomUUID();
   const stages: { slots: number; status: string; reason?: string; waves: { samples: Sample[]; ids: string[]; jobs: JobEvidence[]; reason?: string; result?: Awaited<ReturnType<typeof runWave>> }[] }[] =
     [2, 4, 8].map(slots => ({ slots, status: 'nicht nachgewiesen', waves: [] }));
-  const report = { schema: 3, ...opts, token, profile: 'factory', startedAt: new Date().toISOString(), limits: { perJob, wallSeconds, pids: 4096 },
+  const report = { schema: 4, ...opts, token, profile: 'factory', startedAt: new Date().toISOString(), limits: { perJob, wallSeconds, pids: 4096 },
     status: 'nicht nachgewiesen', reason: '', stages, context: { macReserveBytes: null } as Record<string, unknown> };
   const save = () => {
     writeFileSync(join(opts.out, 'report.tmp'), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
@@ -295,7 +336,7 @@ export async function main(args: string[], io = runtime) {
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
   let client: ReturnType<typeof isolatedDocker> | undefined;
-  const docker = (args: string[]) => client!.run(args);
+  const docker = (args: string[]) => client!.run(args, args[0] === 'inspect' || args[0] === 'logs' && args[1] === '--tail' ? 1500 : undefined);
   let owns = false;
   const list = async (all: boolean, filters: string[] = []) => {
     const out = await docker(['ps', ...(all ? ['-a'] : []), '--no-trunc', '--format', '{{json .}}', ...filters]);

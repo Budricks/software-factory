@@ -49,9 +49,9 @@ if (basename(process.argv[1] ?? '') === 'load-test.ts' && !process.argv.includes
 `);
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
   delete env.NODE_TEST_CONTEXT;
-  return () => spawnSync(process.execPath, ['--experimental-strip-types', entrypoint, 'job'], {
+  return Object.assign(() => spawnSync(process.execPath, ['--experimental-strip-types', entrypoint, 'job'], {
     cwd: dir, env, encoding: 'utf8', timeout: 30_000,
-  });
+  }), { dir });
 }
 
 test('Echter Job-Entrypoint verarbeitet TAP und Last-JSON trotz Fortschritt auf stderr', t => {
@@ -60,7 +60,8 @@ test('Echter Job-Entrypoint verarbeitet TAP und Last-JSON trotz Fortschritt auf 
   assert.ifError(error);
   assert.equal(status, 0, stderr);
   assert.equal(stderr, '');
-  const job = JSON.parse(stdout);
+  const [suite, job] = stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(suite.kind, 'test-summary');
   assert.deepEqual(job.tests, { tests: 4, pass: 4, fail: 0, skipped: 0 });
   assert.equal(job.syntheticJobs, 1);
   assert.equal(job.cpuUsec, 1000);
@@ -68,7 +69,30 @@ test('Echter Job-Entrypoint verarbeitet TAP und Last-JSON trotz Fortschritt auf 
   assert.equal(job.oom, 0);
 });
 
-test('Fehlgeschlagene echte Kindprozesse liefern getrennte, begrenzte Diagnosen statt Job-JSON', t => {
+test('Echte Testfehler bleiben trotz vieler grüner Fälle als begrenzte, bereinigte Diagnosen erhalten', t => {
+  const run = fixture(t, 'console.log(JSON.stringify({levels:[{jobs:{completed:1,failed:0,oomKills:0,failedSubAgents:0}}]}));');
+  writeFileSync(join(run.dir, 'runner/fixture.test.ts'), `import test from 'node:test';
+import assert from 'node:assert/strict';
+test('GEHEIMER TITEL', () => assert.equal('GEHEIMER ISTWERT', 'erwartet'));
+test('anderer Fehler', () => { throw Object.assign(new Error('GEHEIME NACHRICHT'), { code: 'EROFS' }); });
+for (let i = 0; i < 7; i++) test('weiterer roter Test ' + i, () => assert.fail('GEHEIME DETAILS'));
+for (let i = 0; i < 843; i++) test('späterer grüner Test ' + i, () => {});
+`);
+  const { status, error, stdout, stderr } = run();
+  assert.ifError(error);
+  assert.equal(status, 1);
+  const records = stdout.trim().split('\n').map(line => JSON.parse(line));
+  const failures = records.filter(r => r.kind === 'test-failure');
+  assert.equal(failures.length, 9);
+  assert.deepEqual(failures.slice(0, 2).map(r => [r.file, r.line, r.code]), [
+    ['runner/fixture.test.ts', 3, 'ERR_ASSERTION'], ['runner/fixture.test.ts', 4, 'EROFS'],
+  ]);
+  assert.deepEqual(records.at(-1).counts, { tests: 855, pass: 846, fail: 9, skipped: 0, cancelled: 0, todo: 0 });
+  assert.doesNotMatch(stdout + stderr, /GEHEIM/);
+  assert.ok(stdout.length + stderr.length < 5000);
+});
+
+test('Fehlgeschlagene echte Kindprozesse liefern einen sicheren Status statt Job-JSON oder Rohausgabe', t => {
   const run = fixture(t, `
 console.log('ECHTER-TESTFEHLER');
 console.error('ALTER-ANFANG-' + 'x'.repeat(40_000) + '-LETZTE-DIAGNOSE');
@@ -77,8 +101,8 @@ process.exitCode = 7;
   const { status, error, stdout, stderr } = run();
   assert.ifError(error);
   assert.equal(status, 1);
-  assert.equal(stdout, '');
-  assert.match(stderr, /stdout:\n[\s\S]*ECHTER-TESTFEHLER[\s\S]*stderr:\n[\s\S]*LETZTE-DIAGNOSE/);
-  assert.doesNotMatch(stderr, /ALTER-ANFANG/);
+  assert.equal(JSON.parse(stdout).kind, 'test-summary');
+  assert.match(stderr, /Synthetische Last nicht bestanden .*7/);
+  assert.doesNotMatch(stderr, /ALTER-ANFANG|ECHTER-TESTFEHLER|LETZTE-DIAGNOSE/);
   assert.ok(stderr.length < 11_000, 'Diagnose muss begrenzt bleiben');
 });

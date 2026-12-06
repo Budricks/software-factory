@@ -178,10 +178,16 @@ node --experimental-strip-types scripts/colima-load.ts \
 
 **Ergebnis:** `report.json` enthält Kontext (SHA, Image, VM, Baseline/Nebenlast), die Container-IDs, Zeitreihen der
 Gastreserve und Mac-Freiliste, Druck-, CPU- und Swap-/OOM-Zähler, je erfolgreich abgeschlossener Welle Durchsatz und Überlappung
-sowie je Job TAP-Zahlen, CPU-Zeit, cgroup-RAM- und Task-Spitzen und Grenzereignisse. Ganzsystem-CPU enthält Nebenlast;
-Spitzen pro Container sind nicht notwendig gleichzeitig. Bei Wellenabbruch enthält `waves[].jobs` (Schema 3)
-auch die vor dem Cleanup belegten Einzelabschlüsse mit TAP- und Ressourcendaten sowie beobachtete Fehler mit
-Ursache. Ein laufender Attach ohne beobachteten Abschluss gilt als **unterbrochen**, ein nicht begonnener Attach
+sowie je Job Node-Testzahlen, CPU-Zeit, cgroup-RAM- und Task-Spitzen und Grenzereignisse. Ganzsystem-CPU enthält Nebenlast;
+Spitzen pro Container sind nicht notwendig gleichzeitig. Bei Wellenabbruch enthält `waves[].jobs` (Schema 4)
+auch die vor dem Cleanup belegten Einzelabschlüsse mit Testzahlen und Ressourcendaten. Bei Fehler oder Unterbrechung enthält `jobs[].diagnostics`
+vor dem Cleanup beobachteten Docker-Zustand, Exitcode (nur bei beendetem Container), OOM-Flag und die belegte
+Testsumme, soweit verfügbar. Der Node-Reporter schreibt fehlgeschlagene Testfälle sofort strukturiert ins Log:
+maximal 20 je Job, mit relativem Testpfad, Zeile, Fehlertyp und freigegebenen Fehlercodes/Hinweisen (z. B. `EROFS`),
+aber ohne rohe Ausgaben, Testnamen, Fehlermeldungen, Assertion-Werte, Zugangsdaten oder vollständige Stacks.
+Falls verfügbar, nennt die Abschlusssumme ausgelassene Fehlerereignisse; eine fehlende Summe belegt keinen
+Testabschluss. Logs und Zustand werden vor Cleanup parallel mit je 1,5 s Timeout abgefragt; bei unlesbaren
+Quellen bleiben die Angaben unbekannt. Ein laufender Attach ohne beobachteten Abschluss gilt als **unterbrochen**, ein nicht begonnener Attach
 oder nicht belegbarer Containerstatus als **nicht nachgewiesen**. Ein erfolgreicher Einzeljob macht die Welle
 nicht erfolgreich; ein vollständiges `waves[].result` setzt die Nachweise für alle N Jobs und ihre Überlappung
 voraus. Keine Aussage zur Latenz einzelner anderer Dienste aus den Summen ableiten. Nur bei zwei vollständigen Wellen pro Stufe, jeweils mindestens 1 s gemeinsamer Arbeitszeit aller N Jobs,
@@ -192,3 +198,21 @@ Ein Abbruch oder Fehler während der Stufen ist **nicht bestanden**; eine fehlen
 Im Factory-Worker werden Helfer und Negativfälle mit Attrappen und die lokalen Repo-Tests geprüft; die Mac-/Colima-
 Ausführung bleibt bis zum Betreiberlauf offen. Erst der Betreiberbericht mit **bestandener Stufe 8** liefert den
 hier geforderten Acht-Container-Nachweis. Betriebsfreigabe und Merge bleiben getrennte Entscheidungen.
+
+### Erster realer Betreiberlauf (06.12.2026, 15:11 UTC)
+
+`e3b15ad5821dd8c988d27111a37fd10db9f67b4a`, Image
+`sha256:c71e486848094ae84a4c5584003d568bf3b757f757b4841e35bf9e2df6ae6052`: **nicht bestanden**.
+Im ausdrücklich freigegebenen Fenster scheiterte Stufe 2/Welle 1: ein Job meldete 270 Tests (260 grün,
+9 rot, 1 übersprungen, ca. 6,1 s); der andere wurde unterbrochen. Stufen 4 und 8 wurden nicht ausgeführt.
+Laut Betreiber blieb der Hostdruck normal, VM-PSI full bei 0 und OOM-/Swapout-Zähler blieben unverändert.
+Eigene Container wurden entfernt; die normale Startkapazität von zwei Plätzen ist wiederhergestellt.
+
+Der alte Bericht verlor die neun Testfälle durch die gekürzte TAP-Rohausgabe. Die vollständige archivierte
+Suite und Standard-Synthese parallel als UID 1001 mit bereinigter Umgebung reproduzierten die neun roten
+Tests im Linux-Worker nicht. Identisches Betreiberimage, getrennte Container mit schreibgeschütztem Root,
+768 MiB tmpfs, `--network=none`, 2,5 GiB ohne Swap und 4096 Tasks sind dort nicht nachstellbar; das ist keine
+Lokalisierung oder Korrektur des ursprünglichen Testfehlers. Nach unabhängiger Prüfung der Diagnoseänderung
+den oben dokumentierten Lauf im Betreiberkanal auf der neuen SHA mit derselben bestätigten Image-ID und
+erneuter Vorprüfung wiederholen. Bei Rot die gesicherten Fallcodes und Quellen aus `report.json` auswerten;
+keine Wiederholung auf `e3b15ad` und keine Freigabe ohne vollständigen grünen 2/4/8-Nachweis.

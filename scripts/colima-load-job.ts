@@ -2,6 +2,8 @@
 import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { diagnostic, failureLimit } from './colima-test-reporter.ts';
 
 export function counter(text: string, key: string) {
   const match = new RegExp(`^${key}\\s+(\\d+)\\s*$`, 'm').exec(text);
@@ -22,30 +24,26 @@ function meters() {
     oom: counter(memory, 'oom') + counter(memory, 'oom_kill'), memoryHits: counter(memory, 'max'), pidsHits: counter(cg('pids.events'), 'max') };
 }
 
-function node(args: string[]) {
-  return new Promise<string>((ok, fail) => {
-    const child = spawn(process.execPath, ['--experimental-strip-types', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '';
-    // TAP und JSON stehen auf stdout; Fortschritt auf stderr ist kein Teil des Protokolls.
-    child.stdout.setEncoding('utf8').on('data', (text: string) => { stdout = (stdout + text).slice(-32_768); });
-    child.stderr.setEncoding('utf8').on('data', (text: string) => { stderr = (stderr + text).slice(-5000); });
-    child.on('error', fail);
-    child.on('close', (code, signal) => code === 0 ? ok(stdout) :
-      fail(new Error(`Node: ${code ?? signal}\nstdout:\n${stdout.slice(-5000)}\nstderr:\n${stderr}`)));
-  });
-}
+type Diagnostic = NonNullable<ReturnType<typeof diagnostic>>;
 
-export function tapSummary(tap: string) {
-  const last = (key: string) => {
-    const m = [...tap.matchAll(new RegExp(`^# ${key} (\\d+)$`, 'gm'))].at(-1);
-    if (!m) throw new Error(`TAP-Abschluss fehlt: ${key}`);
-    return Number(m[1]);
-  };
-  const result = { tests: last('tests'), pass: last('pass'), fail: last('fail'), skipped: last('skipped') };
-  if (result.pass <= 0 || result.fail !== 0 || result.pass + result.skipped !== result.tests || last('cancelled') !== 0 || last('todo') !== 0) {
-    throw new Error('TAP-Abschluss unvollständig oder nicht grün');
-  }
-  return result;
+function node(args: string[], onTestRecord?: (record: Diagnostic) => void) {
+  return new Promise<{ stdout: string; exit: number | string }>((ok, fail) => {
+    const child = spawn(process.execPath, ['--experimental-strip-types', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    // Rohdaten aus Fehlermeldungen (auch Assertion-Werte) werden nicht veröffentlicht.
+    child.stderr.resume();
+    if (onTestRecord) {
+      createInterface({ input: child.stdout }).on('line', line => {
+        if (line.length > 1024) return;
+        try {
+          const record = diagnostic(JSON.parse(line));
+          if (record) onTestRecord(record);
+        } catch { /* Nur vollständige, validierte Reporter-Zeilen weitergeben. */ }
+      });
+    } else child.stdout.setEncoding('utf8').on('data', (text: string) => { stdout = (stdout + text).slice(-32_768); });
+    child.on('error', () => fail(new Error('Node-Kindprozess konnte nicht gestartet werden')));
+    child.on('close', (code, signal) => ok({ stdout, exit: code ?? signal ?? 'unbekannt' }));
+  });
 }
 
 async function job() {
@@ -56,17 +54,38 @@ async function job() {
     return;
   }
   const start = Date.now();
-  const [tap, load] = await Promise.all([
-    node(['--test', '--test-reporter=tap', 'runner/', 'image/openai-worker/', 'scripts/*.test.ts', 'image/openai/']),
+  let summary: Extract<Diagnostic, { kind: 'test-summary' }> | undefined;
+  let failureCount = 0;
+  const [tests, load] = await Promise.all([
+    node(['--test', `--test-reporter=${resolve(import.meta.dirname, 'colima-test-reporter.ts')}`,
+      'runner/', 'image/openai-worker/', 'scripts/*.test.ts', 'image/openai/'], record => {
+      if (record.kind === 'test-summary') {
+        if (!summary) console.log(JSON.stringify(record));
+        summary = record;
+      } else if (failureCount++ < failureLimit) console.log(JSON.stringify(record));
+    }).then(result => {
+      const { tests, pass, fail, skipped, cancelled, todo } = summary?.counts ?? {};
+      if (result.exit !== 0 || failureCount || !pass || fail !== 0 || pass + skipped! !== tests || cancelled !== 0 || todo !== 0) {
+        throw new Error(`Repo-Tests nicht bestanden (Node-Status ${result.exit})`);
+      }
+      return { tests, pass, fail, skipped };
+    }),
     node(['scripts/load-test.ts', '--levels', '1', '--jobs-per-slot', '1']),
   ]);
-  const level = JSON.parse(load).levels?.[0];
+  if (load.exit !== 0) throw new Error(`Synthetische Last nicht bestanden (Node-Status ${load.exit})`);
+  let level;
+  try { level = JSON.parse(load.stdout).levels?.[0]; }
+  catch { throw new Error('Synthetischer Lastbericht unlesbar'); }
   if (level?.jobs?.completed !== 1 || level.jobs.failed !== 0 || level.jobs.oomKills !== 0 || level.jobs.failedSubAgents !== 0) {
-    throw new Error(`Synthetische Last nicht nachgewiesen: ${JSON.stringify(level?.jobs)}`);
+    throw new Error('Synthetische Last nicht nachgewiesen');
   }
-  console.log(JSON.stringify({ start, end: Date.now(), tests: tapSummary(tap), syntheticJobs: level.jobs.completed, ...meters() }));
+  console.log(JSON.stringify({ start, end: Date.now(), tests, syntheticJobs: level.jobs.completed, ...meters() }));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
-  job().catch(e => { console.error(String(e)); process.exit(1); });
+  job().catch(e => {
+    console.error(String(e));
+    // Der Docker-Logtreiber soll auch bei sofortigem Wellenabbruch alle Diagnosezeilen sehen.
+    process.stdout.write('', () => process.exit(1));
+  });
 }
