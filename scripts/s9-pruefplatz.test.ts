@@ -5,6 +5,39 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+// Node-TAP wie aus dem bestehenden Containeraufruf, ohne echte Testausführung.
+const namen = [
+  'Zweite Linie: ein irgendwie durchgesickerter Schlüssel wird aus Werkzeugergebnissen, Verlauf und Ergebnis entfernt',
+  'Zweite Linie: API-Fehlertext mit Schlüssel landet geschwärzt in Ergebnis, errTail und Verlauf',
+  'Dateiwerkzeuge und Schreiben von Verlauf/Ergebnis laufen über die Rechte-Naht (asUser), Befehle nicht',
+  'Auswertung der UID-Probe: Leerzeile vor stderr stört nicht, Treffer, Dateien und Fehlercodes fallen auf',
+  'Als root: Werkzeuge laufen als anderer Nutzer und können weder Umgebung, /proc noch Speicher des Arbeiters lesen',
+  'OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends, er erscheint in keinem Artefakt',
+  'Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen vor dem Start ab',
+  ...['check', 'build', 'accept'].map(phase => `Regulärer Selfhosting-Entrypoint startet seinen Listener selbst: ${phase}`),
+  'Selfhosting: bei belegter Origin werden keine Daten an einen fremden Listener gesendet',
+  'Selfhosting: synthetische Marker bleiben aus Vorbereitung, Werkzeugen und Artefakten',
+  'Selfhosting als root: Zugriff auf Speicher, Umgebung und fd des API-Prozesses gesperrt',
+];
+function tap(mode: string) {
+  const ergebnisse = namen.flatMap((name, i) => {
+    const nr = i + 1;
+    if ((mode === 'fehlendes-ergebnis' && nr === 7) || (mode === 'ohne-root' && [5, 13].includes(nr))) return [];
+    if (mode === 'falscher-root-name' && nr === 5) name += ' (nur Attrappe)';
+    const verdict = mode === 'not-ok' && nr === 7 ? 'not ok' : 'ok';
+    const skip = mode === 'skip' && nr === 5 ? ' # SKIP nur Nachbau' : '';
+    return [`# Subtest: ${name}`, `${verdict} ${mode === 'duplikat' && nr === 7 ? 6 : nr} - ${name}${skip}`,
+      '  ---', '  duration_ms: 1.25', "  type: 'test'", '  ...'];
+  });
+  return [
+    ...(mode === 'ohne-header' ? [] : ['TAP version 13']), ...ergebnisse,
+    ...(mode === 'abbruch' ? ['Bail out! Nachbau'] : []),
+    ...(mode === 'ohne-plan' ? [] : ['1..13']),
+    '# tests 13', '# suites 0', '# pass 13', '# fail 0', '# cancelled 0', '# skipped 0', '# todo 0',
+    ...(mode === 'abgeschnitten' ? [] : ['# duration_ms 16.25']), '',
+  ].join('\n');
+}
+
 // Lokaler CLI-Nachbau; niemals Docker, Root-Fälle oder einen Build starten.
 function fixture(t: { after: (fn: () => void) => void }, mode = 'ok') {
   const dir = mkdtempSync(join(tmpdir(), 's9-nachbau-'));
@@ -37,7 +70,7 @@ mode=$(cat mode)
 id=sha256:${'a'.repeat(64)}
 case "$1 $2" in
   'build --pull=false')
-    [[ $* == *'--network=none'* && $* == *'--platform=linux/amd64'* ]]; ctx="\${!#}"
+    [[ $* == *'--network=default'* && $* == *'--platform=linux/amd64'* ]]; ctx="\${!#}"
     [[ $(cat "$ctx/image/Dockerfile") == archiv-stand && ! -e "$ctx/nicht-archiviert" && ! -e "$ctx/.git" ]]
     [[ $* == *org.opencontainers.image.revision=${sha}* ]]
     touch image; echo 'Build-Nachbau'; [[ $mode != buildfehler ]];;
@@ -53,11 +86,10 @@ case "$1 $2" in
     [[ $* != *'--mount'* && $* != *' -v '* && $* != *' --env'* ]]
     if [[ $mode == testfehler ]]; then echo 'Test abgebrochen'; exit 9; fi
     if [[ $mode == loglimit ]]; then exec head -c 9000000 /dev/zero; fi
-    if [[ $mode != ohne-root ]]; then
-      echo 'ok 5 - Als root: Werkzeuge laufen als anderer Nutzer'
-      echo 'ok 13 - Selfhosting als root: Zugriff auf Speicher, Umgebung und fd des API-Prozesses gesperrt'
-    fi
-    printf '# tests 13\\n# pass 13\\n# fail 0\\n# cancelled 0\\n# skipped %s\\n# todo 0\\n' "$([[ $mode == skip ]] && echo 1 || echo 0)";;
+    cat <<'TAP'
+${tap(mode).trimEnd()}
+TAP
+    ;;
   'container ls') printf '%s\\n' '${'b'.repeat(64)}';;
   'container rm') [[ $mode != cleanupfehler ]];;
   'image ls') if [[ -e image ]]; then echo "$id"; fi;;
@@ -66,8 +98,8 @@ case "$1 $2" in
 esac
 `);
   chmodSync(docker, 0o700);
-  return { out, sha, run(expected = sha) {
-    const r = spawnSync('bash', [paket, repo, expected, out], { encoding: 'utf8', timeout: 15000,
+  return { out, sha, run(expected = sha, ...option: string[]) {
+    const r = spawnSync('bash', [paket, repo, expected, out, ...option], { encoding: 'utf8', timeout: 15000,
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GH_TOKEN: 'nur-nachbau',
         HTTPS_PROXY: 'nur-nachbau', DOCKER_CONTEXT: 'verboten' } });
     assert.ifError(r.error);
@@ -91,11 +123,14 @@ test('S-9-Paket: Archiv, Build, vollständige Image-ID, Test und eigene Bereinig
   assert.equal(again.calls, r.calls, 'Belegordner nicht überschreiben');
 });
 
-for (const mode of ['buildfehler', 'falsches-label', 'image-volume', 'testfehler', 'skip', 'ohne-root', 'loglimit', 'cleanupfehler']) {
+const tapFehler = ['skip', 'ohne-root', 'fehlendes-ergebnis', 'duplikat', 'ohne-header', 'ohne-plan',
+  'abbruch', 'not-ok', 'falscher-root-name', 'abgeschnitten'];
+for (const mode of ['buildfehler', 'falsches-label', 'image-volume', 'testfehler', ...tapFehler, 'loglimit', 'cleanupfehler']) {
   test(`S-9-Paket: ${mode} bleibt ohne positiven Beleg (CLI-Nachbau)`, t => {
     const f = fixture(t, mode), r = f.run();
     assert.notEqual(r.status, 0);
     assert.match(r.report, /^result=incomplete$/m);
+    if (tapFehler.includes(mode)) assert.match(r.report, /^stage=tap-auswertung$/m);
     assert.match(r.calls, /^image rm s9-pruefplatz:/m);
     if (['buildfehler', 'falsches-label', 'image-volume'].includes(mode)) assert.doesNotMatch(r.calls, /^run /m);
     if (mode === 'loglimit') assert.ok(readFileSync(join(f.out, 'test.tap')).length <= 8 * 1024 * 1024);
@@ -103,9 +138,28 @@ for (const mode of ['buildfehler', 'falsches-label', 'image-volume', 'testfehler
   });
 }
 
-test('S-9-Paket: Kurz-SHA und unbekannter Commit erreichen Docker nicht', t => {
-  for (const v of ['HEAD', '0'.repeat(40)]) {
-    const r = fixture(t).run(v);
+test('S-9-Paket: Offline-Buildvalidierung prüft und bereinigt das Image, startet aber keinen Container', t => {
+  const f = fixture(t), r = f.run(f.sha, '--build-only');
+  assert.equal(r.status, 0, `${r.stderr}\n${r.report}`);
+  assert.match(r.report, /^result=build-only-complete\nstage=build-validiert$/m);
+  assert.match(r.report, /^build_exit=0\ntest_exit=not-run\ncleanup_exit=0$/m);
+  assert.match(r.calls, /^image inspect /m);
+  assert.match(r.calls, /^image rm s9-pruefplatz:/m);
+  assert.doesNotMatch(r.calls, /^(run |container )/m);
+  assert.equal(existsSync(join(f.out, 'test.tap')), false);
+});
+
+test('S-9-Paket: auch im reinen Buildmodus wird ein Cache-/Buildfehler nicht übergangen', t => {
+  const f = fixture(t, 'buildfehler'), r = f.run(f.sha, '--build-only');
+  assert.notEqual(r.status, 0);
+  assert.match(r.report, /^result=incomplete\nstage=build$/m);
+  assert.doesNotMatch(r.calls, /^(run |container )/m);
+  assert.match(r.calls, /^image rm s9-pruefplatz:/m);
+});
+
+test('S-9-Paket: Kurz-SHA, unbekannter Commit und unbekannte Option erreichen Docker nicht', t => {
+  for (const [v, ...option] of [['HEAD'], ['0'.repeat(40)], [undefined, '--unbekannt']] as const) {
+    const r = fixture(t).run(v, ...option);
     assert.notEqual(r.status, 0);
     assert.equal(r.calls, '');
   }

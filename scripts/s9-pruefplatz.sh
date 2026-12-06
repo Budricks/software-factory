@@ -5,11 +5,11 @@ umask 077
 export LC_ALL=C
 ulimit -c 0
 
-if [[ $# != 3 || ! ${2:-} =~ ^[0-9a-f]{40}$ ]]; then
-  echo 'Aufruf: bash s9-pruefplatz.sh <lokales Git-Repo> <volle PR-Head-SHA> <neuer Belegordner>' >&2
+if [[ $# -lt 3 || $# -gt 4 || ! ${2:-} =~ ^[0-9a-f]{40}$ || ( $# == 4 && $4 != --build-only ) ]]; then
+  echo 'Aufruf (nur offline): bash s9-pruefplatz.sh <lokales Git-Repo> <volle PR-Head-SHA> <neuer Belegordner> [--build-only]' >&2
   exit 2
 fi
-repo=$1 sha=$2
+repo=$1 sha=$2 mode=${4:-}
 # Kein Git-Fetch, kein Checkout, keine Daten aus dem Arbeitsbaum übernehmen.
 [[ $(git --no-replace-objects -C "$repo" rev-parse --verify "$sha^{commit}") == "$sha" ]]
 mkdir -- "$3"
@@ -85,7 +85,9 @@ existing=$(bounded 20s "${docker_env[@]}" docker image ls -q --no-trunc "$tag" 2
 stage=build
 owns_tag=1
 build_exit=0
-bounded 15m "${docker_env[@]}" docker build --pull=false --network=none --platform=linux/amd64 --progress=plain \
+# Derselbe Exec-Netzmodus wie beim Vorwärmen, sonst passen die Cache-Schlüssel nicht.
+# Die Netzsperre liegt außerhalb der VM (keine NICs/Host-Proxys); siehe Betreiberfreigabe.
+bounded 15m "${docker_env[@]}" docker build --pull=false --network=default --platform=linux/amd64 --progress=plain \
   --label "org.opencontainers.image.revision=$sha" --tag "$tag" -f "$scratch/src/image/Dockerfile" "$scratch/src" \
   2>&1 | head -c 8388608 >"$out/build.log" || build_exit=$?
 [[ $build_exit == 0 && $(wc -c <"$out/build.log") -lt 8388608 ]]
@@ -97,6 +99,12 @@ bounded 20s "${docker_env[@]}" docker image inspect --format \
 read -r image revision platform volumes extra <"$out/image.txt"
 [[ $image =~ ^sha256:[0-9a-f]{64}$ && $revision == "$sha" && $platform == linux/amd64 && $volumes == 0 && -z $extra ]]
 
+if [[ $mode == --build-only ]]; then
+  stage=build-validiert
+  result=build-only-complete
+  exit 0
+fi
+
 stage=uid-test
 # Bereinigte Umgebung auch für die Phase, in der das archivierte Testskript Docker aufruft.
 test_started=1
@@ -105,11 +113,40 @@ bounded 5m "${docker_env[@]}" bash "$scratch/src/image/zugangstrennung-pruefen.s
   2>&1 | head -c 8388608 >"$out/test.tap" || test_exit=$?
 [[ $test_exit == 0 && $(wc -c <"$out/test.tap") -lt 8388608 ]]
 stage=tap-auswertung
-for count in 'tests 13' 'pass 13' 'fail 0' 'cancelled 0' 'skipped 0' 'todo 0'; do
-  [[ $(grep -Fxc "# $count" "$out/test.tap") == 1 ]]
-done
-if grep -Eiq '^(not ok [0-9]+|ok [0-9]+ .*#[[:space:]]*(SKIP|TODO))' "$out/test.tap"; then exit 1; fi
-grep -Eq '^ok [0-9]+ - Als root: Werkzeuge laufen als anderer Nutzer' "$out/test.tap"
-grep -Eq '^ok [0-9]+ - Selfhosting als root: Zugriff auf Speicher, Umgebung und fd des API-Prozesses gesperrt$' "$out/test.tap"
+# Nur den erwarteten flachen Node-TAP-Stream akzeptieren, keine Teil-/Mischprotokolle.
+[[ $(tail -c 1 "$out/test.tap" | wc -l) == 1 ]]
+awk '
+  BEGIN {
+    split("# tests 13|# suites 0|# pass 13|# fail 0|# cancelled 0|# skipped 0|# todo 0", summary, /[|]/)
+    root_access = "Als root: Werkzeuge laufen als anderer Nutzer und können weder Umgebung, /proc noch Speicher des Arbeiters lesen"
+    root_selfhosted = "Selfhosting als root: Zugriff auf Speicher, Umgebung und fd des API-Prozesses gesperrt"
+  }
+  function reject() { invalid = 1; exit 1 }
+  NR == 1 { if ($0 != "TAP version 13") reject(); next }
+  !plan && /^# Subtest: .+$/ {
+    if (name != "" || diag || n >= 13) reject()
+    name = substr($0, length("# Subtest: ") + 1)
+    next
+  }
+  !plan && /^ok / {
+    if (name == "" || $0 != ("ok " (n + 1) " - " name) || seen[name]++ ||
+        tolower(name) ~ /#[[:space:]]*(skip|todo)([[:space:]]|$)/) reject()
+    n++; name = ""; diag = 1
+    next
+  }
+  diag == 1 && /^  ---$/ { diag++; next }
+  diag == 2 && /^  duration_ms: [0-9]+([.][0-9]+)?$/ { diag++; next }
+  diag == 3 && /^  type: \047test\047$/ { diag++; next }
+  diag == 4 && /^  [.][.][.]$/ { diag = 0; next }
+  !plan && $0 == "1..13" {
+    if (n != 13 || name != "" || diag || !seen[root_access] || !seen[root_selfhosted]) reject()
+    plan = 1
+    next
+  }
+  plan && trailer < 7 && $0 == summary[trailer + 1] { trailer++; next }
+  plan && trailer == 7 && /^# duration_ms [0-9]+([.][0-9]+)?$/ { trailer++; next }
+  { reject() }
+  END { if (invalid || !plan || trailer != 8) exit 1 }
+' "$out/test.tap"
 stage=vollstaendig
 result=test-complete
