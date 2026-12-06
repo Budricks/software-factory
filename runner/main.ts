@@ -854,7 +854,23 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   return { candidates, blocked, stopped };
 }
 
+/** Läuft für diesen Auftrag gerade ein Job-Container? Fragt Docker direkt, unabhängig von der Liste des Durchlaufs. */
+async function jobRunning(repo: string, n: number): Promise<boolean> {
+  try {
+    const info = JSON.parse(await docker(["inspect", containerName(repo, n)]))[0];
+    return !!info?.State?.Running && info.Config?.Labels?.["sf.repo"] === repo && info.Config?.Labels?.["sf.issue"] === String(n);
+  } catch { return false; }
+}
+
+// Höchstens ein Durchlauf gleichzeitig: Ein überlappender Durchlauf würde dieselben Container nicht sehen und doppelt starten
+let ticking = false;
 async function tick(cfg: Config) {
+  if (ticking) { log("tick:skipped", { reason: "voriger Durchlauf läuft noch" }); return; }
+  ticking = true;
+  try { await tickOnce(cfg); } finally { ticking = false; }
+}
+
+async function tickOnce(cfg: Config) {
   let containers = await listContainers();
 
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
@@ -892,38 +908,63 @@ async function tick(cfg: Config) {
     } catch (e) { log("repo:error", { repo, error: String(e) }); }
   }
 
-  // 3. Erst jetzt die Plätze fair über alle Repos verteilen (siehe scheduler.ts) und die Gewinner starten
-  const running = containers.filter((c) => !stopped.has(c.name));
+  // 3. Erst jetzt die Plätze fair über alle Repos verteilen (siehe scheduler.ts) und die Gewinner starten.
+  // Belegt ist ein Platz nur durch einen tatsächlich laufenden Container (aus `docker ps`, nie hochgezählt).
+  // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
+  // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
+  const running: { repo: string; issue: number }[] = containers.filter((c) => !stopped.has(c.name));
   const lastStarted = readLastStarted(cfg);
   // Wartebeginn je Auftrag aus dem Datenordner fortschreiben (Priorität und Alterung, siehe docs/scheduler.md)
   const now = new Date().toISOString();
   const waits = trackWaiting(readWaiting(cfg), candidates, now, seenRepos);
   writeWaiting(cfg, waits);
   for (const c of candidates) c.waitingSince = waits[`${c.repo}#${c.issue}`]?.since;
-  const p = plan({ repos: cfg.repos, candidates, blocked, running, otherBusy: improving ? 1 : 0,
-    maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
-  if (candidates.length || blocked.length) {
-    log("plan", { start: p.start.map((c) => `${c.repo}#${c.issue}`),
-      waiting: p.waiting.map((w) => ({ job: `${w.candidate.repo}#${w.candidate.issue}`, reason: w.reason })) });
-  }
-  let free = cfg.maxParallel - running.length - (improving ? 1 : 0);
+  const otherBusy = improving ? 1 : 0;
+  const tried = new Set<StartCandidate>();
   const launched = new Set<StartCandidate>();
-  for (const c of p.start) {
+  let spare = 0;
+  let firstPlan: Plan<StartCandidate> | null = null;
+  for (let first = true; ; first = false) {
+    const p = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), blocked, running, otherBusy,
+      maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
+    spare = p.spare;
+    if (first) {
+      firstPlan = p;
+      if (candidates.length || blocked.length) {
+        log("plan", { start: p.start.map((c) => `${c.repo}#${c.issue}`),
+          waiting: p.waiting.map((w) => ({ job: `${w.candidate.repo}#${w.candidate.issue}`, reason: w.reason })) });
+      }
+    }
+    const c = p.start[0];
+    if (!c) break;
+    tried.add(c);
+    // Läuft der Container doch schon (nach dem Auflisten aufgetaucht), belegt er den Platz; nie ersetzen oder doppelt starten
+    if (await jobRunning(c.repo, c.issue)) {
+      log("job:already-running", { repo: c.repo, issue: c.issue });
+      running.push(c);
+      continue;
+    }
     // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
-    if (!(await net.ok())) { free = 0; break; }
+    if (!(await net.ok())) break;
     try {
       if (!(await c.start())) continue;
       launched.add(c);
-      free--;
+      running.push(c);
       lastStarted[c.repo] = new Date().toISOString();
       writeLastStarted(cfg, lastStarted);
-    } catch (e) { log("repo:error", { repo: c.repo, error: String(e) }); }
+    } catch (e) {
+      // Platz zurückgeben: nicht als gestartet zählen, halb angelegten Container entfernen; das Issue kommt später wieder dran
+      log("job:start-failed", { repo: c.repo, issue: c.issue, error: redact(String(e)) });
+      if (!(await jobRunning(c.repo, c.issue))) await docker(["rm", "-f", containerName(c.repo, c.issue)]).catch(() => {});
+    }
   }
 
-  await showWaitReasons(cfg, p, launched, seenRepos);
+  // Wartegründe wie im Log (erste Planung) aufs Board, nur bei Änderung
+  if (firstPlan) await showWaitReasons(cfg, firstPlan, launched, seenRepos);
 
-  // Improve nur auf Plätzen, die nach allen regulären Aufträgen übrig bleiben (p.spare)
-  await maybeImprove(cfg, Math.min(free, p.spare), net).catch((e) => log("improve:error", { error: String(e) }));
+  // Improve nur auf Plätzen, die nach allen regulären Aufträgen übrig bleiben (Plan.spare der letzten Planung)
+  const free = cfg.maxParallel - running.length - otherBusy;
+  await maybeImprove(cfg, Math.min(free, spare), net).catch((e) => log("improve:error", { error: String(e) }));
 }
 
 // Wartebeginn je startfähigem Auftrag, dauerhaft gespeichert: Alterung übersteht so einen Neustart
@@ -945,10 +986,11 @@ async function showWaitReasons(cfg: Config, p: Plan<StartCandidate>, launched: S
   const next: Record<string, string> = {};
   for (const [key, v] of Object.entries(prev)) if (!seenRepos.includes(key.slice(0, key.lastIndexOf("#")))) next[key] = v;
   for (const { candidate: c, reason } of p.waiting) {
+    if (launched.has(c)) continue; // nach einem Startfehler doch noch nachgerückt und gestartet
     const key = `${c.repo}#${c.issue}`, shown = `${c.status}:${reason}`;
     if (prev[key] === shown || await syncBoard(cfg, c.url, c.status, undefined, reason)) next[key] = shown;
   }
-  // Eingeplant, aber nicht gestartet (Netz, Startfehler): kein Wartegrund, Spalte bleibt, kein Fortschritt
+  // Eingeplant, aber nicht gestartet (Netz, Startfehler, lief schon): kein Wartegrund, Spalte bleibt, kein Fortschritt
   for (const c of p.start) if (!launched.has(c)) await syncBoard(cfg, c.url, c.status);
   if (JSON.stringify(next) !== JSON.stringify(prev)) {
     mkdirSync(cfg.dataDir, { recursive: true });
