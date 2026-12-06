@@ -1,6 +1,6 @@
 # Wiederholbarer S-9-Prüfplatz für #26 / Draft-PR #29
 
-**Vorbereitet, nicht bereitgestellt.** Der reguläre Factory-Worker ist kein Prüfhost. Die Skripttests in `scripts/s9-pruefplatz.test.ts` benutzen ein lokales Git-Fixture und eine gefälschte Docker-CLI. Selbst ein vollständig grüner Nachbau belegt weder den Image-Build noch die UID-/Prozessgrenze. S-9 bleibt bis zum echten, unabhängig geprüften Beleg offen.
+**Vorbereitet, nicht bereitgestellt.** Für die gemeldete Lage auf dem Mac Studio gilt zusätzlich die [konkrete Freigabevorlage](s9-freigabe-mac-studio.md): Mit den bislang gemeldeten Ressourcen nicht starten. Der reguläre Factory-Worker ist kein Prüfhost. Die Skripttests in `scripts/s9-pruefplatz.test.ts` benutzen ein lokales Git-Fixture und eine gefälschte Docker-CLI. Selbst ein vollständig grüner Nachbau belegt weder den Image-Build noch die UID-/Prozessgrenze. S-9 bleibt bis zum echten, unabhängig geprüften Beleg offen.
 
 ## Was die gesonderte Betreiberfreigabe benennen muss
 
