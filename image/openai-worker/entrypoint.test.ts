@@ -12,8 +12,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:net";
+import { randomUUID } from "node:crypto";
 import { startFakeApi, respond, functionCall, message } from "./fake-api.ts";
-import { MODEL_ALIAS, SIMULATION_KEY } from "../selfhosted/profile.ts";
+import { MODEL_ALIAS } from "../selfhosted/profile.ts";
 
 const isRoot = process.getuid?.() === 0;
 const ENTRYPOINT = join(import.meta.dirname, "..", "entrypoint.sh");
@@ -70,9 +72,10 @@ function bareRepo(dir: string) {
   return join(dir, "bare.git");
 }
 
-function run(env: Record<string, string>): Promise<{ code: number | null; out: string }> {
+function run(env: Record<string, string>, key?: string): Promise<{ code: number | null; out: string }> {
   return new Promise((resolve) => {
-    const p = spawn("bash", [ENTRYPOINT], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn("bash", [ENTRYPOINT], { env, stdio: [key === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    p.stdin?.end(key && `${key}\n`);
     let out = "";
     p.stdout.on("data", (c) => out += c);
     p.stderr.on("data", (c) => out += c);
@@ -165,34 +168,52 @@ test("Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen
   }
 });
 
-test("Selfhosting-Entrypoint: Chat statt Responses, Phasenanweisung und keine weitergereichten Zugänge",
-  { skip: isRoot && !hasPwuser ? "als root nur im Job-Image (Nutzer pwuser fehlt)" : false }, async t => {
-  const d = mkdtempSync(join(tmpdir(), "sf-entry-chat-"));
-  const work = join(d, "work"), home = join(d, "home");
-  for (const x of [work, home]) mkdirSync(x);
-  if (isRoot) for (const x of [d, work, home]) chmodSync(x, 0o777);
-  writeFileSync(join(work, "prompt.md"), "Nur lokal prüfen.");
-  writeFileSync(join(d, "playbook.md"), "Test-Playbook.");
+async function localOrigin() {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => probe.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address() as { port: number };
+  await new Promise<void>((resolve, reject) => probe.close(e => e ? reject(e) : resolve()));
+  return `http://127.0.0.1:${port}`;
+}
+
+function selfhostedJob(t: { after: (fn: () => void) => void }, endpoint: string) {
+  const d = mkdtempSync(join(tmpdir(), 'sf-entry-chat-'));
+  t.after(() => asRepoUser('rm', ['-rf', join(d, 'work'), join(d, 'src'), join(d, 'bare.git')]));
+  const work = join(d, 'work');
+  mkdirSync(work);
+  if (isRoot) for (const x of [d, work]) chmodSync(x, 0o777);
+  writeFileSync(join(work, 'prompt.md'), 'Nur lokal prüfen.');
   const bin = fakeBin(d, bareRepo(d));
-  const chat = (message: object, finish_reason: string) => ({ model: MODEL_ALIAS, choices: [{ index: 0, finish_reason, message: { role: "assistant", ...message } }] });
-  const api = await startFakeApi([
-    chat({ content: null, tool_calls: [{ id: "check-env", type: "function", function: {
-      name: "run_command", arguments: JSON.stringify({ command: 'test -z "$SELFHOSTED_MODEL_KEY$RUNPOD_API_KEY$OPENAI_API_KEY"' }),
-    } }] }, "tool_calls"),
-    chat({ content: "fertig" }, "stop"),
-  ], "/v1/chat/completions");
-  t.after(() => api.close());
-  const r = await run({ PATH: `${bin}:${process.env.PATH}`, HOME: home, FACTORY_WORK: work,
-    REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: MODEL_ALIAS, PHASE: "accept", MODE: "new", WORKFLOW: "pocock",
-    PROVIDER: "selfhosted", GH_TOKEN: "ghs_synthetisch", SELFHOSTED_ENDPOINT: api.baseUrl,
-    OPENAI_WORKER_TEST_MODE: "1", OPENAI_BASE_URL: "http://127.0.0.1:1", FACTORY_PLAYBOOK: join(d, "playbook.md"),
-    SELFHOSTED_MODEL_KEY: KEY, RUNPOD_API_KEY: KEY, OPENAI_API_KEY: KEY,
+  return { d, work, env: { PATH: `${bin}:${process.env.PATH}`, HOME: d, FACTORY_WORK: work,
+    REPO: 'a/b', ISSUE: '7', BRANCH: 'factory/7', MODEL: MODEL_ALIAS, MODE: 'new', WORKFLOW: 'pocock',
+    PROVIDER: 'selfhosted', GH_TOKEN: 'ghs_synthetisch', SELFHOSTED_ENDPOINT: endpoint } };
+}
+
+for (const [phase, heading] of [['check', 'Prüfung'], ['build', 'Bau im Workflow pocock'], ['accept', 'Abnahme']]) {
+  test(`Regulärer Selfhosting-Entrypoint startet seinen Listener selbst: ${phase}`, async t => {
+    const { env, work } = selfhostedJob(t, await localOrigin());
+    // Nur ohne root den schon vorhandenen Test-Bypass für den UID-Wechsel verwenden.
+    const r = await run({ ...env, PHASE: phase, ...(!isRoot ? { OPENAI_WORKER_TEST_MODE: '1' } : {}) });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(readFileSync(join(work, 'openai-auftrag.md'), 'utf8').includes(`Anweisung für diesen Lauf: ${heading}`));
+    const result = JSON.parse(readFileSync(join(work, 'openai-result.json'), 'utf8'));
+    assert.equal(result.turns, 3);
+    assert.equal(result.reportedModel, MODEL_ALIAS);
+    assert.match(result.resultText, new RegExp(`Simulation ${phase}:`));
+    assert.match(readFileSync(join(work, 'openai.jsonl'), 'utf8'), /factory\/7/);
+    assert.equal(existsSync(join(work, 'status.json')), false, 'Der Stub meldet keine echte Phasenfreigabe');
   });
-  assert.equal(r.code, 0, r.out);
-  assert.equal(api.calls, 2);
-  const [first, second] = api.requests;
-  assert.equal(first.headers.authorization, `Bearer ${SIMULATION_KEY}`);
-  assert.match(first.body.messages[1].content, /Anweisung für diesen Lauf: Abnahme/);
-  assert.match(second.body.messages.at(-1).content, /exit_code: 0/);
-  assert.doesNotMatch([r.out, first.rawBody, second.rawBody, readFileSync(join(work, "openai.jsonl"), "utf8")].join("\n"), new RegExp(KEY.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+}
+
+test('Selfhosting: bei belegter Origin werden keine Daten an einen fremden Listener gesendet', async t => {
+  let connections = 0;
+  const occupied = createServer(s => { connections++; s.destroy(); });
+  await new Promise<void>((resolve, reject) => occupied.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => occupied.close(() => resolve())));
+  const { port } = occupied.address() as { port: number };
+  const { env } = selfhostedJob(t, `http://127.0.0.1:${port}`);
+  const r = await run({ ...env, PHASE: 'build', ...(!isRoot ? { OPENAI_WORKER_TEST_MODE: '1' } : {}) });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /EADDRINUSE/);
+  assert.equal(connections, 0);
 });

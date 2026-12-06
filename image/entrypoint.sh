@@ -42,14 +42,17 @@ if [ "$PROVIDER" = openai ] && [ -z "${FACTORY_STAGE:-}" ]; then
   exec 3< <(printf '%s\n' "$OPENAI_API_KEY")
   exec env -u OPENAI_API_KEY FACTORY_STAGE=openai bash "$0" "$@"
 fi
+# Selfhosting übernimmt nie Zugänge aus der Job-Umgebung. Auch die Startumgebung in /proc wird ersetzt.
+if [ "$PROVIDER" = selfhosted ] && [ -z "${FACTORY_STAGE:-}" ]; then
+  exec env -u SELFHOSTED_MODEL_KEY -u RUNPOD_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
+    FACTORY_STAGE=selfhosted bash "$0" "$@"
+fi
 # Stufe 2 (root): Schlüssel nur in einer Shell-Variable, Vorbereitung als pwuser, dann der Arbeiter als einziger root-Prozess.
 if { [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; } ||
-   { [ "$PROVIDER" = selfhosted ] && [ -z "${FACTORY_STAGE:-}" ]; }; then
+   { [ "$PROVIDER" = selfhosted ] && [ "${FACTORY_STAGE:-}" = selfhosted ]; }; then
   OPENAI_KEY=""
   if [ "$PROVIDER" = selfhosted ]; then
     [ -n "${SELFHOSTED_ENDPOINT:-}" ] || reject_provider openai.err "Lokaler Selfhosting-Endpoint fehlt."
-    unset SELFHOSTED_MODEL_KEY RUNPOD_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
-    # Der Chat-Arbeiter verwendet ausschließlich den öffentlichen Testmarker aus dem Simulationsprofil.
   else
     IFS= read -r OPENAI_KEY <&3 || true
     exec 3<&-
@@ -104,7 +107,7 @@ if { [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; } ||
   fi
 
   set +e
-  "${DROP[@]}" env FACTORY_STAGE=prepare bash "$0"; CODE=$?
+  "${DROP[@]}" env FACTORY_STAGE=prepare bash "$0" </dev/null; CODE=$?
   set -e
   [ $CODE -eq 0 ] || { append_err openai.err "Vorbereitung des Repos fehlgeschlagen (Exit-Code $CODE)."; exit $CODE; }
 
@@ -128,15 +131,22 @@ if { [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; } ||
 
   log "Starte OpenAI-Arbeiter ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW, Schritte: $STEP_FILE) für $REPO#$ISSUE auf $BRANCH"
   set +e
-  printf '%s\n' "$OPENAI_KEY" | node --experimental-strip-types --no-warnings "$WORKER" \
+  if [ "$PROVIDER" = selfhosted ]; then
+    # Normalbetrieb: Der Arbeiter erzeugt seinen eigenen Wegwerfmarker. Nur der isolierte Test speist stdin ein.
+    if [ "$TEST_MODE" = 1 ]; then exec 3<&0; else exec 3</dev/null; fi
+  else
+    exec 3< <(printf '%s\n' "$OPENAI_KEY")
+  fi
+  node --experimental-strip-types --no-warnings "$WORKER" \
     --model "$MODEL" --prompt-file "$WORK_DIR/openai-auftrag.md" --instructions-file "$WORK_DIR/openai-anweisungen.md" --work-dir "$WORK_DIR/repo" \
     --result-file "$WORK_DIR/openai-result.json" --log-file "$WORK_DIR/openai.jsonl" \
     --tool-wrapper "$WRAPPER" "${FILE_USER[@]}" "${EXTRA[@]}" "${LIMIT_ARGS[@]}" \
     --pass-env GH_TOKEN --pass-env REPO --pass-env ISSUE --pass-env BRANCH --pass-env MODEL --pass-env WORKFLOW \
     --pass-env PHASE --pass-env MODE --pass-env PROVIDER --pass-env FACTORY_WORK --pass-env NODE_PATH \
     --pass-env PLAYWRIGHT_BROWSERS_PATH --pass-env FACTORY_DEFAULT_BRANCH --key-stdin \
-    2> >("${DROP[@]}" tee -a "$WORK_DIR/openai.err" >&2)
-  CODE=${PIPESTATUS[1]}
+    <&3 3<&- 2> >("${DROP[@]}" tee -a "$WORK_DIR/openai.err" >&2)
+  CODE=$?
+  exec 3<&-
   set -e
   OPENAI_KEY=""
   log "OpenAI-Arbeiter beendet mit Exit-Code $CODE"
