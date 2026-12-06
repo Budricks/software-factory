@@ -36,9 +36,9 @@ async function local(t: test.TestContext, replies: { body?: unknown; status?: nu
   return { requests, run, dir };
 }
 
-test('Chat: JSON-Dateiwerkzeuge, Fehlerantwort, Testbefehl und IDs über mehrere Runden', async t => {
+test('Chat: JSON-Dateiwerkzeuge, Testbefehl und IDs über mehrere Runden', async t => {
   const { run, requests, dir } = await local(t, [
-    { body: answer([call('write-1', 'write_file', '{"path":"a.txt","content":"ok"}'), call('read-1', 'read_file', '[]')]) },
+    { body: answer([call('write-1', 'write_file', '{"path":"a.txt","content":"ok"}'), call('read-1', 'read_file', '{"path":"a.txt"}')]) },
     { body: answer([call('test-1', 'run_command', JSON.stringify({ command: 'test -z "$SELFHOSTED_MODEL_KEY$RUNPOD_API_KEY" && test "$(cat a.txt)" = ok' }))]) },
     { body: answer([], 'Fertig') },
   ]);
@@ -56,10 +56,24 @@ test('Chat: JSON-Dateiwerkzeuge, Fehlerantwort, Testbefehl und IDs über mehrere
   assert.equal(first.include_reasoning, false);
   assert.equal(first.store, undefined);
   assert.deepEqual(second.messages.slice(3).map(m => m.tool_call_id), ['write-1', 'read-1']);
-  assert.match(second.messages[4].content, /JSON-Objekt/);
+  assert.match(second.messages[4].content, /^ok$/);
   assert.match(third.messages.at(-1).content, /exit_code: 0/);
   assert.doesNotMatch(JSON.stringify(third), /nicht zurücksenden|nur-im-api-prozess-testwert/);
   assert.doesNotMatch(readFileSync(join(dir, 'log'), 'utf8'), /nicht zurücksenden|nur-im-api-prozess-testwert/);
+});
+
+test('Chat: Abschlussbehauptung verdeckt keinen fehlgeschlagenen Pflichtaufruf', async t => {
+  const { run, dir, requests } = await local(t, [
+    { body: answer([call('teil', 'write_file', '{"path":"teil.txt","content":"ok"}'), call('kaputt', 'write_file', '{')]) },
+    { body: answer([], 'Alles erfolgreich') },
+  ]);
+  const r = await run();
+  assert.equal(r.isError, true);
+  assert.equal(r.stopReason, 'tool_error');
+  assert.match(r.resultText ?? '', /kein gültiges JSON/);
+  assert.match(requests[1].body.messages.at(-1).content, /kein gültiges JSON/);
+  assert.equal(readFileSync(join(dir, 'teil.txt'), 'utf8'), 'ok');
+  assert.match(readFileSync(join(dir, 'log'), 'utf8'), /Alles erfolgreich/);
 });
 
 test('Chat: doppelte IDs, falsches Modell und reflektierter Schlüssel lösen keine Werkzeuge aus', async t => {

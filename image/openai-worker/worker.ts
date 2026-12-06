@@ -79,7 +79,7 @@ export type Usage = {
   reasoningTokens: number | null; totalTokens: number | null;
 };
 /** Benannte Ursache, warum der Lauf endete. */
-export type StopReason = "completed" | "max_steps" | "timeout" | "token_budget" | "api_error" | "incomplete" | "bad_response";
+export type StopReason = "completed" | "max_steps" | "timeout" | "token_budget" | "api_error" | "incomplete" | "bad_response" | "tool_error";
 export type RunResult = {
   isError: boolean;
   resultText: string | null;
@@ -99,7 +99,7 @@ export type RunResult = {
 };
 
 const ERROR_KIND: Record<Exclude<StopReason, "completed">, ErrorKind> = {
-  max_steps: "other", token_budget: "other", incomplete: "other", timeout: "timeout", api_error: "api", bad_response: "api",
+  max_steps: "other", token_budget: "other", incomplete: "other", timeout: "timeout", api_error: "api", bad_response: "api", tool_error: "other",
 };
 
 /** Ergebnis eines einzelnen API-Aufrufs: Antwort oder klassifizierter Fehler. */
@@ -186,6 +186,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   let uncountedChatAttempts = 0;
   let reportedModel: string | null = null;
   let lastText = "";
+  let firstToolError: string | undefined;
 
   const finish = (stopReason: StopReason, text: string, kind?: ErrorKind): RunResult => {
     const isError = stopReason !== "completed";
@@ -301,7 +302,11 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     if (resp.status === "incomplete") {
       return fail("incomplete", `Antwort unvollständig: ${resp.incomplete_details?.reason ?? "unbekannt"}`);
     }
-    if (calls.length === 0) return finish("completed", outputText(resp));
+    if (calls.length === 0) {
+      // Ein Schlusswort ist kein maschinenprüfbarer Nachweis, dass fehlgeschlagene Arbeit nachgeholt wurde.
+      if (firstToolError) return fail("tool_error", firstToolError);
+      return finish("completed", outputText(resp));
+    }
 
     // Antwortelemente unverändert anhängen, dann je call_id das Ergebnis (Reihenfolge wie vom Modell geliefert)
     input.push(...resp.output);
@@ -315,6 +320,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
       });
       log({ type: "tool", step: turns, call_id: call.call_id, name: call.name, arguments: truncate(String(call.arguments ?? ""), 2000),
         ok: r.ok, ms: now() - t0, output: truncate(r.output, 2000) });
+      if (chat && !r.ok) firstToolError ??= `Pflichtwerkzeug fehlgeschlagen: ${truncate(r.output, 1400)}`;
       // Zweite Linie (#9): Werkzeugergebnisse an das Modell ohne Schlüssel
       input.push({ type: "function_call_output", call_id: call.call_id, output: clean(r.output) });
     }

@@ -90,7 +90,7 @@ export async function runDryRun(scenario: 'ok' | 'test_error' | 'timeout' = 'ok'
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
     await Promise.all(closedRequests);
     const restarted = new Controller(journal, now);
-    restarted.save(podId, result.errorKind === 'timeout' ? 'timeout' : result.isError ? 'error' : testFailed ? 'test_error' : 'ok',
+    restarted.save(podId, result.errorKind === 'timeout' ? 'timeout' : testFailed ? 'test_error' : result.isError ? 'error' : 'ok',
       result.usageComplete ? result.usage?.totalTokens ?? null : null, result.resultText);
     restarted.stop(podId);
     const state = restarted.confirmStop(podId);
