@@ -76,6 +76,13 @@ Danach:
 
 Die ausführliche Schritt-für-Schritt-Anleitung (inkl. Server bei Hostinger): [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md).
 
+## Optional: einzelne Aufträge mit OpenAI
+
+Standard bleibt **Claude**: Ohne Angabe läuft jeder Auftrag mit Claude Code wie oben beschrieben, und der Runner braucht weiterhin den Claude-Login.
+Einzelne Aufträge können ausdrücklich mit einem freigegebenen OpenAI-Modell laufen (`factory-provider: openai` im Issue). Das ist ab Werk aus
+und wird erst nach geprüfter Freigabe aktiviert. Auswahl, Schlüsseldatei, Grenzen, Kosten, Abbruch, Pause, Pilot, Rollout und Rückweg:
+**[docs/openai-betrieb.md](docs/openai-betrieb.md)**, technische Einzelheiten: [docs/providers.md](docs/providers.md).
+
 ## Messen und verbessern
 
 Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten. Auswertung auf dem Server:
