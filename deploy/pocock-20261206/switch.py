@@ -132,7 +132,11 @@ def preflight(m, rollback=False):
     # Die erlaubten Betriebsdaten dürfen im Ziel niemals versioniert werden.
     require(not run(GIT + ['ls-tree', '-r', '--name-only', target, '--', '.local', 'config', 'data']).stdout.strip(),
             'Zielcommit würde Betriebsdaten überlagern.')
-    for item in ([{'reference': m[k], 'id': m[k]} for k in ('oldImage', 'newImage')] + m['requiredImages']):
+    # Der Rückweg hängt nur vom alten Image ab, nicht von einem defekten/entfernten Kandidaten.
+    images = [{'reference': m['oldImage'], 'id': m['oldImage']}]
+    if not rollback:
+        images += [{'reference': m['newImage'], 'id': m['newImage']}] + m['requiredImages']
+    for item in images:
         got = run(DOCKER + ['image', 'inspect', item['reference'], '--format', '{{.Id}}']).stdout.strip()
         require(got == item['id'], 'Vorbereitetes Image fehlt oder hat eine andere ID.')
     c, raw, st = read_config(CONFIG)
@@ -195,8 +199,7 @@ def main():
         require(sys.platform == 'darwin', 'Nur für den Mac Studio vorgesehen.')
         if args.check:
             m = manifest_load(args.manifest)
-            # Erlaubt Prüfung beider Zustände und auch eines unterbrochenen Wechsels.
-            preflight(m, rollback=True)
+            preflight(m)
             print('PRÜFUNG OK: Dienst gestoppt, Stände und Images passen. Keine Änderung.')
             return 0
         require(os.geteuid() == 0, 'Umstellen/Rückweg führt Thomas als root aus.')

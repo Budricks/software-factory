@@ -151,6 +151,8 @@ class SwitchTests(unittest.TestCase):
         sw.perform(self.m, rollback=True)
         self.assertEqual(self.state['head'], OLD)
         self.assertEqual(data.read_text(), '{"newResults":true}')
+        inspected = [c[c.index('inspect') + 1] for c in self.calls if 'inspect' in c]
+        self.assertEqual(inspected, [OLD_IMAGE])
 
     def test_manifest_requires_exact_approved_bytes(self):
         path = self.repo / 'manifest.json'
