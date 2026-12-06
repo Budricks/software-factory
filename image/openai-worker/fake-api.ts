@@ -26,6 +26,7 @@ export type FakeReply = {
   headers?: Record<string, string>;
   delayMs?: number;            // Antwort verzögern (Zeitgrenzen testen)
   destroy?: boolean;           // Verbindung ohne Antwort schließen (abgebrochene Antwort)
+  partial?: boolean;           // Kopf + halben Körper senden, dann Verbindung schließen (mitten im Körper abgebrochen)
 };
 export type ScriptStep = Record<string, unknown> | FakeReply | ((req: FakeRequest) => Record<string, unknown> | FakeReply);
 
@@ -37,7 +38,7 @@ export type FakeApi = {
 };
 
 const isReply = (x: any): x is FakeReply =>
-  x && typeof x === "object" && !("output" in x) && ("status" in x || "body" in x || "raw" in x || "delayMs" in x || "destroy" in x);
+  x && typeof x === "object" && !("output" in x) && ("status" in x || "body" in x || "raw" in x || "delayMs" in x || "destroy" in x || "partial" in x);
 
 export async function startFakeApi(script: ScriptStep[]): Promise<FakeApi> {
   const requests: FakeRequest[] = [];
@@ -64,8 +65,14 @@ export async function startFakeApi(script: ScriptStep[]): Promise<FakeApi> {
       if (reply.delayMs) await new Promise((r) => setTimeout(r, reply.delayMs));
       if (reply.destroy) { req.socket.destroy(); return; }
       if (res.destroyed) return;
+      const payload = reply.raw ?? JSON.stringify(reply.body ?? {});
+      if (reply.partial) {
+        res.writeHead(reply.status ?? 200, { "content-type": "application/json", "content-length": String(Buffer.byteLength(payload)), ...(reply.headers ?? {}) });
+        res.write(payload.slice(0, Math.floor(payload.length / 2)), () => req.socket.destroy());
+        return;
+      }
       res.writeHead(reply.status ?? 200, { "content-type": "application/json", ...(reply.headers ?? {}) });
-      res.end(reply.raw ?? JSON.stringify(reply.body ?? {}));
+      res.end(payload);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -114,4 +121,16 @@ export function respond(output: unknown[], opts: { usage?: ReturnType<typeof usa
   };
   if (opts.usage !== null) r.usage = opts.usage ?? usage(100, 20);
   return r;
+}
+
+/**
+ * Fehlerantwort im Format der API: `{ error: { message, type, param, code } }` (siehe docs/providers.md, Abschnitt Fehler).
+ * `headers` z. B. `{ "retry-after": "7" }`.
+ */
+export function apiError(status: number, msg: string, e: { code?: string; type?: string; param?: string } = {},
+  headers?: Record<string, string>): FakeReply {
+  return {
+    status, headers,
+    body: { error: { message: msg, type: e.type ?? null, param: e.param ?? null, code: e.code ?? null } },
+  };
 }

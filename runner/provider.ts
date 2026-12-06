@@ -17,9 +17,13 @@ export const DEFAULT_SELECTION: ProviderSelection = { provider: "claude" };
 /** Verbrauch eines Laufs, normalisiert (Zählweise siehe usage.ts). Was der Anbieter nicht meldet, ist null (unbekannt), nie 0. */
 export type { Usage };
 
-/** Grobe Fehlerart eines vom Anbieter gemeldeten Fehlers. */
-export type ErrorKind = "access" | "rate_limit" | "model" | "api" | "timeout" | "other";
-const ERROR_KINDS: string[] = ["access", "rate_limit", "model", "api", "timeout", "other"];
+/**
+ * Grobe Fehlerart eines vom Anbieter gemeldeten Fehlers.
+ * `budget` = Guthaben/Kontingent erschöpft → der Runner pausiert den Auftrag (runner/pause.ts) statt ihn als fehlgeschlagen zu markieren.
+ * `request` = ungültige Anfrage (nicht wiederholbar). Klassen des OpenAI-Arbeiters: image/openai-worker/errors.ts.
+ */
+export type ErrorKind = "access" | "budget" | "model" | "request" | "rate_limit" | "api" | "timeout" | "other";
+const ERROR_KINDS: string[] = ["access", "budget", "model", "request", "rate_limit", "api", "timeout", "other"] satisfies ErrorKind[];
 
 /** Einheitliches Ergebnis eines beendeten Laufs, unabhängig vom Anbieter. Unbekannt = null. */
 export type RunResult = {

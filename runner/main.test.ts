@@ -315,11 +315,11 @@ const isNetProbe = (cmd: string[]) => cmd[0] === "docker" && cmd[1] === "run" &&
 const netOut = (code: string) => ({ out: `api.anthropic.com=${code}\napi.github.com=${code}\n` });
 
 /** Ein Durchlauf mit einem freigegebenen Issue, das gebaut werden soll. Liefert Aufrufe und Log-Zeilen. */
-type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean };
+type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean; comments?: any[] };
 async function tickWithNet(net: (n: number) => { out: string; code?: number }, o: TickOpts = {}) {
   const config = cfg({ repos: ["a/b"], ...o.config });
   const approved = {
-    ...issue([c("alex", `<!-- software-factory:${o.marker ?? "approved:check"} -->\nok`)]),
+    ...issue([c("alex", `<!-- software-factory:${o.marker ?? "approved:check"} -->\nok`), ...(o.comments ?? [])]),
     labels: [{ name: `factory:${o.status ?? "approved"}` }],
   };
   // Optional: ein laufender Job eines anderen Repos (belegt keinen Platz von a/b, verbietet aber den VM-Neustart)
@@ -452,6 +452,78 @@ test("Ohne Anbieterangabe: API-Key als Auth-Variable, wenn kein OAuth-Token gese
   assert.ok(acc.includes("CLAUDE_CODE_OAUTH_TOKEN") && !acc.includes("ANTHROPIC_API_KEY"));
 });
 
+// ---------- Pausierte Aufträge (#8): nur ausdrückliche, protokollierte Fortsetzung ----------
+
+const paused = (comments: any[] = [], marker = "paused:build") =>
+  ({ status: "paused", marker, comments, config: { allowedUsers: ["bob"] } });
+const factoryComments = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "issue" && x.cmd[2] === "comment");
+/** Altauftrag = Claude: die Anbieterwahl (#6) prüft vor dem Start den Claude-Zugang, hier mit Platzhalterwert. */
+async function withClaudeAccess<T>(fn: () => Promise<T>): Promise<T> {
+  const saved = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = "platzhalter";
+  try { return await fn(); } finally { if (saved === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = saved; }
+}
+
+test("Pausierter Auftrag: ohne Befehl kein Lauf, kein Label-Wechsel, kein Kommentar", async () => {
+  resetNetState();
+  for (const comments of [[], [c("bob", "Bitte einfach nochmal")], [c("fremd", "factory-resume")]]) {
+    const r = await tickWithNet(() => netOut("200"), paused(comments));
+    assert.equal(jobStarts(r.calls).length, 0);
+    assert.equal(ghWrites(r.calls).length, 0);
+    assert.equal(r.probes, 0, "kein Startversuch, also auch keine Netzprüfung");
+  }
+});
+
+test("Pausierter Auftrag: `factory-resume` einer berechtigten Person wird protokolliert und setzt in derselben Phase fort", async () => {
+  resetNetState();
+  const r = await withClaudeAccess(() => tickWithNet(() => netOut("200"), paused([c("bob", "Guthaben aufgeladen\nfactory-resume")], "paused:accept")));
+  const posted = factoryComments(r.calls);
+  assert.equal(posted.length, 1);
+  assert.match(posted[0].stdin, /^<!-- software-factory:resumed:accept -->/);
+  assert.match(posted[0].stdin, /bob/);
+  assert.match(posted[0].stdin, /factory-resume/);
+});
+
+test("Fortsetzung bereits protokolliert, Start aber gescheitert: nächster Durchlauf startet ohne neuen Befehl und ohne zweites Protokoll", async () => {
+  resetNetState();
+  const r = await withClaudeAccess(() => tickWithNet(() => netOut("200"), paused([], "resumed:build")));
+  assert.equal(factoryComments(r.calls).length, 0);
+  assert.equal(r.probes, 1, "Startversuch (Netzprüfung) findet statt");
+});
+
+// ---------- Keine Zugangswerte in Issue, Log und Runs-Datei (synthetischer OpenAI-Schlüssel) ----------
+
+const OAI_KEY = "sk-proj-TESTONLY-0123456789abcdefghijKLMNOP";
+
+test("redact entfernt OpenAI-Schlüssel und OPENAI_API_KEY=…", () => {
+  const out = redact(`Incorrect API key provided: ${OAI_KEY}. sk-svcacct-ABCDEFGH12345678 OPENAI_API_KEY=geheimwert`);
+  assert.ok(!out.includes("TESTONLY"));
+  assert.ok(!out.includes("sk-svcacct-ABCDEFGH"));
+  assert.ok(!out.includes("geheimwert"));
+});
+
+test("Fehlerkommentar, Runs-Datei und Log enthalten keinen zurückgespiegelten OpenAI-Schlüssel", async () => {
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  let r;
+  try {
+    r = await finishRun("build", {
+      "status.json": '{"status":"working"}',
+      "claude.err": `HTTP 401: Incorrect API key provided: ${OAI_KEY}\nOPENAI_API_KEY=${OAI_KEY}`,
+      "claude.jsonl": result({ is_error: true, result: `Fehler: Incorrect API key provided: ${OAI_KEY}` }),
+    }, 1);
+  } finally { console.log = orig; }
+  const dataDir = join(r.dir, "..", "..");
+  const runsDir = join(dataDir, "runs");
+  const runs = readdirSync(runsDir).map((f) => readFileSync(join(runsDir, f), "utf8")).join("\n");
+  const posted = calls.map((x) => x.stdin + " " + x.cmd.join(" ")).join("\n");
+  const metrics = readFileSync(join(dataDir, "metrics.jsonl"), "utf8");
+  assert.ok(r.failedComment.includes("[Zugangsdaten entfernt]"), "Kommentar enthält die geschwärzte Meldung");
+  for (const [name, text] of [["Kommentar", posted], ["Runs-Datei", runs], ["Log", logs.join("\n")], ["Metriken", metrics]]) {
+    assert.ok(!text.includes("TESTONLY"), `${name} enthält den Schlüssel`);
+  }
+});
 // ---------- Anbieterwahl im Durchlauf (#6): Bestätigung, Festhalten über alle Phasen/Modi, Ablehnung ohne Start ----------
 
 import { chmodSync } from "node:fs";
