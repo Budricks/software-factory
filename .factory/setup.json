@@ -1,0 +1,1 @@
+{"install":"true","checks":{"runner-tests":"node --experimental-strip-types --test runner/"}}

@@ -342,3 +342,66 @@ test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbra
   const ok = await tickWithNet(() => netOut("200"), { status: "working", marker: "approved:check" });
   assert.equal(JSON.parse(readFileSync(join(ok.config.dataDir, "state", "a__b__7.json"), "utf8")).lostRetries, 1);
 });
+
+// ---------- Faire Vergabe über alle Repos (Docker und GitHub simuliert) ----------
+
+type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[] };
+/**
+ * Ein Durchlauf über mehrere Repos. `issues` je Repo, `running` sind laufende Job-Container.
+ * Ein versuchter Start ist am angelegten Job-Ordner erkennbar (der Start selbst kann im Test am chown scheitern).
+ */
+async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: string; issue: number }[], config: Partial<Config>) {
+  const conf = cfg({ repos: Object.keys(issues), netCheck: { enabled: false }, ...config });
+  const name = (r: { repo: string; issue: number }) => `sf-${r.repo.replace("/", "-")}-${r.issue}`;
+  respond = (cmd) => {
+    if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? running.map(name).join("\n") : "" };
+    if (cmd[0] === "docker" && cmd[1] === "inspect") {
+      const r = running.find((x) => name(x) === cmd[2])!;
+      return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": r.repo, "sf.issue": String(r.issue), "sf.phase": "build" } },
+        State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
+    }
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
+      if (cmd.includes("closed")) return { out: "[]" };
+      const list = issues[cmd[cmd.indexOf("-R") + 1]] ?? [];
+      return { out: JSON.stringify(list.map((i) => ({
+        ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
+        labels: [{ name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null,
+      }))) };
+    }
+    return undefined;
+  };
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  calls.length = 0;
+  try { await tick(conf); } finally { console.log = orig; respond = null; }
+  const attempted = Object.entries(issues).flatMap(([repo, list]) =>
+    list.filter((i) => existsSync(join(conf.dataDir, "jobs", `${repo.replace("/", "__")}__${i.number}`))).map((i) => `${repo}#${i.number}`));
+  return { attempted, logs: logs.map((l) => JSON.parse(l)), config: conf };
+}
+
+test("Vergabe: Kandidaten aller Repos zählen, ein Repo ohne laufenden Job kommt vor dem ersten der Config", async () => {
+  const r = await tickRepos({ "a/b": [{ number: 7 }, { number: 9, status: "working" }], "c/d": [{ number: 8 }] },
+    [{ repo: "a/b", issue: 9 }], { maxParallel: 2 });
+  assert.deepEqual(r.attempted, ["c/d#8"]);
+  const planned = r.logs.find((l) => l.event === "plan");
+  assert.deepEqual(planned.start, ["c/d#8"]);
+  assert.deepEqual(planned.waiting, [{ job: "a/b#7", reason: "global-limit" }]);
+});
+
+test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidaten", async () => {
+  const r = await tickRepos({
+    "a/b": [{ number: 1, status: "question", comments: [] }, { number: 2, status: "rejected", comments: [] },
+      { number: 3, status: "done" }, { number: 4, parent: 1 }, { number: 5, status: "review", comments: [] }],
+    "c/d": [{ number: 6 }],
+  }, [], { maxParallel: 8 });
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["c/d#6"]);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").waiting, []);
+});
+
+test("Vergabe: Reihum-Reihenfolge übersteht einen Neustart (letzter Start je Repo liegt im Datenordner)", async () => {
+  const dataDir = tmp();
+  writeFileSync(join(dataDir, "last-started.json"), JSON.stringify({ "a/b": "2026-12-01T10:00:00.000Z" }));
+  const r = await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { maxParallel: 1, dataDir });
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["c/d#8"]);
+});

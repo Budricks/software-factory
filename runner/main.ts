@@ -8,12 +8,15 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import { plan } from "./scheduler.ts";
 
 export type Config = {
   repos: string[];
   label: string;
   /** Wie viele Agent-Läufe gleichzeitig, über alle Phasen und Repos (Prüfung, Bau, Abnahme, Verbesserung) */
   maxParallel: number;
+  /** Höchstens so viele gleichzeitige Läufe je Repo. Nicht gesetzt: nur maxParallel gilt (bisheriges Verhalten). */
+  maxParallelPerRepo?: number;
   model: string;
   workflow: string;
   pollSeconds: number;
@@ -725,7 +728,13 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   return false;
 }
 
-async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }, net: NetGate) {
+/** Startfähiger Auftrag eines Repos. `start` startet ihn (false: verlorener Lauf wird nicht noch einmal gestartet). */
+type StartCandidate = { repo: string; issue: number; start: () => Promise<boolean> };
+
+/** Pflege eines Repos (Stoppen, Labels, Fertig, Board, Vorschau) und Einsammeln der startfähigen Aufträge. Startet selbst nichts. */
+async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; stopped: string[] }> {
+  const candidates: StartCandidate[] = [];
+  const stopped: string[] = [];
   const issues: Issue[] = (await listOpenIssues(cfg, repo))
     // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
     .filter((i) => !i.parent);
@@ -737,7 +746,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
     await docker(["kill", c.name]).catch(() => {});
     await docker(["rm", "-f", c.name]).catch(() => {});
-    slots.free++;
+    stopped.push(c.name);
   }
 
   // Alte Labels aus der ersten Version umstellen
@@ -799,25 +808,25 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       if (prUrl) { phase = "build"; mode = "change-request"; }
     }
     if (!phase) continue;
-    // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
-    if (slots.free <= 0) continue;
-    // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
-    if (!(await net.ok())) { slots.free = 0; continue; }
-    if (lost && !(await lostJob(cfg, repo, issue))) continue;
-
-    if (phase === "accept") {
-      if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
-      const reworks = reworksSinceApproval(issue);
-      const last = reworks >= cfg.maxReworks;
-      await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`);
-    } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl);
-    }
-    slots.free--;
+    // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
+    const p = phase;
+    candidates.push({ repo, issue: issue.number, start: async () => {
+      if (lost && !(await lostJob(cfg, repo, issue))) return false;
+      if (p === "accept") {
+        if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
+        const reworks = reworksSinceApproval(issue);
+        const last = reworks >= cfg.maxReworks;
+        await launch(cfg, repo, issue, "accept", mode, prUrl,
+          `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`);
+      } else {
+        await launch(cfg, repo, issue, p, mode, prUrl);
+      }
+      return true;
+    } });
   }
 
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
+  return { candidates, stopped };
 }
 
 async function tick(cfg: Config) {
@@ -840,17 +849,52 @@ async function tick(cfg: Config) {
   }
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
-  const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
   // Ein Neustart der Docker-VM würde laufende Jobs abbrechen, deshalb nur, wenn keiner läuft
   const net = networkGate(cfg, containers.length === 0 && !improving);
 
-  // Ein fehlerhaftes Repo darf die anderen nicht blockieren
+  // 2. Alle Repos pflegen und ihre startfähigen Aufträge einsammeln. Ein fehlerhaftes Repo darf die anderen nicht blockieren.
+  const candidates: StartCandidate[] = [];
+  const stopped = new Set<string>();
   for (const repo of cfg.repos) {
-    try { await tickRepo(cfg, repo, containers, slots, net); }
-    catch (e) { log("repo:error", { repo, error: String(e) }); }
+    try {
+      const r = await tickRepo(cfg, repo, containers);
+      candidates.push(...r.candidates);
+      r.stopped.forEach((n) => stopped.add(n));
+    } catch (e) { log("repo:error", { repo, error: String(e) }); }
   }
 
-  await maybeImprove(cfg, slots.free, net).catch((e) => log("improve:error", { error: String(e) }));
+  // 3. Erst jetzt die Plätze fair über alle Repos verteilen (siehe scheduler.ts) und die Gewinner starten
+  const running = containers.filter((c) => !stopped.has(c.name));
+  const lastStarted = readLastStarted(cfg);
+  const p = plan({ repos: cfg.repos, candidates, running, otherBusy: improving ? 1 : 0,
+    maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted });
+  if (candidates.length) {
+    log("plan", { start: p.start.map((c) => `${c.repo}#${c.issue}`),
+      waiting: p.waiting.map((w) => ({ job: `${w.candidate.repo}#${w.candidate.issue}`, reason: w.reason })) });
+  }
+  let free = cfg.maxParallel - running.length - (improving ? 1 : 0);
+  for (const c of p.start) {
+    // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
+    if (!(await net.ok())) { free = 0; break; }
+    try {
+      if (!(await c.start())) continue;
+      free--;
+      lastStarted[c.repo] = new Date().toISOString();
+      writeLastStarted(cfg, lastStarted);
+    } catch (e) { log("repo:error", { repo: c.repo, error: String(e) }); }
+  }
+
+  await maybeImprove(cfg, free, net).catch((e) => log("improve:error", { error: String(e) }));
+}
+
+// Letzter Jobstart je Repo, dauerhaft gespeichert: Reihum-Reihenfolge des Planers übersteht so einen Neustart
+const lastStartedFile = (cfg: Config) => join(cfg.dataDir, "last-started.json");
+function readLastStarted(cfg: Config): Record<string, string> {
+  try { return JSON.parse(readFileSync(lastStartedFile(cfg), "utf8")); } catch { return {}; }
+}
+function writeLastStarted(cfg: Config, data: Record<string, string>) {
+  mkdirSync(cfg.dataDir, { recursive: true });
+  writeFileSync(lastStartedFile(cfg), JSON.stringify(data));
 }
 
 async function main() {
