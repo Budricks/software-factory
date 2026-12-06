@@ -3,7 +3,7 @@
   "checks": {
     "runner-tests": "node --experimental-strip-types --test runner/",
     "openai-worker-tests": "node --experimental-strip-types --test image/openai-worker/",
-    "scripts-tests": "node --experimental-strip-types --test scripts/",
+    "scripts-tests": "node --experimental-strip-types --test 'scripts/*.test.ts'",
     "openai-phasen-tests": "node --experimental-strip-types --test image/openai/"
   }
 }

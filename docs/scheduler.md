@@ -1,0 +1,193 @@
+# Vergabe der Agent-Plätze
+
+Code: `runner/scheduler.ts` (reiner Planer, Tests in `runner/scheduler.test.ts`), angebunden in `tick()` in `runner/main.ts`.
+
+## Priorität und Alterung
+
+Gilt für die Reihenfolge **innerhalb eines Repositories**. Welches Repository als Nächstes einen Platz bekommt,
+entscheidet weiter die Reihum-Regel (wenigste laufende Jobs, dann am längsten nicht bedient, dann Config-Reihenfolge);
+das Repo startet dann den Auftrag, der nach dieser Regel vorn liegt.
+
+### Regel
+
+Jeder startfähige Auftrag hat einen **Wartebeginn** und eine **Art**. Daraus ergibt sich seine Wartemarke:
+
+    Wartemarke = Wartebeginn − Vorsprung(Art)
+
+Die kleinste Wartemarke startet zuerst; bei Gleichstand die kleinere Issue-Nummer.
+
+| Art (`JobKind`) | Wann                                                                 | Vorsprung |
+|-----------------|----------------------------------------------------------------------|-----------|
+| `accept`        | unabhängige Abnahme (`factory:accepting`)                            | 240 min   |
+| `rework`        | Rückläufer aus der Abnahme, Änderungswunsch am PR (`change-request`) | 240 min   |
+| `resume`        | Wiederaufnahme: Antwort auf Frage/Ablehnung, Retry nach Fehler oder verlorenem Lauf | 120 min |
+| `build`         | Bau nach Freigabe (`factory:approved`)                               | 60 min    |
+| `check`         | neue Prüfung (`factory:new`)                                         | 0 min     |
+
+Zuordnung: `jobKind(phase, mode)` in `runner/scheduler.ts`; die Werte stehen in `HEAD_START_MINUTES`.
+
+### Begründung
+
+- **Laufende Arbeit zuerst abschließen.** Eine Abnahme oder ein Rückläufer hat schon einen offenen PR und viel Arbeit
+  hinter sich; sie gehen vor, damit Ergebnisse fertig werden, statt dass ständig Neues angefangen wird. Bau vor Prüfung
+  aus demselben Grund (die Prüfung hat das Issue schon freigegeben).
+- **Alterung statt fester Rangfolge.** Ein Vorsprung ist eine begrenzte Zeitgutschrift, kein absoluter Vorrang. Eine
+  neue Prüfung, die länger als **240 Minuten (4 Stunden)** wartet, hat eine kleinere Wartemarke als jeder neu
+  hinzukommende Auftrag, egal welcher Art. Danach kann sie nur noch von Aufträgen überholt werden, die schon vor ihr in
+  der Schlange standen; die sind endlich, also startet sie sicher. Allgemein: Ein Auftrag der Art X wird von Neuzugängen
+  höchstens `240 − Vorsprung(X)` Minuten lang überholt.
+- **Warum 4 Stunden?** Ein Phasenlauf dauert typischerweise 20–90 Minuten. Bei zwei Plätzen werden in 4 Stunden mehrere
+  Abnahmen/Rückläufer fertig, bevor eine Prüfung vorgezogen wird; gleichzeitig wartet eine neue Anforderung nicht
+  länger als einen halben Arbeitstag nur wegen der Priorität. Die Werte sind Konstanten und können nach Erfahrung
+  angepasst werden (Test „Alterung: neue Prüfung kommt spätestens nach 4 Stunden …“ mit anpassen).
+
+### Wartezeit und Phasenwechsel
+
+- Der Wartebeginn steht dauerhaft in `dataDir/waiting-since.json` (`{"owner/repo#12": {"kind": "check", "since": "…"}}`),
+  nicht im Prozessspeicher. Ein Neustart des Runners ändert die Reihenfolge deshalb nicht. Die Fortschreibung macht die
+  reine Funktion `trackWaiting()`.
+- Ein Auftrag bekommt seinen Wartebeginn, wenn der Runner ihn zum ersten Mal als startfähig sieht (Genauigkeit: ein
+  Abfrageintervall, `pollSeconds`). Solange seine Art gleich bleibt, bleibt der Wartebeginn, auch wenn ein Start
+  fehlschlägt.
+- **Phasenwechsel** (z. B. Prüfung → Bau, Abnahme → Rückläufer, Frage beantwortet): Der Auftrag wird mit der neuen
+  Art eingeordnet, und seine Wartezeit beginnt mit der neuen Phase. Zeit, in der er lief oder auf eine Antwort wartete,
+  zählt nicht als Wartezeit auf einen Platz – sonst bekäme er doppelten Vorrang.
+- Ist ein Auftrag kein Kandidat mehr (gestartet, Frage gestellt, Label entfernt, geschlossen), fällt sein Eintrag weg.
+  Schlägt die Abfrage eines Repos in einem Durchlauf fehl, bleiben dessen Einträge unverändert.
+
+### Improve
+
+- Ein laufender Verbesserungs-Lauf belegt einen globalen Platz (`otherBusy`).
+- Improve startet nur auf einem Platz, der nach der Vergabe an alle regulären Aufträge übrig bleibt (`Plan.spare`).
+- **Entscheidung:** Wartet irgendein regulärer Auftrag, auch nur wegen des Projektlimits, startet kein Improve.
+  Begründung: Improve läuft lange; sobald im betroffenen Repo ein Job endet, wäre der globale Platz sonst durch Improve
+  belegt und der reguläre Auftrag müsste weiter warten. Die Improve-Anforderung (`improve-requested` bzw. das
+  `everyDays`-Intervall) bleibt bestehen und wird ausgeführt, sobald die Warteschlange leer ist.
+
+## Reservierung und Störfälle
+
+- **Belegte Plätze kommen nur aus Docker.** Jeder Durchlauf zählt die laufenden Job-Container (`docker ps`) plus einen
+  laufenden Verbesserungs-Lauf. Nichts wird über Durchläufe hinweg hoch- oder heruntergezählt. Ein Neustart des Runners
+  sieht deshalb sofort alle laufenden Jobs; sie zählen gegen das globale und das Projektlimit.
+- **Start einzeln, Platz bei Fehlschlag zurück.** Der Runner startet die Kandidaten des Planers einzeln und plant nach
+  jedem Versuch neu. Schlägt ein Start fehl (Log `job:start-failed`), zählt der Auftrag nicht als gestartet, ein halb
+  angelegter Container wird entfernt und der Platz geht noch im selben Durchlauf an den nächsten Kandidaten (aber nicht
+  an Improve: der Auftrag wartet ja weiter). Label, Board-Spalte, Übernahme-Kommentar und Wartebeginn bleiben
+  unverändert, denn der Runner setzt den Status erst, wenn `docker run` gelungen ist. Bei einem verlorenen Lauf wird
+  auch der Wiederholungsversuch nicht verbraucht. Der Auftrag kommt in einem späteren Durchlauf als normaler Kandidat
+  wieder dran.
+- **Kein Doppelstart.** Es läuft höchstens ein Durchlauf gleichzeitig (überlappende werden mit `tick:skipped`
+  übersprungen). Vor jedem Start fragt der Runner Docker direkt, ob der Container des Auftrags schon läuft
+  (`job:already-running`); dann belegt dieser den Platz und wird weder ersetzt noch neu gestartet. Je Auftrag gibt es
+  genau einen Container-Namen, also höchstens einen aktiven Lauf.
+- **Gesenktes Limit.** Laufende Jobs werden nie wegen eines Limits abgebrochen. Neue Jobs starten erst, wenn weniger
+  Jobs laufen als das neue globale bzw. Projektlimit erlaubt.
+- **Vollständige Kandidatenliste.** Pro Repo liest der Runner die offenen Issues mit Factory-Label über alle Seiten
+  der GitHub-Repository-Abfrage (nicht über die begrenzte GitHub-Suche). Schlägt eine Seite fehl, gibt es für dieses Repo
+  in diesem Durchlauf keine Teilvergabe.
+- **Stopp nur nach Bestätigung.** Fehlt ein laufender Auftrag in der Liste, fragt der Runner das Issue einzeln ab.
+  Nur bestätigter Labelentzug oder ein bestätigtes geschlossenes Issue lösen den Stopp aus. Bei unklarer Sicht oder
+  fehlgeschlagenem Stopp zählt der Container weiter, solange Docker ihn als laufend meldet.
+- **Verlorene Läufe** werden wie bisher höchstens einmal automatisch neu gestartet, danach `failed`.
+- **Sub-Issues** bekommen nie einen eigenen Lauf; sie gehören zum Lauf ihres Elternauftrags.
+
+## Wartegründe
+
+Bekommt ein Auftrag in einem Durchlauf keinen Platz, nennt der Runner genau **einen** Grund. Er steht
+
+- im Runner-Log: `plan` nennt die zunächst eingeplanten Starts. Erst `plan:result` nennt die Wartegründe nach allen
+  Startversuchen und Neuvergaben, z. B. `{"event":"plan:result","waiting":[{"job":"a/b#7","reason":"global-limit"}]}`.
+  Ein gestarteter Ersatzauftrag taucht dort nicht als wartend auf; Starts und Fehlschläge stehen in `job:started` und
+  `job:start-failed`;
+- auf dem Board als **Schritt** des Items („Wartet: …“), in der Spalte, in der das Issue gerade steht.
+
+| Grund (`reason`) | Board-Schritt                  | Bedeutung                                                                                                   | Was hilft |
+|------------------|--------------------------------|-------------------------------------------------------------------------------------------------------------|-----------|
+| `global-limit`   | Wartet: globales Limit         | Alle globalen Plätze (`maxParallel`) waren bereits belegt oder wurden nach dem fehlgeschlagenen Startversuch anderweitig belegt. | Abwarten, bis ein Job endet. |
+| `repo-limit`     | Wartet: Projektlimit           | Das Repo hat bereits `maxParallelPerRepo` laufende Jobs. Hat Vorrang vor den anderen Gründen.               | Abwarten, bis ein Job dieses Repos endet. |
+| `next-round`     | Wartet: nächste Runde          | Andere Aufträge kamen bei der fairen Vergabe zuerst, oder trotz freiem Platz kam kein Start zustande und der Runner versucht es erst in der nächsten Runde erneut. | Abwarten; bei wiederholten Ausfällen `job:start-failed` bzw. `net:down` prüfen. |
+| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Offene GitHub-Abhängigkeit, Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Blocker schließen, auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
+
+Regeln:
+
+- **Nur bei Änderung.** Der zuletzt geschriebene Grund je Auftrag steht in `dataDir/wait-reasons.json`
+  (`{"owner/repo#12": "approved:global-limit"}`, Spalte und Grund). Gleicher Grund in derselben Spalte → kein
+  Board-Aufruf, auch nicht nach einem Neustart des Runners. Das Log nennt den Grund trotzdem in jedem Durchlauf.
+- **Kein Issue-Kommentar.** Wartegründe erscheinen nie als Kommentar und ändern kein Status-Label.
+- **Start.** Sobald der Job startet, setzt der Runner die Spalte des Jobs und leert den Schritt; danach zeigt das Board
+  den normalen Schritt des Jobs (Architektur, Umsetzung, Tests). Der Eintrag in `wait-reasons.json` fällt weg.
+- **Freier Platz ist kein Fortschritt.** Ist ein Auftrag eingeplant, startet aber nicht (z. B. kein Netz im Container,
+  Startfehler), bleibt er mit seinem Wartegrund in derselben Spalte. Ein Fortschrittsstatus setzt einen erfolgreichen
+  Start oder ein bestandenes Tor voraus.
+- Die GitHub-GraphQL-Abfrage benötigt die Felder `parent` und `blockedBy` (mit `gh` 2.106.0 geprüft).
+  Eine fehlgeschlagene Repo-Abfrage startet dort keine Jobs. Nicht vollständig gelistete Abhängigkeiten blockieren vorsorglich.
+- `dependency`-Aufträge zählen nicht als wartende Warteschlange: Sie halten Improve nicht auf und
+  bekommen keine Wartemarke für die Alterung.
+- Ältere Boards bekommen die Schritte „Wartet: …“ beim Start des Runners automatisch ergänzt (einmalig, nur wenn
+  Schritte fehlen). Die vorhandenen Schritte behalten dabei ihre IDs, gesetzte Werte auf den Items bleiben also stehen;
+  nur ihre Farbe wird auf Grau und ihre Beschreibung auf leer gesetzt.
+
+## Start- und Rückwegkonfiguration
+
+Die Limits stehen in `/etc/software-factory/config.json` (Felder siehe
+[Server-Anleitung, Abschnitt 12](hostinger-vps-setup.md#12-einstellungen)). Der Runner liest die Datei in jedem
+Durchlauf neu; eine Änderung wirkt spätestens nach einem Abfrageintervall (`pollSeconds`), auch ohne Neustart.
+
+### Aktuelle Werte (produktiv und in `factory.config.example.json`)
+
+| Feld                 | Wert          | Wirkung |
+|----------------------|---------------|---------|
+| `maxParallel`        | `2`           | Höchstens zwei Agent-Läufe gleichzeitig über alle Repos, Improve eingeschlossen. |
+| `maxParallelPerRepo` | nicht gesetzt | Kein eigenes Projektlimit; ein einzelnes Repo darf beide Plätze nutzen. Die Plätze werden trotzdem reihum vergeben. |
+
+Diese Werte bleiben, bis die Aktivierungsbedingung unten erfüllt ist.
+
+### Zielprofil 8 / 2
+
+```json
+{ "maxParallel": 8, "maxParallelPerRepo": 2 }
+```
+
+Bis zu acht Läufe gleichzeitig, höchstens zwei je Repository. Der Planer ist dafür getestet (`runner/scheduler.test.ts`,
+„Zielprofil 8 global / 2 je Repo“). **Das Zielprofil ist ein Ziel, keine Freigabe.** Es ist nicht voreingestellt und
+darf erst gesetzt werden, wenn beides vorliegt:
+
+1. **Belastungsnachweis auf dem echten Host:** Der Testplan in [docs/belastungsbericht.md](belastungsbericht.md),
+   Abschnitt 6, ist für die Zielstufe gelaufen und die Stufe gilt nach diesem Plan tragfähig (alle Container erfolgreich,
+   keine OOM-Kills und kein Abbruchkriterium). Die Messung auf dem Mac Studio und der Colima-VM `factory`
+   steht aus; produktiv bleibt es bei zwei Plätzen.
+2. **Ausdrückliche Freigabe durch den Betreiber,** schriftlich festgehalten (z. B. als Kommentar am Issue oder in den
+   Betriebsnotizen) mit Host, gemessener Stufe und Datum.
+
+Erhöhung schrittweise: zuerst `maxParallelPerRepo: 2` bei `maxParallel: 2` (ändert nur die Verteilung), dann
+`maxParallel` 3 → 4 → … bis höchstens zur nachgewiesenen Stufe. Nach jedem Schritt mehrere Tage `factory-stats`, macOS-Speicherdruck und VM-Reserve bzw. OOM-Zähler beobachten.
+
+**Anbieter und Budgets:** Die Limits regeln nur, wie viele Container gleichzeitig laufen. Planer und Limits wählen
+keinen Anbieter, wechseln ihn nicht und erhöhen keine Anbieterbudgets oder -limits (Nachweis:
+`runner/scheduler.test.ts`, „Anbieter bleiben unberührt …“ und „Planer hängt an keinem Anbieter-, Budget- oder
+Limitmodul …“). Mehr Plätze verbrauchen aber schneller das Kontingent des jeweiligen Abos bzw. API-Schlüssels; das
+vor einer Erhöhung prüfen.
+
+### Rückweg
+
+1. In `/etc/software-factory/config.json` `maxParallel` wieder auf `2` setzen und `maxParallelPerRepo` entfernen
+   (oder auf den vorherigen Wert setzen).
+2. Nichts weiter nötig: Der nächste Durchlauf liest die Datei neu. Ein `systemctl restart software-factory` ist
+   unschädlich, falls gewünscht; laufende Job-Container überleben ihn und werden über `docker ps` wieder gezählt.
+3. Im Log prüfen: `plan:result`-Einträge zeigen wartende Aufträge mit `global-limit` bzw. `repo-limit`, bis die Zahl der
+   laufenden Jobs unter das neue Limit gefallen ist.
+
+### Verhalten beim Senken im laufenden Betrieb
+
+- **Laufende Jobs werden nie wegen eines Limits abgebrochen.** Sie laufen bis zu ihrem normalen Ende (oder
+  `jobTimeoutMinutes`).
+- Solange mehr Jobs laufen als das neue Limit erlaubt, startet **nichts Neues**, auch kein Improve. Erst wenn die Zahl
+  der laufenden Jobs unter das neue globale bzw. Projektlimit fällt, werden wieder Plätze vergeben (Test „Gesenkte
+  Limits …“ in `runner/scheduler.test.ts`).
+- Wartende Aufträge zeigen in dieser Zeit `global-limit` bzw. `repo-limit` im Log und als Board-Schritt
+  (siehe „Wartegründe“). Ihre Wartezeit läuft weiter, die Reihenfolge nach der Senkung folgt der normalen Alterung.
+- Beim Senken von 8 auf 2 kann es also bis zu einer Joblaufzeit (typisch 20–90 Minuten, höchstens
+  `jobTimeoutMinutes`) dauern, bis tatsächlich nur noch 2 Läufe aktiv sind. Ist das zu lang (z. B. bei Speicherdruck),
+  einzelne Läufe von Hand stoppen (`docker stop sf-…`). Der Runner wertet sie dann wie einen mit Fehler beendeten Lauf
+  aus (`factory:failed`); weiter geht es wie nach jedem Fehler mit einem Kommentar am Issue, sobald wieder Platz frei
+  ist. Deshalb nur im Notfall.

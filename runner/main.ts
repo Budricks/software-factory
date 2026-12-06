@@ -8,6 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
@@ -23,6 +24,8 @@ export type Config = {
   label: string;
   /** Wie viele Agent-Läufe gleichzeitig, über alle Phasen und Repos (Prüfung, Bau, Abnahme, Verbesserung) */
   maxParallel: number;
+  /** Höchstens so viele gleichzeitige Läufe je Repo. Nicht gesetzt: nur maxParallel gilt (bisheriges Verhalten). */
+  maxParallelPerRepo?: number;
   model: string;
   workflow: string;
   pollSeconds: number;
@@ -60,6 +63,7 @@ export type Config = {
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
+  blockedBy?: { nodes: { state: string }[]; totalCount: number };
   parent?: { number: number } | null; author?: { login: string } | null;
 };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string };
@@ -83,6 +87,11 @@ const STATUS: Record<string, { name: string; color: string; description: string 
   paused: { name: "Pausiert", color: "YELLOW", description: "Guthaben/Kontingent beim Anbieter erschöpft, weiter nur mit factory-resume" },
 };
 const STEPS: Record<string, string> = { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" };
+// Wartegrund als Schritt auf dem Board (Bedeutung: docs/scheduler.md, „Wartegründe“). Gilt in jeder Spalte, nicht nur „In Arbeit“.
+const WAIT_STEPS: Record<WaitReason, string> = {
+  "global-limit": "Wartet: globales Limit", "repo-limit": "Wartet: Projektlimit",
+  "next-round": "Wartet: nächste Runde", dependency: "Wartet: Abhängigkeit/Antwort",
+};
 // Alte Labels (vor dem neuen Status-Modell) → neue
 const LEGACY: Record<string, string> = {
   queued: "new", triage: "checking", investigating: "working", implementing: "working",
@@ -230,15 +239,58 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] 
   return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
 }
 
+// Repository-Verbindung statt GitHub-Suche: `gh issue list --label` nutzt die auf 1000 Treffer begrenzte Suche.
+const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: String!, $label: String!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    issues(first: 100, after: $endCursor, states: OPEN, labels: [$label], orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title body url author { login } parent { number }
+        labels(first: 100) { nodes { name } }
+        comments(first: 100) { nodes { author { login } body createdAt } }
+        blockedBy(first: 50) { totalCount nodes { state } }
+      }
+    }
+  }
+}`;
+
+type IssuePage = {
+  nodes: (Omit<Issue, "labels" | "comments"> & { labels: { nodes: Issue["labels"] }; comments: { nodes: Comment[] } })[];
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+};
+
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
-  const args = ["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json"];
-  // author: Eine Anbieterwahl im Issue-Text zählt nur, wenn der Autor berechtigt ist
-  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent,author"])); }
-  catch (e) {
-    // Ältere GitHub CLI kennt das Feld "parent" noch nicht
-    if (!String(e).includes("parent")) throw e;
-    log("gh:no-parent-field", { hint: "GitHub CLI aktualisieren (ab 2.94), sonst werden Sub-Issues nicht erkannt" });
-    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,author"]));
+  const [owner, name] = repo.split("/");
+  const issues = new Map<number, Issue>();
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  for (;;) {
+    const response = JSON.parse(await gh(["api", "graphql", "-f", `query=${OPEN_ISSUES_QUERY}`,
+      "-f", `owner=${owner}`, "-f", `repo=${name}`, "-f", `label=${cfg.label}`, ...(cursor ? ["-f", `endCursor=${cursor}`] : [])]));
+    const page: IssuePage | undefined = response.data?.repository?.issues;
+    // Keine Teilmenge zur Vergabe freigeben, wenn eine Folgeseite oder die Cursor-Angabe fehlt.
+    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error("Unvollständige GitHub-Issue-Seite");
+    }
+    for (const { labels, comments, ...issue } of page.nodes) {
+      issues.set(issue.number, { ...issue, labels: labels.nodes, comments: comments.nodes });
+    }
+    if (!page.pageInfo.hasNextPage) return [...issues.values()];
+    cursor = page.pageInfo.endCursor;
+    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Ungültiger GitHub-Issue-Cursor");
+    cursors.add(cursor);
+  }
+}
+
+async function confirmedStopReason(cfg: Config, repo: string, n: number): Promise<string | undefined> {
+  try {
+    const { state, labels } = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "state,labels"]));
+    if (state === "CLOSED") return "Issue geschlossen";
+    // gh liefert höchstens 100 Labels. Eine abgeschnittene Liste beweist keinen Labelentzug.
+    if (state === "OPEN" && Array.isArray(labels) && labels.length < 100 &&
+        labels.every((l) => typeof l?.name === "string" && l.name.toLowerCase() !== cfg.label.toLowerCase())) return "Label entfernt";
+  } catch (e) {
+    log("job:issue-unconfirmed", { repo, issue: n, error: redact(String(e)) });
   }
 }
 
@@ -258,6 +310,14 @@ async function fieldList(owner: string, number: number) {
   return JSON.parse(await gh(["project", "field-list", String(number), "--owner", owner, "--format", "json"])).fields as any[];
 }
 const toField = (f: any): BoardField => ({ id: f.id, options: Object.fromEntries((f.options ?? []).map((o: any) => [o.name, o.id])) });
+/**
+ * Optionen für updateProjectV2Field. Ersetzt die Liste vollständig; vorhandene Optionen gleichen Namens behalten ihre ID,
+ * sonst verlören Items ihren gesetzten Wert (ProjectV2SingleSelectFieldOptionInput hat ein optionales `id`).
+ */
+const optionInputs = (field: any, options: { name: string; color: string; description: string }[]) => {
+  const ids = toField(field).options;
+  return options.map((o) => `{${ids[o.name] ? `id: ${JSON.stringify(ids[o.name])}, ` : ""}name: ${JSON.stringify(o.name)}, color: ${o.color}, description: ${JSON.stringify(o.description)}}`).join(", ");
+};
 
 async function initBoard(cfg: Config) {
   if (!cfg.project) return;
@@ -270,13 +330,22 @@ async function initBoard(cfg: Config) {
     const status = fields.find((f) => f.name === "Status");
     const have = new Set((status?.options ?? []).map((o: any) => o.name));
     if (status && Object.values(STATUS).some((s) => !have.has(s.name))) {
-      const options = Object.values(STATUS).map((s) => `{name: ${JSON.stringify(s.name)}, color: ${s.color}, description: ${JSON.stringify(s.description)}}`).join(", ");
+      const options = optionInputs(status, Object.values(STATUS));
       await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${status.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
       log("board:columns", { columns: Object.values(STATUS).map((s) => s.name) });
     }
-    if (!fields.find((f) => f.name === "Schritt")) {
+    const stepNames = [...Object.values(STEPS), ...Object.values(WAIT_STEPS)];
+    const stepField = fields.find((f) => f.name === "Schritt");
+    if (!stepField) {
       await gh(["project", "field-create", String(number), "--owner", owner, "--name", "Schritt",
-        "--data-type", "SINGLE_SELECT", "--single-select-options", Object.values(STEPS).join(",")]);
+        "--data-type", "SINGLE_SELECT", "--single-select-options", stepNames.join(",")]);
+    } else {
+      // Ältere Boards: Wartegründe als Schritte ergänzen
+      const haveSteps = new Set((stepField.options ?? []).map((o: any) => o.name));
+      if (stepNames.some((n) => !haveSteps.has(n))) {
+        const options = optionInputs(stepField, stepNames.map((name) => ({ name, color: "GRAY", description: "" })));
+        await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${stepField.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
+      }
     }
     // Altes Zusatzfeld aus der ersten Version entfernen
     const legacy = fields.find((f) => f.name === "Factory");
@@ -290,13 +359,14 @@ async function initBoard(cfg: Config) {
   }
 }
 
-async function syncBoard(cfg: Config, url: string, status: string, step?: string) {
-  if (!board || !cfg.project) return;
+/** Setzt Spalte und Schritt eines Board-Items. `wait`: Wartegrund statt Job-Schritt. true, wenn das Board jetzt so steht. */
+async function syncBoard(cfg: Config, url: string, status: string, step?: string, wait?: WaitReason): Promise<boolean> {
+  if (!board || !cfg.project) return false;
   const optionId = board.status.options[STATUS[status]?.name];
-  if (!optionId) return;
-  const key = `${status}:${step ?? ""}`;
+  if (!optionId) return false;
+  const key = `${status}:${wait ? `wait:${wait}` : step ?? ""}`;
   let entry = boardItems.get(url);
-  if (entry?.key === key) return;
+  if (entry?.key === key) return true;
   try {
     if (!entry) {
       const item = JSON.parse(await gh(["project", "item-add", String(cfg.project.number), "--owner", cfg.project.owner, "--url", url, "--format", "json"]));
@@ -304,14 +374,18 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
       boardItems.set(url, entry);
     }
     await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
-    const stepId = status === "working" && step ? board.step.options[STEPS[step]] : undefined;
+    const stepId = wait ? board.step.options[WAIT_STEPS[wait]] : status === "working" && step ? board.step.options[STEPS[step]] : undefined;
     if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
     else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
     entry.key = key;
+    return true;
   } catch (e) {
     log("board:sync-error", { url, error: String(e) });
+    return false;
   }
 }
+/** Nur für Tests: vergisst die im Speicher gemerkten Board-Items (wie ein Neustart des Runners). */
+const resetBoardCache = () => boardItems.clear();
 
 // ---------- Jobs ----------
 
@@ -430,24 +504,32 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
-  if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
-    await comment(repo, issue.number, "claimed",
-      `🏭 Die Factory hat das Issue übernommen und prüft es jetzt. Den Fortschritt siehst du am Status (Label bzw. Board).`);
-  }
-  const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
   // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
   const scen = scenarioDir(cfg, repo, issue.number);
   mkdirSync(scen, { recursive: true });
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
-  await setStage(repo, issue, status);
-  await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  await docker(["rm", "-f", name]).catch(() => {});
+  await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
   await docker(args, { ...processEnv, GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
+
+  // Status und Übernahme-Kommentar erst, wenn der Container wirklich läuft: Ein fehlgeschlagener Start lässt Label,
+  // Spalte und Wartebeginn unverändert, und der nächste Durchlauf hält den Auftrag nicht für einen verlorenen Lauf.
+  // Ein GitHub-Fehler hier macht den Start nicht ungeschehen (der Job läuft und belegt seinen Platz).
+  try {
+    if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
+      await comment(repo, issue.number, "claimed",
+        `🏭 Die Factory hat das Issue übernommen und prüft es jetzt. Den Fortschritt siehst du am Status (Label bzw. Board).`);
+    }
+    const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
+    await setStage(repo, issue, status);
+    await syncBoard(cfg, issue.url, status);
+  } catch (e) {
+    log("job:stage-error", { repo, issue: issue.number, error: redact(String(e)) });
+  }
 }
 
 /**
@@ -849,19 +931,25 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   return false;
 }
 
-async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }, net: NetGate) {
-  const issues: Issue[] = (await listOpenIssues(cfg, repo))
-    // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
-    .filter((i) => !i.parent);
-  issues.sort((a, b) => a.number - b.number); // älteste zuerst
-  const openNumbers = new Set(issues.map((i) => i.number));
+/** Startfähiger Auftrag eines Repos. `start` startet ihn (false: verlorener Lauf wird nicht noch einmal gestartet). */
+type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; start: () => Promise<boolean> };
 
-  // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
+/** Pflege eines Repos (Stoppen, Labels, Fertig, Board, Vorschau) und Einsammeln der startfähigen Aufträge. Startet selbst nichts. */
+async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; blocked: StartCandidate[] }> {
+  const candidates: StartCandidate[] = [];
+  const blocked: StartCandidate[] = []; // warten auf Antwort: nur für Wartegrund in Log und Board, starten nie
+  const listed = await listOpenIssues(cfg, repo);
+  const openNumbers = new Set(listed.map((i) => i.number));
+  // Sub-Issues sind keine Kandidaten. Ihr Ausschluss ist aber kein Grund, einen Altjob zu stoppen.
+  const issues = listed.filter((i) => !i.parent).sort((a, b) => a.number - b.number);
+
+  // Ein fehlender Listeneintrag allein rechtfertigt keinen Stopp (z. B. bei Änderungen während der Paginierung).
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
-    log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
+    const reason = await confirmedStopReason(cfg, repo, c.issue);
+    if (!reason) continue;
+    log("job:stopped", { repo, issue: c.issue, reason });
     await docker(["kill", c.name]).catch(() => {});
     await docker(["rm", "-f", c.name]).catch(() => {});
-    slots.free++;
   }
 
   // Alte Labels aus der ersten Version umstellen
@@ -887,7 +975,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
   for (const issue of issues) {
     const status = stageOf(issue);
-    const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
+    const running = containers.find((c) => c.repo === repo && c.issue === issue.number);
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;
@@ -896,8 +984,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     if (!status) { await setStage(repo, issue, "new"); }
     const current = stageOf(issue)!;
-    await syncBoard(cfg, issue.url, current);
-    if (current === "done") continue;
+    if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
+
+    const deps = issue.blockedBy;
+    if (deps && (deps.totalCount > deps.nodes.length || deps.nodes.some((d) => d.state !== "CLOSED"))) {
+      blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
+      continue;
+    }
 
     // Was als Nächstes zu tun ist
     let phase: Phase | null = null;
@@ -929,61 +1022,93 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
     }
-    if (!phase) continue;
-    // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
-    if (slots.free <= 0) continue;
-    // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
-    if (!(await net.ok())) { slots.free = 0; continue; }
-
-    // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
-    const decision = decideSelection({
-      cfg, env: process.env, status: current, state: { selection: getSelection(cfg, repo, issue.number) },
-      trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
-    }, issue);
-    // Alle Anbieter-Prüfungen vor Status, Board und Kommentaren (auch vor lostJob, damit kein Versuch verbraucht wird)
-    const pre = decision.kind === "error" ? decision : await preflight(cfg, repo, issue, decision.sel);
-    if ("error" in pre || decision.kind === "error") {
-      const message = "message" in pre ? pre.message : (pre as { error: string }).error;
-      log("selection:error", { repo, issue: issue.number, error: message });
-      await setStage(repo, issue, "failed");
-      await syncBoard(cfg, issue.url, "failed");
-      await comment(repo, issue.number, `failed:${phase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
-        `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
-        `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
-        `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
+    if (!phase) {
+      // Board von Kandidaten und Wartenden schreibt tick() samt Wartegrund, nur bei Änderung
+      if (current === "question" || current === "rejected") {
+        blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
+      } else await syncBoard(cfg, issue.url, current);
       continue;
     }
-    if (lost && !(await lostJob(cfg, repo, issue))) continue;
-    const sel = decision.sel;
-    const guard = "guard" in pre ? pre.guard : undefined;
-    if (decision.confirm) {
-      // Vor dem ersten Lauf: Bestätigung im Issue (Quelle der Wahrheit) und im Runner-Zustand festhalten
-      await comment(repo, issue.number, "provider", confirmationBody(sel));
-      log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
-    }
-    // Auswahl festhalten (auch Claude: neue Aufträge mit Modell, Altaufträge ohne), damit spätere Kommentare
-    // und eine geänderte Config (cfg.model) Anbieter und Modell eines begonnenen Auftrags nicht mehr ändern (US-4)
-    const stored = getSelection(cfg, repo, issue.number);
-    if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
-    // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
-    if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${phase}`, resumeNotice({ ...resume, phase }));
+    // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
+    // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
+    const nextPhase = phase;
+    candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current, start: async () => {
+      // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
+      const decision = decideSelection({
+        cfg, env: process.env, status: current, state: { selection: getSelection(cfg, repo, issue.number) },
+        trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
+      }, issue);
+      // Alle Anbieter-Prüfungen vor Status, Board und Kommentaren (auch vor lostJob, damit kein Versuch verbraucht wird)
+      const pre = decision.kind === "error" ? decision : await preflight(cfg, repo, issue, decision.sel);
+      if ("error" in pre || decision.kind === "error") {
+        const message = "message" in pre ? pre.message : (pre as { error: string }).error;
+        log("selection:error", { repo, issue: issue.number, error: message });
+        await setStage(repo, issue, "failed");
+        await syncBoard(cfg, issue.url, "failed");
+        await comment(repo, issue.number, `failed:${nextPhase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
+          `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
+          `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
+          `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
+        return false; // kein Start: der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten
+      }
+      const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
+      if (lost && !(await lostJob(cfg, repo, issue))) return false;
+      const sel = decision.sel;
+      const guard = "guard" in pre ? pre.guard : undefined;
+      if (decision.confirm) {
+        // Vor dem ersten Lauf: Bestätigung im Issue (Quelle der Wahrheit) und im Runner-Zustand festhalten
+        await comment(repo, issue.number, "provider", confirmationBody(sel));
+        log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
+      }
+      // Auswahl festhalten (auch Claude: neue Aufträge mit Modell, Altaufträge ohne), damit spätere Kommentare
+      // und eine geänderte Config (cfg.model) Anbieter und Modell eines begonnenen Auftrags nicht mehr ändern (US-4)
+      const stored = getSelection(cfg, repo, issue.number);
+      if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
+      // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
+      if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }));
 
-    if (phase === "accept") {
-      if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
-      const reworks = reworksSinceApproval(issue);
-      const last = reworks >= cfg.maxReworks;
-      await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
-    } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, sel, guard);
-    }
-    slots.free--;
+      try {
+        if (nextPhase === "accept") {
+          if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
+          const reworks = reworksSinceApproval(issue);
+          const last = reworks >= cfg.maxReworks;
+          await launch(cfg, repo, issue, "accept", mode, prUrl,
+            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
+        } else {
+          await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard);
+        }
+      } catch (e) {
+        // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
+        if (lost && !(await jobRunning(repo, issue.number))) {
+          setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
+        }
+        throw e;
+      }
+      return true;
+    } });
   }
 
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
+  return { candidates, blocked };
 }
 
+/** Läuft für diesen Auftrag gerade ein Job-Container? Fragt Docker direkt, unabhängig von der Liste des Durchlaufs. */
+async function jobRunning(repo: string, n: number): Promise<boolean> {
+  try {
+    const info = JSON.parse(await docker(["inspect", containerName(repo, n)]))[0];
+    return !!info?.State?.Running && info.Config?.Labels?.["sf.repo"] === repo && info.Config?.Labels?.["sf.issue"] === String(n);
+  } catch { return false; }
+}
+
+// Höchstens ein Durchlauf gleichzeitig: Ein überlappender Durchlauf würde dieselben Container nicht sehen und doppelt starten
+let ticking = false;
 async function tick(cfg: Config) {
+  if (ticking) { log("tick:skipped", { reason: "voriger Durchlauf läuft noch" }); return; }
+  ticking = true;
+  try { await tickOnce(cfg); } finally { ticking = false; }
+}
+
+async function tickOnce(cfg: Config) {
   let containers = await listContainers();
 
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
@@ -1003,17 +1128,131 @@ async function tick(cfg: Config) {
   }
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
-  const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
   // Ein Neustart der Docker-VM würde laufende Jobs abbrechen, deshalb nur, wenn keiner läuft
   const net = networkGate(cfg, containers.length === 0 && !improving);
 
-  // Ein fehlerhaftes Repo darf die anderen nicht blockieren
+  // 2. Alle Repos pflegen und ihre startfähigen Aufträge einsammeln. Ein fehlerhaftes Repo darf die anderen nicht blockieren.
+  const candidates: StartCandidate[] = [];
+  const blocked: StartCandidate[] = [];
+  const seenRepos: string[] = [];
   for (const repo of cfg.repos) {
-    try { await tickRepo(cfg, repo, containers, slots, net); }
-    catch (e) { log("repo:error", { repo, error: String(e) }); }
+    try {
+      const r = await tickRepo(cfg, repo, containers);
+      seenRepos.push(repo);
+      candidates.push(...r.candidates);
+      blocked.push(...r.blocked);
+    } catch (e) { log("repo:error", { repo, error: String(e) }); }
   }
 
-  await maybeImprove(cfg, slots.free, net).catch((e) => log("improve:error", { error: String(e) }));
+  // 3. Erst jetzt die Plätze fair über alle Repos verteilen (siehe scheduler.ts) und die Gewinner starten.
+  // Belegt ist ein Platz nur durch einen tatsächlich laufenden Container (aus `docker ps`, nie hochgezählt).
+  // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
+  // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
+  const running = (await listContainers()).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
+  const lastStarted = readStateJson<Record<string, string>>(cfg, LAST_STARTED_FILE);
+  // Wartebeginn je Auftrag aus dem Datenordner fortschreiben (Priorität und Alterung, siehe docs/scheduler.md)
+  const now = new Date().toISOString();
+  const waits = trackWaiting(readStateJson<WaitingState>(cfg, WAITING_FILE), candidates, now, seenRepos);
+  writeStateJson(cfg, WAITING_FILE, waits);
+  for (const c of candidates) c.waitingSince = waits[jobKey(c)]?.since;
+  const otherBusy = improving ? 1 : 0;
+  const tried = new Set<StartCandidate>();
+  const resolved = new Set<StartCandidate>(); // Starttor hat den Status bereits geändert; nicht mehr wartend
+  let startFailed = false;
+  const hadFree = running.length + otherBusy < cfg.maxParallel;
+  for (let first = true; ; first = false) {
+    const planned = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), running, otherBusy,
+      maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
+    if (first && (candidates.length || blocked.length)) log("plan", { start: planned.start.map(jobKey) });
+    const c = planned.start[0];
+    if (!c) break;
+    tried.add(c);
+    // Die Docker-Liste kann nach einem früheren Fehlstart bereits aktualisiert worden sein.
+    if (running.some((r) => jobKey(r) === jobKey(c))) continue;
+    // Läuft der Container doch schon (nach dem Auflisten aufgetaucht), belegt er den Platz; nie ersetzen oder doppelt starten
+    if (await jobRunning(c.repo, c.issue)) {
+      log("job:already-running", { repo: c.repo, issue: c.issue });
+      running.push(c);
+      continue;
+    }
+    // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
+    if (!(await net.ok())) break;
+    try {
+      // Kein Start, aber Status schon selbst gesetzt (Anbieterwahl abgelehnt oder verlorener Lauf → failed):
+      // nicht als gestartet zählen, das Board aber auch nicht auf die alte Spalte zurücksetzen
+      if (!(await c.start())) { resolved.add(c); continue; }
+      running.push(c);
+      lastStarted[c.repo] = new Date().toISOString();
+      writeStateJson(cfg, LAST_STARTED_FILE, lastStarted);
+    } catch (e) {
+      // Platz zurückgeben: nicht als gestartet zählen, halb angelegten Container entfernen; das Issue kommt später wieder dran
+      log("job:start-failed", { repo: c.repo, issue: c.issue, error: redact(String(e)) });
+      startFailed = true;
+      if (await jobRunning(c.repo, c.issue)) {
+        running.push(c);
+      } else {
+        // Ohne -f: auch bei einem unklaren Inspect-Ergebnis niemals einen laufenden Job löschen.
+        await docker(["rm", containerName(c.repo, c.issue)]).catch(() => {});
+        // Docker muss die freie Kapazität bestätigen, bevor ein weiterer Start versucht wird.
+        // Erfolgreiche Starts in diesem Durchlauf bleiben aber bis zum nächsten Poll reserviert.
+        for (const live of (await listContainers()).filter((j) => j.running)) {
+          if (!running.some((j) => jobKey(j) === jobKey(live))) running.push(live);
+        }
+      }
+    }
+  }
+
+  // Erst nach der Neuvergabe berichten. Ein fehlgeschlagener Start ohne Container wartet weiter; ein
+  // nachgerückter oder erst jetzt entdeckter laufender Auftrag wartet nicht (auch nicht auf dem Board).
+  const free = cfg.maxParallel - running.length - otherBusy;
+  const live = new Set(running.map(jobKey));
+  const load = new Map<string, number>();
+  for (const r of running) load.set(r.repo, (load.get(r.repo) ?? 0) + 1);
+  const waiting: { candidate: StartCandidate; reason: WaitReason }[] = [];
+  for (const c of candidates) {
+    if (live.has(jobKey(c)) || resolved.has(c)) continue;
+    const atRepoLimit = (load.get(c.repo) ?? 0) >= (cfg.maxParallelPerRepo ?? Infinity);
+    // Ohne Startversuch kann die faire Auswahl der Grund sein. Nach einem Fehlstart zählt dagegen
+    // die nun tatsächlich verfügbare Kapazität. Bei freiem Platz wird erst im nächsten Poll erneut versucht.
+    const reason = atRepoLimit ? "repo-limit" : free <= 0 && (!hadFree || tried.has(c)) ? "global-limit" : "next-round";
+    waiting.push({ candidate: c, reason });
+  }
+  const regularWaiting = waiting.length > 0;
+  for (const c of blocked) if (!live.has(jobKey(c))) waiting.push({ candidate: c, reason: "dependency" });
+  if (candidates.length || blocked.length) {
+    log("plan:result", { waiting: waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason })) });
+  }
+  await showWaitReasons(cfg, waiting, seenRepos);
+
+  // Improve belegt keinen Platz, den ein regulärer Auftrag im nächsten Durchlauf brauchen könnte.
+  await maybeImprove(cfg, improving || startFailed || regularWaiting ? 0 : free, net).catch((e) => log("improve:error", { error: String(e) }));
+}
+
+// Kleine JSON-Zustandsdateien im Datenordner (Wartebeginn, Wartegründe, letzter Start je Repo). Fehlt oder kaputt: leer.
+function readStateJson<T extends object>(cfg: Config, file: string): T {
+  try { return JSON.parse(readFileSync(join(cfg.dataDir, file), "utf8")); } catch { return {} as T; }
+}
+function writeStateJson(cfg: Config, file: string, data: object) {
+  mkdirSync(cfg.dataDir, { recursive: true });
+  writeFileSync(join(cfg.dataDir, file), JSON.stringify(data));
+}
+// Wartebeginn je startfähigem Auftrag, dauerhaft gespeichert: Alterung übersteht so einen Neustart
+const WAITING_FILE = "waiting-since.json";
+// Letzter Jobstart je Repo, dauerhaft gespeichert: Reihum-Reihenfolge des Planers übersteht so einen Neustart
+const LAST_STARTED_FILE = "last-started.json";
+// Zuletzt aufs Board geschriebener Wartegrund je Auftrag ("Spalte:Grund"), dauerhaft gespeichert: gleichbleibende Gründe
+// erzeugen so auch nach einem Neustart keine Board-Aufrufe. Wartegründe gehen nie als Issue-Kommentar raus.
+const WAIT_REASONS_FILE = "wait-reasons.json";
+
+async function showWaitReasons(cfg: Config, waiting: { candidate: StartCandidate; reason: WaitReason }[], seenRepos: string[]) {
+  const prev = readStateJson<Record<string, string>>(cfg, WAIT_REASONS_FILE);
+  const next: Record<string, string> = {};
+  for (const [key, v] of Object.entries(prev)) if (!seenRepos.includes(repoOfKey(key))) next[key] = v;
+  for (const { candidate: c, reason } of waiting) {
+    const key = jobKey(c), shown = `${c.status}:${reason}`;
+    if (prev[key] === shown || await syncBoard(cfg, c.url, c.status, undefined, reason)) next[key] = shown;
+  }
+  if (JSON.stringify(next) !== JSON.stringify(prev)) writeStateJson(cfg, WAIT_REASONS_FILE, next);
 }
 
 async function main() {
@@ -1052,6 +1291,6 @@ async function main() {
   }
 }
 
-export { finish, tick }; // für Tests
+export { finish, initBoard, resetBoardCache, tick }; // für Tests
 
 if ((import.meta as any).main) main();
