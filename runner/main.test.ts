@@ -338,7 +338,7 @@ test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbra
   assert.equal(r.probes, 1);
   assert.equal(ghWrites(r.calls).length, 0);
   assert.ok(!existsSync(join(r.config.dataDir, "state", "a__b__7.json")), "lostRetries bleibt unangetastet");
-  // Gegenprobe: mit Netz wird der verlorene Lauf gezählt (der Start selbst scheitert im Test am chown)
+  // Gegenprobe: mit Netz und gelungenem Start wird der verlorene Lauf gezählt
   const ok = await tickWithNet(() => netOut("200"), { status: "working", marker: "approved:check" });
   assert.equal(JSON.parse(readFileSync(join(ok.config.dataDir, "state", "a__b__7.json"), "utf8")).lostRetries, 1);
 });
@@ -490,6 +490,31 @@ test("Störfall: schlägt ein Start fehl, ist der Platz im selben Durchlauf frei
   assert.deepEqual(s.running(), ["a/b#7"]);
 });
 
+test("Störfall: ein fehlgeschlagener Start ändert weder Label noch Kommentar, Wiederholungszähler oder Wartebeginn", async () => {
+  // a/b#7 neu (Prüfung), a/b#8 freigegeben (Bau), a/b#9 verlorener Bau-Lauf (working ohne Container)
+  const s = world({ "a/b": [{ number: 7, status: "new" }, { number: 8, status: "approved" }, { number: 9, status: "working" }] }, [], { maxParallel: 3 });
+  s.w.failStart = () => true;
+  await s.ticks();
+  assert.deepEqual([...s.w.starts].sort(), ["a/b#7", "a/b#8", "a/b#9"]);
+  assert.deepEqual(s.issues["a/b"].map((i) => i.status), ["new", "approved", "working"], "Label unverändert");
+  assert.equal(ghWrites(calls).length, 0, "kein Label-Wechsel, kein Übernahme-Kommentar");
+  const lostRetries = () => { try { return JSON.parse(readFileSync(join(s.conf.dataDir, "state", "a__b__9.json"), "utf8")).lostRetries ?? 0; } catch { return 0; } };
+  assert.equal(lostRetries(), 0, "kein Wiederholungsversuch verbraucht");
+  const waits = readFileSync(join(s.conf.dataDir, "waiting-since.json"), "utf8");
+  // Nächster Durchlauf: alle drei sind wieder normale Kandidaten mit gleicher Art und gleichem Wartebeginn
+  await s.ticks();
+  assert.equal(s.w.starts.length, 6);
+  assert.deepEqual(s.issues["a/b"].map((i) => i.status), ["new", "approved", "working"]);
+  assert.equal(readFileSync(join(s.conf.dataDir, "waiting-since.json"), "utf8"), waits);
+  assert.equal(lostRetries(), 0);
+  // Klappt der Start wieder, startet alles normal; der verlorene Lauf hat seinen einen Wiederholungsversuch noch
+  s.w.failStart = () => false;
+  await s.ticks();
+  assert.deepEqual(s.running(), ["a/b#7", "a/b#8", "a/b#9"]);
+  assert.deepEqual(s.issues["a/b"].map((i) => i.status), ["checking", "working", "working"]);
+  assert.equal(lostRetries(), 1);
+});
+
 test("Störfall: zwei aufeinanderfolgende oder überlappende Durchläufe starten denselben Auftrag nicht doppelt", async () => {
   const s = world({ "a/b": [{ number: 7 }] }, [], { maxParallel: 2 });
   await s.ticks(2); // überlappend
@@ -638,6 +663,15 @@ test("Improve: startet nicht, solange ein regulärer Auftrag wartet (auch nur am
   assert.ok(!existsSync(join(idle.config.dataDir, "improve-requested")), "Improve wurde versucht");
 });
 
+test("Improve: nimmt nicht den Platz eines im selben Durchlauf fehlgeschlagenen Starts", async () => {
+  const s = world({ "a/b": [{ number: 7 }] }, [], { maxParallel: 2, factoryRepo: "x/factory" });
+  writeFileSync(join(s.conf.dataDir, "improve-requested"), "");
+  s.w.failStart = () => true;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  assert.ok(existsSync(join(s.conf.dataDir, "improve-requested")), "a/b#7 wartet weiter, Improve wurde nicht versucht");
+});
+
 // ---------- Wartegründe auf dem Board (GitHub-Projekt simuliert) ----------
 
 import { initBoard, resetBoardCache } from "./main.ts";
@@ -703,6 +737,28 @@ test("Wartegrund: steht im Log und als Schritt auf dem Board, nur bei Änderung 
   assert.ok(!("a/b#7" in JSON.parse(readFileSync(join(dataDir, "wait-reasons.json"), "utf8"))));
 });
 
+test("Board: Ergänzen der Wartegrund-Schritte behält die IDs vorhandener Schritte (gesetzte Werte bleiben)", async () => {
+  const graphql: string[] = [];
+  respond = (cmd) => {
+    if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql") { graphql.push(cmd.join(" ")); return { out: "{}" }; }
+    if (cmd[0] === "gh" && cmd[1] === "project" && cmd[2] === "field-list") {
+      const all = JSON.parse(boardRespond(cmd)!.out);
+      all.fields[1].options = all.fields[1].options.slice(0, 3); // älteres Board: nur Architektur, Umsetzung, Tests
+      return { out: JSON.stringify(all) };
+    }
+    return boardRespond(cmd);
+  };
+  try { await initBoard(cfg({ project })); } finally { respond = null; }
+  assert.equal(graphql.length, 1, "nur die Schritte werden ergänzt, die Spalten sind vollständig");
+  for (const step of ["Architektur", "Umsetzung", "Tests"]) assert.ok(graphql[0].includes(`{id: "T:${step}", name: "${step}"`), step);
+  assert.ok(graphql[0].includes(`{name: "Wartet: globales Limit"`));
+  // Vollständiges Board: keine Änderung
+  graphql.length = 0;
+  respond = (cmd) => cmd[1] === "api" ? (graphql.push(cmd.join(" ")), { out: "{}" }) : boardRespond(cmd);
+  try { await initBoard(cfg({ project })); } finally { respond = null; }
+  assert.equal(graphql.length, 0);
+});
+
 test("Wartegrund Antwort: Rückfrage ohne Antwort steht als Abhängigkeit/Antwort auf dem Board und startet nicht", async () => {
   await freshBoard();
   const r = await tickRepos({ "a/b": [{ number: 1, status: "question", comments: [] }] }, [], { project, maxParallel: 2 }, boardRespond);
@@ -723,4 +779,16 @@ test("Freier Platz ohne gestarteten Job setzt keinen Fortschritts- oder Erfolgss
   const progress = ["S:In Prüfung", "S:In Arbeit", "S:Abnahme", "S:Review", "S:Fertig"];
   const written = boardCalls(calls, "a/b", 7);
   assert.ok(!written.some((o) => progress.includes(o) || o.startsWith("T:")), String(written));
+});
+
+test("Board: verlorener Lauf ohne weiteren Versuch bleibt auf „Fehlgeschlagen“, nicht auf der alten Spalte", async () => {
+  await freshBoard();
+  const dataDir = tmp();
+  mkdirSync(join(dataDir, "state"), { recursive: true });
+  writeFileSync(join(dataDir, "state", "a__b__7.json"), JSON.stringify({ lostRetries: 1 }));
+  const r = await tickRepos({ "a/b": [{ number: 7, status: "working" }] }, [], { project, dataDir, maxParallel: 2 }, boardRespond);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["a/b#7"]);
+  assert.ok(!r.logs.some((l) => l.event === "job:started"));
+  const written = boardCalls(calls, "a/b", 7).filter((o) => o.startsWith("S:"));
+  assert.equal(written.at(-1), "S:Fehlgeschlagen", String(written));
 });
