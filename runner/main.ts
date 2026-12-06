@@ -380,18 +380,48 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
 }
 
 /** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes. */
-async function imageFor(cfg: Config, repo: string): Promise<string> {
-  let file: { sha: string; content: string };
-  try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); } catch { return cfg.image; }
-  const base = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim().replace("sha256:", "").slice(0, 12);
-  const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${file.sha.slice(0, 12)}-${base}`;
+export async function imageFor(cfg: Config, repo: string): Promise<string> {
+  let response: string;
+  try { response = await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`]); }
+  catch (e) {
+    // Nur ein belegtes Fehlen erlaubt das Standardimage; API-/Zugangsfehler nicht verschlucken.
+    if (/\bHTTP 404\b/.test(String(e))) return cfg.image;
+    throw new Error("Repo-Dockerfile konnte nicht geprüft werden");
+  }
+  let file: { content?: unknown; encoding?: unknown };
+  try { file = JSON.parse(response); }
+  catch { throw new Error("Repo-Dockerfile hat kein gültiges Dateiformat"); }
+  if (!file || typeof file.content !== "string" || file.encoding !== "base64") {
+    throw new Error("Repo-Dockerfile hat kein gültiges Dateiformat");
+  }
+  const encoded = file.content.replace(/\s/g, "");
+  const decoded = Buffer.from(encoded, "base64");
+  if (decoded.toString("base64") !== encoded) throw new Error("Repo-Dockerfile ist nicht gültig Base64-kodiert");
+  const recipe = decoded.toString("utf8");
+  const lines = recipe.split(/\r?\n/);
+  const instructions = lines.filter((line) => line.trim() && !line.trimStart().startsWith("#"));
+  // Bewusst enger Vertrag: ein einstufiges Standard-Dockerfile ohne Parser-Umschaltung.
+  // Keine spekulative Umschreibung von ARG, Fortsetzungen oder fremden Basisimages.
+  if (lines.some((line) => /^\s*#\s*(syntax|escape)\s*=/i.test(line))
+    || !/^\s*FROM[ \t]+software-factory-job:latest[ \t]*$/i.test(instructions[0] ?? "")
+    || instructions.filter((line) => /^\s*FROM\b/i.test(line)).length !== 1) {
+    throw new Error("Repo-Dockerfile benötigt genau eine einfache FROM software-factory-job:latest als erste Anweisung");
+  }
+  const baseId = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim();
+  if (!/^sha256:[a-f0-9]{64}$/.test(baseId)) throw new Error("Konfiguriertes Basisimage hat keine vollständige Image-ID");
+  // BuildKit akzeptiert Image-IDs nicht als FROM. Ein ID-abgeleiteter lokaler Tag bindet dieselbe Basis.
+  const baseTag = `sf-job-base:${baseId.slice(7)}`;
+  const pinnedRecipe = lines.map((line) => line === instructions[0] ? `FROM ${baseTag}` : line).join("\n");
+  // Neuer Namensraum + vollständiger Hash: alte, mit falscher Basis gebaute Cacheimages bleiben ausgeschlossen.
+  const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:base-v2-${hashText(pinnedRecipe)}`;
   const exists = await docker(["image", "inspect", tag]).then(() => true).catch(() => false);
   if (!exists) {
+    await docker(["tag", baseId, baseTag]);
     const dir = join(cfg.dataDir, "images", repo.replace("/", "__"));
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "Dockerfile"), Buffer.from(file.content, "base64").toString("utf8"));
+    writeFileSync(join(dir, "Dockerfile"), pinnedRecipe);
     log("image:building", { repo, tag });
-    await docker(["build", "-q", "-t", tag, dir], undefined, 45 * 60_000);
+    await docker(["build", "--pull=false", "-q", "-t", tag, dir], undefined, 45 * 60_000);
     log("image:built", { repo, tag });
   }
   return tag;
