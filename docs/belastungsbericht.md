@@ -154,7 +154,8 @@ node --experimental-strip-types scripts/colima-load.ts \
   Clientkonfiguration ohne Proxy-, Credential- oder Kontextvorgaben; sie wird nach dem Cleanup entfernt. Die
   persönliche Docker-Konfiguration wird nicht geändert. Ein kurzlebiger, netzloser Probecontainer bestätigt
   VM-Boot-ID und cgroup-v2-Messquellen (`memory.peak`,
-  `pids.peak`, `cpu.stat` und Eventzähler) sowie lokale Werkzeuge. Fehlende Kernelwerte sind keine Nullmessung;
+  `pids.peak`, `cpu.stat` und Eventzähler) sowie lokale Werkzeuge. Er prüft per direktem Start einer temporären
+  Skriptdatei auch, ob die Shell-Attrappen ausführbar sind (`context.probe.tmpExec`). Fehlende Kernelwerte sind keine Nullmessung;
   keine Änderung von VM oder Kernel für diesen Auftrag.
 - **2, 4 und 8 getrennte Container, je zwei Wellen.** Mindestens 20 % gemessene CPU-Ausgangsreserve auf Mac und
   VM vor der Probe (fünf Messintervalle à mindestens zwei Sekunden) und vor jeder Welle. VM: `MemAvailable`
@@ -165,6 +166,9 @@ node --experimental-strip-types scripts/colima-load.ts \
   Stichproben ersetzen keinen atomaren Schutz und können kurze Druckspitzen übersehen; Swapout-/OOM-Zähler
   werden kumulativ verglichen. Bei Auswirkungen auf andere Dienste sofort manuell mit Strg+C abbrechen.
 - Je Job: 2,5 GiB ohne Swap, 4096 Tasks, 240 s Laufzeit plus 5 s Killfrist, 768 MiB temporäres `/tmp`.
+  Docker setzt für `--tmpfs` standardmäßig `noexec`; nur dieses private `/tmp` bekommt explizit `exec`, weil die
+  Tests ihre `gh`-/Claude-Attrappen direkt starten und die archivierten Factory-Werkzeuge benutzen. `nosuid`,
+  `nodev`, schreibgeschütztes Root, fehlende Capabilities und `no-new-privileges` bleiben unverändert.
   Nur interne tmpfs/Containerdateisysteme, keine Host-Mounts oder Secrets, keine Netzverbindung nach außen. Über
   stdin kommt ein Git-Archiv der festgelegten SHA; keine Daten aus dem laufenden Betrieb. Nach einer Startbarriere
   laufen lokale Repo-Tests (Runner, OpenAI-Worker, Phasen und Skripte) parallel zu einem Standard-Synthesejob mit
@@ -211,8 +215,20 @@ Eigene Container wurden entfernt; die normale Startkapazität von zwei Plätzen 
 Der alte Bericht verlor die neun Testfälle durch die gekürzte TAP-Rohausgabe. Die vollständige archivierte
 Suite und Standard-Synthese parallel als UID 1001 mit bereinigter Umgebung reproduzierten die neun roten
 Tests im Linux-Worker nicht. Identisches Betreiberimage, getrennte Container mit schreibgeschütztem Root,
-768 MiB tmpfs, `--network=none`, 2,5 GiB ohne Swap und 4096 Tasks sind dort nicht nachstellbar; das ist keine
-Lokalisierung oder Korrektur des ursprünglichen Testfehlers. Nach unabhängiger Prüfung der Diagnoseänderung
-den oben dokumentierten Lauf im Betreiberkanal auf der neuen SHA mit derselben bestätigten Image-ID und
-erneuter Vorprüfung wiederholen. Bei Rot die gesicherten Fallcodes und Quellen aus `report.json` auswerten;
-keine Wiederholung auf `e3b15ad` und keine Freigabe ohne vollständigen grünen 2/4/8-Nachweis.
+768 MiB tmpfs, `--network=none`, 2,5 GiB ohne Swap und 4096 Tasks sind dort nicht vollständig nachstellbar.
+
+### Zweiter Betreiberlauf und Ursachenprobe (06.12.2026)
+
+Auch `68bf6ef0591f874f0bc1cbc183705c7ed7b295f6` bestand mit demselben Image Stufe 2/Welle 1 nicht:
+beide Container Exit 1 ohne OOM, je 271 Tests (261 grün, 9 rot, 1 Root-Skip). Die Normalkapazität ist wieder zwei.
+Im Worker reproduzierte das vollständige Git-Archiv als UID 1001 mit bereinigter Umgebung auf einem echten
+`noexec`-tmpfs (`/dev/shm`, auch als `TMPDIR`) dieselben neun Test-/Assertion-Orte und dieselbe Testsumme.
+Der Kernel verweigert dort den Direktstart der temporären `gh`-Attrappe: der E2E-Test bekommt kein JSON;
+bei PATH-Aufrufen überspringt die Shell die nicht ausführbare Attrappe, und die Folgeartefakte bleiben aus.
+Im [Docker-Daemon](https://github.com/moby/moby/blob/v28.5.2/daemon/oci_linux.go#L519-L533) ist `noexec`
+der Default für diesen tmpfs-Aufruf. Der Helfer setzt deshalb ausschließlich für das eigene `/tmp` explizit `exec`
+und prüft die tatsächliche Ausführung vor der ersten Welle. Keine Tests entfernt oder Prüfgrenzen geändert.
+
+Nach unabhängiger Prüfung der Korrektur den oben dokumentierten Lauf im Betreiberkanal auf der finalen SHA
+mit derselben bestätigten Image-ID und erneuter Vorprüfung ausführen. Bei Rot `report.json` auswerten;
+keine Wiederholung auf `e3b15ad` oder `68bf6ef` und keine Freigabe ohne vollständigen grünen 2/4/8-Nachweis.

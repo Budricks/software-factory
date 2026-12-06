@@ -79,7 +79,8 @@ export function containerArgs(image: string, token: string, name: string, probe:
   return ['create', '-i', '--pull=never', '--name', name, '--label', `${label}=${token}`, '--log-driver=json-file',
     '--log-opt=max-size=1m', '--no-healthcheck', '--read-only', '--network=none', '--cap-drop=ALL', '--security-opt=no-new-privileges',
     '--user=1001:1001', '--memory=2560m', '--memory-swap=2560m', '--pids-limit=4096', '--cgroupns=private', '--shm-size=1g',
-    '--tmpfs', '/tmp:rw,nosuid,nodev,size=768m,mode=1777', '--entrypoint=/usr/bin/env', image,
+    // Docker setzt tmpfs sonst auf noexec. Die archivierten Werkzeuge und von Tests erzeugten Attrappen müssen direkt laufen.
+    '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=768m,mode=1777', '--entrypoint=/usr/bin/env', image,
     '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/tmp', 'TMPDIR=/tmp', 'LANG=C', 'timeout', '--kill-after=5s', `${probe ? 30 : wallSeconds}s`,
     'bash', '-c', stageShell, 'sf-load', probe ? 'probe' : 'job'];
 }
@@ -405,6 +406,7 @@ export async function main(args: string[], io = runtime) {
     if ('error' in result) throw result.error;
     const probe = JSON.parse(result.out);
     if (probe.boot !== base.vm.boot || !probe.node || !probe.arch) throw new Error('Docker und SSH messen nicht dieselbe VM oder Probe fehlt');
+    if (probe.tmpExec !== true) throw new Error('Ausführung temporärer Testwerkzeuge nicht nachgewiesen');
     report.context.probe = probe;
     await cleanup();
     for (const stage of stages) {

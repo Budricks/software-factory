@@ -49,10 +49,24 @@ if (basename(process.argv[1] ?? '') === 'load-test.ts' && !process.argv.includes
 `);
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
   delete env.NODE_TEST_CONTEXT;
-  return Object.assign(() => spawnSync(process.execPath, ['--experimental-strip-types', entrypoint, 'job'], {
-    cwd: dir, env, encoding: 'utf8', timeout: 30_000,
+  return Object.assign((mode = 'job', temp = dir) => spawnSync(process.execPath, ['--experimental-strip-types', entrypoint, mode], {
+    cwd: dir, env: { ...env, TMPDIR: temp }, encoding: 'utf8', timeout: 30_000,
   }), { dir });
 }
+
+test('Probe führt eine echte ausführbare temporäre Datei aus und scheitert geschlossen ohne brauchbaren Arbeitsbereich', t => {
+  const run = fixture(t);
+  const ready = run('probe');
+  assert.ifError(ready.error);
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.equal(JSON.parse(ready.stdout).tmpExec, true);
+
+  const blocked = run('probe', join(run.dir, 'preload.mjs'));
+  assert.ifError(blocked.error);
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.stdout, '');
+  assert.match(blocked.stderr, /Temporäre Testwerkzeuge nicht ausführbar/);
+});
 
 test('Echter Job-Entrypoint verarbeitet TAP und Last-JSON trotz Fortschritt auf stderr', t => {
   const run = fixture(t);

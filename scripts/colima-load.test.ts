@@ -29,6 +29,12 @@ test('Containervertrag: nur lokales Image, kein Netz/Hostmount/Entrypoint, begre
   const args = containerArgs(id, 'token', 'sf-load-token-1', false);
   for (const flag of ['--pull=never', '--read-only', '--network=none', '--cap-drop=ALL', '--memory=2560m', '--memory-swap=2560m', '--pids-limit=4096', '--user=1001:1001']) assert.ok(args.includes(flag), flag);
   assert.ok(args.includes(id));
+  // Das Archiv und die temporären gh/Claude-Attrappen liegen auf demselben Mount.
+  // Docker darf dafür nicht implizit noexec einsetzen; nosuid und nodev bleiben Pflicht.
+  for (const probe of [false, true]) {
+    const argv = containerArgs(id, 'token', 'sf-load-token-1', probe);
+    assert.equal(argv[argv.indexOf('--tmpfs') + 1], '/tmp:rw,nosuid,nodev,exec,size=768m,mode=1777');
+  }
   assert.ok(!args.some(a => /^(--volume|--mount|--env|-v$|-e$)/.test(a)));
 });
 
@@ -221,7 +227,7 @@ test('CLI-Abschluss entfernt private Docker-Konfiguration nach Cleanup und erhä
           case 'start': {
             started++;
             const id = params[1];
-            if (containers.get(id)?.Names.endsWith('-probe')) return reply({ boot, node: 'v26', arch: 'arm64' });
+            if (containers.get(id)?.Names.endsWith('-probe')) return reply({ boot, node: 'v26', arch: 'arm64', tmpExec: true });
             return new Promise((ok, fail) => pending.set(id, { ok, fail }));
           }
           case 'logs': {

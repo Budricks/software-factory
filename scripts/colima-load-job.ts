@@ -1,7 +1,8 @@
 // Läuft ausschließlich im kurzlebigen, netzlosen Lastcontainer. Kein Factory-Entrypoint.
-import { readFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { diagnostic, failureLimit } from './colima-test-reporter.ts';
 
@@ -46,11 +47,27 @@ function node(args: string[], onTestRecord?: (record: Diagnostic) => void) {
   });
 }
 
+function checkTempExec() {
+  let dir: string | undefined;
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'sf-load-exec-'));
+    const file = join(dir, 'check');
+    writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    // Nicht per `sh <Datei>`: Das würde auch auf einem noexec-Mount funktionieren.
+    if (spawnSync(file, [], { stdio: 'ignore', timeout: 2000 }).status !== 0) throw new Error();
+  } catch {
+    throw new Error('Temporäre Testwerkzeuge nicht ausführbar: /tmp muss schreibbar und mit exec gemountet sein');
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function job() {
   meters();
   if (process.getuid?.() !== 1001 || Number(process.versions.node.split('.')[0]) < 23) throw new Error('Job-UID oder Node-Version ungeeignet');
   if (process.argv[2] === 'probe') {
-    console.log(JSON.stringify({ boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(), node: process.version, arch: process.arch }));
+    checkTempExec();
+    console.log(JSON.stringify({ boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(), node: process.version, arch: process.arch, tmpExec: true }));
     return;
   }
   const start = Date.now();
