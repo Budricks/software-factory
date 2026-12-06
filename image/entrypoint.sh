@@ -178,6 +178,9 @@ export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
 # OpenAI-Vorbereitung (als pwuser) endet hier; den Arbeiter startet Stufe 2 oben (sie braucht den Standard-Branch)
 if [ "$PROVIDER" = openai ]; then printf '%s\n' "$DEFAULT_BRANCH" > "$WORK_DIR/default-branch"; exit 0; fi
 MODE="${MODE:-new}"
+# Fester Vergleichspunkt für Pococks Code-Review, nach dem Fetch aufgelöst.
+# Nicht aus Issue-/Kommentartext ableiten; keine Rückfrage an den unbeaufsichtigten Chat.
+FACTORY_REVIEW_BASE=$(git rev-parse "origin/$DEFAULT_BRANCH")
 
 # Playbook: eigenes pro Workflow, sonst das allgemeine
 PLAYBOOK="/factory/workflows/$WORKFLOW/playbook.md"
@@ -202,7 +205,7 @@ reported_end() {
 }
 
 # Anweisungen eines Schritts mit den Werten dieses Laufs
-step_text() { sed -e 's/\$FACTORY_DEFAULT_BRANCH/'"$DEFAULT_BRANCH"'/g' -e 's/\$ISSUE/'"$ISSUE"'/g' "/factory/workflows/$WORKFLOW/steps/$1.md"; }
+step_text() { sed -e 's/\$FACTORY_DEFAULT_BRANCH/'"$DEFAULT_BRANCH"'/g' -e 's/\$FACTORY_REVIEW_BASE/'"$FACTORY_REVIEW_BASE"'/g' -e 's/\$ISSUE/'"$ISSUE"'/g' "/factory/workflows/$WORKFLOW/steps/$1.md"; }
 
 : > "$WORK_DIR/claude.jsonl"; : > "$WORK_DIR/claude.err"
 set +e

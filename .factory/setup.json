@@ -4,6 +4,7 @@
     "runner-tests": "node --experimental-strip-types --test runner/",
     "openai-worker-tests": "node --experimental-strip-types --test image/openai-worker/",
     "scripts-tests": "node --experimental-strip-types --test scripts/",
-    "openai-phasen-tests": "node --experimental-strip-types --test image/openai/"
+    "openai-phasen-tests": "node --experimental-strip-types --test image/openai/",
+    "pocock-image-tests": "FACTORY_POCOCK_IMAGE_TEST=1 node --experimental-strip-types --test image/pocock/"
   }
 }
