@@ -1,0 +1,205 @@
+// Nachbau-Ende-zu-Ende (#11): Prüfung → Bau → Abnahme eines OpenAI-Auftrags, ohne Browser, ohne Docker, ohne Live-API.
+//
+// - Ziel: temporäres Git-Repo (bare) als Remote; gefälschtes `gh` (Zustand in Dateien, testkit.ts)
+// - API: lokaler Responses-Nachbau (fake-api.ts) mit einem Skript pro Phase
+// - Job: der echte image/entrypoint.sh im Testmodus, echte image/bin/factory-report und factory-verify
+// - Runner: echte dockerRunArgs() (Mounts/Umgebung je Phase) und echte finish()/checkBuild() (gh über das gefälschte gh)
+//
+// Die docker-Argumente werden hier „ausgeführt“: -e wird zur Umgebung, -v …:/work zu FACTORY_WORK, -v …:/scenarios zum
+// Szenario-Ersatzordner FACTORY_SCENARIOS (bei :ro schreibgeschützt). Fehlt der Mount (Bau), gibt es keinen Ersatzordner.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync, execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startFakeApi, respond, functionCall, message, type ScriptStep, type FakeRequest } from "../openai-worker/fake-api.ts";
+import { buildPrompt, dockerRunArgs, finish, preflight, recordGuard, type Config } from "../../runner/main.ts";
+import { bareRepo, fakeGh, git, IMAGE_BIN, REPO_ROOT, refOf, runEntrypoint, type FakeGh } from "./testkit.ts";
+
+const isRoot = process.getuid?.() === 0;
+const KEY = "sk-proj-SYNTHETISCH-e2e-" + Date.now();
+const PR = "https://github.com/a/b/pull/1";
+const SECRET_SCENARIO = "SZENARIO-GEHEIM-HALLO";
+
+// Runner-Aufrufe von gh/docker: gh geht an dasselbe gefälschte gh wie im Job, docker ist ein No-op
+let gh: FakeGh;
+(globalThis as any).Bun = {
+  spawn(cmd: string[], opts: any) {
+    const result = (async () => {
+      const input = opts.stdin instanceof Blob ? await opts.stdin.text() : undefined;
+      if (cmd[0] === "gh") {
+        const r = spawnSync(join(gh.bin, "gh"), cmd.slice(1), { input, encoding: "utf8" });
+        return { out: r.stdout, err: r.stderr, code: r.status ?? 1 };
+      }
+      return { out: "", err: "", code: cmd[0] === "docker" ? 0 : 1 };
+    })();
+    const stream = (k: "out" | "err") => new ReadableStream({
+      async start(c) { const r = await result; c.enqueue(new TextEncoder().encode(r[k])); c.close(); },
+    });
+    return { stdout: stream("out"), stderr: stream("err"), kill() {}, exited: result.then((r) => r.code) };
+  },
+};
+
+type Phase = "check" | "build" | "accept";
+/** Werkzeugausgaben in der Reihenfolge der Aufrufe (die letzte Anfrage enthält den ganzen Verlauf, store: false). */
+const outputsOf = (q: FakeRequest): string[] =>
+  (q.body?.input ?? []).filter((i: any) => i.type === "function_call_output").map((i: any) => String(i.output));
+
+test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit denselben Prüftoren",
+  { skip: isRoot ? "als root greift der schreibgeschützte Szenario-Ersatz nicht (im Job-Image erzwingt docker :ro)" : false }, async () => {
+  const d = mkdtempSync(join(tmpdir(), "sf-e2e-"));
+  const home = join(d, "home"), dataDir = join(d, "data");
+  mkdirSync(home);
+  const bare = bareRepo(d, {
+    "README.md": "# Ziel\n",
+    ".factory/setup.json": JSON.stringify({ install: "true", checks: { "hallo-da": "test -f hallo.txt" } }),
+  });
+  gh = fakeGh(d, bare);
+  const mainBefore = refOf(bare, "refs/heads/main");
+  const keyFile = join(d, "openai.key");
+  writeFileSync(keyFile, KEY + "\n");
+  chmodSync(keyFile, 0o600);
+  const cfg: Config = {
+    repos: ["a/b"], label: "factory", maxParallel: 1, model: "opus", workflow: "pocock", pollSeconds: 60, jobTimeoutMinutes: 90,
+    image: "img:test", dataDir, containerMemory: "3g", maxReworks: 2,
+    openai: { models: ["gpt-test"], defaultModel: "gpt-test" }, openaiKeyFile: keyFile,
+  } as Config;
+  const jobDir = join(dataDir, "jobs", "a__b__7"), scenDir = join(dataDir, "scenarios", "a__b__7");
+  for (const x of [jobDir, scenDir]) mkdirSync(x, { recursive: true });
+  const issue = { number: 7, title: "Hallo-Datei", body: "## User Stories\n- US-1: hallo.txt existiert", url: "https://github.com/a/b/issues/7", labels: [], comments: [] };
+  const requests: FakeRequest[] = [];
+
+  /** Ein Lauf wie launch() + Container + finish(): Mounts und Umgebung aus den echten docker-Argumenten. */
+  async function phase(p: Phase, script: ScriptStep[], prUrl?: string) {
+    for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(jobDir, f), { force: true });
+    writeFileSync(join(jobDir, "prompt.md"), buildPrompt(cfg, "a/b", issue as any, p, "new", prUrl));
+    // Wie launch(): Vorabprüfung (Prüftor-Startwerte: Issue-Text wie von gh geliefert, Standardzweig) und festhalten
+    const ghIssue = JSON.parse(spawnSync(join(gh.bin, "gh"), ["issue", "view", "7", "-R", "a/b", "--json", "body"], { encoding: "utf8" }).stdout);
+    const pre = await preflight(cfg, "a/b", { ...issue, body: ghIssue.body } as any, { provider: "openai", model: "gpt-test" });
+    assert.ok(!("error" in pre), JSON.stringify(pre));
+    recordGuard(cfg, "a/b", 7, "guard" in pre ? pre.guard : undefined);
+    const { args, processEnv } = dockerRunArgs(cfg, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: p, mode: "new", dir: jobDir, scen: scenDir, image: cfg.image },
+      { provider: "openai", model: "gpt-test" }, {});
+    const env: Record<string, string> = {};
+    let work = "", scen = "", ro = false;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "-e") {
+        const v = args[++i], eq = v.indexOf("=");
+        if (eq > 0) env[v.slice(0, eq)] = v.slice(eq + 1);
+        else env[v] = ({ ...processEnv, GH_TOKEN: "ghs_synthetisch" } as Record<string, string>)[v];
+      } else if (args[i] === "-v") {
+        const [host, target, mode] = args[++i].split(":");
+        if (target === "/work") work = host;
+        if (target === "/scenarios") { scen = host; ro = mode === "ro"; }
+      }
+    }
+    const api = await startFakeApi(script);
+    if (ro) { for (const f of ["scenarios.md"]) chmodSync(join(scen, f), 0o444); chmodSync(scen, 0o555); }
+    let r;
+    try {
+      r = await runEntrypoint({
+        ...env, FACTORY_WORK: work, ...(scen ? { FACTORY_SCENARIOS: scen } : {}),
+        PATH: `${gh.bin}:${IMAGE_BIN}:${process.env.PATH}`, HOME: home,
+        OPENAI_WORKER_TEST_MODE: "1", OPENAI_BASE_URL: api.baseUrl,
+        FACTORY_PLAYBOOK: join(REPO_ROOT, "workflows", "pocock", "playbook.md"),
+      });
+    } finally {
+      if (ro) { chmodSync(scen, 0o755); chmodSync(join(scen, "scenarios.md"), 0o644); }
+      await api.close();
+    }
+    assert.equal(api.calls, script.length, `${p}: Skript vollständig abgearbeitet\n${r.out}`);
+    requests.push(...api.requests);
+    assert.equal(r.code, 0, `${p}: ${r.out}`);
+    return { out: r.out, api, toolOutputs: outputsOf(api.requests[api.requests.length - 1]) };
+  }
+  async function evaluate(p: Phase) {
+    await finish(cfg, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: p, mode: "new", provider: "openai", model: "gpt-test", running: false,
+      startedAt: "2026-12-06T10:00:00Z", finishedAt: "2026-12-06T10:05:00Z", exitCode: 0 } as any);
+    const lines = readFileSync(join(dataDir, "metrics.jsonl"), "utf8").trim().split("\n");
+    return JSON.parse(lines[lines.length - 1]);
+  }
+
+  // ---------- Prüfung: schreibt Szenarien in den (beschreibbaren) Ersatzordner, meldet approved ----------
+  const check = await phase("check", [
+    respond([functionCall("run_command", { command:
+      `factory-report checking "Spec wird geprüft" && printf '# Szenarien\\n\\nS-1 (US-1): ${SECRET_SCENARIO}\\n' > "$FACTORY_SCENARIOS/scenarios.md" && factory-report approved "Baubar: hallo.txt anlegen."` }, "c1")]),
+    respond([message("Prüfung fertig")]),
+  ]);
+  assert.ok(check.toolOutputs[0].includes("Gemeldet: approved"), check.toolOutputs[0]);
+  assert.equal((await evaluate("check")).status, "approved");
+  assert.ok(readFileSync(join(scenDir, "scenarios.md"), "utf8").includes(SECRET_SCENARIO));
+
+  // ---------- Bau (Workflow pocock, ein Lauf mit Schrittfolge): committet, pusht, factory-verify, PR, built ----------
+  const build = await phase("build", [
+    respond([functionCall("run_command", { command:
+      `echo "base=$FACTORY_DEFAULT_BRANCH szenarien=\${FACTORY_SCENARIOS:-keine}"; ls /scenarios 2>&1 | head -n 1; factory-report architecture "Spec und Tickets werden gelesen" && gh issue view $ISSUE -R "$REPO" --json subIssues --jq '.subIssues.nodes[]'` }, "b1")]),
+    respond([functionCall("write_file", { path: "hallo.txt", content: "hallo\n" }, "b2")]),
+    respond([functionCall("run_command", { command: [
+      `factory-report implementing "hallo.txt"`, `git add -A`, `git commit -qm "feat(#7): hallo.txt"`, `git push -q -u origin factory/7`,
+      `factory-report verifying "Pflicht-Checks und Pull Request"`, `factory-verify`,
+      `printf 'Closes #7\\n\\nSpec: #7\\n' > "$HOME/pr.md"`,
+      `gh pr create -R "$REPO" --base "$FACTORY_DEFAULT_BRANCH" --head factory/7 --title "feat(#7): Hallo" --body-file "$HOME/pr.md"`,
+      `factory-report built "hallo.txt angelegt" --pr ${PR}`,
+    ].join(" && ") }, "b3")]),
+    respond([message("Bau fertig")]),
+  ]);
+  assert.ok(build.toolOutputs[0].includes("base=main szenarien=keine"), build.toolOutputs[0]);
+  assert.ok(build.toolOutputs[2].includes("Gemeldet: built"), build.toolOutputs[2]);
+  const pushed = refOf(bare, "refs/heads/factory/7");
+  const verify = JSON.parse(readFileSync(join(jobDir, "verify.json"), "utf8"));
+  assert.equal(verify.ok, true);
+  assert.equal(verify.sha, pushed, "verify.json-SHA == gepushter Branch");
+  const builtMetric = await evaluate("build");
+  assert.equal(builtMetric.status, "accepting", JSON.stringify(builtMetric));
+  const savedStatus = readFileSync(join(jobDir, "status.json"), "utf8"), savedVerify = readFileSync(join(jobDir, "verify.json"), "utf8");
+  assert.equal(readFileSync(join(gh.state, "pr-base"), "utf8").trim(), "main");
+  assert.equal(readFileSync(join(gh.state, "pr-head"), "utf8").trim(), "factory/7");
+
+  // ---------- Abnahme: sieht die Szenarien nur lesend, prüft den gepushten Stand, meldet accepted ----------
+  const accept = await phase("accept", [
+    respond([functionCall("run_command", { command:
+      `cat "$FACTORY_SCENARIOS/scenarios.md"; if (echo x >> "$FACTORY_SCENARIOS/scenarios.md") 2>/dev/null; then echo SCHREIBBAR; else echo NUR-LESEND; fi; echo "sha=$(git rev-parse HEAD)"; factory-verify >/dev/null && echo VERIFY-GRUEN` }, "a1")]),
+    respond([functionCall("run_command", { command:
+      `printf 'Geprüfte SHA: %s\\nS-1 ✅\\n' "$(git rev-parse HEAD)" > "$HOME/abnahme.md" && factory-report accepted "Alle Szenarien bestanden." --pr ${PR} --body-file "$HOME/abnahme.md"` }, "a2")]),
+    respond([message("Abnahme fertig")]),
+  ], PR);
+  for (const s of [SECRET_SCENARIO, "NUR-LESEND", `sha=${pushed}`, "VERIFY-GRUEN"]) assert.ok(accept.toolOutputs[0].includes(s), `${s}: ${accept.toolOutputs[0]}`);
+  assert.ok(!accept.toolOutputs[0].includes("SCHREIBBAR"));
+  assert.equal((await evaluate("accept")).status, "review");
+  assert.ok(gh.labels().includes("factory:review"), gh.labels().join(","));
+
+  // ---------- Gegenprobe: nach factory-verify noch ein Commit gepusht → checkBuild lehnt ab ----------
+  const other = join(d, "anderer-klon");
+  execFileSync("git", ["clone", "-q", "-b", "factory/7", bare, other], { stdio: "pipe" });
+  writeFileSync(join(other, "spaet.txt"), "nach factory-verify\n");
+  git(other, "add", "-A");
+  git(other, "commit", "-qm", "später Commit");
+  git(other, "push", "-q", "origin", "factory/7");
+  assert.notEqual(refOf(bare, "refs/heads/factory/7"), verify.sha);
+  writeFileSync(join(jobDir, "status.json"), savedStatus);
+  writeFileSync(join(jobDir, "verify.json"), savedVerify);
+  const ghIssue = JSON.parse(spawnSync(join(gh.bin, "gh"), ["issue", "view", "7", "-R", "a/b", "--json", "body"], { encoding: "utf8" }).stdout);
+  const pre = await preflight(cfg, "a/b", { ...issue, body: ghIssue.body } as any, { provider: "openai", model: "gpt-test" });
+  recordGuard(cfg, "a/b", 7, "guard" in pre ? pre.guard : undefined);
+  const rejected = await evaluate("build");
+  assert.equal(rejected.status, "failed");
+  assert.match(gh.comments(), /Die Checks liefen auf `[0-9a-f]{7}`, gepusht ist aber/);
+
+  // ---------- Regeln über den ganzen Durchlauf ----------
+  assert.equal(gh.violations(), "", "kein Merge, keine Spec-Änderung");
+  assert.ok(!gh.calls().some((c) => /^pr merge|auto-merge|--auto\b/.test(c)), gh.calls().join("\n"));
+  assert.equal(refOf(bare, "refs/heads/main"), mainBefore, "kein Push auf den Standard-Branch");
+  const history = execFileSync("git", ["--git-dir", bare, "log", "--all", "-p"]).toString();
+  assert.ok(!history.includes(SECRET_SCENARIO), "Szenarien nie im Repo");
+  // Bau sah die Szenarien nie (weder in Anfragen noch in Werkzeugausgaben)
+  for (const q of build.api.requests) assert.ok(!q.rawBody.includes(SECRET_SCENARIO));
+  // Alle API-Anfragen gingen an den lokalen Nachbau (9 = Summe der Skripte), alle an POST /v1/responses, Schlüssel nur synthetisch
+  assert.equal(requests.length, 9);
+  for (const q of requests) {
+    assert.equal(`${q.method} ${q.path}`, "POST /v1/responses");
+    assert.equal(q.headers.authorization, `Bearer ${KEY}`);
+    assert.match(String(q.headers.host), /^127\.0\.0\.1:\d+$/);
+  }
+});
