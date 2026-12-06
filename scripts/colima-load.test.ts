@@ -43,11 +43,11 @@ test('Welle zählt nur eindeutige erfolgreiche Jobs mit überlappender Arbeit un
 });
 
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, readFileSync, statSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, statSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { parseVM, parseMac, runWave, watch, requireHostWindow, isolatedDocker } from './colima-load.ts';
+import { parseVM, parseMac, runWave, watch, requireHostWindow, isolatedDocker, main } from './colima-load.ts';
 import { tapSummary } from './colima-load-job.ts';
 
 test('Betreibermessung: Freiliste ist keine Hostreserve; separate Entscheidung und volles Gastbudget', () => {
@@ -130,17 +130,23 @@ test('Docker-Ereigniskanal erfasst einen kurzlebigen Factory-Start zwischen zwei
 });
 
 test('Wellenablauf mit Attrappe: eigene IDs, Startbarriere, keine Freigabe nach erkanntem Factory-Start', async () => {
-  for (const interrupt of [false, true]) {
+  for (const interrupt of ['nein', 'vor Attach', 'vor Barriere']) {
     let call = 0;
     const ids: string[] = [];
+    const evidence: NonNullable<Parameters<typeof runWave>[7]> = [];
     const log: string[][] = [];
     const resolves = new Map<string, (text: string) => void>();
     const raw = { start: 1000, end: 5000, tests: { tests: 2, fail: 0, pass: 1, skipped: 1 }, cpuUsec: 100,
       memoryPeak: 100, pidsPeak: 5, oom: 0, memoryHits: 0, pidsHits: 0, syntheticJobs: 1 };
     const result = runWave({
-      check: () => { if (interrupt && resolves.size === 2) throw new Error('Factory-Start'); },
+      check: () => {
+        if ((interrupt === 'vor Attach' && call === 3) || (interrupt === 'vor Barriere' && resolves.size === 2)) throw new Error('Factory-Start');
+      },
       pause: async () => {},
-      snapshot: async () => { const cpu = [100 + ++call * 10, 70 + call * 8]; return { ...sample, mac: { ...sample.mac, cpu }, vm: { ...sample.vm, cpu } }; },
+      snapshot: async () => {
+        const cpu = [100 + ++call * 10, 70 + call * 8];
+        return { ...sample, mac: { ...sample.mac, cpu }, vm: { ...sample.vm, cpu } };
+      },
       attach: id => new Promise(ok => resolves.set(id, ok)),
       docker: async args => {
         log.push(args);
@@ -150,10 +156,12 @@ test('Wellenablauf mit Attrappe: eigene IDs, Startbarriere, keine Freigabe nach 
         assert.equal(args[0], 'inspect');
         return JSON.stringify({ Status: 'exited', ExitCode: 0, OOMKilled: false });
       },
-    }, `sha256:${'a'.repeat(64)}`, 'token', 2, sample, () => {}, ids);
-    if (interrupt) {
+    }, `sha256:${'a'.repeat(64)}`, 'token', 2, sample, () => {}, ids, evidence);
+    if (interrupt !== 'nein') {
       await assert.rejects(result, /Factory-Start/);
-      assert.equal(log.filter(a => a[0] === 'exec').length, 0);
+      assert.equal(log.filter(a => a[0] === 'exec' || a[0] === 'inspect').length, 0);
+      assert.deepEqual(evidence.map(j => j.id), ids);
+      assert.ok(evidence.every(j => j.result === undefined && j.status === (interrupt === 'vor Attach' ? 'nicht nachgewiesen' : 'unterbrochen')));
     } else {
       const wave = await result;
       assert.equal(wave.concurrent, 2);
@@ -168,4 +176,103 @@ test('TAP-Nachweis benötigt den vollständigen Testabschluss', () => {
   assert.deepEqual(tapSummary(tap), { tests: 4, pass: 3, fail: 0, skipped: 1 });
   assert.throws(() => tapSummary(tap.replace('cancelled 0', 'cancelled 1')));
   assert.throws(() => tapSummary('# pass 3'));
+});
+
+test('CLI-Abschluss entfernt private Docker-Konfiguration nach Cleanup und erhält partielle Wellen im JSON', async t => {
+  for (const mode of ['ohne Zustimmung', 'Factory-Start', 'Cleanup-Fehler', 'gemischte Welle']) await t.test(mode, async t => {
+    const home = mkdtempSync(join(tmpdir(), 'sf-load-cli-test-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const personal = '{"proxies":{"default":{"httpProxy":"http://test:synthetisch@invalid"}}}\n';
+    const personalConfig = join(home, 'config.json');
+    writeFileSync(personalConfig, personal);
+    const socket = '/fake/factory/docker.sock', sha = 'a'.repeat(40), image = `sha256:${'b'.repeat(64)}`;
+    const out = join(home, 'report');
+    const boot = '0fa829ab-aec3-447e-8130-4ebb93e8e676';
+    const raw = { start: 1000, end: 5000, tests: { tests: 263, pass: 262, fail: 0, skipped: 1 }, cpuUsec: 100,
+      memoryPeak: 100, pidsPeak: 5, oom: 0, memoryHits: 0, pidsHits: 0, syntheticJobs: 1 };
+    const containers = new Map<string, { ID: string; Names: string; Labels: string; State: string }>();
+    const pending = new Map<string, { ok: (b: Buffer) => void; fail: (e: Error) => void }>();
+    const removed: string[] = [];
+    let config = '', snapshots = 0, made = 0, started = 0, watcherClosed = false;
+    await main(['--socket', socket, '--sha', sha, '--image', image, '--out', out, '--isolated-window',
+      ...(mode === 'ohne Zustimmung' ? [] : ['--accept-unquantified-host-reserve'])], {
+      resolveSocket: () => socket,
+      watch: async () => ({ check: () => {}, close: () => { watcherClosed = true; } }),
+      pause: async () => {},
+      readMac: async () => ({ ...sample.mac, cpu: [100 + snapshots * 10, 70 + snapshots * 9] }),
+      command: async (bin, args) => {
+        const reply = (value: string | object) => Buffer.from(typeof value === 'string' ? value : JSON.stringify(value));
+        if (bin === 'git') return reply(args[0] === 'rev-parse' ? sha : '');
+        if (bin === 'colima') {
+          snapshots++;
+          return reply(`${boot}\nMemTotal: 28677544 kB\nMemAvailable: 25577336 kB\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\npswpout 7\noom_kill 0\ncpu  ${20 + snapshots} 0 0 ${80 + snapshots * 9} 0 0 0 0\n${'cpu0 0\n'.repeat(8)}`);
+        }
+        assert.equal(bin, 'docker');
+        config ||= args[1];
+        assert.notEqual(config, home);
+        assert.deepEqual(args.slice(0, 4), ['--config', config, '--host', `unix://${socket}`]);
+        assert.equal(readFileSync(join(config, 'config.json'), 'utf8'), '{}\n');
+        const [verb, ...params] = args.slice(4);
+        switch (verb) {
+          case 'image': return reply([{ Id: image, Config: {} }]);
+          case 'ps': {
+            if (params.some(s => s.startsWith('label='))) return reply([...containers.values()].map(c => JSON.stringify(c)).join('\n'));
+            if (made && mode !== 'gemischte Welle') return reply({ ID: 'f'.repeat(64), Names: 'sf-real', Labels: 'software-factory=1', State: 'running' });
+            return reply('');
+          }
+          case 'create': {
+            const ID = String(++made).repeat(64);
+            containers.set(ID, { ID, Names: params[params.indexOf('--name') + 1], Labels: params[params.indexOf('--label') + 1], State: 'created' });
+            return reply(ID);
+          }
+          case 'start': {
+            started++;
+            const id = params[1];
+            if (containers.get(id)?.Names.endsWith('-probe')) return reply({ boot, node: 'v26', arch: 'arm64' });
+            return new Promise((ok, fail) => pending.set(id, { ok, fail }));
+          }
+          case 'logs': return reply('bereit');
+          case 'exec': {
+            const id = params[0];
+            if (id.startsWith('2')) pending.get(id)!.ok(reply(`bereit\n${JSON.stringify(raw)}`));
+            else pending.get(id)!.fail(new Error('Tests fehlgeschlagen'));
+            return reply('');
+          }
+          case 'inspect': return reply({ Status: 'exited', ExitCode: params.at(-1)?.startsWith('2') ? 0 : 1, OOMKilled: false });
+          case 'rm': {
+            assert.ok(params.slice(1).every(id => containers.has(id)));
+            if (mode === 'Cleanup-Fehler') throw new Error('rm fehlgeschlagen');
+            if (params.length === 3) {
+              const saved = JSON.parse(readFileSync(join(out, 'report.json'), 'utf8'));
+              assert.equal(saved.stages[0].waves[0].jobs.length, 2);
+            }
+            for (const id of params.slice(1)) { containers.delete(id); removed.push(id); }
+            return reply('');
+          }
+          default: throw new Error(`Unerwarteter Docker-Aufruf: ${verb}`);
+        }
+      },
+    });
+    const report = JSON.parse(readFileSync(join(out, 'report.json'), 'utf8'));
+    assert.ok(config);
+    assert.equal(existsSync(config), false);
+    assert.equal(watcherClosed, true);
+    assert.equal(readFileSync(personalConfig, 'utf8'), personal);
+    if (mode === 'gemischte Welle') {
+      assert.equal(report.status, 'nicht bestanden');
+      const wave = report.stages[0].waves[0];
+      assert.equal(wave.result, undefined);
+      assert.deepEqual(wave.jobs.map(j => [j.id[0], j.status]), [['2', 'bestanden'], ['3', 'nicht bestanden']]);
+      assert.deepEqual(wave.jobs[0].result.tests, raw.tests);
+      assert.match(wave.jobs[1].reason, /Tests fehlgeschlagen/);
+      assert.equal(wave.jobs[1].result, undefined);
+      assert.equal(removed.length, 3);
+    } else {
+      assert.equal(report.status, 'nicht nachgewiesen');
+      assert.equal(started, 0);
+      assert.equal(made, mode === 'ohne Zustimmung' ? 0 : 1);
+      assert.equal(removed.length, mode === 'Factory-Start' ? 1 : 0);
+      if (mode === 'Cleanup-Fehler') assert.match(report.reason, /rm fehlgeschlagen/);
+    }
+  });
 });

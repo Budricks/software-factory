@@ -42,16 +42,18 @@ export function requireHostWindow(accepted: boolean) {
   if (!accepted) throw new Error('Hostreserve nicht quantifizierbar: separates überwachtes Testfenster bestätigen (siehe Belastungsbericht)');
 }
 
+function checkJob(j: Job) {
+  if (j.syntheticJobs !== 1 || j.tests?.fail !== 0 || !Number.isSafeInteger(j.tests.pass) || j.tests.pass <= 0 ||
+      !Number.isSafeInteger(j.tests.skipped) || j.tests.skipped < 0 || j.tests.tests !== j.tests.pass + j.tests.skipped ||
+      ![j.cpuUsec, j.memoryPeak, j.pidsPeak, j.start, j.end].every(v => Number.isSafeInteger(v) && v > 0) || j.end <= j.start ||
+      j.memoryPeak >= perJob || j.pidsPeak >= 4096 || j.oom !== 0 || j.memoryHits !== 0 || j.pidsHits !== 0) {
+    throw new Error(`Job oder Grenzmessung nicht bestanden: ${j.id}`);
+  }
+}
+
 export function proveWave(jobs: Job[], n: number) {
   if (jobs.length !== n || new Set(jobs.map(j => j.id)).size !== n) throw new Error('Falsche Anzahl eindeutiger Container');
-  for (const j of jobs) {
-    if (j.syntheticJobs !== 1 || j.tests.fail !== 0 || !Number.isSafeInteger(j.tests.pass) || j.tests.pass <= 0 ||
-        !Number.isSafeInteger(j.tests.skipped) || j.tests.skipped < 0 || j.tests.tests !== j.tests.pass + j.tests.skipped ||
-        ![j.cpuUsec, j.memoryPeak, j.pidsPeak, j.start, j.end].every(v => Number.isSafeInteger(v) && v > 0) ||
-        j.memoryPeak >= perJob || j.pidsPeak >= 4096 || j.oom !== 0 || j.memoryHits !== 0 || j.pidsHits !== 0) {
-      throw new Error(`Job oder Grenzmessung nicht bestanden: ${j.id}`);
-    }
-  }
+  jobs.forEach(checkJob);
   const overlapMs = Math.min(...jobs.map(j => j.end)) - Math.max(...jobs.map(j => j.start));
   if (overlapMs < 1000) throw new Error('Gleichzeitige Arbeit nicht nachgewiesen');
   return overlapMs;
@@ -91,7 +93,6 @@ function command(bin: string, args: string[], timeout = 6500, input?: Buffer) {
     child.stdin?.end(input);
   });
 }
-const text = async (bin: string, args: string[]) => (await command(bin, args)).toString().trim();
 
 export function isolatedDocker(socket: string, run = command) {
   const config = mkdtempSync(join(tmpdir(), 'sf-load-docker-'));
@@ -174,71 +175,113 @@ function options(args: string[]) {
 type IO = { docker: (args: string[]) => Promise<string>; attach: (id: string) => Promise<string>;
   snapshot: () => Promise<Sample>; check: () => void; pause: (ms: number) => Promise<void> };
 
-export async function runWave(io: IO, image: string, token: string, n: number, base: Sample, observe: (s: Sample) => void, ids: string[] = []) {
+type JobEvidence = { id: string; status: 'bestanden' | 'nicht bestanden' | 'unterbrochen' | 'nicht nachgewiesen'; reason?: string; result?: Job };
+
+type Attach = { done: boolean; error?: string; out?: string };
+
+async function jobEvidence(io: IO, id: string, a?: Attach): Promise<JobEvidence> {
+  if (!a) return { id, status: 'nicht nachgewiesen', reason: 'Attach nicht gestartet' };
+  if (!a.done) return { id, status: 'unterbrochen', reason: 'Kein Jobabschluss vor Wellenabbruch beobachtet' };
+  if (a.error) return { id, status: 'nicht bestanden', reason: a.error };
+  let state;
+  try { state = JSON.parse(await io.docker(['inspect', '--format', '{{json .State}}', id])); }
+  catch (err) { return { id, status: 'nicht nachgewiesen', reason: `Containerstatus nicht belegbar: ${String(err)}` }; }
+  if (state?.Status !== 'exited' || state.OOMKilled !== false || state.ExitCode !== 0) {
+    return { id, status: 'nicht bestanden', reason: `Kein erfolgreicher Containerabschluss: ${JSON.stringify(state)}` };
+  }
+  try {
+    const out = a.out?.split('\n');
+    if (out?.length !== 2 || out[0] !== 'bereit') throw new Error('Fehlender Jobabschluss');
+    const result = { ...JSON.parse(out[1]), id } as Job;
+    checkJob(result);
+    return { id, status: 'bestanden', result };
+  } catch (err) { return { id, status: 'nicht bestanden', reason: String(err) }; }
+}
+
+export async function runWave(io: IO, image: string, token: string, n: number, base: Sample, observe: (s: Sample) => void,
+    ids: string[] = [], evidence: JobEvidence[] = []) {
+  const attaches = new Map<string, Attach>();
+  // Daten vor dem Entfernen der Container einsammeln. Nur bereits abgeschlossene
+  // Attaches werden ausgewertet; auf laufende Jobs wird beim Abbruch nicht gewartet.
+  const collect = async () => {
+    evidence.push(...await Promise.all(ids.map(id => jobEvidence(io, id, attaches.get(id)))));
+  };
   const read = async (starting: number) => {
     io.check();
     const s = await io.snapshot(); observe(s); io.check(); guard(s, base, starting);
     return s;
   };
-  const initial = await read(n);
-  await io.pause(2000);
-  const idle = await read(n);
-  if (busy(idle.mac.cpu, initial.mac.cpu) > 80 || busy(idle.vm.cpu, initial.vm.cpu) > 80) throw new Error('CPU-Ausgangsreserve unter 20 %');
-  for (let i = 0; i < n; i++) {
-    io.check();
-    const id = await io.docker(containerArgs(image, token, `sf-load-${token}-${i}`, false));
-    if (!isId(id)) throw new Error('Ungültige Container-ID');
-    ids.push(id);
+  try {
+    const initial = await read(n);
+    await io.pause(2000);
+    const idle = await read(n);
+    if (busy(idle.mac.cpu, initial.mac.cpu) > 80 || busy(idle.vm.cpu, initial.vm.cpu) > 80) throw new Error('CPU-Ausgangsreserve unter 20 %');
+    for (let i = 0; i < n; i++) {
+      io.check();
+      const id = await io.docker(containerArgs(image, token, `sf-load-${token}-${i}`, false));
+      if (!isId(id) || ids.includes(id)) throw new Error('Ungültige oder doppelte Container-ID');
+      ids.push(id);
+    }
+    const before = await read(n);
+    const start = performance.now();
+    for (const id of ids) {
+      const result: Attach = { done: false };
+      attaches.set(id, result);
+      void io.attach(id).then(out => { result.done = true; result.out = out; }, err => { result.done = true; result.error = String(err); });
+    }
+    const check = () => {
+      io.check();
+      if (performance.now() - start > wallSeconds * 1000) throw new Error('Wellenzeitlimit überschritten');
+      for (const [id, a] of attaches) if (a.error) throw new Error(`${id}: ${a.error}`);
+    };
+    while (true) {
+      await read(0); check();
+      if ([...attaches.values()].some(a => a.done)) throw new Error('Arbeitscontainer vor Barriere beendet');
+      const logs = await Promise.all(ids.map(id => io.docker(['logs', id])));
+      if (logs.every(log => log === 'bereit')) break;
+      await io.pause(1000);
+    }
+    check();
+    const release = await Promise.allSettled(ids.map(id => io.docker(['exec', id, '/usr/bin/touch', '/tmp/sf-load-release'])));
+    if (release.some(r => r.status === 'rejected')) throw new Error('Arbeitsbarriere konnte nicht freigegeben werden');
+    while (true) {
+      await read(0); check();
+      if ([...attaches.values()].every(a => a.done)) break;
+      await io.pause(1000);
+    }
+    await collect();
+    const failed = evidence.find(j => j.status !== 'bestanden');
+    if (failed) throw new Error(`${failed.id}: ${failed.reason}`);
+    const jobs = evidence.map(j => j.result!);
+    const after = await read(0);
+    const overlapMs = proveWave(jobs, n);
+    const seconds = (performance.now() - start) / 1000;
+    return { jobs, overlapMs, concurrent: n, seconds, jobsPerMinute: n * 60 / seconds, macBusyPercent: busy(after.mac.cpu, before.mac.cpu), vmBusyPercent: busy(after.vm.cpu, before.vm.cpu) };
+  } finally {
+    if (evidence.length === 0) await collect();
   }
-  const before = await read(n);
-  const start = performance.now();
-  const attaches = ids.map(id => {
-    const result: { done: boolean; error?: string; out?: string } = { done: false };
-    void io.attach(id).then(out => { result.done = true; result.out = out; }, err => { result.done = true; result.error = String(err); });
-    return result;
-  });
-  const check = () => {
-    io.check();
-    if (performance.now() - start > wallSeconds * 1000) throw new Error('Wellenzeitlimit überschritten');
-    const failed = attaches.findIndex(a => a.error);
-    if (failed >= 0) throw new Error(`${ids[failed]}: ${attaches[failed].error}`);
-  };
-  while (true) {
-    await read(0); check();
-    if (attaches.some(a => a.done)) throw new Error('Arbeitscontainer vor Barriere beendet');
-    const logs = await Promise.all(ids.map(id => io.docker(['logs', id])));
-    if (logs.every(log => log === 'bereit')) break;
-    await io.pause(1000);
-  }
-  check();
-  const release = await Promise.allSettled(ids.map(id => io.docker(['exec', id, '/usr/bin/touch', '/tmp/sf-load-release'])));
-  if (release.some(r => r.status === 'rejected')) throw new Error('Arbeitsbarriere konnte nicht freigegeben werden');
-  while (true) {
-    await read(0); check();
-    if (attaches.every(a => a.done)) break;
-    await io.pause(1000);
-  }
-  const states = await Promise.all(ids.map(id => io.docker(['inspect', '--format', '{{json .State}}', id]).then(JSON.parse)));
-  const jobs = ids.map((id, i) => {
-    const s = states[i];
-    if (s.Status !== 'exited' || s.OOMKilled !== false || s.ExitCode !== 0) throw new Error(`${id}: ${JSON.stringify(s)}`);
-    const out = attaches[i].out?.split('\n');
-    if (out?.length !== 2 || out[0] !== 'bereit') throw new Error(`Fehlender Jobabschluss: ${id}`);
-    return { ...JSON.parse(out[1]), id } as Job;
-  });
-  const after = await read(0);
-  const overlapMs = proveWave(jobs, n);
-  const seconds = (performance.now() - start) / 1000;
-  return { jobs, overlapMs, concurrent: n, seconds, jobsPerMinute: n * 60 / seconds, macBusyPercent: busy(after.mac.cpu, before.mac.cpu), vmBusyPercent: busy(after.vm.cpu, before.vm.cpu) };
 }
 
-async function main() {
-  const opts = options(process.argv.slice(2));
+function resolveSocket(path: string) {
+  if (process.platform !== 'darwin' || !path.startsWith('/')) throw new Error('Nur macOS mit absolutem Colima-Socketpfad');
+  const socket = realpathSync(path);
+  if (socket !== realpathSync(join(homedir(), '.colima', 'factory', 'docker.sock')) || !lstatSync(socket).isSocket()) throw new Error('Nicht der lokale Colima-Socket des Profils factory');
+  return socket;
+}
+
+const runtime = { command, resolveSocket, watch, pause: sleep, readMac: async () => {
+  const [pressure, mac] = await Promise.all([command('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level']), command('/usr/bin/vm_stat', [])]);
+  return parseMac(mac.toString(), pressure.toString().trim(), totalmem(), cpus());
+} };
+
+export async function main(args: string[], io = runtime) {
+  const opts = options(args);
+  const text = async (bin: string, args: string[]) => (await io.command(bin, args)).toString().trim();
   mkdirSync(opts.out, { mode: 0o700 });
   const token = randomUUID();
-  const stages: { slots: number; status: string; reason?: string; waves: { samples: Sample[]; ids: string[]; diagnostics?: unknown; result?: Awaited<ReturnType<typeof runWave>> }[] }[] =
+  const stages: { slots: number; status: string; reason?: string; waves: { samples: Sample[]; ids: string[]; jobs: JobEvidence[]; reason?: string; result?: Awaited<ReturnType<typeof runWave>> }[] }[] =
     [2, 4, 8].map(slots => ({ slots, status: 'nicht nachgewiesen', waves: [] }));
-  const report = { schema: 2, ...opts, token, profile: 'factory', startedAt: new Date().toISOString(), limits: { perJob, wallSeconds, pids: 4096 },
+  const report = { schema: 3, ...opts, token, profile: 'factory', startedAt: new Date().toISOString(), limits: { perJob, wallSeconds, pids: 4096 },
     status: 'nicht nachgewiesen', reason: '', stages, context: { macReserveBytes: null } as Record<string, unknown> };
   const save = () => {
     writeFileSync(join(opts.out, 'report.tmp'), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
@@ -277,28 +320,25 @@ async function main() {
   };
   const check = () => { if (stop) throw new Error(`Abbruch: ${stop}`); watcher?.check(); };
   try {
-    if (process.platform !== 'darwin' || !opts.socket.startsWith('/')) throw new Error('Nur macOS mit absolutem Colima-Socketpfad');
-    const socket = realpathSync(opts.socket);
-    if (socket !== realpathSync(join(homedir(), '.colima', 'factory', 'docker.sock')) || !lstatSync(socket).isSocket()) throw new Error('Nicht der lokale Colima-Socket des Profils factory');
-    client = isolatedDocker(socket);
+    const socket = io.resolveSocket(opts.socket);
+    client = isolatedDocker(socket, io.command);
     const sha = await text('git', ['rev-parse', 'HEAD']);
     if (sha !== opts.sha || await text('git', ['status', '--porcelain', '--untracked-files=no'])) throw new Error('Sauberer Checkout auf der angegebenen SHA erforderlich');
     const inspected = JSON.parse(await docker(['image', 'inspect', opts.image]));
     if (inspected.length !== 1 || inspected[0].Id !== opts.image || !inspected[0].Config || Object.keys(inspected[0].Config.Volumes ?? {}).length) throw new Error('Lokales Image nicht eindeutig oder deklariert Volumes');
-    const archive = await command('git', ['archive', '--format=tar', opts.sha, 'runner', 'image', 'scripts', 'workflows', 'playbooks', 'docs', '.factory', 'factory.config.example.json']);
+    const archive = await io.command('git', ['archive', '--format=tar', opts.sha, 'runner', 'image', 'scripts', 'workflows', 'playbooks', 'docs', '.factory', 'factory.config.example.json']);
     const vm = () => text('colima', ['ssh', '--profile', 'factory', '--', 'cat', '/proc/sys/kernel/random/boot_id', '/proc/meminfo', '/proc/pressure/memory', '/proc/vmstat', '/proc/stat']);
     const snapshot = async () => {
-      const [v, pressure, mac, containers] = await Promise.all([vm(), text('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level']),
-        text('/usr/bin/vm_stat', []), list(true, ['--filter', 'status=running', '--filter', 'status=paused', '--filter', 'status=restarting'])]);
-      return { vm: parseVM(v), mac: parseMac(mac, pressure, totalmem(), cpus()), containers, at: new Date().toISOString() };
+      const [v, mac, containers] = await Promise.all([vm(), io.readMac(), list(true, ['--filter', 'status=running', '--filter', 'status=paused', '--filter', 'status=restarting'])]);
+      return { vm: parseVM(v), mac, containers, at: new Date().toISOString() };
     };
-    watcher = await watch(socket);
+    watcher = await io.watch(socket);
     const base = await snapshot(); report.context.baseline = base; save();
     guard(base, base, 0); check();
     const baselineSamples = [base]; report.context.baselineSamples = baselineSamples;
     let next = base;
     for (let i = 0; i < 5; i++) {
-      await sleep(2000); check();
+      await io.pause(2000); check();
       const previous = next;
       next = await snapshot(); baselineSamples.push(next); save();
       guard(next, base, 0); check();
@@ -316,7 +356,7 @@ async function main() {
     const attached = attach(probeId, 30).then(out => ({ out }), error => ({ error }));
     let result: Awaited<typeof attached>;
     while (true) {
-      const state = await Promise.race([attached, sleep(1000).then(() => null)]);
+      const state = await Promise.race([attached, io.pause(1000).then(() => null)]);
       const s = await snapshot(); probeSamples.push(s); save();
       guard(s, base, 0); check();
       if (state) { result = state; break; }
@@ -329,18 +369,19 @@ async function main() {
     for (const stage of stages) {
       current = stage;
       for (let i = 0; i < 2; i++) {
-        const entry: typeof stage.waves[number] = { samples: [], ids: [] }; stage.waves.push(entry);
+        const entry: typeof stage.waves[number] = { samples: [], ids: [], jobs: [] }; stage.waves.push(entry);
         owns = true;
         try {
-          entry.result = await runWave({ docker, attach, snapshot, check, pause: sleep }, opts.image, token, stage.slots, base, s => {
+          entry.result = await runWave({ docker, attach, snapshot, check, pause: io.pause }, opts.image, token, stage.slots, base, s => {
             entry.samples.push(s); save();
-          }, entry.ids);
+          }, entry.ids, entry.jobs);
         } catch (err) {
-          await cleanup().catch(e => { entry.diagnostics = { cleanup: String(e) }; });
+          entry.reason = String(err);
+          save(); // Teilergebnisse vor dem Container-Cleanup sichern.
           throw err;
         }
         await cleanup(); check(); save();
-        await sleep(2000);
+        await io.pause(2000);
       }
       const after = await snapshot(); guard(after, base, 0); check();
       stage.status = 'bestanden'; save();
@@ -351,17 +392,26 @@ async function main() {
     report.status = current ? 'nicht bestanden' : 'nicht nachgewiesen';
     if (current) { current.status = report.status; current.reason = report.reason; }
   } finally {
-    try { await cleanup(); check(); }
-    catch (e) {
-      report.reason += `; Abschluss: ${String(e)}`;
+    const closureError = (e: unknown) => {
+      report.reason += `${report.reason ? '; ' : ''}Abschluss: ${String(e)}`;
       if (report.status === 'bestanden') report.status = 'nicht bestanden';
-    } finally { watcher?.close(); }
+    };
+    try { await cleanup(); check(); }
+    catch (e) { closureError(e); }
+    finally {
+      try { watcher?.close(); } catch (e) { closureError(e); }
+      try { client?.close(); } catch (e) { closureError(e); }
+      process.off('SIGINT', interrupt);
+      process.off('SIGTERM', interrupt);
+    }
     save();
-    console.log(`${report.status}: ${join(opts.out, 'report.json')}`);
-    if (report.status !== 'bestanden') { console.error(report.reason); process.exitCode = 1; }
   }
+  return report;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
-  main().catch(e => { console.error(String(e)); process.exitCode = 1; });
+  main(process.argv.slice(2)).then(report => {
+    console.log(`${report.status}: ${join(report.out, 'report.json')}`);
+    if (report.status !== 'bestanden') { console.error(report.reason); process.exitCode = 1; }
+  }).catch(e => { console.error(String(e)); process.exitCode = 1; });
 }

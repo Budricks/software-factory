@@ -179,9 +179,12 @@ node --experimental-strip-types scripts/colima-load.ts \
 **Ergebnis:** `report.json` enthält Kontext (SHA, Image, VM, Baseline/Nebenlast), die Container-IDs, Zeitreihen der
 Gastreserve und Mac-Freiliste, Druck-, CPU- und Swap-/OOM-Zähler, je erfolgreich abgeschlossener Welle Durchsatz und Überlappung
 sowie je Job TAP-Zahlen, CPU-Zeit, cgroup-RAM- und Task-Spitzen und Grenzereignisse. Ganzsystem-CPU enthält Nebenlast;
-Spitzen pro Container sind nicht notwendig gleichzeitig. Unvollständige Wellen zeigen vorhandene Stichproben und
-Abbruchursache, nicht geschätzte Jobabschlüsse. Keine Aussage zur Latenz einzelner anderer Dienste aus den Summen
-ableiten. Nur bei zwei vollständigen Wellen pro Stufe, jeweils mindestens 1 s gemeinsamer Arbeitszeit aller N Jobs,
+Spitzen pro Container sind nicht notwendig gleichzeitig. Bei Wellenabbruch enthält `waves[].jobs` (Schema 3)
+auch die vor dem Cleanup belegten Einzelabschlüsse mit TAP- und Ressourcendaten sowie beobachtete Fehler mit
+Ursache. Ein laufender Attach ohne beobachteten Abschluss gilt als **unterbrochen**, ein nicht begonnener Attach
+oder nicht belegbarer Containerstatus als **nicht nachgewiesen**. Ein erfolgreicher Einzeljob macht die Welle
+nicht erfolgreich; ein vollständiges `waves[].result` setzt die Nachweise für alle N Jobs und ihre Überlappung
+voraus. Keine Aussage zur Latenz einzelner anderer Dienste aus den Summen ableiten. Nur bei zwei vollständigen Wellen pro Stufe, jeweils mindestens 1 s gemeinsamer Arbeitszeit aller N Jobs,
 grünen Tests und ohne Grenzverletzung, Fehlschlag oder Cleanup-Fehler lautet das Gesamtergebnis **bestanden** (Exit 0).
 Ein Abbruch oder Fehler während der Stufen ist **nicht bestanden**; eine fehlende/gescheiterte Vorprüfung ist
 **nicht nachgewiesen**. Beides liefert Exit ≠ 0; nicht begonnene Folgestufen bleiben **nicht nachgewiesen**.
