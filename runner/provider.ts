@@ -191,9 +191,13 @@ const PROVIDERS: Partial<Record<ProviderId, Provider>> = { claude, openai };
 
 export const isProviderId = (v: string): v is ProviderId => v === "claude" || v === "openai";
 
-/** Anbieter aus einer gespeicherten Angabe (z. B. Container-Label). Fehlt sie, ist es Claude. */
-export const providerOf = (labels: { [k: string]: unknown } | undefined): ProviderId =>
-  (labels?.["sf.provider"] as ProviderId | undefined) ?? "claude";
+/** Anbieter aus einer gespeicherten Angabe (z. B. Container-Label). Fehlt sie, ist es Claude; ein unbekannter Wert ist ein Fehler. */
+export function providerOf(labels: { [k: string]: unknown } | undefined): ProviderId {
+  const v = labels?.["sf.provider"];
+  if (v === undefined || v === null) return "claude";
+  if (typeof v !== "string" || !isProviderId(v)) throw new Error(`Unbekannter Anbieter im Label sf.provider: ${JSON.stringify(v)}`);
+  return v;
+}
 
 export function getProvider(id: ProviderId | undefined): Provider {
   const p = PROVIDERS[id ?? "claude"];

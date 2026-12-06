@@ -252,6 +252,14 @@ gibt es keine, sind die User Stories der Spec die Arbeitsliste.
 - `finish()` wertet Endstatus, Fehlschlag, Zeitlimit und Budgetfehler (→ pausiert) über den Anbietervertrag aus; `checkBuild` verlangt
   grünes `verify.json` mit genau der gepushten SHA und lehnt PRs ab, die die Spec ändern.
 - `factory-report` und `factory-verify` schreiben nach `$FACTORY_WORK` (Standard `/work`).
+- **Prüftore nur für OpenAI-Läufe** (`runner/guard.ts`): Vor dem Start hält der Runner den SHA-256 des Issue-Texts (Spec) und den SHA des
+  Standardzweigs fest (`state/<repo>__<n>.guard.json`; ist der Standardzweig nicht ermittelbar, startet der Lauf nicht). `finish()` vergleicht
+  danach: Issue-Text unverändert, Standardzweig unverändert, Pull Request (`gh pr view factory/<n> --json mergedAt,autoMergeRequest`) weder
+  gemergt noch mit Auto-Merge. Ein Verstoß (oder fehlende Startwerte) lässt den Lauf mit der Meldung „Prüftor verletzt“ fehlschlagen
+  (nie „pausiert“). **Ehrlich:** Das erkennt Verstöße nachträglich, verhindert sie aber nicht – der Job hat ein GitHub-Token mit
+  Schreibrechten. Zurückgedreht wird nichts automatisch; ein Mensch prüft Issue, Standardzweig und PR. Ein Push auf den Standardzweig
+  durch einen Menschen während des Laufs führt ebenfalls zum Fehlschlag (Fehlalarm, dann einfach erneut anstoßen).
+  Für Claude-Läufe gibt es diese Tore (noch) nicht; dort gilt weiter nur `checkBuild`. Übernahme für Claude ist ein möglicher späterer Schritt.
 
 **Tests.** `runner/main.test.ts` (Mounts je Phase, `finish`/`checkBuild` mit OpenAI-Ergebnisdatei), `image/openai/phasen.test.ts`
 (Zusammenstellung je Phase, keine Slash-Commands, Claude-Regression mit gefälschtem `claude`), `image/openai/nachbau-e2e.test.ts`

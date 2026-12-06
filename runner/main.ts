@@ -13,6 +13,7 @@ import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, typ
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
+import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 
 export { readJobFile };
 
@@ -170,6 +171,8 @@ export function getSelection(cfg: Config, repo: string, n: number): ProviderSele
   } catch {}
   return getState(cfg, repo, n).selection; // Altbestand
 }
+// Prüftore eines laufenden OpenAI-Laufs (runner/guard.ts): beim Start festgehalten, in finish() verglichen und entfernt.
+const guardFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.guard.json`);
 function setSelection(cfg: Config, repo: string, n: number, sel: ProviderSelection) {
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
   writeFileSync(selectionFile(cfg, repo, n), JSON.stringify(sel));
@@ -393,8 +396,25 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
   return tag;
 }
 
+/**
+ * Alle Prüfungen des gewählten Anbieters, bevor irgendetwas sichtbar passiert (Status, Board, Kommentare):
+ * Zugang/Container-Umgebung (containerEnv wirft z. B. bei fehlender Schlüsseldatei) und bei OpenAI die Ausgangswerte
+ * der Prüftore (Hash des Issue-Texts, SHA des Standardzweigs). Fehler → Meldung, kein Start.
+ */
+async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection): Promise<{ error: string } | { guard?: GuardStart }> {
+  try { getProvider(sel.provider).containerEnv(cfg, sel, process.env); } catch (e) { return { error: (e as Error).message }; }
+  if (sel.provider !== "openai") return {};
+  let defaultBranch = "", defaultSha = "";
+  try {
+    defaultBranch = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
+    if (defaultBranch) defaultSha = (await gh(["api", `repos/${repo}/git/ref/heads/${defaultBranch}`, "--jq", ".object.sha"])).trim();
+  } catch {}
+  if (!defaultBranch || !defaultSha) return { error: "Der Standardzweig des Repos ist nicht ermittelbar; ohne ihn sind die Prüftore des OpenAI-Laufs nicht möglich." };
+  return { guard: { issueBodyHash: hashText(issue.body ?? ""), defaultBranch, defaultSha } };
+}
+
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
-  sel: ProviderSelection = DEFAULT_SELECTION) {
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -416,6 +436,9 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
 
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", "-f", name]).catch(() => {});
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  if (guard) writeFileSync(guardFile(cfg, repo, issue.number), JSON.stringify(guard));
+  else rmSync(guardFile(cfg, repo, issue.number), { force: true });
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
   await docker(args, { ...processEnv, GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
@@ -476,6 +499,24 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
   return null;
 }
 
+/** Vergleicht die beim Start festgehaltenen Prüftor-Werte mit dem Stand nach dem Lauf. Fehlende Startwerte = Verstoß. */
+async function checkGuardsAfterRun(cfg: Config, c: Container): Promise<string | null> {
+  const file = guardFile(cfg, c.repo, c.issue);
+  let start: GuardStart | null = null;
+  try { start = JSON.parse(readFileSync(file, "utf8")); } catch {}
+  rmSync(file, { force: true });
+  if (!start) return "Prüftor nicht auswertbar (OpenAI-Lauf): Die beim Start festgehaltenen Werte fehlen. Bitte Issue, Standardzweig und Pull Request prüfen.";
+  try {
+    const issueBody = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "body"])).body ?? "";
+    const defaultSha = (await gh(["api", `repos/${c.repo}/git/ref/heads/${start.defaultBranch}`, "--jq", ".object.sha"])).trim();
+    let pr: { mergedAt: string | null; autoMergeRequest: unknown } | null = null;
+    try { pr = JSON.parse(await gh(["pr", "view", `factory/${c.issue}`, "-R", c.repo, "--json", "mergedAt,autoMergeRequest"])); } catch {} // kein PR
+    return checkGuards(start, { issueBody, defaultSha, pr });
+  } catch (e) {
+    return `Prüftor nicht auswertbar (OpenAI-Lauf): ${String((e as Error)?.message ?? e).slice(0, 200)}. Bitte Issue, Standardzweig und Pull Request prüfen.`;
+  }
+}
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
@@ -492,9 +533,12 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
+  // Prüftore des OpenAI-Laufs (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
+  const violation = c.provider === "openai" ? await checkGuardsAfterRun(cfg, c) : null;
+  if (violation) problem = violation;
   const ended = !problem;
-  // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts)
-  const failStage = failureStage(result, reason);
+  // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts); Prüftor-Verstoß nie pausieren
+  const failStage = violation ? "failed" : failureStage(result, reason);
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : failStage;
   // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
   const requestedModel = c.model ?? getSelection(cfg, c.repo, c.issue)?.model
@@ -883,24 +927,28 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (slots.free <= 0) continue;
     // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
     if (!(await net.ok())) { slots.free = 0; continue; }
-    if (lost && !(await lostJob(cfg, repo, issue))) continue;
 
     // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
     const decision = decideSelection({
       cfg, env: process.env, status: current, state: { selection: getSelection(cfg, repo, issue.number) },
       trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
     }, issue);
-    if (decision.kind === "error") {
-      log("selection:error", { repo, issue: issue.number, error: decision.message });
+    // Alle Anbieter-Prüfungen vor Status, Board und Kommentaren (auch vor lostJob, damit kein Versuch verbraucht wird)
+    const pre = decision.kind === "error" ? decision : await preflight(cfg, repo, issue, decision.sel);
+    if ("error" in pre || decision.kind === "error") {
+      const message = "message" in pre ? pre.message : (pre as { error: string }).error;
+      log("selection:error", { repo, issue: issue.number, error: message });
       await setStage(repo, issue, "failed");
       await syncBoard(cfg, issue.url, "failed");
       await comment(repo, issue.number, `failed:${phase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
-        `**Grund:** ${redact(decision.message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
+        `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
         `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
         `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
       continue;
     }
+    if (lost && !(await lostJob(cfg, repo, issue))) continue;
     const sel = decision.sel;
+    const guard = "guard" in pre ? pre.guard : undefined;
     if (decision.confirm) {
       // Vor dem ersten Lauf: Bestätigung im Issue (Quelle der Wahrheit) und im Runner-Zustand festhalten
       await comment(repo, issue.number, "provider", confirmationBody(sel));
@@ -917,9 +965,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const reworks = reworksSinceApproval(issue);
       const last = reworks >= cfg.maxReworks;
       await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel);
+        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
     } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, sel);
+      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, sel, guard);
     }
     slots.free--;
   }

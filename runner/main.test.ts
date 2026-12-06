@@ -146,6 +146,7 @@ test("factory-verify: grün nur, wenn alle Checks bestehen", () => {
 // ---------- Auswertung eines beendeten Laufs (GitHub und Docker simuliert) ----------
 
 import { finish } from "./main.ts";
+import { hashText } from "./guard.ts";
 
 type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
@@ -160,6 +161,7 @@ let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | n
     let code = 0;
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
+    if (cmd[0] === "gh" && cmd[1] === "api" && cmd[4] === ".default_branch") out = "main\n";
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
     const r = respond?.(cmd);
     if (r) { out = r.out; code = r.code ?? 0; }
@@ -171,11 +173,16 @@ let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | n
 };
 
 async function finishRun(phase: "check" | "build" | "accept", files: Record<string, string>, exitCode = 0, reason?: string,
-  extra: { container?: Record<string, unknown>; config?: Partial<Config> } = {}) {
+  extra: { container?: Record<string, unknown>; config?: Partial<Config>; guard?: object | null } = {}) {
   const config = cfg(extra.config);
   const dir = join(config.dataDir, "jobs", "a__b__7");
   mkdirSync(dir, { recursive: true });
   for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
+  if (extra.container?.provider === "openai" && extra.guard !== null) {
+    mkdirSync(join(config.dataDir, "state"), { recursive: true });
+    writeFileSync(join(config.dataDir, "state", "a__b__7.guard.json"),
+      JSON.stringify(extra.guard ?? { issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: headSha }));
+  }
   calls.length = 0;
   await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
@@ -412,7 +419,12 @@ test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbra
   assert.equal(ghWrites(r.calls).length, 0);
   assert.ok(!existsSync(join(r.config.dataDir, "state", "a__b__7.json")), "lostRetries bleibt unangetastet");
   // Gegenprobe: mit Netz wird der verlorene Lauf gezählt (der Start selbst scheitert im Test am chown)
-  const ok = await tickWithNet(() => netOut("200"), { status: "working", marker: "approved:check" });
+  // (Die Auswahlprüfung kommt vor lostJob: ohne Claude-Zugang würde kein Versuch gezählt)
+  const saved = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = "t";
+  const ok = await tickWithNet(() => netOut("200"), { status: "working", marker: "approved:check" }).finally(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = saved;
+  });
   assert.equal(JSON.parse(readFileSync(join(ok.config.dataDir, "state", "a__b__7.json"), "utf8")).lostRetries, 1);
 });
 
@@ -562,12 +574,15 @@ test("Claude-Auftrag bekommt keinen OpenAI-Zugang, auch wenn der Runner einen ke
 });
 
 /** Ein Durchlauf mit genau einem Issue (Netzprüfung bestanden). */
-async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; selection?: object; env?: Record<string, string> } = {}) {
+async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; selection?: object; env?: Record<string, string>;
+  respond?: (cmd: string[]) => { out: string; code?: number } | undefined } = {}) {
   const config = cfg({ repos: ["a/b"], ...o.config });
   mkdirSync(join(config.dataDir, "state"), { recursive: true });
   if (o.state) writeFileSync(join(config.dataDir, "state", "a__b__7.json"), JSON.stringify(o.state));
   if (o.selection) writeFileSync(join(config.dataDir, "state", "a__b__7.provider.json"), JSON.stringify(o.selection));
   respond = (cmd) => {
+    const own = o.respond?.(cmd);
+    if (own) return own;
     if (isNetProbe(cmd)) return netOut("200");
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: "" };
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("closed") ? [] : [i]) };
@@ -797,6 +812,51 @@ test("OpenAI-Bau: grüne Checks auf genau dem gepushten Commit → Abnahme", asy
   const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
   assert.equal(r.metric.status, "accepting");
   assert.equal(r.failedComment, "");
+});
+
+test("OpenAI-Prüftore: geänderte Spec, Push auf den Standardzweig, Merge/Auto-Merge → Fehlschlag mit klarer Meldung", async () => {
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
+  const files = { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() };
+  const cases: [object | null, ((cmd: string[]) => { out: string } | undefined) | null, RegExp][] = [
+    [{ issueBodyHash: hashText("Spec vorher"), defaultBranch: "main", defaultSha: headSha }, null, /Issue-Text/],
+    [{ issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: "f".repeat(40) }, null, /Standardzweig `main`/],
+    [undefined as any, (cmd) => cmd[1] === "pr" && cmd[2] === "view" ? { out: '{"mergedAt":null,"autoMergeRequest":{"mergeMethod":"SQUASH"}}' } : undefined, /Auto-Merge/],
+    [undefined as any, (cmd) => cmd[1] === "pr" && cmd[2] === "view" ? { out: '{"mergedAt":"2026-12-06T10:00:00Z","autoMergeRequest":null}' } : undefined, /gemergt/],
+    [null, null, /Prüftor nicht auswertbar/],
+  ];
+  for (const [guard, resp, re] of cases) {
+    respond = resp;
+    try {
+      const r = await finishRun("build", files, 0, undefined, { ...oai, guard });
+      assert.equal(r.metric.status, "failed", String(re));
+      assert.match(r.failedComment, re);
+      assert.match(r.failedComment, /Prüftor/);
+      assert.ok(!existsSync(join(r.dir, "..", "..", "state", "a__b__7.guard.json")), "Startwerte werden nach dem Vergleich entfernt");
+    } finally { respond = null; }
+  }
+});
+
+test("Claude-Lauf: keine Prüftore (unverändert)", async () => {
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
+  const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "claude.jsonl": result() });
+  assert.equal(r.metric.status, "accepting");
+});
+
+test("Anbieter-Prüfungen vor Status, Board und Kommentaren; verlorener Lauf verbraucht dabei keinen Versuch", async () => {
+  // Standardzweig nicht ermittelbar (Vorabprüfung des OpenAI-Laufs) → nur der Fehlerkommentar, kein checking/claimed
+  const i = withIssue("new", [], "factory-provider: openai");
+  const failing = (cmd: string[]) => cmd[1] === "api" && cmd[4] === ".default_branch" ? { out: "", code: 1 } : undefined;
+  const r = await tickIssue(i, { config: trustedCfg(), respond: failing });
+  assert.equal(jobStarts(r.calls).length, 0);
+  const posted = comments(r.calls);
+  assert.equal(posted.length, 1);
+  assert.match(posted[0], /provider:error[\s\S]*Standardzweig/);
+  assert.ok(!r.calls.some((x) => x.cmd.includes("factory:checking")), "kein Status checking");
+  // Verlorener Prüf-Lauf mit fehlendem Zugang: lostRetries bleibt unangetastet
+  const lost = await tickIssue(withIssue("checking", [confirmedOpenai, claimedBot]),
+    { config: trustedCfg({ openaiKeyFile: join(tmp(), "fehlt.key") }) });
+  assert.equal(jobStarts(lost.calls).length, 0);
+  assert.equal(lost.state?.lostRetries, undefined);
 });
 
 test("OpenAI-Bau: Checks auf anderer SHA, rot oder ohne verify.json → Fehlschlag", async () => {

@@ -18,6 +18,12 @@ test("Ohne Anbieterangabe ist Claude der Anbieter", () => {
   assert.equal(getProvider(undefined).id, "claude");
 });
 
+test("Anbieter-Label: bekannte Werte übernommen, unbekannte abgelehnt statt umgedeutet", () => {
+  assert.equal(providerOf({ "sf.provider": "openai" }), "openai");
+  assert.throws(() => providerOf({ "sf.provider": "gemini" }), /Unbekannter Anbieter/);
+  assert.throws(() => providerOf({ "sf.provider": 3 }), /Unbekannter Anbieter/);
+});
+
 test("Nicht angebundener Anbieter wird abgelehnt statt still auf Claude zu fallen", () => {
   assert.throws(() => getProvider("gemini" as any), /nicht angebunden/);
 });
