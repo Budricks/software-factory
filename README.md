@@ -123,7 +123,7 @@ Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem
 
 ## Sicherheit und Grenzen (Version 0.1)
 
-- Jeder Lauf hat einen eigenen Container mit Speicher- und Prozesslimit. Standard: zwei Agent-Läufe gleichzeitig (`maxParallel: 2`), passend zu 8 GB RAM.
+- Jeder Lauf hat einen eigenen Container mit Speicher- und Prozesslimit. Standard: zwei Agent-Läufe gleichzeitig (`maxParallel: 2`), passend zu 8 GB RAM. Mehr Plätze nur nach Belastungsnachweis und Freigabe, siehe [docs/scheduler.md](docs/scheduler.md#start--und-rückwegkonfiguration).
 - Antworten und Änderungswünsche nimmt die Factory nur von dir an (plus `allowedUsers`). Fremde Kommentare sieht der Agent nicht.
 - Ein Bau zählt nur, wenn `factory-verify` auf genau dem gepushten Commit grün ist und die Spec unverändert bleibt. Besteht die Abnahme nach zwei Runden nicht, landet der PR mit „Abnahme nicht bestanden“ bei dir, nie als bestanden.
 - Vorschauen laufen ohne Zugangsdaten, mit Passwort und mit Domain über HTTPS.
