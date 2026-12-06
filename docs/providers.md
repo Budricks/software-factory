@@ -38,7 +38,7 @@ Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt [Anbieterwahl je A
 | Feld | Bedeutung |
 |---|---|
 | `isError` | Der Anbieter selbst meldet einen Fehler. Zusammen mit dem Exit-Code des Containers entscheidet das über Fehlschlag. |
-| `errorKind` | Nur bei Fehler: `access`, `rate_limit`, `model`, `api`, `timeout` oder `other` |
+| `errorKind` | Nur bei Fehler: `access`, `budget` (→ Auftrag pausiert), `model`, `request`, `rate_limit`, `api`, `timeout` oder `other` |
 | `resultText` | Abschlusstext des Agenten (ungeschwärzt; der Runner schwärzt vor jeder Veröffentlichung) |
 | `turns`, `durationMs` | Anzahl Runden und Laufzeit laut Anbieter |
 | `usage` | Tokens: `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens` |
