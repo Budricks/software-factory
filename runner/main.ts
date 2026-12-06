@@ -10,7 +10,9 @@ import {
 import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
+import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
+import { estimateCost, type Pricing } from "./usage.ts";
 
 export { readJobFile };
 
@@ -46,6 +48,11 @@ export type Config = {
   openai?: { models?: string[]; defaultModel?: string };
   /** Datei mit dem OpenAI-Schlüssel (Standard: /etc/software-factory/openai.key) */
   openaiKeyFile?: string;
+  /**
+   * Preistabelle für Kostenschätzungen (USD je 1 Mio. Tokens) je Modellname, mit Quelle und Stand.
+   * Fehlt sie oder das Modell, bleibt die Schätzung unbekannt. Beschreibung: docs/providers.md (Verbrauchsausweis)
+   */
+  pricing?: Pricing;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -53,7 +60,7 @@ type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
   parent?: { number: number } | null; author?: { login: string } | null;
 };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -71,6 +78,7 @@ const STATUS: Record<string, { name: string; color: string; description: string 
   review: { name: "Review", color: "PINK", description: "PR und Vorschau sind bereit, du bist dran" },
   done: { name: "Fertig", color: "GREEN", description: "Gemergt" },
   failed: { name: "Fehlgeschlagen", color: "RED", description: "Technisch hängen geblieben, Kommentar startet neuen Versuch" },
+  paused: { name: "Pausiert", color: "YELLOW", description: "Guthaben/Kontingent beim Anbieter erschöpft, weiter nur mit factory-resume" },
 };
 const STEPS: Record<string, string> = { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" };
 // Alte Labels (vor dem neuen Status-Modell) → neue
@@ -134,10 +142,10 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
 export function redact(text: string): string {
   return text
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
-    // OpenAI-Schlüssel: sk-…, sk-proj-…, sk-svcacct-… (mindestens 16 Zeichen nach „sk-“, damit Alltagstext bleibt)
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, "[Zugangsdaten entfernt]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]")
+    // OpenAI-Schlüssel (sk-…, sk-proj-…, sk-svcacct-…), z. B. vom Server in Fehlermeldungen zurückgespiegelt
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[Zugangsdaten entfernt]");
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
@@ -293,6 +301,12 @@ const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
 const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
 
+/** MODEL aus der Container-Umgebung (nur dieser Wert wird gelesen, keine Zugangswerte). */
+const modelOf = (env: unknown): string | undefined => {
+  const e = Array.isArray(env) ? env.find((x) => typeof x === "string" && x.startsWith("MODEL=")) : undefined;
+  return e ? e.slice("MODEL=".length) || undefined : undefined;
+};
+
 async function listContainers(): Promise<Container[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Container[] = [];
@@ -303,6 +317,7 @@ async function listContainers(): Promise<Container[]> {
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
       provider: providerOf(info.Config.Labels),
+      model: modelOf(info.Config.Env),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -463,7 +478,20 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
   const ended = !problem;
-  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : "failed";
+  // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts)
+  const failStage = failureStage(result, reason);
+  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : failStage;
+  // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
+  const requestedModel = c.model ?? getState(cfg, c.repo, c.issue).selection?.model
+    ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
+  const estimate = estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
+  const usageReport = {
+    provider: provider.id, requestedModel, reportedModel: result.reportedModel,
+    job: `${c.repo}#${c.issue}`, runId: `${c.name}@${c.startedAt}`,
+    usage: result.usage, costEstimateUsd: estimate?.costEstimateUsd ?? null,
+    ...(estimate ? { priceModel: estimate.priceModel, priceSource: estimate.priceSource, priceDate: estimate.priceDate } : {}),
+    ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+  };
 
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
@@ -479,7 +507,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
       result: result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
-      turns: result.turns, costUsd: result.costUsd, errTail,
+      turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
@@ -487,7 +515,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.turns, costUsd: result.costUsd, model: cfg.model,
+    // model: bei Claude wie bisher das Config-Modell; bei anderen Anbietern das angeforderte Modell
+    turns: result.turns, costUsd: result.costUsd, model: provider.id === "claude" ? cfg.model : requestedModel, ...usageReport,
   }) + "\n");
 
   if (ended) {
@@ -497,6 +526,13 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
+    if (failStage === "paused") {
+      await setStage(c.repo, issue, "paused");
+      await syncBoard(cfg, issue.url, "paused");
+      await comment(c.repo, c.issue, `paused:${c.phase}`, pauseNotice(c.phase, provider.label, detail));
+      await docker(["rm", "-f", c.name]).catch(() => {});
+      return;
+    }
     await setStage(c.repo, issue, "failed");
     await syncBoard(cfg, issue.url, "failed");
     await comment(c.repo, c.issue, `failed:${c.phase}`,
@@ -801,6 +837,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let mode: Mode = "new";
     let prUrl: string | undefined;
     let lost = false;
+    let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
     const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
     if (current === "new") phase = "check";
@@ -816,6 +853,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
+    else if (current === "paused") {
+      // Nur ein ausdrückliches `factory-resume` einer berechtigten Person setzt fort (runner/pause.ts)
+      const d = decidePaused(humanCommentsSinceFactory(cfg, issue), marker);
+      if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
+    }
     else if (answered && current === "review") {
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
@@ -849,6 +891,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), selection: sel });
       log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
     }
+    // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
+    if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${phase}`, resumeNotice({ ...resume, phase }));
 
     if (phase === "accept") {
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;

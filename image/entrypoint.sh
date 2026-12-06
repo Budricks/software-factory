@@ -206,11 +206,16 @@ $(cat "$WORK_DIR/prompt.md")"; CODE=$?
 
 $(step_text finish)"; CODE=$?
   fi
-  # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen
-  jq -s -c '[.[] | select(.type == "result")] | {type: "result", subtype: "factory-total",
+  # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen.
+  # Tokens (usage) nur, wenn jeder Aufruf sie meldet, sonst null (unbekannt, nie 0); modelUsage: gemeldete Modelle.
+  jq -s -c 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
+    [.[] | select(.type == "result")] | {type: "result", subtype: "factory-total",
       is_error: (map(.is_error // false) | any), num_turns: (map(.num_turns // 0) | add // 0),
       duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
-      result: (last.result // "")}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
+      result: (last.result // ""),
+      usage: {input_tokens: total(.usage.input_tokens), output_tokens: total(.usage.output_tokens),
+        cache_read_input_tokens: total(.usage.cache_read_input_tokens), cache_creation_input_tokens: total(.usage.cache_creation_input_tokens)},
+      modelUsage: (reduce (map(.modelUsage // {} | keys_unsorted) | add // [])[] as $m ({}; .[$m] = {}))}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 else
   log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
   run_claude "$(cat "$WORK_DIR/prompt.md")"; CODE=$?

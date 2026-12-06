@@ -41,9 +41,9 @@ test("Zweite Linie: ein irgendwie durchgesickerter Schlüssel wird aus Werkzeuge
     const r = await runWorker({ baseUrl: api.baseUrl, apiKey: KEY, model: "m", instructions: "", prompt: "p", workDir: work,
       logFile: join(out, "openai.jsonl"), resultFile: join(out, "openai-result.json") });
     const o = outputsOf(api.requests[1].body);
-    assert.match(o.r, /geleakt: \[Zugangsdaten entfernt\]/);
-    assert.match(o.c, /geleakt: \[Zugangsdaten entfernt\]/);
-    assert.equal(r.resultText, "Ich habe [Zugangsdaten entfernt] gefunden");
+    assert.match(o.r, /geleakt: \[Schlüssel entfernt\]/);
+    assert.match(o.c, /geleakt: \[Schlüssel entfernt\]/);
+    assert.equal(r.resultText, "Ich habe [Schlüssel entfernt] gefunden");
     assert.ok(!everythingSeen(api, join(out, "openai.jsonl"), join(out, "openai-result.json")).includes(KEY));
   } finally { await api.close(); }
 });
@@ -56,7 +56,7 @@ test("Zweite Linie: API-Fehlertext mit Schlüssel landet geschwärzt in Ergebnis
     const r = await runWorker({ baseUrl: api.baseUrl, apiKey: KEY, model: "m", instructions: "", prompt: "p", workDir: work,
       logFile: join(out, "openai.jsonl"), resultFile: join(out, "openai-result.json") });
     assert.equal(r.isError, true);
-    assert.match(r.errTail, /Incorrect API key provided: \[Zugangsdaten entfernt\]/);
+    assert.match(r.errTail, /Incorrect API key provided: \[Schlüssel entfernt\]/);
     for (const f of ["openai.jsonl", "openai-result.json"]) assert.ok(!readFileSync(join(out, f), "utf8").includes(KEY), f);
   } finally { await api.close(); }
 });

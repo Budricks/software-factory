@@ -9,10 +9,13 @@
 //   factory-stats --json          Rohdaten zusammengefasst als JSON
 
 import { existsSync, readFileSync } from "node:fs";
+import { sumKnown, sumUsage, type Usage } from "../runner/usage.ts";
 
+// Felder ab #10 (provider, usage, costEstimateUsd …) fehlen in Altzeilen: ohne provider = Claude, ohne usage = unbekannt
 type Run = {
   t: string; repo: string; issue: number; phase: "check" | "build" | "accept"; mode?: string;
   status: string; seconds: number | null; turns: number | null; costUsd: number | null; model?: string;
+  provider?: string; requestedModel?: string | null; reportedModel?: string | null; usage?: Usage | null; costEstimateUsd?: number | null;
 };
 
 const file = process.env.FACTORY_METRICS ?? "/var/lib/software-factory/metrics.jsonl";
@@ -58,8 +61,30 @@ const summary = {
   entwicklung: { laeufe: builds.length, schnittSek: avg(builds.map((r) => r.seconds ?? 0)), schnittSchritte: avg(builds.map((r) => r.turns ?? 0)), aenderungswuensche: builds.filter((r) => r.mode === "change-request").length, rueckgabenAusAbnahme: builds.filter((r) => r.mode === "rework").length },
   abnahme: { laeufe: accepts.length, bestanden: accepts.filter((r) => r.status === "review").length, zurueckgegeben: accepts.filter((r) => r.status === "working").length, nichtBestandenMensch: accepts.filter((r) => r.status === "unresolved").length, beimErstenMalBestanden: firstPass, mitAbnahme: firstAccept.length },
   fehlgeschlagen: runs.filter((r) => r.status === "failed").length,
-  kostenGegenwertUsd: sum(runs.map((r) => r.costUsd ?? 0)),
+  // Summe der gemeldeten Beträge; null, wenn kein Lauf einen gemeldet hat (unbekannt, nicht 0)
+  kostenGegenwertUsd: sumKnown(runs.map((r) => r.costUsd)).value,
+  anbieter: byProvider(),
 };
+
+/** Verbrauch und Kosten je Anbieter, summiert über alle Läufe (auch Wiederaufnahmen). Unbekannte Teile → complete: false. */
+function byProvider() {
+  const out: Record<string, { laeufe: number; modelle: Record<string, number>; tokens: ReturnType<typeof sumUsage>;
+    kostenGemeldetUsd: { value: number | null; complete: boolean }; kostenSchaetzungUsd: { value: number | null; complete: boolean } }> = {};
+  const groups = new Map<string, Run[]>();
+  for (const r of runs) { const p = r.provider ?? "claude"; groups.set(p, [...(groups.get(p) ?? []), r]); }
+  const round = (k: { value: number | null; complete: boolean }) => ({ ...k, value: k.value === null ? null : Math.round(k.value * 1e6) / 1e6 });
+  for (const [p, rs] of groups) {
+    const modelle: Record<string, number> = {};
+    for (const r of rs) { const m = r.requestedModel ?? r.model ?? "unbekannt"; modelle[m] = (modelle[m] ?? 0) + 1; }
+    out[p] = {
+      laeufe: rs.length, modelle,
+      tokens: sumUsage(rs.map((r) => r.usage)),
+      kostenGemeldetUsd: round(sumKnown(rs.map((r) => r.costUsd))),
+      kostenSchaetzungUsd: round(sumKnown(rs.map((r) => r.costEstimateUsd))),
+    };
+  }
+  return out;
+}
 
 if (process.argv.includes("--json")) { console.log(JSON.stringify(summary, null, 2)); process.exit(0); }
 
@@ -80,4 +105,23 @@ console.log(`  beim ersten Mal bestanden  ${firstPass} von ${firstAccept.length}
 console.log(`  zurückgegeben              ${summary.abnahme.zurueckgegeben}`);
 console.log(`  nicht bestanden (du entsch.) ${summary.abnahme.nichtBestandenMensch}`);
 console.log(`\nFehlgeschlagen               ${summary.fehlgeschlagen}`);
-console.log(`Kosten-Gegenwert (API-Preis) ${usd(summary.kostenGegenwertUsd)}  · läuft über dein Abo, zählt gegen dessen Limits\n`);
+
+// Je Anbieter: unbekannte Werte heißen „unbekannt“, Teilsummen „mind.“ (einige Läufe ohne Angabe)
+const UNKNOWN = "unbekannt";
+const tok = (x: number | null) => (x === null ? UNKNOWN : x.toLocaleString("de-DE"));
+const amount = (k: { value: number | null; complete: boolean }) =>
+  k.value === null ? UNKNOWN : `${k.complete ? "" : "mind. "}${usd(k.value)}`;
+const LABELS: Record<string, string> = { claude: "Claude", openai: "OpenAI" };
+for (const [p, a] of Object.entries(summary.anbieter)) {
+  console.log(`\nAnbieter ${(LABELS[p] ?? p).padEnd(19)} ${a.laeufe} Läufe · Modelle: ${Object.entries(a.modelle).map(([m, n]) => `${m} (${n})`).join(", ")}`);
+  const u = a.tokens.usage;
+  if (!u) console.log(`  Tokens                     ${UNKNOWN}`);
+  else {
+    const note = a.tokens.complete ? "" : ` · unvollständig (${a.tokens.unknownParts} von ${a.tokens.parts} Läufen ohne Angabe oder Teilangaben)`;
+    console.log(`  Tokens                     Eingabe ${tok(u.inputTokens)} (davon Cache gelesen ${tok(u.cachedInputTokens)}, geschrieben ${tok(u.cacheWriteTokens)})` +
+      ` · Ausgabe ${tok(u.outputTokens)} (davon Reasoning ${tok(u.reasoningTokens)})${note}`);
+  }
+  console.log(`  Kosten gemeldet            ${amount(a.kostenGemeldetUsd)}${p === "claude" && a.kostenGemeldetUsd.value !== null ? "  · API-Preis-Gegenwert, läuft über dein Abo, zählt gegen dessen Limits" : ""}`);
+  console.log(`  Kosten-Schätzung           ${amount(a.kostenSchaetzungUsd)}${a.kostenSchaetzungUsd.value !== null ? "  · Schätzung aus der Preistabelle der Config, keine Abrechnung" : ""}`);
+}
+console.log("");

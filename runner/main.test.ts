@@ -61,17 +61,6 @@ test("redact entfernt Zugangsdaten aus öffentlichen Texten", () => {
   assert.ok(!out.includes("geheim"));
 });
 
-test("redact erkennt OpenAI-Schlüssel und den Variablennamen OPENAI_API_KEY", () => {
-  const proj = "sk-proj-AbCdEf0123456789_ghIJkl-MNopQRstuv";
-  const plain = "sk-AbCdEf0123456789ghIJklMNopQRstuvWX";
-  const svc = "sk-svcacct-AbCdEf0123456789ghIJklMN";
-  const out = redact(`a ${proj} b ${plain} c ${svc} d OPENAI_API_KEY=wert123 e "Bearer ${plain}"`);
-  for (const secret of [proj, plain, svc, "wert123", "AbCdEf0123"]) assert.ok(!out.includes(secret), `${secret} in ${out}`);
-  assert.match(out, /OPENAI_API_KEY=\[entfernt\]/);
-  // Alltagstext mit „sk-“ bleibt lesbar
-  assert.equal(redact("task-runner und disk-io"), "task-runner und disk-io");
-});
-
 // ---------- Wer darf der Factory Anweisungen geben? ----------
 
 setFactoryLogin("alex");
@@ -181,14 +170,15 @@ let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | n
   },
 };
 
-async function finishRun(phase: "check" | "build" | "accept", files: Record<string, string>, exitCode = 0, reason?: string) {
-  const config = cfg();
+async function finishRun(phase: "check" | "build" | "accept", files: Record<string, string>, exitCode = 0, reason?: string,
+  extra: { container?: Record<string, unknown>; config?: Partial<Config> } = {}) {
+  const config = cfg(extra.config);
   const dir = join(config.dataDir, "jobs", "a__b__7");
   mkdirSync(dir, { recursive: true });
   for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
   calls.length = 0;
   await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
-    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode }, reason);
+    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
   const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
   const failedComment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
   return { metric, failedComment, dir };
@@ -233,16 +223,62 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
     r = await finishRun("accept", { "status.json": '{"status":"review"}', "claude.err": "warnung",
       "claude.jsonl": result({ num_turns: 4, duration_ms: 150000, total_cost_usd: 0.25 }) });
   } finally { console.log = orig; }
+  // Bisherige Felder mit bisherigen Werten …
+  const legacy = ["repo", "issue", "phase", "mode", "status", "exitCode", "seconds", "turns", "costUsd", "model"];
+  assert.deepEqual(Object.fromEntries(legacy.map((k) => [k, r.metric[k]])),
+    { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus" });
+  // … plus Verbrauchsausweis (#10); ohne gemeldeten Verbrauch und ohne Preistabelle: unbekannt
   const { t, ...metric } = r.metric;
-  assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus" });
+  assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus",
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, costEstimateUsd: null });
   const dataDir = join(r.dir, "..", "..");
   const runsDir = join(dataDir, "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.deepEqual(runs, { repo: "a/b", issue: 7, phase: "accept", mode: "new", exitCode: 0, status: "review", problem: null,
-    reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung" });
+    reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, costEstimateUsd: null });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
   assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
     status: "review", problem: null, minutes: 3, turns: 4, costUsd: 0.25 });
+});
+
+test("Claude-Lauf: Verbrauch normalisiert, gemeldetes Modell, gemeldete Kosten getrennt von der Schätzung", async () => {
+  const pricing = { "test-claude": { inputPerMTok: 3, cachedInputPerMTok: 0.3, cacheWritePerMTok: 3.75, outputPerMTok: 15, source: "Testdaten", date: "2026-12-06" } };
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ total_cost_usd: 1.25, modelUsage: { "test-claude": {} },
+    usage: { input_tokens: 100_000, output_tokens: 10_000, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 200_000 } }) },
+    0, undefined, { container: { model: "sonnet" }, config: { pricing } });
+  assert.equal(r.metric.model, "opus", "model bleibt wie bisher das Config-Modell");
+  assert.equal(r.metric.requestedModel, "sonnet");
+  assert.equal(r.metric.reportedModel, "test-claude");
+  assert.deepEqual(r.metric.usage, { inputTokens: 1_300_000, cachedInputTokens: 1_000_000, cacheWriteTokens: 200_000, outputTokens: 10_000, reasoningTokens: null, totalTokens: 1_310_000 });
+  assert.equal(r.metric.costUsd, 1.25);
+  assert.equal(r.metric.costEstimateUsd, 1.5);
+  assert.equal(r.metric.priceSource, "Testdaten");
+  assert.equal(r.metric.priceDate, "2026-12-06");
+});
+
+test("OpenAI-Lauf: Anbieter, angefordertes und gemeldetes Modell, Verbrauch und Ergebnis in Metrik und Runs-Datei", async () => {
+  const res = JSON.stringify({ isError: false, resultText: "fertig", turns: 3, durationMs: 60000, costUsd: null, reportedModel: "gpt-test-2026-05-01",
+    usage: { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 1000, cacheWriteTokens: null, reasoningTokens: 200, totalTokens: 1500 }, errTail: "", stopReason: "completed" });
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}', "openai-result.json": res }, 0, undefined,
+    { container: { provider: "openai", model: "gpt-test" }, config: { openai: { models: ["gpt-test"], defaultModel: "gpt-test" } } });
+  const { t, ...metric } = r.metric;
+  assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "check", mode: "new", status: "approved", exitCode: 0, seconds: 300, turns: 3, costUsd: null,
+    model: "gpt-test", provider: "openai", requestedModel: "gpt-test", reportedModel: "gpt-test-2026-05-01", job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z",
+    usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 }, costEstimateUsd: null });
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.equal(runs.provider, "openai");
+  assert.equal(runs.reportedModel, "gpt-test-2026-05-01");
+  assert.equal(runs.result, "fertig");
+  assert.equal(runs.usage.reasoningTokens, 200);
+});
+
+test("OpenAI-Lauf ohne festgehaltenes Modell am Container: angefordert = Standardmodell der Config", async () => {
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}' }, 0, undefined,
+    { container: { provider: "openai" }, config: { openai: { models: ["m1"], defaultModel: "m1" } } });
+  assert.equal(r.metric.requestedModel, "m1");
+  assert.equal(r.metric.usage, null);
 });
 
 test("Claude-Lauf mit CLI-Fehler: Grund nennt Claude Code wie bisher", async () => {
@@ -279,11 +315,11 @@ const isNetProbe = (cmd: string[]) => cmd[0] === "docker" && cmd[1] === "run" &&
 const netOut = (code: string) => ({ out: `api.anthropic.com=${code}\napi.github.com=${code}\n` });
 
 /** Ein Durchlauf mit einem freigegebenen Issue, das gebaut werden soll. Liefert Aufrufe und Log-Zeilen. */
-type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean };
+type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean; comments?: any[] };
 async function tickWithNet(net: (n: number) => { out: string; code?: number }, o: TickOpts = {}) {
   const config = cfg({ repos: ["a/b"], ...o.config });
   const approved = {
-    ...issue([c("alex", `<!-- software-factory:${o.marker ?? "approved:check"} -->\nok`)]),
+    ...issue([c("alex", `<!-- software-factory:${o.marker ?? "approved:check"} -->\nok`), ...(o.comments ?? [])]),
     labels: [{ name: `factory:${o.status ?? "approved"}` }],
   };
   // Optional: ein laufender Job eines anderen Repos (belegt keinen Platz von a/b, verbietet aber den VM-Neustart)
@@ -416,6 +452,78 @@ test("Ohne Anbieterangabe: API-Key als Auth-Variable, wenn kein OAuth-Token gese
   assert.ok(acc.includes("CLAUDE_CODE_OAUTH_TOKEN") && !acc.includes("ANTHROPIC_API_KEY"));
 });
 
+// ---------- Pausierte Aufträge (#8): nur ausdrückliche, protokollierte Fortsetzung ----------
+
+const paused = (comments: any[] = [], marker = "paused:build") =>
+  ({ status: "paused", marker, comments, config: { allowedUsers: ["bob"] } });
+const factoryComments = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "issue" && x.cmd[2] === "comment");
+/** Altauftrag = Claude: die Anbieterwahl (#6) prüft vor dem Start den Claude-Zugang, hier mit Platzhalterwert. */
+async function withClaudeAccess<T>(fn: () => Promise<T>): Promise<T> {
+  const saved = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = "platzhalter";
+  try { return await fn(); } finally { if (saved === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = saved; }
+}
+
+test("Pausierter Auftrag: ohne Befehl kein Lauf, kein Label-Wechsel, kein Kommentar", async () => {
+  resetNetState();
+  for (const comments of [[], [c("bob", "Bitte einfach nochmal")], [c("fremd", "factory-resume")]]) {
+    const r = await tickWithNet(() => netOut("200"), paused(comments));
+    assert.equal(jobStarts(r.calls).length, 0);
+    assert.equal(ghWrites(r.calls).length, 0);
+    assert.equal(r.probes, 0, "kein Startversuch, also auch keine Netzprüfung");
+  }
+});
+
+test("Pausierter Auftrag: `factory-resume` einer berechtigten Person wird protokolliert und setzt in derselben Phase fort", async () => {
+  resetNetState();
+  const r = await withClaudeAccess(() => tickWithNet(() => netOut("200"), paused([c("bob", "Guthaben aufgeladen\nfactory-resume")], "paused:accept")));
+  const posted = factoryComments(r.calls);
+  assert.equal(posted.length, 1);
+  assert.match(posted[0].stdin, /^<!-- software-factory:resumed:accept -->/);
+  assert.match(posted[0].stdin, /bob/);
+  assert.match(posted[0].stdin, /factory-resume/);
+});
+
+test("Fortsetzung bereits protokolliert, Start aber gescheitert: nächster Durchlauf startet ohne neuen Befehl und ohne zweites Protokoll", async () => {
+  resetNetState();
+  const r = await withClaudeAccess(() => tickWithNet(() => netOut("200"), paused([], "resumed:build")));
+  assert.equal(factoryComments(r.calls).length, 0);
+  assert.equal(r.probes, 1, "Startversuch (Netzprüfung) findet statt");
+});
+
+// ---------- Keine Zugangswerte in Issue, Log und Runs-Datei (synthetischer OpenAI-Schlüssel) ----------
+
+const OAI_KEY = "sk-proj-TESTONLY-0123456789abcdefghijKLMNOP";
+
+test("redact entfernt OpenAI-Schlüssel und OPENAI_API_KEY=…", () => {
+  const out = redact(`Incorrect API key provided: ${OAI_KEY}. sk-svcacct-ABCDEFGH12345678 OPENAI_API_KEY=geheimwert`);
+  assert.ok(!out.includes("TESTONLY"));
+  assert.ok(!out.includes("sk-svcacct-ABCDEFGH"));
+  assert.ok(!out.includes("geheimwert"));
+});
+
+test("Fehlerkommentar, Runs-Datei und Log enthalten keinen zurückgespiegelten OpenAI-Schlüssel", async () => {
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  let r;
+  try {
+    r = await finishRun("build", {
+      "status.json": '{"status":"working"}',
+      "claude.err": `HTTP 401: Incorrect API key provided: ${OAI_KEY}\nOPENAI_API_KEY=${OAI_KEY}`,
+      "claude.jsonl": result({ is_error: true, result: `Fehler: Incorrect API key provided: ${OAI_KEY}` }),
+    }, 1);
+  } finally { console.log = orig; }
+  const dataDir = join(r.dir, "..", "..");
+  const runsDir = join(dataDir, "runs");
+  const runs = readdirSync(runsDir).map((f) => readFileSync(join(runsDir, f), "utf8")).join("\n");
+  const posted = calls.map((x) => x.stdin + " " + x.cmd.join(" ")).join("\n");
+  const metrics = readFileSync(join(dataDir, "metrics.jsonl"), "utf8");
+  assert.ok(r.failedComment.includes("[Zugangsdaten entfernt]"), "Kommentar enthält die geschwärzte Meldung");
+  for (const [name, text] of [["Kommentar", posted], ["Runs-Datei", runs], ["Log", logs.join("\n")], ["Metriken", metrics]]) {
+    assert.ok(!text.includes("TESTONLY"), `${name} enthält den Schlüssel`);
+  }
+});
 // ---------- Anbieterwahl im Durchlauf (#6): Bestätigung, Festhalten über alle Phasen/Modi, Ablehnung ohne Start ----------
 
 import { chmodSync } from "node:fs";

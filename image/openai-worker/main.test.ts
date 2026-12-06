@@ -75,10 +75,17 @@ test("CLI: Grenze erreicht → Exit-Code 1 und benannte Ursache in der Ergebnisd
 test("CLI: ohne Schlüssel oder ohne Basis-URL im Testmodus kein Start", async () => {
   const { d } = setup();
   const work = mkdtempSync(join(tmpdir(), "sf-oai-cli-work-"));
-  const noKey = await run(["--base-url", "http://127.0.0.1:9", "--model", "m", "--work-dir", work, "--prompt-file", join(d, "prompt.md"),
-    "--result-file", join(d, "a.json"), "--key-stdin"], "");
-  assert.equal(noKey.code, 2);
-  assert.match(noKey.stderr, /Schlüssel/);
+  const api = await startFakeApi([respond([message("darf nicht kommen")])]);
+  try {
+    const noKey = await run(["--base-url", api.baseUrl, "--model", "m", "--work-dir", work, "--prompt-file", join(d, "prompt.md"),
+      "--result-file", join(d, "a.json"), "--log-file", join(d, "a.jsonl"), "--key-stdin"], "\n");
+    // Fehlender Schlüssel: kein API-Aufruf, aber eine Ergebnisdatei mit verständlicher Meldung für den Runner
+    assert.equal(noKey.code, 1);
+    assert.equal(api.calls, 0);
+    const res = JSON.parse(readFileSync(join(d, "a.json"), "utf8"));
+    assert.equal(res.errorKind, "access");
+    assert.match(res.resultText, /Schlüssel fehlt/);
+  } finally { await api.close(); }
   const noUrl = await run(["--model", "m", "--work-dir", work, "--prompt-file", join(d, "prompt.md"),
     "--result-file", join(d, "b.json"), "--key-stdin"], KEY, { ...process.env, OPENAI_WORKER_TEST_MODE: "1" });
   assert.equal(noUrl.code, 2);

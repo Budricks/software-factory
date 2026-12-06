@@ -38,15 +38,18 @@ Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt [Anbieterwahl je A
 | Feld | Bedeutung |
 |---|---|
 | `isError` | Der Anbieter selbst meldet einen Fehler. Zusammen mit dem Exit-Code des Containers entscheidet das über Fehlschlag. |
-| `errorKind` | Nur bei Fehler: `access`, `rate_limit`, `model`, `api`, `timeout` oder `other` |
+| `errorKind` | Nur bei Fehler: `access`, `budget` (→ Auftrag pausiert), `model`, `request`, `rate_limit`, `api`, `timeout` oder `other` |
 | `resultText` | Abschlusstext des Agenten (ungeschwärzt; der Runner schwärzt vor jeder Veröffentlichung) |
 | `turns`, `durationMs` | Anzahl Runden und Laufzeit laut Anbieter |
-| `usage` | Tokens: `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens` |
+| `usage` | Tokens, normalisiert (siehe [Verbrauchsausweis](#verbrauchsausweis)) |
 | `costUsd` | Nur ein **tatsächlich gemeldeter** Betrag, nie geschätzt |
 | `reportedModel` | Modell laut Anbieter |
 | `errTail` | Ende der Fehlerausgabe (ungeschwärzt) |
 
 Was ein Anbieter nicht meldet, ist `null` (unbekannt), nie `0`.
+
+Der OpenAI-Adapter liest `/work/openai-result.json` des Arbeiters (`image/openai-worker/`); fehlt sie oder ist sie kaputt, ist alles
+unbekannt und nur `/work/openai.err` bleibt als Fehlerausgabe. `costUsd` ist bei OpenAI immer `null` (die Responses API meldet keine Kosten).
 
 Aus dem Ergebnis schreibt der Runner wie bisher die Log-Zeile `job:finished`, die Metrikzeile in `metrics.jsonl`, die Runs-Datei unter `runs/`
 und bei Fehlschlag den Fehlerkommentar im Issue.
@@ -145,7 +148,7 @@ Schlüssel nur den Prozess, der die API aufruft – nicht die Werkzeuge (Tests, 
    Ergebnis laufen per `seteuid(pwuser)` (`--file-user`). Als root startet der Arbeiter nur mit Wrapper und Datei-Nutzer.
    Damit kann ein Werkzeug den Schlüssel weder aus seiner Umgebung noch aus `/proc/<pid>/environ|mem` des Arbeiters (fremde UID, nicht
    dumpbar) noch aus einer Datei lesen – er liegt in keiner.
-5. **Zweite Linie:** Der Arbeiter entfernt den Schlüssel (und `OPENAI_API_KEY=…`/`Bearer sk-…`) aus Werkzeugergebnissen an das Modell,
+5. **Zweite Linie:** Der Arbeiter entfernt den Schlüssel und alles in Schlüsselform (`sk-…`) aus Werkzeugergebnissen an das Modell,
    Verlauf (`openai.jsonl`), Ergebnis (`openai-result.json`) und Fehlertexten. Der Runner schwärzt vor jeder Veröffentlichung
    (Issue-Kommentare, Logs, Runs-Datei, Metriken) zusätzlich `sk-…`, `sk-proj-…`, `sk-svcacct-…` und `OPENAI_API_KEY=…` (`redact`).
 
@@ -168,8 +171,111 @@ Diese Tests werden in der normalen Testumgebung übersprungen und laufen mit `im
   Neustart ohne Schlüssel), nicht die UID-Trennung. Die gehört vor jedem Rollout einmal mit `image/zugangstrennung-pruefen.sh` geprüft.
 - **Schlüssel im Arbeiter-Speicher:** Er liegt im Speicher des root-Prozesses; nur root (bzw. `CAP_SYS_PTRACE`, nicht vergeben) könnte ihn lesen.
 
+## Verbrauchsausweis
+
+Jeder Lauf weist in der Metrikzeile (`metrics.jsonl`) und in der Runs-Datei (`runs/*.json`) aus:
+
+| Feld | Bedeutung |
+|---|---|
+| `provider` | `claude` oder `openai` |
+| `requestedModel` | angefordertes Modell (`MODEL` des Containers; sonst festgehaltene Auswahl, sonst Config) |
+| `reportedModel` | Modell laut Anbieter (Claude: erstes Modell aus `modelUsage`; OpenAI: `model` der letzten Antwort) |
+| `phase`, `mode`, `status` | Phase, Art des Laufs und Ergebnis wie bisher (`failed` bei Fehlschlag, `paused` bei Budgetfehler), bei Fehler zusätzlich `errorKind` |
+| `job`, `runId` | Auftrag (`<repo>#<issue>`) und Lauf (`<container>@<Startzeit>`) |
+| `usage` | normalisierter Verbrauch (unten) oder `null` |
+| `costUsd` | **vom Anbieter gemeldeter** Betrag (nur Claude: `total_cost_usd`, bei Abo-Login ein API-Preis-Gegenwert) |
+| `costEstimateUsd` | **Schätzung** aus der Preistabelle des Betreibers, sonst `null`; dazu `priceModel`, `priceSource`, `priceDate` |
+
+Bisherige Felder (`turns`, `costUsd`, `model`, …) bleiben unverändert; `model` ist bei Claude wie bisher das Config-Modell.
+
+**Normalisierung** (`runner/usage.ts`). Einheitliche Zählweise für alle Anbieter: `inputTokens` ist die gesamte Eingabe **einschließlich**
+Cache, `cachedInputTokens` (aus dem Cache gelesen) und `cacheWriteTokens` (in den Cache geschrieben) sind Anteile davon; `outputTokens` ist
+die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Anteil davon; `totalTokens` = Eingabe + Ausgabe.
+- OpenAI (Responses-`usage`): `input_tokens` enthält die gecachten Tokens bereits (`input_tokens_details.cached_tokens`),
+  `output_tokens` das Reasoning (`output_tokens_details.reasoning_tokens`). Cache-Schreiben meldet OpenAI nicht → `null`.
+- Claude: `input_tokens` enthält den Cache **nicht**; die Eingabe ist `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
+  (fehlt ein Anteil, ist die Eingabe unbekannt). Reasoning meldet Claude nicht getrennt → `null`. Bei mehreren Claude-Aufrufen
+  (Workflow `pocock`) summiert die Gesamtzeile in `image/entrypoint.sh` die `usage`-Felder; fehlt ein Feld bei einem Aufruf, ist es `null`.
+
+**Unbekannt bleibt unbekannt.** Fehlende Werte sind `null`, nie 0. Summen über mehrere Aufrufe oder Läufe eines Auftrags (Wiederaufnahmen)
+bilden die Summe der bekannten Werte und sind mit `complete: false` gekennzeichnet, sobald ein Teil fehlt (dann ist die Summe eine Untergrenze).
+Ein Feld, das ein Anbieter grundsätzlich nicht meldet (z. B. Reasoning bei Claude), bleibt `null`, ohne die Summe unvollständig zu machen.
+
+**Kostenschätzung nur mit Preistabelle.** Im Code stehen keine Preise. Der Betreiber kann in der Config eine Tabelle pflegen
+(USD je 1 Mio. Tokens, Schlüssel = Modellname wie gemeldet oder wie angefordert):
+
+```
+"pricing": {
+  "<modell>": { "inputPerMTok": <USD>, "cachedInputPerMTok": <USD>, "cacheWritePerMTok": <USD>, "outputPerMTok": <USD>,
+                "source": "<URL der offiziellen Preisseite>", "date": "<Stand, JJJJ-MM-TT>" }
+}
+```
+
+Einträge ohne `source` oder `date` werden ignoriert. Es wird nur geschätzt, wenn alle nötigen Werte bekannt sind (gecachte Eingabe nur mit
+`cachedInputPerMTok`, Cache-Schreiben nur mit `cacheWritePerMTok`); sonst ist `costEstimateUsd` `null`. Reasoning wird als Ausgabe berechnet.
+Eine Schätzung ist keine Abrechnung und wird nie in `costUsd` geschrieben.
+
+**Auswertung.** `factory-stats` zeigt Läufe, Modelle, Tokens, gemeldete Kosten und Schätzung **je Anbieter** (`--json`: Feld `anbieter`).
+Altzeilen ohne `provider` zählen als Claude, ohne `usage` als „unbekannt“. Teilsummen erscheinen als „mind. …“ bzw. „unvollständig“.
+
 ## Einen Anbieter ergänzen
 
 1. `ProviderId` erweitern und einen Adapter (`Provider`) in `runner/provider.ts` in `PROVIDERS` eintragen.
 2. Im Job-Image einen Weg schaffen, der den Lauf startet und im Job-Ordner ein Ergebnis hinterlässt, das `readResult` lesen kann.
 3. Tests: Adapter ohne Docker und ohne Netz (siehe `runner/provider.test.ts`), `dockerRunArgs` für den neuen Anbieter, Schwärzung neuer Schlüsselformate in `redact`.
+
+## OpenAI-Arbeiter: Fehler, Wiederholungen, Pause (#8)
+
+Code: `image/openai-worker/errors.ts` (Klassen), `image/openai-worker/worker.ts` (Wiederholungsschleife), `runner/pause.ts` (Pause/Fortsetzung).
+Tests: `image/openai-worker/errors.test.ts` (gegen den Nachbau, Aufrufzähler `api.calls`), `runner/pause.test.ts`, `runner/main.test.ts`.
+
+### Fehlerarten (`errorKind`)
+
+| Fehlerbild | Wiederholt? | `errorKind` | `stopReason` |
+|---|---|---|---|
+| Schlüssel fehlt (leer auf stdin) | – (kein Aufruf) | `access` | `api_error` |
+| 401 (Schlüssel ungültig/widerrufen, IP nicht freigegeben) | nein, genau 1 Aufruf | `access` | `api_error` |
+| 403 (Region, Projekt, Modellfreigabe) | nein | `access` | `api_error` |
+| Modell unbekannt/nicht verfügbar (`model_not_found` oder `param: "model"`, HTTP 400/404) | nein | `model` | `api_error` |
+| 429 mit Budget-Code: `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded`, `organization_usage_limit_exceeded` | nein | `budget` → **Auftrag pausiert** | `api_error` |
+| sonstige 4xx (ungültige Anfrage) | nein | `request` | `api_error` |
+| 429 Rate-Limit (`rate_limit_exceeded`, `slow_down`, …) | ja | `rate_limit` | `api_error` |
+| 408, 409, 5xx (z. B. 500, 503 `server_is_overloaded`) | ja | `api` | `api_error` |
+| abgebrochene Verbindung (auch mitten im Körper) | ja | `api` | `api_error` |
+| beschädigte Antwort (kein JSON, keine `output`-Liste) | ja | `api` | `bad_response` |
+| Netzwerk-Timeout eines Aufrufs (`requestTimeoutMs`) | ja | `timeout` | `timeout` |
+
+Wiederholt wird höchstens `maxRetries` mal pro Schritt (Standard 4; CLI `--max-retries`), mit exponentiellem Backoff und Jitter
+(`retryBaseDelayMs` 2 s, Stufe höchstens `retryMaxDelayMs` 60 s). Ein `Retry-After` des Servers (Sekunden oder HTTP-Datum) hat Vorrang.
+Würde die Wartezeit das Laufzeitbudget (`maxDurationMs`) überschreiten, endet der Lauf sofort mit der Fehlerart des letzten Fehlers.
+Wiederholungen zählen nicht als Schritt (`turns`), sondern im zusätzlichen Ergebnisfeld `retries`. Es gibt nie einen Wechsel auf einen anderen Anbieter.
+
+Meldungen enthalten keine Zugangswerte: Der Arbeiter entfernt den eigenen Schlüssel und alles im Format `sk-…` aus Ergebnis und Verlauf
+(auch wenn der Server ihn zurückspiegelt); der Runner schwärzt zusätzlich in `redact` (`sk-…`, `OPENAI_API_KEY=…`) vor Issue-Kommentar, Runs-Datei und Log.
+
+### Pausierte Aufträge
+
+- Meldet ein Lauf `errorKind: "budget"` (und hat der Runner ihn nicht selbst beendet), setzt der Runner Status **`paused`**
+  (Label `factory:paused`, Board-Spalte „Pausiert“) und schreibt einen Kommentar mit Marker `<!-- software-factory:paused:<phase> -->`.
+- Danach startet **nichts automatisch**: kein Anbieterwechsel, keine Wiederholung, auch gewöhnliche Kommentare lösen nichts aus.
+- **Fortsetzung:** eine berechtigte Person (Factory-Login oder `allowedUsers`) schreibt einen Kommentar mit der eigenen Zeile
+
+  ```
+  factory-resume
+  ```
+
+  Die Factory protokolliert das mit einem Kommentar (Marker `<!-- software-factory:resumed:<phase> -->`: wer, wann, welche Phase) und setzt
+  die pausierte Phase im Modus `retry` mit demselben Anbieter fort. Scheitert der Start danach, gilt der Protokoll-Kommentar weiter als Freigabe.
+
+### Belege (offizielle Doku, abgerufen am 2026-12-06)
+
+- Fehlercodes: https://developers.openai.com/api/docs/guides/error-codes – 401/403, 429-Rate-Limit („follow `Retry-After` when present, and otherwise
+  use exponential backoff with jitter“), 429 `slow_down`, 429-Budget-Codes („Retrying won't restore access“), 500, 503 `server_is_overloaded`;
+  `insufficient_quota` nur als mögliches `error.type` für Abrechnungsfehler.
+- Rate-Limits: https://developers.openai.com/api/docs/guides/rate-limits – `Retry-After` „The minimum number of seconds to wait before retrying
+  a temporary rate-limit error, when present“; „Don't retry quota, billing, or other errors that require you to take action.“
+  `retry-after-ms` ist dort nicht dokumentiert und wird nicht ausgewertet.
+- Responses API: https://developers.openai.com/api/reference/resources/responses/methods/create – `store` (Standard `true`);
+  `include: ["reasoning.encrypted_content"]` ist ausdrücklich für zustandslose Nutzung mit `store: false` dokumentiert. Der Arbeiter nutzt beides unverändert.
+- Nicht auf diesen Seiten dokumentiert, aber aus der Praxis zusätzlich erkannt: `insufficient_quota` als `error.code`, `rate_limit_exceeded`,
+  `model_not_found`, `invalid_api_key`.
