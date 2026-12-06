@@ -41,7 +41,7 @@ function fakeBin(dir: string, bare: string) {
 case "$1 $2" in
   "auth setup-git") exit 0 ;;
   "api user") case "$*" in *login*) echo bot ;; *) echo 1 ;; esac ;;
-  "repo clone") git -c safe.directory='*' clone -q "${bare}" "$4" ;;
+  "repo clone") git clone -q "${bare}" "$4" ;;
   "repo view") echo main ;;
   *) exit 1 ;;
 esac
@@ -50,13 +50,22 @@ esac
   return bin;
 }
 
+/**
+ * Befehl als der Nutzer, der im Job die Repo-Arbeit macht: als root (Image-Prüfung) pwuser, sonst der aktuelle Nutzer.
+ * So gehört das Test-Remote demselben Nutzer wie der Klon – wie ein echtes Remote. Git-Schutz (safe.directory) bleibt an.
+ */
+function asRepoUser(cmd: string, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
+  const [file, argv] = isRoot ? ["setpriv", ["--reuid=pwuser", "--regid=pwuser", "--init-groups", "--", cmd, ...args]] : [cmd, args];
+  return execFileSync(file, argv as string[], { stdio: "pipe", ...opts });
+}
+
 function bareRepo(dir: string) {
+  if (isRoot) chmodSync(dir, 0o777); // pwuser legt das Remote hier an
   const src = join(dir, "src");
-  mkdirSync(src);
-  const git = (...a: string[]) => execFileSync("git", a, { cwd: src, stdio: "pipe" });
-  git("init", "-q", "-b", "main");
-  git("-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "init");
-  execFileSync("git", ["clone", "-q", "--bare", src, join(dir, "bare.git")], { stdio: "pipe" });
+  const env = { ...process.env, HOME: dir }; // kein Zugriff auf /root/.gitconfig nötig
+  asRepoUser("git", ["init", "-q", "-b", "main", src], { env });
+  asRepoUser("git", ["-C", src, "-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "init"], { env });
+  asRepoUser("git", ["clone", "-q", "--bare", src, join(dir, "bare.git")], { env });
   return join(dir, "bare.git");
 }
 
@@ -118,7 +127,7 @@ test("OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends
     for (const f of ["openai-result.json", "openai.jsonl"]) assert.ok(existsSync(join(work, f)), f);
     assert.equal(JSON.parse(readFileSync(join(work, "openai-result.json"), "utf8")).resultText, "fertig");
     // Das Repo ist vorbereitet (Branch ausgecheckt) und der Arbeiter lief darin
-    assert.equal(execFileSync("git", ["-c", "safe.directory=*", "branch", "--show-current"], { cwd: join(work, "repo") }).toString().trim(), "factory/7");
+    assert.equal(asRepoUser("git", ["-C", join(work, "repo"), "branch", "--show-current"], { env: { ...process.env, HOME: home } }).toString().trim(), "factory/7");
   } finally { await api.close(); }
 });
 

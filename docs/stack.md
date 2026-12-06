@@ -34,6 +34,32 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
   (OpenAI läuft gegen den lokalen Nachbau). Die UID-Trennung prüft zusätzlich `image/zugangstrennung-pruefen.sh` im Image (root).
 - Pflicht-Checks für `factory-verify`: `.factory/setup.json`.
 
+### Unterstützte Testumgebung
+
+Die vollständige Testreihe ist nur unter **Linux** zugesagt, so wie im Job-Image:
+
+| Voraussetzung | Warum |
+|---|---|
+| **Bash ≥ 4.4** | `image/entrypoint.sh` nutzt leere Arrays unter `set -u` und `mapfile`. Bash 3.2 bricht mit `DROP[@]: unbound variable` ab. |
+| **Testnutzer mit UID 1001** (wie `pwuser` im Image) **oder root** | Der Runner übergibt Job-Ordner per `chown` an die Container-UID (Standard 1001). Unter einer anderen UID ohne root schlägt das mit `EPERM` fehl. Dann starten die Start-, Auswahl- und Phasentests in `runner/main.test.ts` keinen Job. |
+| Node ≥ 22.6 (Image: v26), `git`, `jq`, `mkfifo` | Type-Stripping, Test-Repos, Grenzen im Entrypoint, Nachbau-E2E |
+
+Die echte UID-Trennung (`access.test.ts` „Als root …“ und `entrypoint.test.ts` mit Rechteabgabe an `pwuser`) läuft nur als
+root im Image mit den Optionen eines OpenAI-Auftrags: `image/zugangstrennung-pruefen.sh`. Sonst wird sie übersprungen.
+Eine lokale Testzahl ersetzt diesen Nachweis nicht.
+
+**MacBook (macOS):** Die Testreihe läuft dort **nicht vollständig**. Grund sind die System-Bash 3.2 und eine UID ungleich 1001
+(meist 501). Erwartbar sind Fehler in den Entrypoint-, Phasen- und Nachbau-E2E-Tests (Bash) und in den Start- und
+Auswahltests des Runners (`chown`). Das ist eine Grenze der Testumgebung, kein Befund am Code. Auf dem Mac deshalb im Job-Image
+prüfen, ohne Netz, ohne Mounts und ohne Zugänge, als normaler Image-Nutzer:
+
+```bash
+git archive HEAD | docker run --rm -i --network none --cap-drop ALL --entrypoint bash software-factory-job:latest -c \
+  'mkdir -p /tmp/src && tar -x -C /tmp/src && cd /tmp/src && node --experimental-strip-types --test runner/ image/openai-worker/ scripts/ image/openai/'
+```
+
+Erwartet: alles grün, nur der eine Root-Test übersprungen. Danach `image/zugangstrennung-pruefen.sh` für den Root-Teil.
+
 ## Stack-Packs
 
 Keine. Die Stack-Packs unter `workflows/starter-kit/stacks/` (`nextjs`, `supabase`) gelten für dieses Repo nicht.

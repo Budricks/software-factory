@@ -41,7 +41,8 @@ test("Gültig: ohne Angabe Claude, OpenAI mit Standardmodell oder freigegebenem 
   assert.deepEqual(validateRequests(cfg(), sources([[], []])), { ok: true, sel: null });
   assert.deepEqual(validateRequests(cfg(), sources([["openai"], []])), { ok: true, sel: { provider: "openai", model: "gpt-6.2-astra" } });
   assert.deepEqual(validateRequests(cfg(), sources([["openai"], ["gpt-6.2-sol"]])), { ok: true, sel: { provider: "openai", model: "gpt-6.2-sol" } });
-  assert.deepEqual(validateRequests(cfg(), sources([["claude"], []])), { ok: true, sel: { provider: "claude" } });
+  // Ausdrücklich Claude: das Modell aus der Config wird mit festgehalten (US-4)
+  assert.deepEqual(validateRequests(cfg(), sources([["claude"], []])), { ok: true, sel: { provider: "claude", model: "opus" } });
   // Gleiche Angabe mehrfach (z. B. Issue-Text und Kommentar) ist kein Widerspruch
   assert.deepEqual(validateRequests(cfg(), sources([["openai"], []], [["openai"], ["gpt-6.2-astra"]])),
     { ok: true, sel: { provider: "openai", model: "gpt-6.2-astra" } });
@@ -77,6 +78,9 @@ test("Bestätigung: maschinenlesbare Zeile, beim Lesen zurück zur gleichen Ausw
   assert.match(body, /^provider=openai model=gpt-6\.2-sol$/m);
   assert.deepEqual(parseConfirmation(`<!-- software-factory:provider -->\n${body}`), { provider: "openai", model: "gpt-6.2-sol" });
   assert.deepEqual(parseConfirmation(`<!-- software-factory:provider -->\n${confirmationBody({ provider: "claude" })}`), { provider: "claude" });
+  const claude = confirmationBody({ provider: "claude", model: "opus" });
+  assert.match(claude, /\*\*Claude\*\*, Modell `opus`/);
+  assert.deepEqual(parseConfirmation(`<!-- software-factory:provider -->\n${claude}`), { provider: "claude", model: "opus" });
   assert.equal(parseConfirmation("<!-- software-factory:provider -->\nkaputt"), null);
 });
 
@@ -94,8 +98,34 @@ const iss = (body: string, comments: any[] = [], author = "chefin") => ({ body, 
 const confirmed = (sel: string) => cm(FACTORY, `<!-- software-factory:provider -->\n### Anbieter festgelegt\n\n${sel}`);
 const claimed = cm(FACTORY, "<!-- software-factory:claimed -->\nübernommen");
 
-test("Neuer Auftrag ohne Angabe: Claude, keine Bestätigung (wie bisher)", () => {
-  assert.deepEqual(decideSelection(ctx(), iss("Bitte bauen")), { kind: "run", sel: { provider: "claude" }, confirm: false });
+test("Neuer Auftrag ohne Angabe: Claude mit dem Modell aus der Config festgehalten, keine Bestätigung (wie bisher)", () => {
+  assert.deepEqual(decideSelection(ctx(), iss("Bitte bauen")), { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false });
+  assert.deepEqual(decideSelection(ctx({ cfg: cfg({ model: "sonnet" }) }), iss("Bitte bauen")),
+    { kind: "run", sel: { provider: "claude", model: "sonnet" }, confirm: false });
+});
+
+test("Neuer Auftrag mit ausdrücklich Claude: Bestätigung nennt das festgehaltene Modell", () => {
+  assert.deepEqual(decideSelection(ctx(), iss("factory-provider: claude")), { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: true });
+});
+
+test("Festgehaltenes Claude-Modell gilt in allen Phasen, auch wenn sich cfg.model inzwischen geändert hat (US-4)", () => {
+  const changed = cfg({ model: "sonnet" });
+  for (const status of RESUME) {
+    assert.deepEqual(decideSelection(ctx({ status, cfg: changed, state: { selection: { provider: "claude", model: "opus" } } }), iss("x", [claimed])),
+      { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false }, status);
+    // Frühe Bestätigung mit Modell (Runner-Zustand verloren): ebenfalls festgehalten
+    assert.deepEqual(decideSelection(ctx({ status, cfg: changed }), iss("x", [confirmed("provider=claude model=opus"), claimed])),
+      { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false }, status);
+  }
+  // Ungültiger festgehaltener Wert: Fehler, kein Fallback
+  assert.equal(decideSelection(ctx({ status: "working", state: { selection: { provider: "claude", model: "a b" } } }), iss("x", [claimed])).kind, "error");
+});
+
+test("Altauftrag mit festgehaltenem Claude ohne Modell: Modell weiter aus der Config (kompatibel, nicht umgestellt)", () => {
+  assert.deepEqual(decideSelection(ctx({ status: "working", cfg: cfg({ model: "sonnet" }), state: { selection: { provider: "claude" } } }), iss("x", [claimed])),
+    { kind: "run", sel: { provider: "claude" }, confirm: false });
+  assert.deepEqual(decideSelection(ctx({ status: "working" }), iss("x", [confirmed("provider=claude"), claimed])),
+    { kind: "run", sel: { provider: "claude" }, confirm: false });
 });
 
 test("Neuer Auftrag mit Auswahl im Issue-Text einer berechtigten Person: bestätigen und festhalten", () => {
@@ -107,15 +137,15 @@ test("Neuer Auftrag mit Auswahl im Issue-Text einer berechtigten Person: bestät
 
 test("Auswahl unberechtigter Autoren wird ignoriert (Issue-Text und Kommentare)", () => {
   assert.deepEqual(decideSelection(ctx(), iss("factory-provider: openai", [], "fremd")),
-    { kind: "run", sel: { provider: "claude" }, confirm: false });
+    { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false });
   assert.deepEqual(decideSelection(ctx(), iss("x", [cm("fremd", "factory-provider: openai")])),
-    { kind: "run", sel: { provider: "claude" }, confirm: false });
+    { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false });
   // Auch ein widersprechender Kommentar einer fremden Person stört eine gültige Auswahl nicht
   assert.deepEqual(decideSelection(ctx(), iss("factory-provider: openai", [cm("fremd", "factory-provider: claude")])),
     { kind: "run", sel: { provider: "openai", model: "gpt-6.2-astra" }, confirm: true });
   // Issue ohne Autor-Angabe (ältere Abfrage): Text zählt nicht
   assert.deepEqual(decideSelection(ctx(), { body: "factory-provider: openai", comments: [] }),
-    { kind: "run", sel: { provider: "claude" }, confirm: false });
+    { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false });
 });
 
 test("Ungültige Auswahl: Fehler statt Fallback auf Claude", () => {

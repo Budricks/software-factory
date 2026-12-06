@@ -73,15 +73,18 @@ factory-model: gpt-6.2-sol
 ```
 
 - `factory-provider`: `openai` oder `claude` (Groß-/Kleinschreibung egal). `factory-model` ist optional und nur für `openai` erlaubt;
-  ohne Angabe gilt `openai.defaultModel`. Claude nutzt immer das Modell aus der Config.
+  ohne Angabe gilt `openai.defaultModel`. Claude nutzt das Modell, das beim ersten Lauf in der Config steht (`model`), und behält es.
 - Gezählt werden nur eigene Zeilen außerhalb von Code-Blöcken. Erwähnungen im Fließtext zählen nicht.
 - Nur von **berechtigten Personen**: Issue-Text nur, wenn der Issue-Autor berechtigt ist; Kommentare nur von berechtigten Personen
   (Factory-Login bzw. `allowedUsers`, wie bei Antworten). Kommentare anderer, Repo-Inhalte und Werkzeugausgaben werden nie ausgewertet.
 - Mehrere Angaben sind erlaubt, solange sie gleich sind. Unterschiedliche Anbieter oder Modelle sind ein Widerspruch.
 
 **Bestätigung und Festhalten.** Vor dem ersten Lauf schreibt die Factory einen Kommentar mit dem Marker `<!-- software-factory:provider -->`
-und der maschinenlesbaren Zeile `provider=openai model=<modell>` (bzw. `provider=claude`). Beim Start hält der Runner die Auswahl
-außerdem in einer eigenen Datei fest (`state/<repo>__<n>.provider.json`); auch Altaufträge werden dort als Claude festgehalten.
+und der maschinenlesbaren Zeile `provider=openai model=<modell>` (bzw. `provider=claude model=<config-modell>`). Beim Start hält der Runner
+**Anbieter und Modell** außerdem in einer eigenen Datei fest (`state/<repo>__<n>.provider.json`). Das gilt auch für neue Aufträge ohne
+Angabe: Sie laufen mit Claude, und das Modell aus `model` wird beim ersten Lauf festgehalten (ohne Kommentar, wie bisher). Ändert sich
+`model` in der Config später, laufen begonnene Aufträge weiter mit ihrem festgehaltenen Modell; erst neue Aufträge bekommen das neue.
+Die Datei liegt nur beim Runner (`dataDir/state`) und wird nie in einen Job-Container gemountet; der Job kann sie also nicht ändern.
 Diese Datei wird beim Zurücksetzen des Runner-Zustands (erfolgreicher Lauf, verlorener Job) nicht gelöscht, sondern erst beim Abschluss
 („Fertig“). Ab dann gilt die Auswahl für Prüfung, Bau, Abnahme und jede Wiederaufnahme (Antwort, Änderungswunsch,
 Retry, Rework). Spätere Kommentare, Änderungen am Issue-Text oder Labels wechseln einen begonnenen Auftrag nicht.
@@ -92,7 +95,9 @@ zählt ein Bestätigungskommentar nur, wenn er **vor dem ersten Lauf** liegt, al
 (`claimed`, Rückfrage, Fehler …; eine abgelehnte Anbieterwahl zählt nicht als Lauf). Spätere Bestätigungen werden ignoriert.
 
 **Altaufträge.** Hat ein Auftrag schon begonnen (Übernahme-Kommentar `claimed` vorhanden oder Status nicht „Neu“) und gibt es weder
-festgehaltene Auswahl noch eine Bestätigung vor dem ersten Lauf, läuft er mit Claude wie bisher.
+festgehaltene Auswahl noch eine Bestätigung vor dem ersten Lauf, läuft er mit Claude wie bisher. Er wird als `{ provider: "claude" }`
+**ohne** Modell festgehalten und nutzt weiter das jeweilige Config-Modell, genau wie vor dieser Änderung (kein Umstellen von Altaufträgen).
+Dasselbe gilt für eine schon vorhandene Datei `{ "provider": "claude" }` ohne Modell.
 
 **Ablehnung ohne Fallback.** Ungültige Werte, Widersprüche, unbekannte Anbieter, nicht freigegebene Modelle oder ein fehlender Zugang
 (bei OpenAI: Zugangsdatei fehlt, ist nicht lesbar, leer, ein Symlink oder hat Rechte offener als 0600) führen **vor** jedem Container-Start zu einem Fehlerkommentar
@@ -204,7 +209,8 @@ Jeder Lauf weist in der Metrikzeile (`metrics.jsonl`) und in der Runs-Datei (`ru
 | `costUsd` | **vom Anbieter gemeldeter** Betrag (nur Claude: `total_cost_usd`, bei Abo-Login ein API-Preis-Gegenwert) |
 | `costEstimateUsd` | **Schätzung** aus der Preistabelle des Betreibers, sonst `null`; dazu `priceModel`, `priceSource`, `priceDate` |
 
-Bisherige Felder (`turns`, `costUsd`, `model`, …) bleiben unverändert; `model` ist bei Claude wie bisher das Config-Modell.
+Bisherige Felder (`turns`, `costUsd`, `model`, …) bleiben erhalten. `model` ist das Modell, mit dem der Lauf gestartet wurde; bei Claude ist das
+das festgehaltene Modell bzw. bei Altaufträgen das Config-Modell (bisher immer das aktuelle Config-Modell; ohne Config-Änderung identisch).
 
 **Normalisierung** (`runner/usage.ts`). Einheitliche Zählweise für alle Anbieter: `inputTokens` ist die gesamte Eingabe **einschließlich**
 Cache, `cachedInputTokens` (aus dem Cache gelesen) und `cacheWriteTokens` (in den Cache geschrieben) sind Anteile davon; `outputTokens` ist

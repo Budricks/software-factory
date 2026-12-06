@@ -581,8 +581,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    // model: bei Claude wie bisher das Config-Modell; bei anderen Anbietern das angeforderte Modell
-    turns: result.turns, costUsd: result.costUsd, model: provider.id === "claude" ? cfg.model : requestedModel, ...usageReport,
+    // model: das Modell, mit dem der Lauf gestartet wurde (bei Claude festgehalten bzw. bei Altaufträgen das Config-Modell)
+    turns: result.turns, costUsd: result.costUsd, model: requestedModel, ...usageReport,
   }) + "\n");
 
   if (ended) {
@@ -961,7 +961,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       await comment(repo, issue.number, "provider", confirmationBody(sel));
       log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
     }
-    // Auswahl festhalten (auch Claude bei Altaufträgen), damit spätere Kommentare sie nicht mehr ändern
+    // Auswahl festhalten (auch Claude: neue Aufträge mit Modell, Altaufträge ohne), damit spätere Kommentare
+    // und eine geänderte Config (cfg.model) Anbieter und Modell eines begonnenen Auftrags nicht mehr ändern (US-4)
     const stored = getSelection(cfg, repo, issue.number);
     if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
     // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)

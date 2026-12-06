@@ -41,7 +41,7 @@ factory-model: gpt-6.2-sol
 
 - `factory-provider` ist `openai` oder `claude` (Groß-/Kleinschreibung egal).
 - `factory-model` ist optional und nur bei `openai` erlaubt. Ohne Angabe gilt `openai.defaultModel` aus der Config.
-  Claude nutzt immer das Modell aus der Config (`model`).
+  Claude nutzt das Modell aus der Config (`model`), das beim ersten Lauf gilt, und behält es für den ganzen Auftrag.
 - Nur eigene Zeilen außerhalb von Code-Blöcken zählen; Erwähnungen im Fließtext nicht.
 
 **Wer darf wählen.** Nur berechtigte Personen: der Factory-Login und `allowedUsers` aus der Config (dieselbe Regel wie bei Antworten).
@@ -51,8 +51,11 @@ Der Issue-Text zählt nur, wenn der Issue-Autor berechtigt ist. Kommentare ander
 `provider=openai model=<modell>`. Ab dann sieht man im Issue, womit der Auftrag läuft.
 
 **Festhalten.** Die Auswahl gilt für den ganzen Auftrag: Prüfung, Bau und Abnahme sowie jede Wiederaufnahme (Antwort, Änderungswunsch,
-Retry, Rework, Fortsetzung nach Pause). Spätere Kommentare, Änderungen am Issue-Text oder Labels wechseln einen begonnenen Auftrag nicht.
-Quelle der Wahrheit ist der Bestätigungskommentar der Factory; Einzelheiten: [providers.md – Anbieterwahl je Auftrag](providers.md#anbieterwahl-je-auftrag).
+Retry, Rework, Fortsetzung nach Pause). Spätere Kommentare, Änderungen am Issue-Text, Labels oder eine geänderte Config (`model`,
+`openai.defaultModel`) wechseln weder Anbieter noch Modell eines begonnenen Auftrags. Das gilt auch für Claude-Aufträge ohne Angabe.
+Quelle der Wahrheit ist die Datei des Runners (`state/<repo>__<n>.provider.json`, nie im Job-Container sichtbar). Der Bestätigungskommentar
+zählt nur, wenn die Datei fehlt und er vor dem ersten Lauf liegt. Altaufträge ohne festgehaltenes Modell laufen wie bisher mit dem
+jeweiligen Config-Modell. Einzelheiten: [providers.md – Anbieterwahl je Auftrag](providers.md#anbieterwahl-je-auftrag).
 
 **Ablauf mit OpenAI.** Wie bei Claude sind Prüfung, Bau und Abnahme getrennte Läufe in eigenen Containern, mit denselben Prüftoren
 (`factory-verify` auf dem gepushten Commit, unabhängige Abnahme mit den Testszenarien, Merge nur durch dich). Im Container arbeitet statt

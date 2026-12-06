@@ -51,16 +51,22 @@ export function validateRequests(cfg: Config, sources: { providers: string[]; mo
   const [provider] = providers;
   if (!/^[a-z0-9-]+$/.test(provider)) return { ok: false, error: `Anbieterangabe \`${provider || "(leer)"}\` ist ungültig.` };
   if (!isProviderId(provider)) return { ok: false, error: `Unbekannter Anbieter \`${provider}\`. Erlaubt: \`claude\`, \`openai\`.` };
-  return checkSelection(cfg, { provider, ...(models.length ? { model: models[0] } : {}) });
+  return checkSelection(cfg, { provider, ...(models.length ? { model: models[0] } : {}) }, "request");
 }
 
-/** Prüft eine (auch schon festgehaltene) Auswahl gegen die aktuelle Config und ergänzt das Standardmodell. */
-function checkSelection(cfg: Config, sel: ProviderSelection): Validation {
+/**
+ * Prüft eine Auswahl gegen die aktuelle Config und ergänzt das Modell.
+ * origin "request": Angabe einer Person im Issue. Claude bekommt das Modell aus der Config, das ab dann festgehalten wird (US-4).
+ * origin "pinned": schon festgehaltene Auswahl (Runner-Zustand oder frühe Bestätigung). Ein Claude-Modell bleibt, wie es ist;
+ * fehlt es (Altauftrag vor dem Festhalten des Modells), gilt weiter das Config-Modell wie bisher.
+ */
+function checkSelection(cfg: Config, sel: ProviderSelection, origin: "request" | "pinned"): Validation {
   if (sel.model !== undefined && !MODEL_RE.test(sel.model)) return { ok: false, error: `Modellangabe \`${sel.model || "(leer)"}\` ist ungültig.` };
   if (sel.provider === "claude") {
+    if (origin === "pinned") return { ok: true, sel: sel.model !== undefined ? { provider: "claude", model: sel.model } : { provider: "claude" } };
     // Claude-Modelle bleiben Sache der Config (bisherige Regeln); eine Modellwahl im Issue gibt es nur für openai
     if (sel.model !== undefined) return { ok: false, error: "`factory-model` ist nur für openai vorgesehen; Claude nutzt das Modell aus der Config." };
-    return { ok: true, sel: { provider: "claude" } };
+    return { ok: true, sel: claudeFromConfig(cfg) };
   }
   const allowed = cfg.openai?.models ?? [];
   if (allowed.length === 0) return { ok: false, error: "In der Config sind keine OpenAI-Modelle freigegeben (`openai.models`)." };
@@ -74,9 +80,15 @@ function checkSelection(cfg: Config, sel: ProviderSelection): Validation {
   return { ok: true, sel: { provider: "openai", model } };
 }
 
+/** Claude mit dem Modell, das die Config jetzt vorgibt. Ohne gültiges Config-Modell bleibt es offen (Config-Regel wie bisher). */
+function claudeFromConfig(cfg: Config): ProviderSelection {
+  return typeof cfg.model === "string" && MODEL_RE.test(cfg.model) ? { provider: "claude", model: cfg.model } : { provider: "claude" };
+}
+
 /** Text des Bestätigungskommentars (ohne Marker). Die letzte Zeile ist maschinenlesbar. */
 export function confirmationBody(sel: ProviderSelection): string {
-  const what = sel.provider === "openai" ? `**OpenAI**, Modell \`${sel.model}\`` : "**Claude** (Modell aus der Config)";
+  const what = sel.provider === "openai" ? `**OpenAI**, Modell \`${sel.model}\``
+    : sel.model ? `**Claude**, Modell \`${sel.model}\`` : "**Claude** (Modell aus der Config)";
   return `### Anbieter festgelegt\n\nDieser Auftrag läuft in allen Phasen mit ${what}. ` +
     `Spätere Angaben in Kommentaren oder Labels ändern das nicht.\n\n` +
     `provider=${sel.provider}${sel.model ? ` model=${sel.model}` : ""}`;
@@ -108,8 +120,9 @@ export type Decision =
  * Welcher Anbieter für den nächsten Lauf gilt. Reihenfolge:
  * 1. Im Runner festgehaltene Auswahl (eigene Datei, bleibt bis zum Abschluss „done“; gewinnt gegen jeden Kommentar)
  * 2. Bestätigungskommentar der Factory, aber nur wenn er vor dem ersten Lauf liegt (spätere könnte der Job gepostet haben)
- * 3. Auftrag hat schon begonnen → Altauftrag → Claude wie bisher
- * 4. Neuer Auftrag → Angaben berechtigter Personen auswerten
+ * 3. Auftrag hat schon begonnen → Altauftrag → Claude wie bisher (Modell aus der Config)
+ * 4. Neuer Auftrag → Angaben berechtigter Personen auswerten; ohne Angabe Claude mit dem jetzigen Config-Modell.
+ *    main.ts hält das Ergebnis im Runner-Zustand fest, so bleiben Anbieter und Modell für alle weiteren Läufe gleich.
  * Danach immer: Zugang des gewählten Anbieters prüfen. Fehler → kein Start, kein Fallback.
  */
 export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decision {
@@ -124,8 +137,9 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
   const anyConfirmation = factory.some((c) => c.body.includes(PROVIDER_MARK));
   if (ctx.state.selection) {
     // Festgehaltener Wert des Runners gewinnt gegen jeden Kommentar; Bestätigung nur nachholen, wenn noch keine da ist
+    // (nicht für Claude ohne ausdrückliche Wahl: die bekommt wie bisher keinen Kommentar)
     sel = ctx.state.selection;
-    confirm = !anyConfirmation;
+    confirm = !anyConfirmation && sel.provider !== "claude";
   } else if (earlyConfirmation) {
     sel = parseConfirmation(earlyConfirmation.body);
     if (!sel) return { kind: "error", message: "Der Bestätigungskommentar zur Anbieterwahl ist nicht lesbar." };
@@ -133,7 +147,10 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
     const claimed = factory.some((c) => c.body.includes(CLAIMED_MARK));
     const selectionRejected = factory.some((c) => c.body.includes(PROVIDER_ERROR_MARK));
     const begun = claimed || (ctx.status !== "new" && !selectionRejected);
-    if (!begun) {
+    if (begun) {
+      // Altauftrag ohne festgehaltene Auswahl: Claude mit dem Config-Modell wie bisher (nicht umgestellt)
+      sel = { provider: "claude" };
+    } else {
       const sources = [];
       if (issue.author?.login && ctx.trusted(issue.author.login)) sources.push(parseSelectionLines(issue.body));
       for (const c of issue.comments) {
@@ -143,15 +160,13 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
       const v = validateRequests(ctx.cfg, sources);
       if (!v.ok) return { kind: "error", message: v.error };
       if (v.sel) { sel = v.sel; confirm = true; }
+      // Neuer Auftrag ohne Angabe: Claude wie bisher, aber das Modell wird ab dem ersten Lauf festgehalten (US-4)
+      else sel = claudeFromConfig(ctx.cfg);
     }
   }
-  if (sel) {
-    const v = checkSelection(ctx.cfg, sel);
-    if (!v.ok) return { kind: "error", message: v.error };
-    sel = v.sel!;
-  } else {
-    sel = { provider: "claude" };
-  }
+  const v = checkSelection(ctx.cfg, sel, "pinned");
+  if (!v.ok) return { kind: "error", message: v.error };
+  sel = v.sel!;
   const access = getProvider(sel.provider).checkAccess(ctx.env, ctx.cfg);
   if (access) return { kind: "error", message: `Zugang für den gewählten Anbieter fehlt: ${access}` };
   return { kind: "run", sel, confirm };

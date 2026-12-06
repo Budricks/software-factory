@@ -96,6 +96,22 @@ test("Dateiwerkzeuge und Schreiben von Verlauf/Ergebnis laufen über die Rechte-
 
 // ---------- Echte UID-Trennung (nur als root, z. B. im Job-Image) ----------
 
+/** Kopfzeile und nicht leere Zeilen des stdout-Abschnitts eines run_command-Ergebnisses (Format: tools.ts). */
+function stdoutLines(out: string): { exit: string; lines: string[] } {
+  const m = out.match(/^(.*)\n--- stdout ---\n([\s\S]*?)\n--- stderr ---\n/);
+  return { exit: m?.[1] ?? out.split("\n")[0], lines: (m?.[2] ?? "").split("\n").filter((l) => l.trim() !== "") };
+}
+
+test("Auswertung der UID-Probe: Leerzeile vor stderr stört nicht, Treffer, Dateien und Fehlercodes fallen auf", () => {
+  const fmt = (stdout: string, head = "exit_code: 0") => `${head}\n--- stdout ---\n${stdout}\n--- stderr ---\n`;
+  assert.deepEqual(stdoutLines(fmt("pwuser\n0\n")), { exit: "exit_code: 0", lines: ["pwuser", "0"] });
+  assert.deepEqual(stdoutLines(fmt("pwuser\n0")), { exit: "exit_code: 0", lines: ["pwuser", "0"] });
+  assert.notDeepEqual(stdoutLines(fmt("pwuser\n2\n")).lines, ["pwuser", "0"]);
+  assert.notDeepEqual(stdoutLines(fmt("pwuser\n0\n/work/x/geleakt.txt\n")).lines, ["pwuser", "0"]);
+  assert.notDeepEqual(stdoutLines(fmt("root\n0\n")).lines, ["pwuser", "0"]);
+  assert.equal(stdoutLines(fmt("pwuser\n0\n", "exit_code: 1")).exit, "exit_code: 1");
+});
+
 const isRoot = process.getuid?.() === 0;
 const dropUser = (() => {
   for (const u of ["pwuser", "nobody"]) { try { execFileSync("id", ["-u", u], { stdio: "pipe" }); return u; } catch {} }
@@ -123,7 +139,8 @@ test("Als root: Werkzeuge laufen als anderer Nutzer und können weder Umgebung, 
       const code = await new Promise((r) => p.on("close", r));
       assert.equal(code, 0);
       const out = outputsOf(api.requests[1].body).s;
-      assert.match(out, new RegExp(`^exit_code: 0\\n--- stdout ---\\n${u}\\n0\\n--- stderr`)); // 0 Treffer, keine Datei
+      // Erwartet im stdout-Abschnitt genau: Nutzername, 0 Treffer, keine Datei (das Werkzeugformat hängt eine Leerzeile an)
+      assert.deepEqual(stdoutLines(out), { exit: "exit_code: 0", lines: [u, "0"] }, out);
       assert.doesNotMatch(out, /MEM_LESBAR/);
     } finally { await api.close(); }
   });
