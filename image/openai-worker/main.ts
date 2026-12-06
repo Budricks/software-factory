@@ -102,6 +102,9 @@ async function main() {
   let closeApi: (() => Promise<void>) | undefined;
   if (chat) {
     let command = 'git branch --show-current';
+    if (probeMode) command += ` &&
+      test -z "$RUNPOD_API_KEY$SELFHOSTED_MODEL_KEY$OPENAI_API_KEY" &&
+      test -z "$(cat)" && echo marker-getrennt`;
     // Der PID ist öffentlich, der Wegwerfmarker nicht. Der Test verlangt echte Kernel-Zugriffsverweigerung.
     if (probeMode && isRoot) command += ` &&
       test "$(id -un)" = pwuser && test "$(stat -c %u /proc/${process.pid})" = 0 &&

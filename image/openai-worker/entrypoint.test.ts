@@ -41,6 +41,9 @@ function fakeBin(dir: string, bare: string) {
   const bin = join(dir, "bin");
   mkdirSync(bin);
   writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash
+if [ "\${PROVIDER:-}" = selfhosted ]; then
+  test -z "$SELFHOSTED_MODEL_KEY$RUNPOD_API_KEY$OPENAI_API_KEY" || exit 90
+fi
 case "$1 $2" in
   "auth setup-git") exit 0 ;;
   "api user") case "$*" in *login*) echo bot ;; *) echo 1 ;; esac ;;
@@ -217,3 +220,28 @@ test('Selfhosting: bei belegter Origin werden keine Daten an einen fremden Liste
   assert.match(r.out, /EADDRINUSE/);
   assert.equal(connections, 0);
 });
+
+const probedAccess = async (t: { after: (fn: () => void) => void }, expectUidBoundary = false) => {
+  const { env, work } = selfhostedJob(t, await localOrigin());
+  const model = `modell-${randomUUID()}`, controller = `controller-${randomUUID()}`;
+  const r = await run({ ...env, PHASE: 'accept', OPENAI_WORKER_TEST_MODE: '1',
+    SELFHOSTED_MODEL_KEY: 'nicht-aus-der-umgebung', RUNPOD_API_KEY: controller }, model);
+  assert.equal(r.code, 0, r.out); // Der lokale Server verlangt den stdin-Marker im Authorization-Header.
+  const log = readFileSync(join(work, 'openai.jsonl'), 'utf8');
+  const probe = log.trim().split('\n').map(line => JSON.parse(line)).find(e => e.type === 'tool' && e.call_id === 'probe');
+  assert.equal(probe?.ok, true);
+  assert.match(probe.output, /marker-getrennt/);
+  assert.equal(probe.output.includes("uid-grenze-ok"), isRoot);
+  if (expectUidBoundary) assert.match(probe.output, /uid-grenze-ok/);
+  const artifacts = filesUnder(work).filter(f => statSync(f).size < 5_000_000).map(f => readFileSync(f, 'utf8'));
+  assert.ok([r.out, ...artifacts].every(text => !text.includes(model) && !text.includes(controller)));
+};
+
+test('Selfhosting: synthetische Marker bleiben aus Vorbereitung, Werkzeugen und Artefakten', async t => {
+  await probedAccess(t);
+});
+
+test('Selfhosting als root: Zugriff auf Speicher, Umgebung und fd des API-Prozesses gesperrt',
+  { skip: !isRoot ? 'nur im Job-Image als root: image/zugangstrennung-pruefen.sh' : false }, async t => {
+    await probedAccess(t, true);
+  });
