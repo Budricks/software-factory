@@ -19,7 +19,7 @@ test("Ohne Anbieterangabe ist Claude der Anbieter", () => {
 });
 
 test("Nicht angebundener Anbieter wird abgelehnt statt still auf Claude zu fallen", () => {
-  assert.throws(() => getProvider("openai"), /nicht angebunden/);
+  assert.throws(() => getProvider("gemini" as any), /nicht angebunden/);
 });
 
 test("Claude: Zugang ist OAuth-Token oder API-Key, nur Namen gehen an docker", () => {
@@ -61,4 +61,27 @@ test("Claude: gemeldeter Fehler wird als Fehler mit Fehlerart ausgewiesen", () =
   const r = claude.readResult(d);
   assert.equal(r.isError, true);
   assert.equal(r.errorKind, "other");
+});
+
+test("OpenAI: Zugang ist eine lesbare Zugangsdatei (Config openaiKeyFile), kein Wert in der Kommandozeile", () => {
+  const openai = getProvider("openai");
+  const d = tmp();
+  assert.match(openai.checkAccess({}, { openaiKeyFile: join(d, "fehlt.key") } as any) ?? "", /fehlt oder ist nicht lesbar/);
+  assert.match(openai.checkAccess({}, { openaiKeyFile: d } as any) ?? "", /keine normale Datei/);
+  writeFileSync(join(d, "openai.key"), "sk-test-synthetisch");
+  assert.equal(openai.checkAccess({}, { openaiKeyFile: join(d, "openai.key") } as any), null);
+  // Das Modell kommt aus der Auswahl, sonst aus dem Standardmodell der Config; kein Claude-Zugang im Container
+  const cfg = { model: "opus", openai: { models: ["m1", "m2"], defaultModel: "m1" } } as any;
+  assert.deepEqual(openai.containerEnv(cfg, { provider: "openai", model: "m2" }, { CLAUDE_CODE_OAUTH_TOKEN: "t" }),
+    { model: "m2", env: [], args: [], processEnv: {} });
+  assert.equal(openai.containerEnv(cfg, { provider: "openai" }).model, "m1");
+});
+
+test("OpenAI: Abbruchmeldung des Jobs (openai.err) erreicht die Auswertung; kein Ergebnis heißt unbekannt", () => {
+  const d = tmp();
+  writeFileSync(join(d, "openai.err"), "Anbieter OpenAI ist in diesem Job-Image noch nicht angebunden.");
+  const r = getProvider("openai").readResult(d);
+  assert.match(r.errTail, /noch nicht angebunden/);
+  assert.equal(r.usage, null);
+  assert.equal(r.costUsd, null);
 });

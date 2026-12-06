@@ -12,7 +12,7 @@ Der **Verbesserungs-Lauf** (`factory-improve`) nutzt den Vertrag nicht und läuf
 
 | Teil | Im Code | Bedeutung |
 |---|---|---|
-| Kennung | `id: ProviderId` | `"claude"` (angebunden), `"openai"` (vorgesehen, noch nicht angebunden) |
+| Kennung | `id: ProviderId` | `"claude"` (angebunden), `"openai"` (im Runner wählbar und geprüft, im Job noch nicht angebunden) |
 | Eingaben | `containerEnv(cfg, sel, env)` → `ContainerEnv` | Modell (`MODEL` im Container), Namen der Zugangs-Variablen für `-e`, zusätzliche `docker run`-Argumente, zusätzliche Werte für die Prozessumgebung des docker-Aufrufs |
 | Benötigter Zugang | `requiredAccess`, `checkAccess(env)` | Welche Zugangsdaten der Anbieter braucht; Prüfung vor dem Start (`null` = in Ordnung, sonst Fehlermeldung) |
 | Ergebnis | `readResult(jobDir)` → `RunResult` | Einheitliches Ergebnis aus dem Job-Ordner (siehe unten) |
@@ -31,7 +31,7 @@ des docker-Aufrufs (aus der Umgebung des Runners oder aus `processEnv`). So ersc
 `ProviderSelection = { provider, model? }`. Fehlt die Angabe, gilt `{ provider: "claude" }` mit dem Modell aus der Config (`model`).
 Läufe eines anderen Anbieters bekommen das Container-Label `sf.provider=<id>`; fehlt es, wertet der Runner den Lauf als Claude-Lauf aus.
 Ein Anbieter, der im Runner nicht angebunden ist, führt zu einem Fehler statt still auf Claude zu fallen.
-Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt zur Anbieterwahl (folgt mit #6).
+Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt [Anbieterwahl je Auftrag](#anbieterwahl-je-auftrag).
 
 ### Ergebnis (`RunResult`)
 
@@ -58,6 +58,56 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
 - **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf (unverändert).
 - **Ergebnis:** letzte Zeile von `/work/claude.jsonl` (Ergebniszeile von Claude Code: `is_error`, `result`, `num_turns`, `duration_ms`,
   `total_cost_usd`, `usage`, `modelUsage`), Fehlerausgabe aus `/work/claude.err`. Ein gemeldeter Fehler hat die Fehlerart `other`.
+
+## Anbieterwahl je Auftrag
+
+Ohne Angabe läuft jeder Auftrag mit Claude wie bisher (kein zusätzlicher Kommentar). Wer OpenAI möchte, schreibt **vor dem ersten Lauf**
+(solange das Issue den Status „Neu“ hat) eigene Zeilen in den Issue-Text oder in einen Kommentar:
+
+```
+factory-provider: openai
+factory-model: gpt-6.2-sol
+```
+
+- `factory-provider`: `openai` oder `claude` (Groß-/Kleinschreibung egal). `factory-model` ist optional und nur für `openai` erlaubt;
+  ohne Angabe gilt `openai.defaultModel`. Claude nutzt immer das Modell aus der Config.
+- Gezählt werden nur eigene Zeilen außerhalb von Code-Blöcken. Erwähnungen im Fließtext zählen nicht.
+- Nur von **berechtigten Personen**: Issue-Text nur, wenn der Issue-Autor berechtigt ist; Kommentare nur von berechtigten Personen
+  (Factory-Login bzw. `allowedUsers`, wie bei Antworten). Kommentare anderer, Repo-Inhalte und Werkzeugausgaben werden nie ausgewertet.
+- Mehrere Angaben sind erlaubt, solange sie gleich sind. Unterschiedliche Anbieter oder Modelle sind ein Widerspruch.
+
+**Bestätigung und Festhalten.** Vor dem ersten Lauf schreibt die Factory einen Kommentar mit dem Marker `<!-- software-factory:provider -->`
+und der maschinenlesbaren Zeile `provider=openai model=<modell>` (bzw. `provider=claude`) und speichert die Auswahl im Runner-Zustand
+(`state/<repo>__<n>.json`, Feld `selection`). Quelle der Wahrheit ist der Bestätigungskommentar (nur vom Factory-Login); der Runner-Zustand wird
+nach einem erfolgreichen Lauf geleert. Ab dann gilt die Auswahl für Prüfung, Bau, Abnahme und jede Wiederaufnahme (Antwort, Änderungswunsch,
+Retry, Rework). Spätere Kommentare, Änderungen am Issue-Text oder Labels wechseln einen begonnenen Auftrag nicht.
+
+**Altaufträge.** Hat ein Auftrag schon begonnen (Übernahme-Kommentar `claimed` vorhanden oder Status nicht „Neu“) und gibt es keine
+festgehaltene Auswahl, läuft er mit Claude wie bisher.
+
+**Ablehnung ohne Fallback.** Ungültige Werte, Widersprüche, unbekannte Anbieter, nicht freigegebene Modelle oder ein fehlender Zugang
+(bei OpenAI: Zugangsdatei fehlt oder ist nicht lesbar) führen **vor** jedem Container-Start zu einem Fehlerkommentar
+(`failed:<phase>` plus Marke `<!-- software-factory:provider:error -->`) und dem Status „Fehlgeschlagen“. Die Factory weicht nie auf Claude aus.
+Angabe korrigieren (falsche Zeilen bearbeiten oder löschen) und einen Kommentar schreiben; solange noch kein Lauf begonnen hat, wird die
+Auswahl dann neu ausgewertet. Eine schon festgehaltene Auswahl wird bei jedem Start erneut gegen Allowlist und Zugang geprüft.
+
+**Im Job.** Bei OpenAI bekommt der Container `-e PROVIDER=openai`, `-e MODEL=<modell>` und das Label `sf.provider=openai`, aber keinen
+Claude-Zugang. Ohne `PROVIDER` (Claude) bleiben die Argumente unverändert. `image/entrypoint.sh` lehnt unbekannte Anbieter ab und bricht bei
+`openai` mit klarer Meldung ab (Exit-Code 3, Meldung in `/work/openai.err`), solange der OpenAI-Arbeiter nicht angebunden ist.
+
+### Config
+
+| Feld | Bedeutung |
+|---|---|
+| `openai.models` | Allowlist der OpenAI-Modelle, die ein Issue wählen darf. Leer oder fehlend: jede OpenAI-Auswahl wird abgelehnt. |
+| `openai.defaultModel` | Modell ohne `factory-model`; muss in `openai.models` stehen. |
+| `openaiKeyFile` | Zugangsdatei mit dem Schlüssel (Standard `/etc/software-factory/openai.key`). Vor dem Start wird geprüft, ob sie existiert und lesbar ist (Rechteprüfung 0600: #9). |
+
+Im Code gibt es **keine** Modell-Voreinstellung: Ohne diese Felder bleibt OpenAI abgelehnt, bis der Betreiber sie setzt.
+Vorschlag in `factory.config.example.json` (Beleg: offizielle Modellübersicht https://developers.openai.com/api/docs/models, abgerufen am 06.12.2026):
+`gpt-6.2-astra` („If you're not sure where to start, use GPT-6.2 Astra, our flagship model for complex reasoning and coding.“) als Standard,
+zusätzlich `gpt-6.2-sol` („Our go-to model for everyday work, from coding to powering agents at scale.“). Laut Seite unterstützen beide
+Function Calling und die Responses API. Vor der Aktivierung erneut gegen die Modellübersicht prüfen.
 
 ## Einen Anbieter ergänzen
 
