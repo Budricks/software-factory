@@ -1,0 +1,12 @@
+diff --git a/version.mjs b/version.mjs
+index 9bd91b1..8cd6932 100644
+--- a/version.mjs
++++ b/version.mjs
+@@ -15,6 +15,6 @@ export function describeVersion(input) {
+   if (input.reachable && input.behind > 0) {
+     return { status: 'updates-available', text: `${input.name}: ${input.behind} neue Commits` };
+   }
+-  if (input.reachable) return { status: 'current', text: `${input.name}: aktuell` };
++  if (input.behind === 0) return { status: 'current', text: `${input.name}: aktuell` };
+   return { status: 'unknown', text: `${input.name}: Stand unbekannt` };
+ }

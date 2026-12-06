@@ -20,6 +20,18 @@ Arbeitszweig: `codex/factory-upstream-maintenance`, Ausgangspunkt `dd5a26b45b2d8
 - Starter Kit: angepasster eingebetteter Bestand, ursprünglicher Import-Commit nicht belegt. Beobachtungsbasis `21a97bb597aab7f0376fe82eb7db9e7e17d455c3`, ausdrücklich kein Nachweis inhaltlicher Gleichheit.
 - Factory Template: `e44c850e3130636d0d3574d1aa407a7d9a2c76ff`, nur Vorlage für neue Projekte.
 
+## Praktischer Nutzen des Pocock-Updates
+
+Der Vergleich `d653911…` → `f72828b…` enthält 28 Commits einschließlich Zusammenführungen und Dokumentationskorrekturen, nicht 28 neue Funktionen. Für die Factory relevant:
+
+- `code-review` prüft zusätzlich staged/unstaged Änderungen und neue, nicht ignorierte Dateien. Unfertig eingecheckte Arbeit fällt dadurch nicht aus dem Vergleich.
+- `implement` lädt zum Ticket dessen Spezifikation und hält die Umsetzung vor dem Review als Commit fest.
+- `implement-spec` aktualisiert die PR-Beschreibung und veröffentlicht Reviewberichte; die Factory erhält dabei ihre eigenen Freigabetore.
+- `implement-spec` delegiert auch Fehlersuche. Das soll den Kontext des Koordinators erhalten; die Wirkung ist nicht durch deterministische Tests belegt. Unsere Vorgabe beschränkt diese Delegation auf den Claude-Weg.
+- Klarere Ticket-Elternverweise, Beziehungen im Fachglossar und datierte Übergaben verbessern die Nachvollziehbarkeit.
+
+Der lesende Wochencheck und der feste Review-Vergleichspunkt sind unsere Ergänzungen. Das upstream vorgesehene Löschen abgelöster Architekturentscheidungen übernehmen wir nicht; die Historie bleibt erhalten. Der neue Entwurf `perfect-docs` liegt außerhalb der installierten Skill-Gruppen.
+
 ## Abnahmekriterien
 
 1. Fremde Skills bleiben unverändert am vollständigen Commit gepinnt. Keine Installation unter den persönlichen Skill-/Plugin-Orten der Macs.
@@ -68,6 +80,22 @@ Diese Prüfung verwendet den echten Entrypoint, `factory-verify` und `factory-re
 - Produktionskontrolle: Studio-Quellstand weiterhin `4c3765b0ccf15bd5cba7bba4639b8ddf93852920`, bisheriger Pocock-Pin `d653911…`; beobachteter laufender Auftrag weiterhin auf Image `c71e4868…`. Keine Produktionskonfiguration geändert und kein Dienst neu gestartet.
 
 Diese Datei ist keine Betriebsfreigabe.
+
+### Echter Codex-Pilot auf ausdrücklichen Wunsch
+
+Thomas, 06.12.2026: „Ja mach einen Lauf, allerdings mit Codex und nicht mit Claude.“
+
+Durchgeführt als echte Codex-Agentenarbeit dieser Desktop-Sitzung, mit den unveränderten Pocock-Dateien `implement`, `tdd` und `code-review` am Zielpin. Kein simuliertes Modell und kein Claude-Aufruf. Die Skill-Dateien wurden vollständig gelesen; ein nicht vorhandenes Skill-Werkzeug wurde nicht simuliert. Der Factory-OpenAI-Worker verwendet eigene Phasen ohne Pocock-Skills und wäre daher kein Nachweis dieser Skill-Änderungen gewesen.
+
+- Lokales synthetisches Repo ohne Remote: `/tmp/factory-codex-pilot-20261206/repo`; Baseline `a3e68c01edd947d780bb2b8d02d0c1af7877b9a1`, Umsetzung `e189dc1e5755b25c8578e0524b79e6ea2244f902`. Kleine reine Funktion für Versionsmeldungen; Spezifikation und Standardzweig unverändert.
+- Ersteller las Ticket und vollständige Spezifikation, meldete sieben beobachtete Rot→Grün-Zyklen und hielt die Umsetzung vor dem Review als Commit fest. Abschließend **9/9 Tests bestanden**, von unabhängiger Spec-Prüfung erneut bestätigt.
+- Original-Reviewverfahren mit zwei frischen parallelen Codex-Prüfern: **Standards 0 Befunde, Spec 0 Befunde**. Der Ersteller nahm seine Arbeit nicht selbst ab.
+- Getrennte Blindprobe unter `/tmp/factory-codex-pilot-20261206/probe`: absichtlich eine tracked/uncommitted Änderung und eine untracked Zusatzdatei eingeführt. Zwei neue Prüfer erhielten keine Soll-Fundliste. Die Spec-Achse fand den falschen `current`-Status bei `reachable:false, behind:0` sowie den zusätzlichen nicht beauftragten Export. Die Standards-Achse fand im neuen Dateicode Mutation, Typumwandlung und fehlende Typfehler; zwei weitere Hinweise wurden ausdrücklich als Heuristik bezeichnet. **8/9 Tests** in der absichtlich fehlerhaften Kopie; die neue Datei wurde inhaltlich geprüft, obwohl sie nicht von den vorhandenen Funktionstests importiert wird.
+- Die fehlerhafte Probe bleibt getrennt; keine Reparatur und keine Übernahme dieser Defekte in den sauberen Stand. Kein Produktionszugriff, kein Push aus dem Pilotrepo, keine Installation.
+
+Belege: [Quellstände und Prüfsummen](evidence/2026-12-06-upstream/codex-pilot/manifest.json), [Auftrag](evidence/2026-12-06-upstream/codex-pilot/SPEC.md), [Umsetzung](evidence/2026-12-06-upstream/codex-pilot/version.mjs), [Tests](evidence/2026-12-06-upstream/codex-pilot/clean-tests.txt), [absichtliche Arbeitsbaumänderung](evidence/2026-12-06-upstream/codex-pilot/probe-tracked.diff), [absichtliche neue Datei](evidence/2026-12-06-upstream/codex-pilot/probe-untracked.mjs).
+
+**Urteil und Grenzen:** Der begrenzte echte Codex-Skillpilot ist bestanden. Er belegt an dieser Aufgabe Umsetzung, unabhängige Prüfung und die inhaltliche Erfassung uncommitteter/neuer Dateien. Er ist kein vollständiger Factory-Lauf, kein Codex-CLI-Lauf, kein Claude-Nachweis und kein Test echter GitHub-PR-Übergänge oder der `implement-spec`-Delegation. Die Codex-Sitzung hatte keine technisch vollständige Gesamtsandbox; Trennung erfolgte über das lokale Testrepo ohne Remote, synthetische Daten und begrenzte Agentenaufträge. Keine allgemeine Zuverlässigkeits- oder Produktivfreigabe ableiten.
 
 ## Bedienung des Versionschecks
 

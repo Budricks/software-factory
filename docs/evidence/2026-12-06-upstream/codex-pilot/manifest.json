@@ -1,0 +1,19 @@
+{
+  "baseline": "a3e68c01edd947d780bb2b8d02d0c1af7877b9a1",
+  "implementation": "e189dc1e5755b25c8578e0524b79e6ea2244f902",
+  "pocock": "f72828b1963140a33111a18bb3c4c64ebac305bc",
+  "runtime": "Codex agents in this desktop session; not codex CLI or Factory OpenAI worker",
+  "cleanTestExitCode": 0,
+  "files": {
+    "SPEC.md": "72629739c0cd4c47756d98665cdac4dedab080184e662b2507f48a9f543570d9",
+    "STANDARDS.md": "77cddf7a45bec9c00708c0dc7cca71d9bc2c414e7f1b485935ec4a3fad886022",
+    "TICKET.md": "2be8863bf55dc8691c6869fcd76c2980d04688ce6f8a9a36a5a28d74c0c75e9a",
+    "baseline-version.txt": "435a35be673e2447a19613f2b686f9192cb5914c2579a2d2660a69f1e232fa80",
+    "clean-tests.txt": "997d4942bc8919b52fbf3a6541e130a29677e08a4cd3b4b5e6d15e96cf8fbf4b",
+    "probe-tests.txt": "21898fc1ccd3e8ef464a2020af36a67edfb299eac6b94e4478ee9e9a79f2f24a",
+    "probe-tracked.diff": "aed7589dc76728d88ca7859f797f06c9ccd69fa314c54c6fe27a2496cd81f00c",
+    "probe-untracked.mjs": "92546048c32a8bd2fa3b48052fa369ec768de5f1ecacfdffecdd506503a77a7c",
+    "version.mjs": "338c799b2684696ed2e1938d1fcaa70b73c86ae7e34d9ad908b8fdc60c685515",
+    "version.test.mjs": "635c65a24e0ae275f5a6117c8f5d31df058e3936f03a977b2df086df55b59846"
+  }
+}
