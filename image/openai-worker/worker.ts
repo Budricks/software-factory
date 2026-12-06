@@ -7,7 +7,7 @@
 // Damit Reasoning-Modelle ihre Denkschritte über `store: false` hinweg behalten, fordern wir
 // `include: ["reasoning.encrypted_content"]` an und reichen die Reasoning-Elemente unverändert zurück.
 //
-// Grenzen (jede mit benannter Abbruchursache `errorKind`): maxSteps → "max_steps", maxDurationMs → "timeout",
+// Grenzen (jede mit benannter Abbruchursache `stopReason`): maxSteps → "max_steps", maxDurationMs → "timeout",
 // maxTotalTokens → "token_budget". Zeit pro Werkzeug (toolTimeoutMs) und Ausgabelänge pro Werkzeugergebnis
 // (maxToolOutputChars) beenden den Lauf nicht, sondern werden dem Modell im Werkzeugergebnis gemeldet.
 
@@ -41,20 +41,35 @@ export type WorkerOptions = {
   resultFile?: string;         // RunResult als JSON
 };
 
+// Ergebnisformat = `RunResult` des Anbietervertrags (runner/provider.ts, #5), strukturell gleich gehalten statt
+// importiert, weil nur image/ ins Container-Image kopiert wird. Zusätzliche Felder: `stopReason` (benannte
+// Abbruchursache) sowie `reasoningTokens`/`totalTokens` in der Nutzung.
+// Hinweis zur Normalisierung (#10): `inputTokens` ist wie von OpenAI gemeldet INKLUSIVE der gecachten Tokens
+// (`cacheReadTokens` ist ein Anteil davon); `reasoningTokens` ist ein Anteil von `outputTokens`.
 export type Usage = {
-  inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null;
+  inputTokens: number | null; outputTokens: number | null;
+  cacheReadTokens: number | null; cacheWriteTokens: number | null; // Cache-Schreiben meldet OpenAI nicht → null
   reasoningTokens: number | null; totalTokens: number | null;
 };
-export type ErrorKind = "max_steps" | "timeout" | "token_budget" | "api_error" | "incomplete" | "bad_response";
+/** Grobe Fehlerart wie im Anbietervertrag (#5). */
+export type ErrorKind = "access" | "rate_limit" | "model" | "api" | "timeout" | "other";
+/** Benannte Ursache, warum der Lauf endete. */
+export type StopReason = "completed" | "max_steps" | "timeout" | "token_budget" | "api_error" | "incomplete" | "bad_response";
 export type RunResult = {
   isError: boolean;
-  resultText: string;
-  turns: number;               // API-Aufrufe
-  durationMs: number;
-  usage: Usage;
-  costUsd: number | null;      // die Responses API meldet keine Kosten → immer null (unbekannt)
+  resultText: string | null;
+  turns: number | null;        // API-Aufrufe
+  durationMs: number | null;
+  usage: Usage | null;         // null = unbekannt (mind. ein Aufruf ohne Verbrauchsangabe)
+  costUsd: number | null;      // die Responses API meldet keine Kosten → immer null (unbekannt, nie geschätzt)
   reportedModel: string | null;
   errorKind?: ErrorKind;
+  errTail: string;
+  stopReason: StopReason;
+};
+
+const ERROR_KIND: Record<Exclude<StopReason, "completed">, ErrorKind> = {
+  max_steps: "other", token_budget: "other", incomplete: "other", timeout: "timeout", api_error: "api", bad_response: "api",
 };
 
 const DEFAULT_BASE_URL = "https://api.openai.com";
@@ -90,9 +105,10 @@ function addUsage(acc: Acc, u: any) {
 }
 
 /** Fehlt bei einem Aufruf der Verbrauch, ist die Summe unbekannt (null) – nie 0. */
-function finalUsage(acc: Acc, turns: number): Usage {
-  if (acc.unknown || turns === 0) return { inputTokens: null, cachedInputTokens: null, outputTokens: null, reasoningTokens: null, totalTokens: null };
-  return { inputTokens: acc.input, cachedInputTokens: acc.cached, outputTokens: acc.output, reasoningTokens: acc.reasoning, totalTokens: acc.total };
+function finalUsage(acc: Acc, turns: number): Usage | null {
+  if (acc.unknown || turns === 0) return null;
+  return { inputTokens: acc.input, outputTokens: acc.output, cacheReadTokens: acc.cached, cacheWriteTokens: null,
+    reasoningTokens: acc.reasoning, totalTokens: acc.total };
 }
 
 function outputText(resp: any): string {
@@ -122,17 +138,20 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   let reportedModel: string | null = null;
   let lastText = "";
 
-  const finish = (r: { isError: boolean; resultText: string; errorKind?: ErrorKind }): RunResult => {
+  const finish = (stopReason: StopReason, resultText: string): RunResult => {
+    const isError = stopReason !== "completed";
     const result: RunResult = {
-      isError: r.isError, resultText: r.resultText, turns, durationMs: Date.now() - started,
+      isError, resultText, turns, durationMs: Date.now() - started,
       usage: finalUsage(acc, turns), costUsd: null, reportedModel,
-      ...(r.errorKind ? { errorKind: r.errorKind } : {}),
+      ...(stopReason !== "completed" ? { errorKind: ERROR_KIND[stopReason] } : {}),
+      errTail: isError ? resultText.slice(-1500) : "",
+      stopReason,
     };
     log({ type: "result", ...result });
     if (opts.resultFile) writeFileSync(opts.resultFile, JSON.stringify(result, null, 2) + "\n");
     return result;
   };
-  const fail = (errorKind: ErrorKind, text: string) => finish({ isError: true, errorKind, resultText: text });
+  const fail = (reason: Exclude<StopReason, "completed">, text: string) => finish(reason, text);
 
   log({ type: "start", model: opts.model, baseUrl, limits });
 
@@ -193,7 +212,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     if (resp.status === "incomplete") {
       return fail("incomplete", `Antwort unvollständig: ${resp.incomplete_details?.reason ?? "unbekannt"}`);
     }
-    if (calls.length === 0) return finish({ isError: false, resultText: outputText(resp) });
+    if (calls.length === 0) return finish("completed", outputText(resp));
 
     // Antwortelemente unverändert anhängen, dann je call_id das Ergebnis (Reihenfolge wie vom Modell geliefert)
     input.push(...resp.output);

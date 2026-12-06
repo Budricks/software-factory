@@ -55,7 +55,9 @@ test("mehrstufig: liest, ändert, testet und antwortet abschließend", async () 
     assert.equal(r.turns, 4);
     assert.equal(r.reportedModel, "gpt-test-2026-05-01");
     assert.equal(r.costUsd, null);
-    assert.deepEqual(r.usage, { inputTokens: 530, cachedInputTokens: 50, outputTokens: 62, reasoningTokens: 4, totalTokens: 592 });
+    assert.deepEqual(r.usage, { inputTokens: 530, outputTokens: 62, cacheReadTokens: 50, cacheWriteTokens: null, reasoningTokens: 4, totalTokens: 592 });
+    assert.equal(r.stopReason, "completed");
+    assert.equal(r.errTail, "");
     assert.equal(api.calls, 4);
     // Ergebnis im Repo nachweisbar
     assert.equal(readFileSync(join(work, "greet.js"), "utf8"), 'module.exports = () => "hallo welt";\n');
@@ -183,7 +185,8 @@ test("Schrittgrenze beendet den Lauf mit Ursache max_steps", async () => {
   await withApi([loop, loop, loop, loop, loop], async (api, work) => {
     const r = await runWorker(base(api, work, { limits: { maxSteps: 3 } }));
     assert.equal(r.isError, true);
-    assert.equal(r.errorKind, "max_steps");
+    assert.equal(r.stopReason, "max_steps");
+    assert.equal(r.errorKind, "other");
     assert.match(r.resultText, /Schrittgrenze/);
     assert.equal(api.calls, 3);
     assert.equal(r.turns, 3);
@@ -195,9 +198,10 @@ test("Tokenbudget beendet den Lauf mit Ursache token_budget", async () => {
   await withApi([step, step, step, step], async (api, work) => {
     const r = await runWorker(base(api, work, { limits: { maxTotalTokens: 1200 } }));
     assert.equal(r.isError, true);
-    assert.equal(r.errorKind, "token_budget");
+    assert.equal(r.stopReason, "token_budget");
+    assert.equal(r.errorKind, "other");
     assert.equal(api.calls, 3);
-    assert.equal(r.usage.totalTokens, 1500);
+    assert.equal(r.usage?.totalTokens, 1500);
   });
 });
 
@@ -206,6 +210,7 @@ test("Gesamtlaufzeit beendet einen hängenden API-Aufruf mit Ursache timeout", a
     const t0 = Date.now();
     const r = await runWorker(base(api, work, { limits: { maxDurationMs: 300 } }));
     assert.equal(r.isError, true);
+    assert.equal(r.stopReason, "timeout");
     assert.equal(r.errorKind, "timeout");
     assert.ok(Date.now() - t0 < 2000);
   });
@@ -215,6 +220,7 @@ test("Gesamtlaufzeit greift auch während eines Werkzeugs", async () => {
   await withApi([respond([functionCall("run_command", { command: "sleep 5" }, "s")]), respond([message("nie")])], async (api, work) => {
     const t0 = Date.now();
     const r = await runWorker(base(api, work, { limits: { maxDurationMs: 400 } }));
+    assert.equal(r.stopReason, "timeout");
     assert.equal(r.errorKind, "timeout");
     assert.equal(api.calls, 1);
     assert.ok(Date.now() - t0 < 3000);
@@ -238,7 +244,7 @@ test("Zeit pro Werkzeug: Befehl wird abgebrochen und das dem Modell gemeldet", a
 test("fehlender Verbrauch bleibt unbekannt (null), nie 0", async () => {
   await withApi([respond([functionCall("list_files", { path: "." })], { usage: null }), respond([message("ok")])], async (api, work) => {
     const r = await runWorker(base(api, work));
-    assert.deepEqual(r.usage, { inputTokens: null, cachedInputTokens: null, outputTokens: null, reasoningTokens: null, totalTokens: null });
+    assert.equal(r.usage, null);
     assert.equal(r.costUsd, null);
   });
 });
@@ -246,7 +252,7 @@ test("fehlender Verbrauch bleibt unbekannt (null), nie 0", async () => {
 test("unvollständige Antwort endet mit Ursache incomplete", async () => {
   await withApi([respond([message("halb")], { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } })], async (api, work) => {
     const r = await runWorker(base(api, work));
-    assert.equal(r.errorKind, "incomplete");
+    assert.equal(r.stopReason, "incomplete");
     assert.match(r.resultText, /max_output_tokens/);
   });
 });
@@ -257,7 +263,7 @@ test("Ergebnisdatei im Anbietervertrag und Verlauf ohne Schlüssel", async () =>
     const r = await runWorker(base(api, work, { resultFile: join(out, "openai-result.json"), logFile: join(out, "openai.jsonl") }));
     const file = JSON.parse(readFileSync(join(out, "openai-result.json"), "utf8"));
     assert.deepEqual(file, JSON.parse(JSON.stringify(r)));
-    for (const k of ["isError", "resultText", "turns", "durationMs", "usage", "costUsd", "reportedModel"]) assert.ok(k in file, k);
+    for (const k of ["isError", "resultText", "turns", "durationMs", "usage", "costUsd", "reportedModel", "errTail", "stopReason"]) assert.ok(k in file, k);
     const log = readFileSync(join(out, "openai.jsonl"), "utf8");
     assert.ok(log.trim().split("\n").every((l) => JSON.parse(l)));
     assert.match(log, /"type":"tool"/);

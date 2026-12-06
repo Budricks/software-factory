@@ -68,7 +68,7 @@ test("CLI: Grenze erreicht → Exit-Code 1 und benannte Ursache in der Ergebnisd
     const r = await run(["--base-url", api.baseUrl, "--model", "m", "--work-dir", work, "--prompt-file", join(d, "prompt.md"),
       "--result-file", join(d, "r.json"), "--max-steps", "2", "--key-stdin"], KEY);
     assert.equal(r.code, 1);
-    assert.equal(JSON.parse(readFileSync(join(d, "r.json"), "utf8")).errorKind, "max_steps");
+    assert.equal(JSON.parse(readFileSync(join(d, "r.json"), "utf8")).stopReason, "max_steps");
   } finally { await api.close(); }
 });
 
