@@ -68,3 +68,18 @@ test("Textausgabe: unbekannte Werte heißen „unbekannt“, nicht 0", () => {
   assert.match(out, /Kosten-Schätzung\s+unbekannt/);
   assert.doesNotMatch(out, /OpenAI[^\n]*\n[^\n]*0,00 \$/);
 });
+
+test("Je Auftrag: Summe über Wiederaufnahmen, unvollständige Läufe gekennzeichnet", () => {
+  const partial = { ...openaiRun(3, usageOf(50, 5), 0.005), usageComplete: false };
+  const s = JSON.parse(stats([openaiRun(3, usageOf(100, 10), 0.01), partial, openaiRun(4, usageOf(10, 1), null), legacy]));
+  assert.equal(s.auftraege["a/b#3"].laeufe, 2);
+  assert.equal(s.auftraege["a/b#3"].tokens.usage.totalTokens, 165);
+  assert.equal(s.auftraege["a/b#3"].tokens.complete, false);
+  assert.equal(s.auftraege["a/b#3"].tokens.unknownParts, 1);
+  assert.equal(s.auftraege["a/b#3"].kostenSchaetzungUsd.value, 0.015);
+  assert.equal(s.auftraege["a/b#4"].tokens.complete, true);
+  assert.equal(s.auftraege["a/b#1"].tokens.usage, null); // Altzeile ohne job-Feld: Repo#Issue
+  assert.equal(s.anbieter.openai.tokens.complete, false);
+  const out = stats([openaiRun(3, usageOf(100, 10), 0.01), partial], []);
+  assert.match(out, /a\/b#3\s+2 Läufe · OpenAI · mind\. 165 Tokens \(unvollständig\)/);
+});

@@ -553,7 +553,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const usageReport = {
     provider: provider.id, requestedModel, reportedModel: result.reportedModel,
     job: `${c.repo}#${c.issue}`, runId: `${c.name}@${c.startedAt}`,
-    usage: result.usage, costEstimateUsd: estimate?.costEstimateUsd ?? null,
+    usage: result.usage, usageComplete: result.usage !== null && result.usageComplete !== false,
+    costEstimateUsd: estimate?.costEstimateUsd ?? null,
     ...(estimate ? { priceModel: estimate.priceModel, priceSource: estimate.priceSource, priceDate: estimate.priceDate } : {}),
     ...(result.errorKind ? { errorKind: result.errorKind } : {}),
   };

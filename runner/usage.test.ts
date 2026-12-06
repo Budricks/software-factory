@@ -76,6 +76,11 @@ test("Aggregation über Wiederaufnahmen: Claude-Läufe ohne Reasoning-Angabe sin
 });
 
 test("Aggregation: nichts bekannt → unbekannt (null), nie 0", () => {
+  // Ein Teil, der selbst unvollständig ist (usageComplete: false), macht die Summe unvollständig
+  const part = sumUsage([call(100, 0, 10, 4), call(300, 100, 30, 0)], [false, true]);
+  assert.equal(part.complete, false);
+  assert.equal(part.unknownParts, 1);
+  assert.equal(part.usage?.inputTokens, 400);
   assert.deepEqual(sumUsage([null, null]), { usage: null, complete: false, parts: 2, unknownParts: 2 });
   assert.deepEqual(sumUsage([]), { usage: null, complete: false, parts: 0, unknownParts: 0 });
 });

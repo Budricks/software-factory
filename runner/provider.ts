@@ -35,6 +35,8 @@ export type RunResult = {
   turns: number | null;
   durationMs: number | null;
   usage: Usage | null;
+  /** false: usage ist nur eine Untergrenze (ein Teil des Laufs ohne Verbrauchsangabe). Fehlt: vollständig, sofern usage bekannt */
+  usageComplete?: boolean;
   /** Nur ein tatsächlich gemeldeter Betrag, nie geschätzt */
   costUsd: number | null;
   /** Modell laut Anbieter (kann vom gewünschten abweichen) */
@@ -185,6 +187,7 @@ const openai: Provider = {
       turns: num(r.turns),
       durationMs: num(r.durationMs),
       usage: fromWorkerUsage(r.usage),
+      ...(r.usageComplete === false ? { usageComplete: false } : {}),
       costUsd: null, // Die Responses API meldet keine Kosten; Schätzungen stehen getrennt (usage.ts, estimateCost)
       reportedModel: typeof r.reportedModel === "string" ? r.reportedModel : null,
       ...(isError ? { errorKind: ERROR_KINDS.includes(r.errorKind) ? r.errorKind as ErrorKind : "other" as const } : {}),

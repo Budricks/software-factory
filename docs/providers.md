@@ -206,6 +206,9 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
 **Unbekannt bleibt unbekannt.** Fehlende Werte sind `null`, nie 0. Summen über mehrere Aufrufe oder Läufe eines Auftrags (Wiederaufnahmen)
 bilden die Summe der bekannten Werte und sind mit `complete: false` gekennzeichnet, sobald ein Teil fehlt (dann ist die Summe eine Untergrenze).
 Ein Feld, das ein Anbieter grundsätzlich nicht meldet (z. B. Reasoning bei Claude), bleibt `null`, ohne die Summe unvollständig zu machen.
+Der OpenAI-Arbeiter behält bei einem Aufruf ohne Verbrauchsangabe die Summe der übrigen Aufrufe und meldet `usageComplete: false`
+(plus `usageParts`/`usageUnknownParts`); erst wenn kein Aufruf etwas meldet, ist `usage` `null`. Der Runner übernimmt das als Feld
+`usageComplete` in `metrics.jsonl` und `runs/*.json`.
 
 **Kostenschätzung nur mit Preistabelle.** Im Code stehen keine Preise. Der Betreiber kann in der Config eine Tabelle pflegen
 (USD je 1 Mio. Tokens, Schlüssel = Modellname wie gemeldet oder wie angefordert):
@@ -221,7 +224,8 @@ Einträge ohne `source` oder `date` werden ignoriert. Es wird nur geschätzt, we
 `cachedInputPerMTok`, Cache-Schreiben nur mit `cacheWritePerMTok`); sonst ist `costEstimateUsd` `null`. Reasoning wird als Ausgabe berechnet.
 Eine Schätzung ist keine Abrechnung und wird nie in `costUsd` geschrieben.
 
-**Auswertung.** `factory-stats` zeigt Läufe, Modelle, Tokens, gemeldete Kosten und Schätzung **je Anbieter** (`--json`: Feld `anbieter`).
+**Auswertung.** `factory-stats` zeigt Läufe, Modelle, Tokens, gemeldete Kosten und Schätzung **je Anbieter** (`--json`: Feld `anbieter`)
+und **je Auftrag** (Feld `job`, Summe über alle Läufe und Wiederaufnahmen; `--json`: Feld `auftraege`).
 Altzeilen ohne `provider` zählen als Claude, ohne `usage` als „unbekannt“. Teilsummen erscheinen als „mind. …“ bzw. „unvollständig“.
 
 ## Phasen mit OpenAI (#11)

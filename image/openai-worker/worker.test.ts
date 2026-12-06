@@ -241,11 +241,22 @@ test("Zeit pro Werkzeug: Befehl wird abgebrochen und das dem Modell gemeldet", a
 
 // ---------- Verbrauch, Ergebnisdatei, Verlauf ----------
 
-test("fehlender Verbrauch bleibt unbekannt (null), nie 0", async () => {
-  await withApi([respond([functionCall("list_files", { path: "." })], { usage: null }), respond([message("ok")])], async (api, work) => {
+test("fehlender Verbrauch eines Aufrufs: bekannte Summen bleiben, als unvollständig gekennzeichnet; ganz ohne Angabe null, nie 0", async () => {
+  await withApi([respond([functionCall("list_files", { path: "." })], { usage: null }), respond([message("ok")], { usage: usage(30, 4) })], async (api, work) => {
+    const r = await runWorker(base(api, work));
+    assert.equal(r.usage?.inputTokens, 30);
+    assert.equal(r.usage?.totalTokens, 34);
+    assert.equal(r.usageComplete, false);
+    assert.deepEqual([r.usageParts, r.usageUnknownParts], [2, 1]);
+    assert.equal(r.costUsd, null);
+  });
+  await withApi([respond([functionCall("list_files", { path: "." })], { usage: null }), respond([message("ok")], { usage: null })], async (api, work) => {
     const r = await runWorker(base(api, work));
     assert.equal(r.usage, null);
-    assert.equal(r.costUsd, null);
+    assert.equal(r.usageComplete, false);
+  });
+  await withApi([respond([message("ok")], { usage: usage(1, 1) })], async (api, work) => {
+    assert.equal((await runWorker(base(api, work))).usageComplete, true);
   });
 });
 

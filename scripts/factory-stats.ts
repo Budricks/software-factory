@@ -16,6 +16,8 @@ type Run = {
   t: string; repo: string; issue: number; phase: "check" | "build" | "accept"; mode?: string;
   status: string; seconds: number | null; turns: number | null; costUsd: number | null; model?: string;
   provider?: string; requestedModel?: string | null; reportedModel?: string | null; usage?: Usage | null; costEstimateUsd?: number | null;
+  /** false: usage des Laufs ist nur eine Untergrenze (ein Aufruf ohne Verbrauchsangabe) */
+  usageComplete?: boolean; job?: string;
 };
 
 const file = process.env.FACTORY_METRICS ?? "/var/lib/software-factory/metrics.jsonl";
@@ -64,7 +66,24 @@ const summary = {
   // Summe der gemeldeten Beträge; null, wenn kein Lauf einen gemeldet hat (unbekannt, nicht 0)
   kostenGegenwertUsd: sumKnown(runs.map((r) => r.costUsd)).value,
   anbieter: byProvider(),
+  auftraege: byJob(),
 };
+
+/** Verbrauch je Auftrag (`job`, sonst Repo#Issue), summiert über alle Läufe und Wiederaufnahmen. */
+function byJob() {
+  const groups = new Map<string, Run[]>();
+  for (const r of runs) { const j = r.job ?? `${r.repo}#${r.issue}`; groups.set(j, [...(groups.get(j) ?? []), r]); }
+  const out: Record<string, { laeufe: number; anbieter: string[]; tokens: ReturnType<typeof sumUsage>; kostenSchaetzungUsd: { value: number | null; complete: boolean } }> = {};
+  for (const [j, rs] of groups) {
+    const est = sumKnown(rs.map((r) => r.costEstimateUsd));
+    out[j] = {
+      laeufe: rs.length, anbieter: [...new Set(rs.map((r) => r.provider ?? "claude"))],
+      tokens: sumUsage(rs.map((r) => r.usage), rs.map((r) => r.usageComplete === false)),
+      kostenSchaetzungUsd: { ...est, value: est.value === null ? null : Math.round(est.value * 1e6) / 1e6 },
+    };
+  }
+  return out;
+}
 
 /** Verbrauch und Kosten je Anbieter, summiert über alle Läufe (auch Wiederaufnahmen). Unbekannte Teile → complete: false. */
 function byProvider() {
@@ -78,7 +97,7 @@ function byProvider() {
     for (const r of rs) { const m = r.requestedModel ?? r.model ?? "unbekannt"; modelle[m] = (modelle[m] ?? 0) + 1; }
     out[p] = {
       laeufe: rs.length, modelle,
-      tokens: sumUsage(rs.map((r) => r.usage)),
+      tokens: sumUsage(rs.map((r) => r.usage), rs.map((r) => r.usageComplete === false)),
       kostenGemeldetUsd: round(sumKnown(rs.map((r) => r.costUsd))),
       kostenSchaetzungUsd: round(sumKnown(rs.map((r) => r.costEstimateUsd))),
     };
@@ -123,5 +142,11 @@ for (const [p, a] of Object.entries(summary.anbieter)) {
   }
   console.log(`  Kosten gemeldet            ${amount(a.kostenGemeldetUsd)}${p === "claude" && a.kostenGemeldetUsd.value !== null ? "  · API-Preis-Gegenwert, läuft über dein Abo, zählt gegen dessen Limits" : ""}`);
   console.log(`  Kosten-Schätzung           ${amount(a.kostenSchaetzungUsd)}${a.kostenSchaetzungUsd.value !== null ? "  · Schätzung aus der Preistabelle der Config, keine Abrechnung" : ""}`);
+}
+console.log(`\nJe Auftrag (alle Läufe inkl. Wiederaufnahmen)`);
+for (const [j, a] of Object.entries(summary.auftraege)) {
+  const u = a.tokens.usage;
+  const tokens = !u ? UNKNOWN : `${a.tokens.complete ? "" : "mind. "}${tok(u.totalTokens)} Tokens${a.tokens.complete ? "" : " (unvollständig)"}`;
+  console.log(`  ${j.padEnd(26)} ${a.laeufe} Läufe · ${a.anbieter.map((p) => LABELS[p] ?? p).join("/")} · ${tokens} · Schätzung ${amount(a.kostenSchaetzungUsd)}`);
 }
 console.log("");

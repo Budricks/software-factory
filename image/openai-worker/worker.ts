@@ -82,7 +82,11 @@ export type RunResult = {
   resultText: string | null;
   turns: number | null;        // API-Aufrufe
   durationMs: number | null;
-  usage: Usage | null;         // null = unbekannt (mind. ein Aufruf ohne Verbrauchsangabe)
+  usage: Usage | null;         // Summe der gemeldeten Aufrufe; null = kein Aufruf hat Verbrauch gemeldet
+  /** false, sobald ein Aufruf keinen Verbrauch gemeldet hat: usage ist dann eine Untergrenze */
+  usageComplete: boolean;
+  usageParts: number;          // API-Aufrufe mit Antwort
+  usageUnknownParts: number;   // davon ohne Verbrauchsangabe
   costUsd: number | null;      // die Responses API meldet keine Kosten → immer null (unbekannt, nie geschätzt)
   reportedModel: string | null;
   errorKind?: ErrorKind;
@@ -121,11 +125,12 @@ export function resolveBaseUrl(baseUrl: string | undefined, env: NodeJS.ProcessE
 }
 
 // cached/reasoning: null, sobald ein Aufruf den Anteil nicht meldet (unbekannt statt 0)
-type Acc = { input: number; cached: number | null; output: number; reasoning: number | null; total: number; unknown: boolean };
+type Acc = { input: number; cached: number | null; output: number; reasoning: number | null; total: number; parts: number; unknownParts: number };
 
 function addUsage(acc: Acc, u: any) {
+  acc.parts++;
   if (!u || typeof u !== "object" || typeof u.input_tokens !== "number" || typeof u.output_tokens !== "number") {
-    acc.unknown = true;
+    acc.unknownParts++;
     return;
   }
   acc.input += u.input_tokens;
@@ -136,9 +141,9 @@ function addUsage(acc: Acc, u: any) {
   acc.total += typeof u.total_tokens === "number" ? u.total_tokens : u.input_tokens + u.output_tokens;
 }
 
-/** Fehlt bei einem Aufruf der Verbrauch, ist die Summe unbekannt (null) – nie 0. */
-function finalUsage(acc: Acc, turns: number): Usage | null {
-  if (acc.unknown || turns === 0) return null;
+/** Summe der gemeldeten Aufrufe. Hat kein Aufruf Verbrauch gemeldet, ist sie unbekannt (null) – nie 0. */
+function finalUsage(acc: Acc): Usage | null {
+  if (acc.parts === acc.unknownParts) return null;
   return { inputTokens: acc.input, outputTokens: acc.output, cacheReadTokens: acc.cached, cacheWriteTokens: null,
     reasoningTokens: acc.reasoning, totalTokens: acc.total };
 }
@@ -169,7 +174,7 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     if (opts.logFile) asUser(() => appendFileSync(opts.logFile!, line));
   };
 
-  const acc: Acc = { input: 0, cached: 0, output: 0, reasoning: 0, total: 0, unknown: false };
+  const acc: Acc = { input: 0, cached: 0, output: 0, reasoning: 0, total: 0, parts: 0, unknownParts: 0 };
   const input: any[] = [{ role: "user", content: opts.prompt }];
   let turns = 0;
   let retries = 0;
@@ -181,7 +186,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
     const resultText = clean(text);
     const result: RunResult = {
       isError, resultText, turns, durationMs: now() - started,
-      usage: finalUsage(acc, turns), costUsd: null, reportedModel,
+      usage: finalUsage(acc), usageComplete: acc.parts > 0 && acc.unknownParts === 0,
+      usageParts: acc.parts, usageUnknownParts: acc.unknownParts, costUsd: null, reportedModel,
       ...(stopReason !== "completed" ? { errorKind: kind ?? ERROR_KIND[stopReason] } : {}),
       errTail: isError ? resultText.slice(-1500) : "",
       stopReason, retries,

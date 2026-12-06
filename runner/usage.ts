@@ -73,9 +73,11 @@ export type UsageSum = {
   unknownParts: number;
 };
 
-export function sumUsage(list: (Usage | null | undefined)[]): UsageSum {
+export function sumUsage(list: (Usage | null | undefined)[], incomplete: boolean[] = []): UsageSum {
   const known = list.filter((u): u is Usage => !!u);
-  const unknownParts = list.length - known.length;
+  // Teile, die selbst nur eine Untergrenze sind (z. B. OpenAI-Lauf mit einem Aufruf ohne Verbrauch, usageComplete: false)
+  const partial = list.filter((u, i) => !!u && incomplete[i] === true).length;
+  const unknownParts = list.length - known.length + partial;
   if (known.length === 0) return { usage: null, complete: false, parts: list.length, unknownParts };
   let complete = unknownParts === 0;
   const usage = {} as Usage;

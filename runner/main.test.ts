@@ -237,13 +237,13 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
   // … plus Verbrauchsausweis (#10); ohne gemeldeten Verbrauch und ohne Preistabelle: unbekannt
   const { t, ...metric } = r.metric;
   assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus",
-    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, costEstimateUsd: null });
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null });
   const dataDir = join(r.dir, "..", "..");
   const runsDir = join(dataDir, "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.deepEqual(runs, { repo: "a/b", issue: 7, phase: "accept", mode: "new", exitCode: 0, status: "review", problem: null,
     reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
-    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, costEstimateUsd: null });
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
   assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
     status: "review", problem: null, minutes: 3, turns: 4, costUsd: 0.25 });
@@ -272,7 +272,7 @@ test("OpenAI-Lauf: Anbieter, angefordertes und gemeldetes Modell, Verbrauch und 
   const { t, ...metric } = r.metric;
   assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "check", mode: "new", status: "approved", exitCode: 0, seconds: 300, turns: 3, costUsd: null,
     model: "gpt-test", provider: "openai", requestedModel: "gpt-test", reportedModel: "gpt-test-2026-05-01", job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z",
-    usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 }, costEstimateUsd: null });
+    usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 }, usageComplete: true, costEstimateUsd: null });
   const runsDir = join(r.dir, "..", "..", "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.equal(runs.provider, "openai");
@@ -806,6 +806,13 @@ const oaiResult = (extra: Record<string, unknown> = {}) => JSON.stringify({ isEr
   costUsd: null, reportedModel: "gpt-test", usage: null, errTail: "", stopReason: "completed", ...extra });
 const oai = { container: { provider: "openai" as const, model: "gpt-test" }, config: { openai: { models: ["gpt-test"], defaultModel: "gpt-test" } } };
 const builtStatus = '{"status":"accepting","pr":"https://x/pull/1"}';
+
+test("OpenAI-Lauf mit unvollständigem Verbrauch: bekannte Summe bleibt, Metrik kennzeichnet ihn als unvollständig", async () => {
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}',
+    "openai-result.json": oaiResult({ usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 }, usageComplete: false }) }, 0, undefined, oai);
+  assert.equal(r.metric.usage.totalTokens, 12);
+  assert.equal(r.metric.usageComplete, false);
+});
 
 test("OpenAI-Bau: grüne Checks auf genau dem gepushten Commit → Abnahme", async () => {
   const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
