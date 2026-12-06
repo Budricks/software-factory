@@ -1,0 +1,92 @@
+#!/usr/bin/env node
+// Eigenständiger Einstieg des OpenAI-Arbeiters.
+//
+//   node image/openai-worker/main.ts --model <m> --prompt-file /work/prompt.md [--instructions-file <f>] \
+//     [--work-dir /work/repo] [--base-url <url>] [--result-file /work/openai-result.json] [--log-file /work/openai.jsonl] \
+//     [--max-steps N] [--max-duration-s S] [--tool-timeout-s S] [--max-tool-output ZEICHEN] [--max-tokens N] \
+//     [--tool-wrapper '<JSON-Array>'] [--pass-env NAME ...] --key-stdin   < schlüssel
+//
+// Der Schlüssel kommt ausschließlich über stdin (erste Zeile), nie über Argumente oder die Umgebung (#9).
+// Exit-Codes: 0 = erfolgreich, 1 = Lauf mit Fehler/Grenze beendet (Ergebnisdatei geschrieben), 2 = Aufruf-/Startfehler.
+
+import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { buildToolEnv } from "./exec.ts";
+import { DEFAULT_LIMITS, resolveBaseUrl, runWorker } from "./worker.ts";
+
+function die(msg: string): never {
+  process.stderr.write(`openai-worker: ${msg}\n`);
+  process.exit(2);
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+const num = (v: string | undefined, name: string, fallback: number, factor = 1): number => {
+  if (v === undefined) return fallback;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) die(`--${name} muss eine positive Zahl sein`);
+  return n * factor;
+};
+
+async function main() {
+  let values: Record<string, any>;
+  try {
+    ({ values } = parseArgs({
+      options: {
+        "model": { type: "string" }, "prompt-file": { type: "string" }, "instructions-file": { type: "string" },
+        "work-dir": { type: "string" }, "base-url": { type: "string" },
+        "result-file": { type: "string" }, "log-file": { type: "string" },
+        "max-steps": { type: "string" }, "max-duration-s": { type: "string" }, "tool-timeout-s": { type: "string" },
+        "max-tool-output": { type: "string" }, "max-tokens": { type: "string" },
+        "tool-wrapper": { type: "string" }, "pass-env": { type: "string", multiple: true },
+        "key-stdin": { type: "boolean" },
+      },
+      strict: true,
+    }));
+  } catch (e) { die((e as Error).message); }
+
+  if (!values["key-stdin"]) die("Schlüssel nur über stdin: --key-stdin angeben (Umgebungsvariablen werden bewusst nicht gelesen)");
+  if (!values.model) die("--model fehlt");
+  if (!values["prompt-file"]) die("--prompt-file fehlt");
+
+  let baseUrl: string;
+  try { baseUrl = resolveBaseUrl(values["base-url"]); } catch (e) { die((e as Error).message); }
+
+  const apiKey = (await readStdin()).split(/\r?\n/)[0].trim();
+  if (!apiKey) die("kein Schlüssel auf stdin erhalten");
+  delete process.env.OPENAI_API_KEY; // falls doch vorhanden: nicht weiterreichen
+
+  let wrapperPrefix: string[] = [];
+  if (values["tool-wrapper"]) {
+    try { wrapperPrefix = JSON.parse(values["tool-wrapper"]); } catch { die("--tool-wrapper muss ein JSON-Array sein"); }
+    if (!Array.isArray(wrapperPrefix) || !wrapperPrefix.every((x) => typeof x === "string")) die("--tool-wrapper muss ein JSON-Array aus Texten sein");
+  }
+
+  const read = (f: string) => { try { return readFileSync(f, "utf8"); } catch (e) { die(`${f} nicht lesbar: ${(e as NodeJS.ErrnoException).code}`); } };
+
+  const result = await runWorker({
+    baseUrl, apiKey, model: values.model,
+    prompt: read(values["prompt-file"]),
+    instructions: values["instructions-file"] ? read(values["instructions-file"]) : "",
+    workDir: values["work-dir"] ?? "/work/repo",
+    resultFile: values["result-file"] ?? "/work/openai-result.json",
+    logFile: values["log-file"] ?? "/work/openai.jsonl",
+    wrapperPrefix,
+    toolEnv: buildToolEnv(process.env, values["pass-env"] ?? []),
+    limits: {
+      maxSteps: num(values["max-steps"], "max-steps", DEFAULT_LIMITS.maxSteps),
+      maxDurationMs: num(values["max-duration-s"], "max-duration-s", DEFAULT_LIMITS.maxDurationMs, 1000),
+      toolTimeoutMs: num(values["tool-timeout-s"], "tool-timeout-s", DEFAULT_LIMITS.toolTimeoutMs, 1000),
+      maxToolOutputChars: num(values["max-tool-output"], "max-tool-output", DEFAULT_LIMITS.maxToolOutputChars),
+      maxTotalTokens: num(values["max-tokens"], "max-tokens", DEFAULT_LIMITS.maxTotalTokens),
+    },
+  });
+  process.stdout.write(`openai-worker: ${result.isError ? `Fehler (${result.errorKind})` : "fertig"} nach ${result.turns} Schritten\n`);
+  process.exit(result.isError ? 1 : 0);
+}
+
+main().catch((e) => die(`unerwarteter Fehler: ${(e as Error)?.message ?? e}`));
