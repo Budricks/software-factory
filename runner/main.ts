@@ -501,7 +501,11 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
+  // Der /work-Mount überlebt den Job. Vor docker run entfernen, auch wenn der nächste Entrypoint
+  // schon vor dem Arbeiter abbricht. openai.jsonl bleibt absichtlich als append-Verlauf erhalten.
+  const previous = ["status.json", "verify.json", "verify.md"];
+  if (sel.provider === "openai") previous.push("openai-result.json", "openai.err");
+  for (const f of previous) rmSync(join(dir, f), { force: true });
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
   // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
@@ -618,7 +622,9 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
   let problem = reason ?? null;
-  if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
+  if (!problem && !(status.status && endStates[c.phase].includes(status.status))) {
+    problem = c.exitCode === 0 ? "Der Lauf hat kein Ergebnis gemeldet." : `Der Lauf hat kein Ergebnis gemeldet (Exit-Code ${c.exitCode}).`;
+  }
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
   // Prüftore des OpenAI-Laufs (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
@@ -1291,6 +1297,6 @@ async function main() {
   }
 }
 
-export { finish, initBoard, resetBoardCache, tick }; // für Tests
+export { finish, launch, initBoard, resetBoardCache, tick }; // für Tests
 
 if ((import.meta as any).main) main();

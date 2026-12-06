@@ -132,6 +132,11 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   exit $CODE
 fi
 
+# Nur feste Schrittnamen in die auswertbare Fehlerdatei schreiben, keine Befehle, Argumente oder Rohlogs.
+if [ "$PROVIDER" = openai ]; then
+  trap 'rc=$?; append_err openai.err "Vorbereitungsschritt: $PREP_STEP (Exit-Code $rc)."; exit "$rc"' ERR
+fi
+PREP_STEP=workflow
 MODEL="${MODEL:-opus}"
 export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept = unabhängige Abnahme
 WORKFLOW="${WORKFLOW:-starter-kit}"
@@ -142,31 +147,45 @@ if [ -d "/factory/workflows/$WORKFLOW/skills" ]; then
   cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.claude/skills/"
 fi
 
+PREP_STEP=gh-auth
 gh auth setup-git >/dev/null
 GH_LOGIN=$(gh api user --jq .login)
 GH_ID=$(gh api user --jq .id)
+PREP_STEP=git-config
 git config --global user.name "$GH_LOGIN (Software Factory)"
 git config --global user.email "${GH_ID}+${GH_LOGIN}@users.noreply.github.com"
 git config --global init.defaultBranch main
 
+PREP_STEP=work-dir
 cd "$WORK_DIR"
 if [ ! -d repo/.git ]; then
+  PREP_STEP=clone
   log "Klone $REPO"
   gh repo clone "$REPO" repo -- --quiet
 fi
+PREP_STEP=repo-dir
 cd repo
+PREP_STEP=git-fetch
 git fetch --quiet origin
+PREP_STEP=gh-default-branch
 DEFAULT_BRANCH=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
+PREP_STEP=git-checkout
 if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
   git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
   # Die Abnahme startet immer mit genau dem gepushten Stand, ohne Reste früherer Läufe
-  if [ "$PHASE" = "accept" ]; then git reset --quiet --hard "origin/$BRANCH" && git clean -ffdxq; fi
+  if [ "$PHASE" = "accept" ]; then
+    PREP_STEP=git-reset
+    git reset --quiet --hard "origin/$BRANCH"
+    PREP_STEP=git-clean
+    git clean -ffdxq
+  fi
 else
   git checkout --quiet -B "$BRANCH" "origin/$DEFAULT_BRANCH"
 fi
 
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
 if [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
+  PREP_STEP=setup-config
   INSTALL=$(jq -r '.install // empty' .factory/setup.json)
   if [ -n "$INSTALL" ]; then
     log "Setup: $INSTALL"
@@ -176,6 +195,7 @@ fi
 
 export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
 # OpenAI-Vorbereitung (als pwuser) endet hier; den Arbeiter startet Stufe 2 oben (sie braucht den Standard-Branch)
+PREP_STEP=default-branch-datei
 if [ "$PROVIDER" = openai ]; then printf '%s\n' "$DEFAULT_BRANCH" > "$WORK_DIR/default-branch"; exit 0; fi
 MODE="${MODE:-new}"
 
