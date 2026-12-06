@@ -68,6 +68,8 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   if [ "$TEST_MODE" = 1 ]; then
     [ -n "${FACTORY_PLAYBOOK:-}" ] && PLAYBOOK="$FACTORY_PLAYBOOK"
     [ -n "${OPENAI_BASE_URL:-}" ] && EXTRA+=(--base-url "$OPENAI_BASE_URL")
+    # Ersatz für den /scenarios-Mount im Nachbau-Test (gesetzt nur, wenn der Lauf ihn laut docker-Argumenten hätte)
+    EXTRA+=(--pass-env FACTORY_SCENARIOS)
   fi
 
   set +e
@@ -75,16 +77,33 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   set -e
   [ $CODE -eq 0 ] || { append_err openai.err "Vorbereitung des Repos fehlgeschlagen (Exit-Code $CODE)."; exit $CODE; }
 
-  # Phasen-/Schrittanweisungen für den Arbeiter folgen (#11); bis dahin: Auftrag aus prompt.md, Playbook als Anweisungen.
-  log "Starte OpenAI-Arbeiter ($MODEL, Phase: ${PHASE:-build}) für $REPO#$ISSUE auf $BRANCH"
+  # Anweisungen für den Arbeiter (#11): keine Slash-Commands/Skills/Sub-Agents, sondern ausdrückliche Schritte je Phase
+  # (image/openai/). Auftrag = prompt.md + Phasenanweisung; Instruktionen = Playbook + OpenAI-Zusatz.
+  # Bau im Workflow pocock: ein Lauf mit ausdrücklicher Schrittfolge (statt mehrerer Claude-Aufrufe).
+  export PHASE="${PHASE:-build}"
+  FACTORY_DEFAULT_BRANCH=$(head -n 1 "$WORK_DIR/default-branch" 2>/dev/null | tr -cd 'a-zA-Z0-9._/-')
+  [ -n "$FACTORY_DEFAULT_BRANCH" ] || { append_err openai.err "Standard-Branch des Repos unbekannt. Der Lauf wird abgebrochen."; exit 1; }
+  export FACTORY_DEFAULT_BRANCH
+  OPENAI_DIR="$(dirname "$0")/openai"
+  case "$PHASE" in
+    check) STEP_FILE=check.md ;;
+    accept) STEP_FILE=accept.md ;;
+    *) if [ "$WORKFLOW" = pocock ]; then STEP_FILE=build-pocock.md; else STEP_FILE=build.md; fi ;;
+  esac
+  { cat "$WORK_DIR/prompt.md"; printf '\n\n'
+    sed -e "s|\$FACTORY_DEFAULT_BRANCH|$FACTORY_DEFAULT_BRANCH|g" -e "s|\$ISSUE|$ISSUE|g" "$OPENAI_DIR/$STEP_FILE"
+  } | "${DROP[@]}" tee "$WORK_DIR/openai-auftrag.md" >/dev/null
+  { cat "$PLAYBOOK"; printf '\n'; cat "$OPENAI_DIR/zusatz.md"; } | "${DROP[@]}" tee "$WORK_DIR/openai-anweisungen.md" >/dev/null
+
+  log "Starte OpenAI-Arbeiter ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW, Schritte: $STEP_FILE) für $REPO#$ISSUE auf $BRANCH"
   set +e
   printf '%s\n' "$OPENAI_KEY" | node --experimental-strip-types --no-warnings "$WORKER" \
-    --model "$MODEL" --prompt-file "$WORK_DIR/prompt.md" --instructions-file "$PLAYBOOK" --work-dir "$WORK_DIR/repo" \
+    --model "$MODEL" --prompt-file "$WORK_DIR/openai-auftrag.md" --instructions-file "$WORK_DIR/openai-anweisungen.md" --work-dir "$WORK_DIR/repo" \
     --result-file "$WORK_DIR/openai-result.json" --log-file "$WORK_DIR/openai.jsonl" \
     --tool-wrapper "$WRAPPER" "${FILE_USER[@]}" "${EXTRA[@]}" \
     --pass-env GH_TOKEN --pass-env REPO --pass-env ISSUE --pass-env BRANCH --pass-env MODEL --pass-env WORKFLOW \
     --pass-env PHASE --pass-env MODE --pass-env PROVIDER --pass-env FACTORY_WORK --pass-env NODE_PATH \
-    --pass-env PLAYWRIGHT_BROWSERS_PATH --key-stdin \
+    --pass-env PLAYWRIGHT_BROWSERS_PATH --pass-env FACTORY_DEFAULT_BRANCH --key-stdin \
     2> >("${DROP[@]}" tee -a "$WORK_DIR/openai.err" >&2)
   CODE=${PIPESTATUS[1]}
   set -e
@@ -136,8 +155,8 @@ if [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
 fi
 
 export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
-# OpenAI-Vorbereitung (als pwuser) endet hier; den Arbeiter startet Stufe 2 oben
-[ "$PROVIDER" = openai ] && exit 0
+# OpenAI-Vorbereitung (als pwuser) endet hier; den Arbeiter startet Stufe 2 oben (sie braucht den Standard-Branch)
+if [ "$PROVIDER" = openai ]; then printf '%s\n' "$DEFAULT_BRANCH" > "$WORK_DIR/default-branch"; exit 0; fi
 MODE="${MODE:-new}"
 
 # Playbook: eigenes pro Workflow, sonst das allgemeine

@@ -101,8 +101,8 @@ test("OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends
     assert.equal(api.calls, 2, r.out);
     // Der Schlüssel erreicht den API-Aufruf …
     assert.equal(api.requests[0].headers.authorization, `Bearer ${KEY}`);
-    assert.equal(api.requests[0].body.instructions, "Playbook für den Test.");
-    assert.equal(api.requests[0].body.input[0].content, "Prüfe die Umgebung.");
+    assert.ok(api.requests[0].body.instructions.startsWith("Playbook für den Test."));
+    assert.ok(api.requests[0].body.input[0].content.startsWith("Prüfe die Umgebung."));
     // … aber kein Werkzeug findet ihn
     const scan = api.requests[1].body.input.find((i: any) => i.type === "function_call_output")?.output ?? "";
     const toolHome = isRoot ? "/home/pwuser" : home;

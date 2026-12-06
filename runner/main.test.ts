@@ -754,3 +754,74 @@ test("Bestätigungskommentar verschiebt den Status-Marker nicht", () => {
   const i = issue([bot("<!-- software-factory:question:build -->\nFrage?"), confirmedOpenai]);
   assert.deepEqual(lastFactoryMarker(i), { status: "question", phase: "build" });
 });
+
+// ---------- OpenAI über alle Phasen (#11): gleiche Prüftore, technisch geprüft ----------
+
+const oaiRun = (phase: "check" | "build" | "accept") => dockerRunArgs(cfg({ model: "opus", ...openaiCfg() }), {
+  name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", dir: "/data/jobs/a__b__7", scen: "/data/scenarios/a__b__7", image: "img:1",
+}, { provider: "openai", model: "gpt-6.2-sol" }, {}).args;
+const mounts = (args: string[]) => args.flatMap((a, i) => args[i - 1] === "-v" ? [a] : []);
+
+test("OpenAI-Lauf: Prüfung schreibt Szenarien, Bau sieht /scenarios nicht, Abnahme nur lesend", () => {
+  assert.deepEqual(mounts(oaiRun("check")), ["/data/jobs/a__b__7:/work", "/data/scenarios/a__b__7:/scenarios"]);
+  assert.deepEqual(mounts(oaiRun("build")), ["/data/jobs/a__b__7:/work"]);
+  assert.ok(!oaiRun("build").join(" ").includes("scenarios"));
+  assert.deepEqual(mounts(oaiRun("accept")), ["/data/jobs/a__b__7:/work", "/data/scenarios/a__b__7:/scenarios:ro"]);
+});
+
+const oaiResult = (extra: Record<string, unknown> = {}) => JSON.stringify({ isError: false, resultText: "fertig", turns: 2, durationMs: 1000,
+  costUsd: null, reportedModel: "gpt-test", usage: null, errTail: "", stopReason: "completed", ...extra });
+const oai = { container: { provider: "openai" as const, model: "gpt-test" }, config: { openai: { models: ["gpt-test"], defaultModel: "gpt-test" } } };
+const builtStatus = '{"status":"accepting","pr":"https://x/pull/1"}';
+
+test("OpenAI-Bau: grüne Checks auf genau dem gepushten Commit → Abnahme", async () => {
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
+  const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+  assert.equal(r.metric.status, "accepting");
+  assert.equal(r.failedComment, "");
+});
+
+test("OpenAI-Bau: Checks auf anderer SHA, rot oder ohne verify.json → Fehlschlag", async () => {
+  for (const verify of [JSON.stringify({ sha: "0000000", ok: true, results: [{ name: "t", exit: 0 }] }),
+    JSON.stringify({ sha: headSha, ok: false, results: [{ name: "t", exit: 1 }] }), undefined]) {
+    const files: Record<string, string> = { "status.json": builtStatus, "openai-result.json": oaiResult() };
+    if (verify) files["verify.json"] = verify;
+    const r = await finishRun("build", files, 0, undefined, oai);
+    assert.equal(r.metric.status, "failed", String(verify));
+    assert.match(r.failedComment, /Checks/);
+  }
+});
+
+test("OpenAI-Bau: PR ändert die Spec → Fehlschlag (Spec-Schutz)", async () => {
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
+  respond = (cmd) => cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff" ? { out: "features/PROJ-1-x/spec.md\nsrc/a.ts\n" } : undefined;
+  let r;
+  try { r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai); }
+  finally { respond = null; }
+  assert.equal(r.metric.status, "failed");
+  assert.ok(r.failedComment.includes("spec.md"));
+});
+
+test("OpenAI-Läufe: Endstatus je Phase, fehlender Endstatus, Arbeiterfehler und Zeitlimit wie bei Claude", async () => {
+  assert.equal((await finishRun("check", { "status.json": '{"status":"approved"}', "openai-result.json": oaiResult() }, 0, undefined, oai)).metric.status, "approved");
+  assert.equal((await finishRun("accept", { "status.json": '{"status":"review"}', "openai-result.json": oaiResult() }, 0, undefined, oai)).metric.status, "review");
+  const wrong = await finishRun("accept", { "status.json": '{"status":"accepting"}', "openai-result.json": oaiResult() }, 0, undefined, oai);
+  assert.equal(wrong.metric.status, "failed");
+  assert.ok(wrong.failedComment.includes("kein Ergebnis"));
+  const err = await finishRun("check", { "status.json": '{"status":"approved"}', "openai-result.json": oaiResult({ isError: true, stopReason: "max_steps" }) }, 1, undefined, oai);
+  assert.equal(err.metric.status, "failed");
+  assert.ok(err.failedComment.includes("OpenAI"), err.failedComment);
+  const late = await finishRun("build", { "status.json": '{"status":"working"}', "openai-result.json": oaiResult() }, 137, "Zeitlimit von 90 Minuten überschritten.", oai);
+  assert.equal(late.metric.status, "failed");
+  assert.ok(late.failedComment.includes("Zeitlimit"));
+});
+
+test("OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlgeschlagen", async () => {
+  const r = await finishRun("build", { "status.json": '{"status":"working"}',
+    "openai-result.json": oaiResult({ isError: true, errorKind: "budget", stopReason: "api_error", resultText: "insufficient_quota" }) }, 1, undefined, oai);
+  assert.equal(r.metric.status, "paused");
+  assert.equal(r.metric.errorKind, "budget");
+  const labels = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit")?.cmd.join(" ") ?? "";
+  assert.ok(labels.includes("factory:paused"), labels);
+  assert.ok(r.failedComment.includes("pausiert"));
+});

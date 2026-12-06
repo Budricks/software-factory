@@ -1,0 +1,107 @@
+// OpenAI-Anweisungen je Phase/Bau-Schritt (#11): Der echte Entrypoint stellt für den OpenAI-Arbeiter Auftrag und Instruktionen
+// zusammen (prompt.md + Phasenanweisung, Playbook + OpenAI-Zusatz). Der Claude-Weg bleibt unverändert (Regressionstest).
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startFakeApi, respond, functionCall, message } from "../openai-worker/fake-api.ts";
+import { bareRepo, fakeGh, IMAGE_BIN, REPO_ROOT, runEntrypoint } from "./testkit.ts";
+
+const DIR = import.meta.dirname;
+const isRoot = process.getuid?.() === 0;
+const PHASE_FILES = ["check.md", "build.md", "build-pocock.md", "accept.md"];
+
+test("Phasenanweisungen setzen keine Claude-Slash-Commands, Skills oder Sub-Agents voraus", () => {
+  for (const f of PHASE_FILES) {
+    const t = readFileSync(join(DIR, f), "utf8");
+    assert.doesNotMatch(t, /(^|[\s`(])\/(to-tickets|implement-spec|implement|tdd|code-review|to-spec|grill-with-docs|write-spec)\b/m, f);
+    assert.doesNotMatch(t, /Skill `[a-z-]+` (aufrufen|verwenden)|Sub-Agent (starten|nutzen)|AskUserQuestion/i, f);
+    // ausführbar mit den Arbeiter-Werkzeugen: Meldungen laufen über run_command + factory-report
+    assert.match(t, /factory-report/, f);
+  }
+  const zusatz = readFileSync(join(DIR, "zusatz.md"), "utf8");
+  assert.match(zusatz, /Slash-Commands .* gibt es hier nicht/);
+  for (const tool of ["list_files", "read_file", "write_file", "edit_file", "run_command"]) assert.ok(zusatz.includes(tool), tool);
+  // Bau im Workflow pocock: ausdrückliche Schrittfolge in einem Lauf
+  const pocock = readFileSync(join(DIR, "build-pocock.md"), "utf8");
+  const order = ["gh issue view", "git commit", "git push", "factory-verify", "gh pr create", "factory-report built"].map((s) => pocock.indexOf(s));
+  assert.ok(order.every((i) => i >= 0), String(order));
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+});
+
+test("Dockerfile kopiert die OpenAI-Anweisungen neben den Entrypoint", () => {
+  assert.match(readFileSync(join(REPO_ROOT, "image", "Dockerfile"), "utf8"), /COPY image\/openai\/ \/factory\/openai\//);
+});
+
+type Case = { phase: string; workflow: string; mode: string; heading: RegExp; playbook: string };
+const CASES: Case[] = [
+  { phase: "check", workflow: "starter-kit", mode: "new", heading: /Anweisung für diesen Lauf: Prüfung/, playbook: join(REPO_ROOT, "playbooks", "factory.md") },
+  { phase: "build", workflow: "starter-kit", mode: "new", heading: /Anweisung für diesen Lauf: Bau \(OpenAI/, playbook: join(REPO_ROOT, "playbooks", "factory.md") },
+  { phase: "build", workflow: "pocock", mode: "rework", heading: /Bau im Workflow pocock/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") },
+  { phase: "accept", workflow: "pocock", mode: "new", heading: /Anweisung für diesen Lauf: Abnahme/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") },
+];
+
+for (const k of CASES) {
+  test(`OpenAI-Lauf ${k.phase}/${k.workflow}: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen`,
+    { skip: isRoot ? "als root nur im Job-Image (image/zugangstrennung-pruefen.sh)" : false }, async () => {
+    const d = mkdtempSync(join(tmpdir(), "sf-phase-"));
+    const work = join(d, "work"), home = join(d, "home");
+    for (const x of [work, home]) mkdirSync(x);
+    writeFileSync(join(work, "prompt.md"), "# Auftrag\n- Issue: #7\nAUFTRAG-AUS-PROMPT");
+    const gh = fakeGh(d, bareRepo(d));
+    const api = await startFakeApi([
+      respond([functionCall("run_command", { command: 'echo "base=$FACTORY_DEFAULT_BRANCH issue=$ISSUE phase=$PHASE"' }, "c1")]),
+      respond([message("fertig")]),
+    ]);
+    try {
+      const r = await runEntrypoint({
+        PATH: `${gh.bin}:${IMAGE_BIN}:${process.env.PATH}`, HOME: home, FACTORY_WORK: work,
+        REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: "gpt-test", PHASE: k.phase, MODE: k.mode, WORKFLOW: k.workflow,
+        PROVIDER: "openai", GH_TOKEN: "ghs_synthetisch", OPENAI_API_KEY: "sk-proj-SYNTHETISCH-phase-0000",
+        OPENAI_WORKER_TEST_MODE: "1", OPENAI_BASE_URL: api.baseUrl, FACTORY_PLAYBOOK: k.playbook,
+      });
+      assert.equal(r.code, 0, r.out);
+      const body = api.requests[0].body;
+      const playbook = readFileSync(k.playbook, "utf8");
+      assert.ok(body.instructions.startsWith(playbook), "Instruktionen beginnen mit dem Playbook");
+      assert.ok(body.instructions.includes(readFileSync(join(DIR, "zusatz.md"), "utf8").trim()), "OpenAI-Zusatz angehängt");
+      const input = body.input[0].content as string;
+      assert.ok(input.startsWith("# Auftrag\n- Issue: #7\nAUFTRAG-AUS-PROMPT"), input);
+      assert.match(input, k.heading);
+      assert.ok(!input.includes("$ISSUE") && !input.includes("$FACTORY_DEFAULT_BRANCH"), "Platzhalter ersetzt");
+      if (k.phase === "build") assert.ok(input.includes("factory/7") && input.includes("`main`"), input);
+      const out = api.requests[1].body.input.find((i: any) => i.type === "function_call_output")?.output ?? "";
+      assert.ok(out.includes(`base=main issue=7 phase=${k.phase}`), out);
+    } finally { await api.close(); }
+  });
+}
+
+test("Claude-Weg unverändert: ohne PROVIDER startet claude mit denselben Argumenten wie bisher", async () => {
+  const d = mkdtempSync(join(tmpdir(), "sf-claude-"));
+  const work = join(d, "work"), home = join(d, "home");
+  for (const x of [work, home]) mkdirSync(x);
+  writeFileSync(join(work, "prompt.md"), "CLAUDE-AUFTRAG");
+  const gh = fakeGh(d, bareRepo(d));
+  const argsFile = join(d, "claude-args");
+  writeFileSync(join(gh.bin, "claude"), `#!/usr/bin/env bash
+for a in "$@"; do printf '%s\\0' "$a"; done >> '${argsFile}'
+printf '\\n' >> '${argsFile}'
+echo '{"type":"result","result":"fertig","num_turns":1}'
+`);
+  chmodSync(join(gh.bin, "claude"), 0o755);
+  const r = await runEntrypoint({
+    PATH: `${gh.bin}:${IMAGE_BIN}:${process.env.PATH}`, HOME: home, FACTORY_WORK: work,
+    REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: "opus", PHASE: "check", MODE: "new", WORKFLOW: "starter-kit",
+    GH_TOKEN: "ghs_synthetisch", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-SYNTHETISCH",
+  });
+  assert.equal(r.code, 0, r.out);
+  const calls = readFileSync(argsFile, "utf8").split("\n").filter(Boolean).map((l) => l.split("\0").slice(0, -1));
+  const playbook = existsSync("/factory/workflows/starter-kit/playbook.md") ? "/factory/workflows/starter-kit/playbook.md" : "/factory/playbook.md";
+  assert.deepEqual(calls, [["-p", "CLAUDE-AUFTRAG", "--append-system-prompt-file", playbook, "--add-dir", "/factory/workflows",
+    "--model", "opus", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]]);
+  assert.equal(readFileSync(join(work, "claude.jsonl"), "utf8").trim(), '{"type":"result","result":"fertig","num_turns":1}');
+  // kein OpenAI-Arbeiter, keine OpenAI-Dateien
+  assert.ok(!readdirSync(work).some((f) => f.startsWith("openai")), readdirSync(work).join(","));
+});

@@ -144,7 +144,7 @@ Schlüssel nur den Prozess, der die API aufruft – nicht die Werkzeuge (Tests, 
 4. **Arbeiter** (`image/openai-worker/`): liest den Schlüssel nur von stdin und nutzt ihn nur im `Authorization`-Header. Jedes Werkzeug
    (`run_command`) startet über den Wrapper (`--tool-wrapper`, obiges `setpriv`) als `pwuser` mit einer explizit aufgebauten Umgebung:
    feste Grundwerte plus `--pass-env`-Namen (`GH_TOKEN`, `REPO`, `ISSUE`, `BRANCH`, `MODEL`, `WORKFLOW`, `PHASE`, `MODE`, `PROVIDER`,
-   `FACTORY_WORK`, `NODE_PATH`, `PLAYWRIGHT_BROWSERS_PATH`); Schlüsselnamen werden immer verworfen. Dateiwerkzeuge, Verlauf und
+   `FACTORY_WORK`, `FACTORY_DEFAULT_BRANCH`, `NODE_PATH`, `PLAYWRIGHT_BROWSERS_PATH`); Schlüsselnamen werden immer verworfen. Dateiwerkzeuge, Verlauf und
    Ergebnis laufen per `seteuid(pwuser)` (`--file-user`). Als root startet der Arbeiter nur mit Wrapper und Datei-Nutzer.
    Damit kann ein Werkzeug den Schlüssel weder aus seiner Umgebung noch aus `/proc/<pid>/environ|mem` des Arbeiters (fremde UID, nicht
    dumpbar) noch aus einer Datei lesen – er liegt in keiner.
@@ -217,6 +217,44 @@ Eine Schätzung ist keine Abrechnung und wird nie in `costUsd` geschrieben.
 
 **Auswertung.** `factory-stats` zeigt Läufe, Modelle, Tokens, gemeldete Kosten und Schätzung **je Anbieter** (`--json`: Feld `anbieter`).
 Altzeilen ohne `provider` zählen als Claude, ohne `usage` als „unbekannt“. Teilsummen erscheinen als „mind. …“ bzw. „unvollständig“.
+
+## Phasen mit OpenAI (#11)
+
+Ein OpenAI-Auftrag durchläuft dieselben Phasen wie ein Claude-Auftrag: **Prüfung → Bau → Abnahme**, jede ein eigener Container-Lauf.
+Der Entrypoint wählt den Arbeiter nach `PROVIDER` (fehlt die Variable: Claude, unverändert).
+
+**Anweisungen.** Claude-Slash-Commands, Skills und Sub-Agents werden für OpenAI nicht vorausgesetzt. Stattdessen liegen in `image/openai/`
+(im Image `/factory/openai/`) ausdrückliche Schrittfolgen, die mit den Arbeiter-Werkzeugen (Dateien + `run_command`) ausführbar sind:
+`check.md`, `build.md`, `build-pocock.md`, `accept.md` und `zusatz.md`. Der Entrypoint stellt daraus zusammen:
+
+| Arbeiter-Eingabe | Inhalt |
+|---|---|
+| Auftrag (`/work/openai-auftrag.md`) | `/work/prompt.md` + Phasenanweisung (`$ISSUE`, `$FACTORY_DEFAULT_BRANCH` ersetzt) |
+| Instruktionen (`/work/openai-anweisungen.md`) | Playbook des Workflows (bzw. Factory-Playbook) + `zusatz.md` (Slash-Commands/Skills/Sub-Agents gibt es nicht, Werkzeuge, Regeln) |
+
+Den Standard-Branch ermittelt die Vorbereitung (als `pwuser`, `gh repo view`) und legt ihn in `/work/default-branch`; Stufe 2 gibt ihn als
+`FACTORY_DEFAULT_BRANCH` an die Werkzeuge weiter.
+
+**Bau im Workflow pocock: ein Lauf.** Bei Claude ruft die Factory mehrere Befehle nacheinander auf. Für OpenAI gibt es genau einen
+Arbeiter-Aufruf mit ausdrücklicher Schrittfolge (Tickets lesen, umsetzen, committen, pushen, `factory-verify`, PR nach Vorlage,
+`factory-report built`). Begründung: ein Ergebnis (`openai-result.json`) und ein Verbrauch pro Lauf, die Grenzen des Arbeiters (Schritte,
+Zeit, Tokens) gelten für den ganzen Bau, und der Runner wertet den Lauf ohne Sonderfall aus. Neue Sub-Issues legt der OpenAI-Bau nicht an;
+gibt es keine, sind die User Stories der Spec die Arbeitsliste.
+
+**Technisch geprüfte Regeln (nicht nur per Prompt)** – für OpenAI dieselben wie für Claude:
+- `/scenarios` wird nur in der Prüfung (schreibend) und in der Abnahme (`:ro`) eingehängt, im Bau nicht (`dockerRunArgs`).
+- `finish()` wertet Endstatus, Fehlschlag, Zeitlimit und Budgetfehler (→ pausiert) über den Anbietervertrag aus; `checkBuild` verlangt
+  grünes `verify.json` mit genau der gepushten SHA und lehnt PRs ab, die die Spec ändern.
+- `factory-report` und `factory-verify` schreiben nach `$FACTORY_WORK` (Standard `/work`).
+
+**Tests.** `runner/main.test.ts` (Mounts je Phase, `finish`/`checkBuild` mit OpenAI-Ergebnisdatei), `image/openai/phasen.test.ts`
+(Zusammenstellung je Phase, keine Slash-Commands, Claude-Regression mit gefälschtem `claude`), `image/openai/nachbau-e2e.test.ts`
+(Nachbau-Ende-zu-Ende: temporäres Bare-Repo, gefälschtes `gh`, Responses-Nachbau mit Skript pro Phase, echter Entrypoint im Testmodus,
+echte `factory-report`/`factory-verify`/`dockerRunArgs`/`finish`; Gegenprobe mit abweichender SHA; kein Merge, kein Push auf `main`,
+alle Anfragen nur an den Nachbau).
+
+**Grenzen.** Ob ein echtes Modell den Anweisungen zuverlässig folgt, prüft der Nachbau nicht (die Modellantworten sind geskriptet).
+Die schreibgeschützte Abnahme ist im Test per Dateirechten nachgestellt (ohne root); im Betrieb erzwingt sie `docker -v …:ro`.
 
 ## Einen Anbieter ergänzen
 
