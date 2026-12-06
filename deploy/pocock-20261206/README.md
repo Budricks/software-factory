@@ -1,6 +1,6 @@
 # Factory-Pocock-20261206-R1 — konkrete Übernahme und Rückweg
 
-Status: vorbereitet, nicht produktiv freigegeben oder umgestellt. Auftrag Thomas am 06.12.2026: „Dann bereite jetzt bitte die produktive Übernahme mit Rückweg vor. Umstellen erst, wenn ich den konkreten Stand freigegeben habe.“
+Status: R1 am 06.12.2026 ausdrücklich freigegeben, noch nicht umgestellt. Thomas wählte: „Freigeben: Diesen geprüften Stand anschließend Schritt für Schritt übernehmen.“ Freigabe bindet unverändert den unten genannten Stand und das Manifest. Vor der Ausführung laufen noch Entscheidungs-Eingang #155 und Factory #25; deren regulärer Abschluss und Auswertung werden abgewartet. Auftrag Thomas am 06.12.2026: „Dann bereite jetzt bitte die produktive Übernahme mit Rückweg vor. Umstellen erst, wenn ich den konkreten Stand freigegeben habe.“
 
 ## Freigabegegenstand
 
@@ -93,4 +93,4 @@ Auslöser: Start-/Image-/Workflowfehler durch dieses Paket, unerwartete Jobabbr�
 
 „Ich gebe Factory-Pocock-20261206-R1 gemäß Manifest 08dc5dcba82bba81f78f8cfc977cb31478bb0c8ce4698dfe9ba67612921fe1fd frei: Zielcommit 321f8a0dbc89e4f7a73e6acf0069ad78d7d43e25, Standardimage 03f0706…dda2 und HV-Image 5d9584…e8de. Umstellung erst nach beendetem und ausgewertetem Auftragsbestand; Neustart darf wartende Aufträge fortsetzen. Rückweg auf 4c3765b… und c71e486… bleibt vorgesehen. Die sudo-Schritte führe ich selbst aus.“
 
-Bis zu dieser Freigabe bleiben Quellcheckout, `config.image` und Dienst unverändert. Spätere Änderungen an Code, Image-IDs oder Manifest benötigen eine neue konkrete Freigabe.
+Die Freigabe ist erteilt; bis zum bestätigten Leerlauf und den manuellen sudo-Schritten bleiben Quellcheckout, `config.image` und Dienst unverändert. Spätere Änderungen an Code, Image-IDs oder Manifest benötigen eine neue konkrete Freigabe.
