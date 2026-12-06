@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Manuelle Prüfung der Zugangstrennung (#9) im echten Job-Image, als root mit denselben Container-Optionen wie ein OpenAI-Auftrag.
+# In der normalen Testumgebung (ohne root) werden die UID-Tests übersprungen; hier laufen sie.
+# Keine echten Schlüssel, kein Netz nach außen: Die Tests nutzen einen synthetischen Schlüssel und den lokalen API-Nachbau.
+#
+#   image/zugangstrennung-pruefen.sh [image]      (Standard: software-factory-job:latest)
+#
+# Erwartet: alle Tests grün, keiner übersprungen. Insbesondere
+#   - access.test.ts „Als root: Werkzeuge laufen als anderer Nutzer …“ (Werkzeug als pwuser, kein Zugriff auf /proc/<pid>/mem
+#     oder environ des Arbeiters, Schlüssel in keiner Umgebung, Kommandozeile oder Datei),
+#   - entrypoint.test.ts (ganzer OpenAI-Lauf über image/entrypoint.sh mit Rechteabgabe an pwuser).
+set -euo pipefail
+IMAGE="${1:-software-factory-job:latest}"
+exec docker run --rm --user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --security-opt no-new-privileges \
+  --workdir /tmp --entrypoint node "$IMAGE" --experimental-strip-types --no-warnings --test \
+  /factory/openai-worker/access.test.ts /factory/openai-worker/entrypoint.test.ts

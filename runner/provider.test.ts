@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getProvider, providerOf } from "./provider.ts";
@@ -63,18 +63,46 @@ test("Claude: gemeldeter Fehler wird als Fehler mit Fehlerart ausgewiesen", () =
   assert.equal(r.errorKind, "other");
 });
 
-test("OpenAI: Zugang ist eine lesbare Zugangsdatei (Config openaiKeyFile), kein Wert in der Kommandozeile", () => {
+const SYNTH_KEY = "sk-proj-SYNTHETISCH-provider-0000000000";
+const keyFileWith = (mode: number, content = SYNTH_KEY + "\n") => {
+  const f = join(tmp(), "openai.key");
+  writeFileSync(f, content);
+  chmodSync(f, mode);
+  return f;
+};
+
+test("OpenAI-Zugangsdatei: fehlt, ist keine normale Datei, ein Symlink oder leer → verständlicher Fehler vor dem Start", () => {
   const openai = getProvider("openai");
   const d = tmp();
-  assert.match(openai.checkAccess({}, { openaiKeyFile: join(d, "fehlt.key") } as any) ?? "", /fehlt oder ist nicht lesbar/);
+  assert.match(openai.checkAccess({}, { openaiKeyFile: join(d, "fehlt.key") } as any) ?? "", /fehlt\.key fehlt.*openaiKeyFile/);
   assert.match(openai.checkAccess({}, { openaiKeyFile: d } as any) ?? "", /keine normale Datei/);
-  writeFileSync(join(d, "openai.key"), "sk-test-synthetisch");
-  assert.equal(openai.checkAccess({}, { openaiKeyFile: join(d, "openai.key") } as any), null);
-  // Das Modell kommt aus der Auswahl, sonst aus dem Standardmodell der Config; kein Claude-Zugang im Container
-  const cfg = { model: "opus", openai: { models: ["m1", "m2"], defaultModel: "m1" } } as any;
-  assert.deepEqual(openai.containerEnv(cfg, { provider: "openai", model: "m2" }, { CLAUDE_CODE_OAUTH_TOKEN: "t" }),
-    { model: "m2", env: [], args: [], processEnv: {} });
+  const real = keyFileWith(0o600);
+  symlinkSync(real, join(d, "link.key"));
+  assert.match(openai.checkAccess({}, { openaiKeyFile: join(d, "link.key") } as any) ?? "", /Symlink/);
+  assert.match(openai.checkAccess({}, { openaiKeyFile: keyFileWith(0o600, "\n") } as any) ?? "", /leer/);
+});
+
+test("OpenAI-Zugangsdatei: Rechte offener als 0600 werden abgelehnt, 0600 und 0400 akzeptiert", () => {
+  const openai = getProvider("openai");
+  for (const mode of [0o644, 0o640, 0o604, 0o660, 0o666, 0o700, 0o610]) {
+    assert.match(openai.checkAccess({}, { openaiKeyFile: keyFileWith(mode) } as any) ?? "", /Rechte.*zu offen.*0600/, mode.toString(8));
+  }
+  for (const mode of [0o600, 0o400]) assert.equal(openai.checkAccess({}, { openaiKeyFile: keyFileWith(mode) } as any), null, mode.toString(8));
+});
+
+test("OpenAI-Container: Schlüssel nur als Name für -e, Wert nur in der Prozessumgebung; kein Claude-Zugang; Root ohne Capabilities außer SETUID/SETGID/KILL", () => {
+  const openai = getProvider("openai");
+  const cfg = { model: "opus", openai: { models: ["m1", "m2"], defaultModel: "m1" }, openaiKeyFile: keyFileWith(0o600) } as any;
+  const ce = openai.containerEnv(cfg, { provider: "openai", model: "m2" }, { CLAUDE_CODE_OAUTH_TOKEN: "t", ANTHROPIC_API_KEY: "k" });
+  assert.equal(ce.model, "m2");
+  assert.deepEqual(ce.env, ["OPENAI_API_KEY"]);
+  assert.deepEqual(ce.processEnv, { OPENAI_API_KEY: SYNTH_KEY }); // ohne Zeilenende
+  assert.deepEqual(ce.args, ["--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
+    "--security-opt", "no-new-privileges"]);
+  assert.ok(!JSON.stringify([ce.args, ce.env]).includes(SYNTH_KEY));
   assert.equal(openai.containerEnv(cfg, { provider: "openai" }).model, "m1");
+  // Zu offene Datei: kein Start mit dem Wert
+  assert.throws(() => openai.containerEnv({ ...cfg, openaiKeyFile: keyFileWith(0o644) }, { provider: "openai" }), /zu offen/);
 });
 
 test("OpenAI: Abbruchmeldung des Jobs (openai.err) erreicht die Auswertung; kein Ergebnis heißt unbekannt", () => {

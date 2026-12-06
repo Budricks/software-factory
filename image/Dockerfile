@@ -21,6 +21,8 @@ COPY image/bin/ /usr/local/bin/
 COPY image/entrypoint.sh /factory/entrypoint.sh
 COPY image/preview.sh /factory/preview.sh
 COPY image/improve.sh /factory/improve.sh
+# OpenAI-Arbeiter (nur Node, keine Abhängigkeiten); Tests liegen bei, damit image/zugangstrennung-pruefen.sh sie im Image ausführen kann
+COPY image/openai-worker/ /factory/openai-worker/
 COPY playbooks/factory.md /factory/playbook.md
 COPY playbooks/improve.md /factory/improve.md
 COPY workflows/ /factory/workflows/

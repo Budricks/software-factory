@@ -39,7 +39,17 @@ export type WorkerOptions = {
   toolEnv?: Record<string, string>; // vollständige Werkzeug-Umgebung; Standard: buildToolEnv(process.env)
   logFile?: string;            // Verlauf als JSONL (ohne Schlüssel)
   resultFile?: string;         // RunResult als JSON
+  /** Rechte-Naht (#9): führt Dateizugriffe (Dateiwerkzeuge, Verlauf, Ergebnis) als Werkzeugnutzer aus. Standard: direkt. */
+  asUser?: <T>(fn: () => T) => T;
 };
+
+const REDACTED = "[Zugangsdaten entfernt]";
+/** Zweite Linie (#9): entfernt den Schlüssel und Schlüssel-Zuweisungen aus allem, was den Arbeiter verlässt. */
+export function scrubKey(text: string, key: string): string {
+  let t = key ? text.split(key).join(REDACTED) : text;
+  t = t.replace(/(OPENAI_API_KEY|Bearer)([=:\s]+)sk-[A-Za-z0-9_-]+/g, `$1$2${REDACTED}`);
+  return t;
+}
 
 // Ergebnisformat = `RunResult` des Anbietervertrags (runner/provider.ts, #5), strukturell gleich gehalten statt
 // importiert, weil nur image/ ins Container-Image kopiert wird. Zusätzliche Felder: `stopReason` (benannte
@@ -128,8 +138,11 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   const deadline = started + limits.maxDurationMs;
   const exec = opts.exec ?? createExecutor(opts.wrapperPrefix ?? []);
   const toolEnv = opts.toolEnv ?? buildToolEnv(process.env);
+  const asUser = opts.asUser ?? (<T>(fn: () => T): T => fn());
+  const scrub = (t: string) => scrubKey(t, opts.apiKey);
   const log = (ev: Record<string, unknown>) => {
-    if (opts.logFile) appendFileSync(opts.logFile, JSON.stringify({ t: new Date().toISOString(), ...ev }) + "\n");
+    const line = scrub(JSON.stringify({ t: new Date().toISOString(), ...ev })) + "\n";
+    if (opts.logFile) asUser(() => appendFileSync(opts.logFile!, line));
   };
 
   const acc: Acc = { input: 0, cached: 0, output: 0, reasoning: 0, total: 0, unknown: false };
@@ -138,7 +151,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
   let reportedModel: string | null = null;
   let lastText = "";
 
-  const finish = (stopReason: StopReason, resultText: string): RunResult => {
+  const finish = (stopReason: StopReason, text: string): RunResult => {
+    const resultText = scrub(text);
     const isError = stopReason !== "completed";
     const result: RunResult = {
       isError, resultText, turns, durationMs: Date.now() - started,
@@ -148,7 +162,8 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
       stopReason,
     };
     log({ type: "result", ...result });
-    if (opts.resultFile) writeFileSync(opts.resultFile, JSON.stringify(result, null, 2) + "\n");
+    const json = scrub(JSON.stringify(result, null, 2)) + "\n";
+    if (opts.resultFile) asUser(() => writeFileSync(opts.resultFile!, json));
     return result;
   };
   const fail = (reason: Exclude<StopReason, "completed">, text: string) => finish(reason, text);
@@ -221,12 +236,12 @@ export async function runWorker(opts: WorkerOptions): Promise<RunResult> {
       if (left <= 0) return fail("timeout", `Abbruch: Gesamtlaufzeit überschritten (${limits.maxDurationMs} ms) während der Werkzeuge.`);
       const t0 = Date.now();
       const r = await executeTool(String(call.name), String(call.arguments ?? ""), {
-        workDir: opts.workDir, exec, toolEnv,
+        workDir: opts.workDir, exec, toolEnv, asUser,
         toolTimeoutMs: Math.min(limits.toolTimeoutMs, left), maxOutputChars: limits.maxToolOutputChars,
       });
       log({ type: "tool", step: turns, call_id: call.call_id, name: call.name, arguments: truncate(String(call.arguments ?? ""), 2000),
         ok: r.ok, ms: Date.now() - t0, output: truncate(r.output, 2000) });
-      input.push({ type: "function_call_output", call_id: call.call_id, output: r.output });
+      input.push({ type: "function_call_output", call_id: call.call_id, output: scrub(r.output) });
     }
   }
 }

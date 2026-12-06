@@ -12,7 +12,7 @@ Der **Verbesserungs-Lauf** (`factory-improve`) nutzt den Vertrag nicht und läuf
 
 | Teil | Im Code | Bedeutung |
 |---|---|---|
-| Kennung | `id: ProviderId` | `"claude"` (angebunden), `"openai"` (im Runner wählbar und geprüft, im Job noch nicht angebunden) |
+| Kennung | `id: ProviderId` | `"claude"` (angebunden), `"openai"` (OpenAI-Arbeiter im Job-Image, siehe [Zugangstrennung](#zugangstrennung-und-restrisiken)) |
 | Eingaben | `containerEnv(cfg, sel, env)` → `ContainerEnv` | Modell (`MODEL` im Container), Namen der Zugangs-Variablen für `-e`, zusätzliche `docker run`-Argumente, zusätzliche Werte für die Prozessumgebung des docker-Aufrufs |
 | Benötigter Zugang | `requiredAccess`, `checkAccess(env)` | Welche Zugangsdaten der Anbieter braucht; Prüfung vor dem Start (`null` = in Ordnung, sonst Fehlermeldung) |
 | Ergebnis | `readResult(jobDir)` → `RunResult` | Einheitliches Ergebnis aus dem Job-Ordner (siehe unten) |
@@ -86,14 +86,14 @@ Retry, Rework). Spätere Kommentare, Änderungen am Issue-Text oder Labels wechs
 festgehaltene Auswahl, läuft er mit Claude wie bisher.
 
 **Ablehnung ohne Fallback.** Ungültige Werte, Widersprüche, unbekannte Anbieter, nicht freigegebene Modelle oder ein fehlender Zugang
-(bei OpenAI: Zugangsdatei fehlt oder ist nicht lesbar) führen **vor** jedem Container-Start zu einem Fehlerkommentar
+(bei OpenAI: Zugangsdatei fehlt, ist nicht lesbar, leer, ein Symlink oder hat Rechte offener als 0600) führen **vor** jedem Container-Start zu einem Fehlerkommentar
 (`failed:<phase>` plus Marke `<!-- software-factory:provider:error -->`) und dem Status „Fehlgeschlagen“. Die Factory weicht nie auf Claude aus.
 Angabe korrigieren (falsche Zeilen bearbeiten oder löschen) und einen Kommentar schreiben; solange noch kein Lauf begonnen hat, wird die
 Auswahl dann neu ausgewertet. Eine schon festgehaltene Auswahl wird bei jedem Start erneut gegen Allowlist und Zugang geprüft.
 
-**Im Job.** Bei OpenAI bekommt der Container `-e PROVIDER=openai`, `-e MODEL=<modell>` und das Label `sf.provider=openai`, aber keinen
-Claude-Zugang. Ohne `PROVIDER` (Claude) bleiben die Argumente unverändert. `image/entrypoint.sh` lehnt unbekannte Anbieter ab und bricht bei
-`openai` mit klarer Meldung ab (Exit-Code 3, Meldung in `/work/openai.err`), solange der OpenAI-Arbeiter nicht angebunden ist.
+**Im Job.** Bei OpenAI bekommt der Container `-e PROVIDER=openai`, `-e MODEL=<modell>`, `-e OPENAI_API_KEY` (nur der Name) und das
+Label `sf.provider=openai`, aber keinen Claude-Zugang. Ohne `PROVIDER` (Claude) bleiben die Argumente unverändert. `image/entrypoint.sh`
+lehnt unbekannte Anbieter ab (Exit-Code 3) und startet bei `openai` den OpenAI-Arbeiter mit Zugangstrennung (nächster Abschnitt).
 
 ### Config
 
@@ -101,13 +101,72 @@ Claude-Zugang. Ohne `PROVIDER` (Claude) bleiben die Argumente unverändert. `ima
 |---|---|
 | `openai.models` | Allowlist der OpenAI-Modelle, die ein Issue wählen darf. Leer oder fehlend: jede OpenAI-Auswahl wird abgelehnt. |
 | `openai.defaultModel` | Modell ohne `factory-model`; muss in `openai.models` stehen. |
-| `openaiKeyFile` | Zugangsdatei mit dem Schlüssel (Standard `/etc/software-factory/openai.key`). Vor dem Start wird geprüft, ob sie existiert und lesbar ist (Rechteprüfung 0600: #9). |
+| `openaiKeyFile` | Zugangsdatei mit dem Schlüssel (Standard `/etc/software-factory/openai.key`). Rechte `0600` (oder enger, empfohlen Eigentümer root), normale Datei, kein Symlink. Inhalt: der Schlüssel in der ersten Zeile. |
 
 Im Code gibt es **keine** Modell-Voreinstellung: Ohne diese Felder bleibt OpenAI abgelehnt, bis der Betreiber sie setzt.
 Vorschlag in `factory.config.example.json` (Beleg: offizielle Modellübersicht https://developers.openai.com/api/docs/models, abgerufen am 06.12.2026):
 `gpt-6.2-astra` („If you're not sure where to start, use GPT-6.2 Astra, our flagship model for complex reasoning and coding.“) als Standard,
 zusätzlich `gpt-6.2-sol` („Our go-to model for everyday work, from coding to powering agents at scale.“). Laut Seite unterstützen beide
 Function Calling und die Responses API. Vor der Aktivierung erneut gegen die Modellübersicht prüfen.
+
+## Zugangstrennung und Restrisiken
+
+Ziel: Zugangswerte bleiben **technisch** getrennt, nicht per Prompt-Zusage. Ein Claude-Auftrag bekommt nur den Claude-Zugang, ein
+OpenAI-Auftrag nur den OpenAI-Schlüssel (Tests: `runner/main.test.ts`, `runner/provider.test.ts`). Innerhalb des OpenAI-Laufs erreicht der
+Schlüssel nur den Prozess, der die API aufruft – nicht die Werkzeuge (Tests, Shell, Skripte aus dem Zielrepo), die das Modell startet.
+
+**Gewählte Trennung: getrennte Nutzer im Job-Container.**
+
+1. **Host.** Der Betreiber legt den Schlüssel in die Zugangsdatei (`openaiKeyFile`, Rechte 0600). Der Runner liest sie vor jedem Start
+   (`readOpenaiKey` in `runner/provider.ts`) und lehnt ab, wenn sie fehlt, leer ist, ein Symlink oder keine normale Datei ist oder ihre Rechte
+   offener als 0600 sind – mit Fehlerkommentar, ohne Container-Start. Der Wert geht nur in die Prozessumgebung des `docker`-Aufrufs
+   (`-e OPENAI_API_KEY` ohne Wert), nie in eine Kommandozeile.
+2. **Container-Optionen** (nur OpenAI): `--user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --security-opt no-new-privileges`.
+   - `SETUID`/`SETGID`: Wechsel zu `pwuser` (`setpriv`, `seteuid` im Arbeiter).
+   - `KILL`: Der Arbeiter (root) beendet bei Zeitüberschreitung die Prozessgruppe eines Werkzeugs, das als `pwuser` läuft; ohne `KILL`
+     verweigert der Kernel Signale an eine fremde UID.
+   - Bewusst **nicht**: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `DAC_READ_SEARCH`. Alles, was in `/work` schreibt, läuft als `pwuser`
+     (Vorbereitung, Werkzeuge, und der Arbeiter schreibt Dateien per `seteuid(pwuser)`); so entstehen keine root-eigenen Dateien, die
+     `pwuser` später nicht ändern könnte, und root kann fremde Dateien nicht an den Rechten vorbei lesen.
+   - `no-new-privileges` verträgt sich damit: Rechte werden nur abgegeben, nie per `execve` (setuid-Bit, Datei-Capabilities) gewonnen.
+     `setpriv --no-new-privs` setzt das Bit für die Werkzeuge zusätzlich selbst.
+3. **Entrypoint** (`image/entrypoint.sh`, OpenAI-Zweig):
+   - Stufe 1 legt den Schlüssel auf einen Dateideskriptor und startet sich mit `env -u OPENAI_API_KEY` neu. Danach steht er in keiner
+     Prozessumgebung mehr (auch nicht in `/proc/<pid>/environ` des Entrypoints, die die Startumgebung zeigt).
+   - Stufe 2 (root) hält den Schlüssel nur in einer nicht exportierten Shell-Variable, führt die Vorbereitung (gh-Login, Klonen, Branch,
+     Installation) als `pwuser` aus (`setpriv --reuid=pwuser --regid=pwuser --init-groups --inh-caps=-all --no-new-privs`) und startet dann
+     den Arbeiter als einzigen root-Prozess; der Schlüssel kommt per stdin (`printf '%s\n' "$KEY" | node … --key-stdin`, `printf` ist ein
+     Shell-Builtin, also auch kein Argument).
+   - Ohne root bricht der OpenAI-Lauf ab (außer im Testmodus `OPENAI_WORKER_TEST_MODE=1`, der nur lokale API-Adressen erlaubt).
+4. **Arbeiter** (`image/openai-worker/`): liest den Schlüssel nur von stdin und nutzt ihn nur im `Authorization`-Header. Jedes Werkzeug
+   (`run_command`) startet über den Wrapper (`--tool-wrapper`, obiges `setpriv`) als `pwuser` mit einer explizit aufgebauten Umgebung:
+   feste Grundwerte plus `--pass-env`-Namen (`GH_TOKEN`, `REPO`, `ISSUE`, `BRANCH`, `MODEL`, `WORKFLOW`, `PHASE`, `MODE`, `PROVIDER`,
+   `FACTORY_WORK`, `NODE_PATH`, `PLAYWRIGHT_BROWSERS_PATH`); Schlüsselnamen werden immer verworfen. Dateiwerkzeuge, Verlauf und
+   Ergebnis laufen per `seteuid(pwuser)` (`--file-user`). Als root startet der Arbeiter nur mit Wrapper und Datei-Nutzer.
+   Damit kann ein Werkzeug den Schlüssel weder aus seiner Umgebung noch aus `/proc/<pid>/environ|mem` des Arbeiters (fremde UID, nicht
+   dumpbar) noch aus einer Datei lesen – er liegt in keiner.
+5. **Zweite Linie:** Der Arbeiter entfernt den Schlüssel (und `OPENAI_API_KEY=…`/`Bearer sk-…`) aus Werkzeugergebnissen an das Modell,
+   Verlauf (`openai.jsonl`), Ergebnis (`openai-result.json`) und Fehlertexten. Der Runner schwärzt vor jeder Veröffentlichung
+   (Issue-Kommentare, Logs, Runs-Datei, Metriken) zusätzlich `sk-…`, `sk-proj-…`, `sk-svcacct-…` und `OPENAI_API_KEY=…` (`redact`).
+
+**Tests.** `image/openai-worker/entrypoint.test.ts` startet einen OpenAI-Lauf über den echten Entrypoint gegen den lokalen API-Nachbau;
+ein Werkzeug durchsucht Umgebung, `/proc/*/environ`, `/proc/*/cmdline`, Job-Ordner, `$HOME`, `/tmp` und den Pfad der Zugangsdatei nach dem
+synthetischen Schlüssel und findet ihn nicht; Modellanfragen, Verlauf, Ergebnis und Ausgaben enthalten ihn nicht.
+`image/openai-worker/access.test.ts` prüft die zweite Linie und die Rechte-Naht. Die **UID-Trennung** selbst ist nur als root prüfbar:
+Diese Tests werden in der normalen Testumgebung übersprungen und laufen mit `image/zugangstrennung-pruefen.sh` im Job-Image.
+
+**Restrisiken (bewusst nicht abgedeckt):**
+
+- **GH_TOKEN bleibt im Werkzeugbereich** – wie bei Claude. Werkzeuge brauchen es für `git push`, `gh` und `factory-report`. Ein bösartiges
+  Zielrepo kann es lesen und im Rahmen seiner Rechte nutzen.
+- **Root im Container** gibt es nur für den API-Prozess (und den Entrypoint, der ihn startet), mit drei Capabilities. Eine Lücke im Arbeiter
+  selbst (z. B. eine Dateioperation, die doch als root läuft) hätte root-Rechte im Container, aber weiterhin ohne `DAC_OVERRIDE`.
+- **`docker inspect` auf dem Host** zeigt die Umgebung des Containers, also auch den Schlüssel. Wer Docker auf dem Host bedienen darf,
+  ist ohnehin gleichwertig zu root und kann auch die Zugangsdatei lesen.
+- **Kernel- oder Container-Ausbruch** (Lücke im Kernel, in Docker oder in `setpriv`) ist nicht abgedeckt.
+- **Testbetrieb ohne root:** Dort laufen alle Prozesse unter einer UID; geprüft wird nur die Filterung (Umgebung, stdin statt Argumente,
+  Neustart ohne Schlüssel), nicht die UID-Trennung. Die gehört vor jedem Rollout einmal mit `image/zugangstrennung-pruefen.sh` geprüft.
+- **Schlüssel im Arbeiter-Speicher:** Er liegt im Speicher des root-Prozesses; nur root (bzw. `CAP_SYS_PTRACE`, nicht vergeben) könnte ihn lesen.
 
 ## Einen Anbieter ergänzen
 

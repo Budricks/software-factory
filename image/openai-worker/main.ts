@@ -4,9 +4,11 @@
 //   node image/openai-worker/main.ts --model <m> --prompt-file /work/prompt.md [--instructions-file <f>] \
 //     [--work-dir /work/repo] [--base-url <url>] [--result-file /work/openai-result.json] [--log-file /work/openai.jsonl] \
 //     [--max-steps N] [--max-duration-s S] [--tool-timeout-s S] [--max-tool-output ZEICHEN] [--max-tokens N] \
-//     [--tool-wrapper '<JSON-Array>'] [--pass-env NAME ...] --key-stdin   < schlüssel
+//     [--tool-wrapper '<JSON-Array>'] [--file-user <nutzer>] [--pass-env NAME ...] --key-stdin   < schlüssel
 //
 // Der Schlüssel kommt ausschließlich über stdin (erste Zeile), nie über Argumente oder die Umgebung (#9).
+// Als root (im Job) sind --tool-wrapper (Befehle als Werkzeugnutzer) und --file-user (Dateizugriffe per seteuid als
+// Werkzeugnutzer) Pflicht: Nur dieser Prozess behält root und damit als einziger den Schlüssel.
 // Exit-Codes: 0 = erfolgreich, 1 = Lauf mit Fehler/Grenze beendet (Ergebnisdatei geschrieben), 2 = Aufruf-/Startfehler.
 
 import { readFileSync } from "node:fs";
@@ -42,7 +44,7 @@ async function main() {
         "result-file": { type: "string" }, "log-file": { type: "string" },
         "max-steps": { type: "string" }, "max-duration-s": { type: "string" }, "tool-timeout-s": { type: "string" },
         "max-tool-output": { type: "string" }, "max-tokens": { type: "string" },
-        "tool-wrapper": { type: "string" }, "pass-env": { type: "string", multiple: true },
+        "tool-wrapper": { type: "string" }, "file-user": { type: "string" }, "pass-env": { type: "string", multiple: true },
         "key-stdin": { type: "boolean" },
       },
       strict: true,
@@ -66,6 +68,22 @@ async function main() {
     if (!Array.isArray(wrapperPrefix) || !wrapperPrefix.every((x) => typeof x === "string")) die("--tool-wrapper muss ein JSON-Array aus Texten sein");
   }
 
+  const isRoot = process.getuid?.() === 0;
+  if (isRoot && (!values["file-user"] || wrapperPrefix.length === 0)) {
+    die("als root nur mit --tool-wrapper und --file-user (Werkzeuge dürfen nicht als root laufen)");
+  }
+  let asUser: (<T>(fn: () => T) => T) | undefined;
+  if (values["file-user"]) {
+    const u: string = values["file-user"];
+    // Effektive IDs nur für die Dauer eines Dateizugriffs wechseln; reale/gespeicherte UID bleibt 0 (zurück ohne Capability).
+    asUser = <T>(fn: () => T): T => {
+      process.setegid!(u);
+      process.seteuid!(u);
+      try { return fn(); } finally { process.seteuid!(0); process.setegid!(0); }
+    };
+    try { asUser(() => undefined); } catch (e) { die(`--file-user ${u}: Wechsel nicht möglich (${(e as Error).message})`); }
+  }
+
   const read = (f: string) => { try { return readFileSync(f, "utf8"); } catch (e) { die(`${f} nicht lesbar: ${(e as NodeJS.ErrnoException).code}`); } };
 
   const result = await runWorker({
@@ -75,7 +93,7 @@ async function main() {
     workDir: values["work-dir"] ?? "/work/repo",
     resultFile: values["result-file"] ?? "/work/openai-result.json",
     logFile: values["log-file"] ?? "/work/openai.jsonl",
-    wrapperPrefix,
+    wrapperPrefix, asUser,
     toolEnv: buildToolEnv(process.env, values["pass-env"] ?? []),
     limits: {
       maxSteps: num(values["max-steps"], "max-steps", DEFAULT_LIMITS.maxSteps),

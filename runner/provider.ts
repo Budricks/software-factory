@@ -1,8 +1,8 @@
 // Anbietervertrag: Wie ein Agent-Lauf eines Anbieters gestartet und ausgewertet wird.
 // Der Runner kennt nur diesen Vertrag; was anbieterspezifisch ist (Zugang, Modell, Ergebnisdateien), steckt im Adapter.
-// Claude ist die erste Implementierung; OpenAI ist im Runner gewählt und geprüft, im Job aber noch nicht angebunden. Beschreibung: docs/providers.md
+// Claude ist die erste Implementierung, OpenAI die zweite (Arbeiter im Job-Image). Beschreibung: docs/providers.md
 
-import { accessSync, constants, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
 import type { Config } from "./main.ts";
@@ -111,29 +111,60 @@ const claude: Provider = {
 export const DEFAULT_OPENAI_KEY_FILE = "/etc/software-factory/openai.key";
 export const openaiKeyFile = (cfg?: Config) => cfg?.openaiKeyFile || DEFAULT_OPENAI_KEY_FILE;
 
-// OpenAI: Der Runner wählt, prüft den Zugang und startet den Job mit PROVIDER=openai und dem bestätigten Modell.
-// Den Arbeiter im Job, die Schlüsselübergabe (#9) und die Ergebnisauswertung (#7) ergänzen eigene Tickets;
-// bis dahin bricht der Job mit klarer Meldung ab (image/entrypoint.sh), nie still mit Claude.
+/**
+ * Liest den OpenAI-Schlüssel aus der Zugangsdatei. Verlangt eine normale Datei (kein Symlink), Rechte höchstens 0600
+ * und einen nicht leeren Inhalt. Liefert den Schlüssel (erste Zeile, ohne Leerraum) oder die Fehlermeldung.
+ */
+export function readOpenaiKey(cfg?: Config): { key: string } | { error: string } {
+  const file = openaiKeyFile(cfg);
+  let fd: number;
+  try {
+    if (lstatSync(file).isSymbolicLink()) return { error: `OpenAI-Zugangsdatei ${file} ist ein Symlink. Erwartet: eine normale Datei mit Rechten 0600.` };
+    // O_NOFOLLOW + fstat: geprüft wird genau die Datei, die gelesen wird
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return { error: `OpenAI-Zugangsdatei ${file} fehlt oder ist nicht lesbar (Config: openaiKeyFile).` };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { error: `OpenAI-Zugangsdatei ${file} ist keine normale Datei.` };
+    const mode = st.mode & 0o777;
+    if (mode & 0o177) {
+      return { error: `OpenAI-Zugangsdatei ${file}: Rechte ${mode.toString(8).padStart(4, "0")} sind zu offen. Erlaubt ist höchstens 0600 (chmod 600 ${file}).` };
+    }
+    const key = readFileSync(fd, "utf8").split(/\r?\n/)[0].trim();
+    if (!key) return { error: `OpenAI-Zugangsdatei ${file} ist leer.` };
+    return { key };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// OpenAI: Der Runner liest den Schlüssel aus der Zugangsdatei und gibt ihn nur über die Prozessumgebung des docker-Aufrufs weiter.
+// Der Container startet als root mit minimalen Capabilities, damit der Entrypoint alles außer dem API-Prozess als pwuser
+// ausführen kann (Zugangstrennung, docs/providers.md). Kein Claude-Zugang im OpenAI-Container.
 const openai: Provider = {
   id: "openai",
   label: "OpenAI-Arbeiter",
   requiredAccess: ["openaiKeyFile"],
   checkAccess(_env, cfg) {
-    const file = openaiKeyFile(cfg);
-    try {
-      if (!statSync(file).isFile()) return `OpenAI-Zugangsdatei ${file} ist keine normale Datei.`;
-      accessSync(file, constants.R_OK);
-    } catch {
-      return `OpenAI-Zugangsdatei ${file} fehlt oder ist nicht lesbar (Config: openaiKeyFile).`;
-    }
-    return null;
+    const r = readOpenaiKey(cfg);
+    return "error" in r ? r.error : null;
   },
-  containerEnv: (cfg, sel) => ({
-    model: sel.model ?? cfg.openai?.defaultModel ?? "",
-    env: [],
-    args: [],
-    processEnv: {},
-  }),
+  containerEnv(cfg, sel) {
+    const r = readOpenaiKey(cfg);
+    if ("error" in r) throw new Error(r.error);
+    return {
+      model: sel.model ?? cfg.openai?.defaultModel ?? "",
+      env: ["OPENAI_API_KEY"],
+      // SETUID/SETGID: Wechsel zu pwuser (setpriv, seteuid im Arbeiter). KILL: Der Arbeiter (root) beendet bei Zeitüberschreitung
+      // die Prozessgruppe eines Werkzeugs, das als pwuser läuft (ohne KILL verweigert der Kernel das Signal an eine fremde UID).
+      // Kein CHOWN/DAC_OVERRIDE/FOWNER: alles, was in /work schreibt, läuft als pwuser. no-new-privileges verträgt sich damit
+      // (Rechte werden nur abgegeben, nie per execve gewonnen; setpriv setzt no_new_privs für die Werkzeuge ohnehin selbst).
+      args: ["--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL", "--security-opt", "no-new-privileges"],
+      processEnv: { OPENAI_API_KEY: r.key },
+    };
+  },
   readResult(jobDir) {
     return {
       isError: false, resultText: null, turns: null, durationMs: null, usage: null, costUsd: null, reportedModel: null,

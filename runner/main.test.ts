@@ -61,6 +61,17 @@ test("redact entfernt Zugangsdaten aus öffentlichen Texten", () => {
   assert.ok(!out.includes("geheim"));
 });
 
+test("redact erkennt OpenAI-Schlüssel und den Variablennamen OPENAI_API_KEY", () => {
+  const proj = "sk-proj-AbCdEf0123456789_ghIJkl-MNopQRstuv";
+  const plain = "sk-AbCdEf0123456789ghIJklMNopQRstuvWX";
+  const svc = "sk-svcacct-AbCdEf0123456789ghIJklMN";
+  const out = redact(`a ${proj} b ${plain} c ${svc} d OPENAI_API_KEY=wert123 e "Bearer ${plain}"`);
+  for (const secret of [proj, plain, svc, "wert123", "AbCdEf0123"]) assert.ok(!out.includes(secret), `${secret} in ${out}`);
+  assert.match(out, /OPENAI_API_KEY=\[entfernt\]/);
+  // Alltagstext mit „sk-“ bleibt lesbar
+  assert.equal(redact("task-runner und disk-io"), "task-runner und disk-io");
+});
+
 // ---------- Wer darf der Factory Anweisungen geben? ----------
 
 setFactoryLogin("alex");
@@ -424,7 +435,22 @@ test("OpenAI-Auswahl: Anbieter und Modell erreichen den Job, Label für die Ausw
   assert.ok(args.includes("PROVIDER=openai"));
   assert.ok(args.includes("MODEL=gpt-6.2-sol"));
   assert.ok(!args.includes("CLAUDE_CODE_OAUTH_TOKEN") && !args.includes("ANTHROPIC_API_KEY"));
+  // OpenAI-Zugang nur als Name, Wert ausschließlich in der Prozessumgebung des docker-Aufrufs
+  assert.equal(args[args.indexOf("OPENAI_API_KEY") - 1], "-e");
+  assert.deepEqual(processEnv, { OPENAI_API_KEY: "sk-test-synthetisch" });
+  assert.ok(!args.join(" ").includes("sk-test-synthetisch") && !args.some((a) => a.startsWith("OPENAI_API_KEY=")));
+  assert.ok(args.includes("--cap-drop") && args.includes("no-new-privileges"));
+  assert.equal(args[args.indexOf("--user") + 1], "0:0");
+});
+
+test("Claude-Auftrag bekommt keinen OpenAI-Zugang, auch wenn der Runner einen kennt", () => {
+  const { args, processEnv } = dockerRunArgs(cfg({ model: "opus", ...openaiCfg() }), {
+    name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", dir: "/d", scen: "/s", image: "img:1",
+  }, { provider: "claude" }, { CLAUDE_CODE_OAUTH_TOKEN: "t", OPENAI_API_KEY: "sk-proj-SYNTHETISCH-runner-env-000000" });
+  assert.ok(!args.some((a) => a.includes("OPENAI")));
+  assert.ok(!args.join(" ").includes("sk-"));
   assert.deepEqual(processEnv, {});
+  assert.ok(!args.includes("--user") && !args.includes("--cap-drop"), "Claude-Container unverändert als pwuser");
 });
 
 /** Ein Durchlauf mit genau einem Issue (Netzprüfung bestanden). */
@@ -566,7 +592,7 @@ test("Auswahl einer unberechtigten Person wird ignoriert: Claude-Lauf, keine Bes
 
 const ENTRYPOINT = join(import.meta.dirname, "..", "image", "entrypoint.sh");
 /** Startet den Entrypoint mit gefälschten gh/claude (protokollieren nur ihren Aufruf). */
-function runEntrypoint(provider: string | undefined) {
+function runEntrypoint(provider: string | undefined, extraEnv: Record<string, string> = {}) {
   const work = tmp();
   const bin = join(work, "bin");
   mkdirSync(bin);
@@ -576,7 +602,7 @@ function runEntrypoint(provider: string | undefined) {
   }
   const env: Record<string, string> = { PATH: `${bin}:/usr/bin:/bin`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: "m" };
   if (provider !== undefined) env.PROVIDER = provider;
-  const r = spawnSync("bash", [ENTRYPOINT], { env, encoding: "utf8" });
+  const r = spawnSync("bash", [ENTRYPOINT], { env: { ...env, ...extraEnv }, encoding: "utf8" });
   const read = (f: string) => { try { return readFileSync(join(work, f), "utf8"); } catch { return ""; } };
   return { code: r.status, out: r.stdout + r.stderr, calls: read("aufrufe"), err: (f: string) => read(f) };
 }
@@ -591,12 +617,21 @@ test("Job lehnt unbekannte Anbieter ab, bevor irgendetwas startet", () => {
   }
 });
 
-test("Job mit PROVIDER=openai bricht mit klarer Meldung ab, solange der Arbeiter nicht angebunden ist – nie still mit Claude", () => {
+test("Job mit PROVIDER=openai ohne Schlüssel bricht vor jedem Schritt mit klarer Meldung ab – nie still mit Claude", () => {
   const r = runEntrypoint("openai");
   assert.notEqual(r.code, 0);
-  assert.match(r.out, /OpenAI.*noch nicht angebunden/);
-  assert.match(r.err("openai.err"), /OpenAI.*noch nicht angebunden/);
+  assert.match(r.out, /OpenAI-Schlüssel fehlt/);
+  assert.match(r.err("openai.err"), /OpenAI-Schlüssel fehlt/);
   assert.equal(r.calls, "");
+});
+
+test("Job mit PROVIDER=openai ohne root (außerhalb des Testmodus) startet nicht: keine Zugangstrennung möglich", () => {
+  if (process.getuid?.() === 0) return; // als root greift die Trennung; geprüft in image/openai-worker/access.test.ts
+  const r = runEntrypoint("openai", { OPENAI_API_KEY: "sk-proj-SYNTHETISCH-entry-00000000" });
+  assert.notEqual(r.code, 0);
+  assert.match(r.err("openai.err"), /root/);
+  assert.equal(r.calls, "");
+  assert.ok(!r.out.includes("sk-proj-SYNTHETISCH") && !r.err("openai.err").includes("sk-proj-SYNTHETISCH"));
 });
 
 test("Job ohne PROVIDER bzw. mit claude läuft wie bisher in den Claude-Weg", () => {

@@ -11,6 +11,8 @@ export type ToolContext = {
   toolEnv: Record<string, string>;
   toolTimeoutMs: number;
   maxOutputChars: number;
+  /** Rechte-Naht: Dateiwerkzeuge laufen hierin (im Job als Werkzeugnutzer, #9). Befehle nicht – die wechseln über den Wrapper. */
+  asUser?: <T>(fn: () => T) => T;
 };
 
 /** Werkzeugdefinitionen im Format der Responses API (`tools: [{ type: "function", ... }]`). */
@@ -89,6 +91,24 @@ export async function executeTool(name: string, rawArgs: string, ctx: ToolContex
 }
 
 async function dispatch(name: string, args: any, ctx: ToolContext): Promise<{ text: string; ok: boolean }> {
+  if (name === "run_command") return runCommand(args, ctx);
+  return (ctx.asUser ?? ((fn) => fn()))(() => fileTool(name, args, ctx));
+}
+
+async function runCommand(args: any, ctx: ToolContext): Promise<{ text: string; ok: boolean }> {
+  const command = str(args, "command");
+  const r = await ctx.exec({
+    argv: ["bash", "-c", command], cwd: realpathSync(ctx.workDir), env: ctx.toolEnv,
+    timeoutMs: ctx.toolTimeoutMs, maxOutputBytes: Math.max(ctx.maxOutputChars * 4, 64 * 1024),
+  });
+  const head = r.timedOut
+    ? `ZEITLIMIT: Befehl nach ${ctx.toolTimeoutMs} ms abgebrochen`
+    : `exit_code: ${r.exitCode ?? "keiner"}${r.signal ? ` (Signal ${r.signal})` : ""}`;
+  return { text: `${head}\n--- stdout ---\n${r.stdout}\n--- stderr ---\n${r.stderr}`, ok: !r.timedOut && r.exitCode === 0 };
+}
+
+/** Dateiwerkzeuge – vollständig synchron, damit sie komplett innerhalb von asUser laufen. */
+function fileTool(name: string, args: any, ctx: ToolContext): { text: string; ok: boolean } {
   switch (name) {
     case "list_files": {
       const p = resolveInWorkspace(ctx.workDir, args.path ?? ".");
@@ -118,17 +138,6 @@ async function dispatch(name: string, args: any, ctx: ToolContext): Promise<{ te
       if (n !== 1) throw new ToolError(`old_string kommt ${n}-mal vor, erwartet genau einmal`);
       writeFileSync(p, cur.replace(oldS, () => newS));
       return { text: `geändert: ${args.path}`, ok: true };
-    }
-    case "run_command": {
-      const command = str(args, "command");
-      const r = await ctx.exec({
-        argv: ["bash", "-c", command], cwd: realpathSync(ctx.workDir), env: ctx.toolEnv,
-        timeoutMs: ctx.toolTimeoutMs, maxOutputBytes: Math.max(ctx.maxOutputChars * 4, 64 * 1024),
-      });
-      const head = r.timedOut
-        ? `ZEITLIMIT: Befehl nach ${ctx.toolTimeoutMs} ms abgebrochen`
-        : `exit_code: ${r.exitCode ?? "keiner"}${r.signal ? ` (Signal ${r.signal})` : ""}`;
-      return { text: `${head}\n--- stdout ---\n${r.stdout}\n--- stderr ---\n${r.stderr}`, ok: !r.timedOut && r.exitCode === 0 };
     }
     default:
       throw new ToolError(`unbekanntes Werkzeug '${name}'. Verfügbar: ${TOOL_DEFINITIONS.map((t) => t.name).join(", ")}`);
