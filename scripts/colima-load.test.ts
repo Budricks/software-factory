@@ -4,17 +4,17 @@ import { activeFactory, containerArgs, guard, proveWave, type Sample } from './c
 
 const GiB = 2 ** 30;
 const sample: Sample = {
-  mac: { bytes: 64 * GiB, cores: 16, free: 32 * GiB, pressure: 1, swapOut: 7, cpu: [100, 70] },
-  vm: { bytes: 29_365_805_056, cores: 8, free: 24 * GiB, pressure: 0, swapOut: 6, oom: 0, cpu: [100, 80], boot: 'boot' },
+  mac: { bytes: 64 * GiB, cores: 16, freeListBytes: 32 * GiB, pressure: 1, swapOut: 7, cpu: [100, 70] },
+  vm: { bytes: 29_365_805_056, cores: 8, availableBytes: 24 * GiB, pressure: 0, swapOut: 6, oom: 0, cpu: [100, 80], boot: 'boot' },
   containers: [],
 };
 
 test('Vorprüfung schließt bei Last, Speicherdruck, fehlender Reserve, VM-Wechsel und neuen OOM/Swap-Ereignissen', () => {
   assert.doesNotThrow(() => guard(sample, sample, 8));
-  for (const vm of [{ free: 22 * GiB }, { pressure: 2 }, { oom: 1 }, { swapOut: 7 }, { boot: 'andere VM' }]) {
+  for (const vm of [{ availableBytes: 22 * GiB }, { pressure: 2 }, { oom: 1 }, { swapOut: 7 }, { boot: 'andere VM' }]) {
     assert.throws(() => guard({ ...sample, vm: { ...sample.vm, ...vm } }, sample, 8));
   }
-  for (const mac of [{ free: 27 * GiB }, { pressure: 2 }, { swapOut: 8 }]) {
+  for (const mac of [{ pressure: 2 }, { swapOut: 8 }]) {
     assert.throws(() => guard({ ...sample, mac: { ...sample.mac, ...mac } }, sample, 8));
   }
   for (const Labels of ['software-factory=1,sf.repo=a/b', 'sf.improve=1', 'sf.netcheck=1']) {
@@ -43,16 +43,56 @@ test('Welle zählt nur eindeutige erfolgreiche Jobs mit überlappender Arbeit un
 });
 
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { parseVM, parseMac, runWave, watch } from './colima-load.ts';
+import { parseVM, parseMac, runWave, watch, requireHostWindow, isolatedDocker } from './colima-load.ts';
 import { tapSummary } from './colima-load-job.ts';
+
+test('Betreibermessung: Freiliste ist keine Hostreserve; separate Entscheidung und volles Gastbudget', () => {
+  const mac = { ...parseMac('Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10892.\nPages inactive: 1859986.\nFile-backed pages: 1437243.\nSwapouts: 7.', '1', 64 * GiB, []), cores: 16 };
+  const base = { ...sample, mac, vm: { ...sample.vm, availableBytes: 25577336 * 1024 } };
+  assert.equal(mac.freeListBytes, 10892 * 16384);
+  assert.throws(() => requireHostWindow(false), /Hostreserve nicht quantifizierbar/);
+  assert.doesNotThrow(() => requireHostWindow(true));
+  for (const n of [0, 1, 2, 4, 8]) assert.doesNotThrow(() => guard(base, base, n));
+  assert.throws(() => guard({ ...base, vm: { ...base.vm, availableBytes: 23 * GiB - 1 } }, base, 8), /VM-RAM-Reserve/);
+  assert.throws(() => guard({ ...base, vm: { ...base.vm, availableBytes: 3 * GiB - 1 } }, base, 0), /VM-RAM-Reserve/);
+  assert.throws(() => guard({ ...base, mac: { ...mac, pressure: 2 } }, base, 0), /Speicherdruck/);
+  assert.throws(() => guard({ ...base, mac: { ...mac, swapOut: 8 } }, base, 0), /Swap/);
+  assert.throws(() => guard({ ...base, containers: [{ ID: 'a', Names: 'sf-155', Labels: 'software-factory=1', State: 'running' }] }, base, 8), /Factory/);
+});
+
+test('Docker-Client: ein privates leeres Config-Verzeichnis für Create, Attach, Messung und Cleanup', async t => {
+  let config = '';
+  const calls: string[] = [];
+  const socket = '/fictional/colima/docker.sock';
+  const archive = Buffer.from('Testarchiv');
+  const cli = isolatedDocker(socket, async (bin, args, timeout, input) => {
+    assert.equal(bin, 'docker');
+    assert.equal(args[0], '--config');
+    config ||= args[1];
+    assert.deepEqual(args.slice(0, 4), ['--config', config, '--host', `unix://${socket}`]);
+    assert.equal(statSync(config).mode & 0o777, 0o700);
+    assert.deepEqual(JSON.parse(readFileSync(join(config, 'config.json'), 'utf8')), {});
+    calls.push(args[4]);
+    if (args[4] === 'start') { assert.equal(input, archive); assert.equal(timeout, 30_000); }
+    if (args[4] === 'rm') throw new Error('simulierter Cleanup-Fehler');
+    return Buffer.from('ok');
+  });
+  t.after(() => cli.close());
+  for (const verb of ['image', 'ps', 'create', 'logs', 'exec', 'inspect']) await cli.run([verb]);
+  await cli.run(['start', '-ai', 'id'], 30_000, archive);
+  await assert.rejects(cli.run(['rm', '-f', 'id']), /Cleanup-Fehler/);
+  assert.deepEqual(calls, ['image', 'ps', 'create', 'logs', 'exec', 'inspect', 'start', 'rm']);
+  cli.close();
+  assert.equal(existsSync(config), false);
+});
 
 test('Messquellen: macOS-Freilisten und Linux-VM-Zähler; fehlende PSI-Daten sind kein Nullwert', () => {
   const mac = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 100.\nPages speculative: 50.\nSwapouts: 9.';
-  assert.equal(parseMac(mac, '1', 64 * GiB, []).free, 100 * 16384);
+  assert.equal(parseMac(mac, '1', 64 * GiB, []).freeListBytes, 100 * 16384);
   assert.throws(() => parseMac(mac, '', 64 * GiB, []), /pressure/);
   const vm = '0fa829ab-aec3-447e-8130-4ebb93e8e676\nMemTotal: 28677544 kB\nMemAvailable: 24000000 kB\nfull avg10=0.10 avg60=0.00 avg300=0.00 total=1\npswpout 7\noom_kill 0\ncpu  10 0 5 80 3 0 0 2 0 0\ncpu0 10 0 5 80 3 0 0 2 0 0';
   assert.deepEqual(parseVM(vm).cpu, [100, 80]);

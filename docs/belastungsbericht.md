@@ -77,8 +77,11 @@ Beobachtungen:
 Laut Betreiberangabe vom 06.12.2026 läuft die Factory auf einem **Mac Studio mit 64 GiB RAM und 16 CPU-Kernen**.
 Das bestehende Colima-Profil **`factory`** meldete **8 vCPU und 29 365 805 056 Byte RAM (~27,35 GiB)**.
 Andere Dienste und VMs laufen parallel. Diese Angaben beschreiben die Ausstattung, nicht die freie Reserve.
-Aktuelle freie Ressourcen, Druck, Swap, VM-Kernel, Image-Kompatibilität und Nebenlast sind bis zur Messung offen.
-Docker-RAM-Grenzen sind keine Reservierungen; die VM, macOS und andere Dienste brauchen unabhängig davon Luft.
+Eine spätere Betreiber-Leseprobe meldete macOS-Speicherdruck 1 (normal), 10 892 freie Seiten à 16 384 Byte
+(~170 MiB), 1 859 986 inaktive und 1 437 243 dateigestützte Seiten. In der bereits laufenden VM waren laut
+`MemAvailable` 25 577 336 KiB (~24,39 GiB) verfügbar, kein VM-Swap war eingerichtet, Memory PSI `full avg10` war
+0,00 %. #155 lief wieder; deshalb wurde kein Lasttest gestartet. Diese Momentaufnahme belegt weder die aktuelle
+Reserve noch, wie viel zusätzlicher physischer Mac-Speicher die laufende VM im Test belegen würde.
 
 ## 5. Folgerung
 
@@ -100,6 +103,21 @@ angehalten noch gesperrt. Falls selbst ein kurzes Zeitfenster bis zum Erkennen u
 ist dieser Test am gemeinsamen Socket **nicht nachgewiesen**; dafür wäre ein separat vereinbartes isoliertes Fenster
 mit garantierter Auftragsruhe nötig. Die Option `--isolated-window` bestätigt diese Betreiberprüfung, nicht eine
 technische Sperre des Runners.
+
+**Separate Speicherentscheidung für das Testfenster:** `Pages free` ist nur die Freiliste, kein Gegenstück zu
+Linux `MemAvailable`. Inaktive und dateigestützte Seiten können sich überschneiden und sind nicht garantiert
+freigebbar. Auch normaler macOS-Druck quantifiziert weder freie Reserve noch die zusätzliche physische Belegung
+bereits bereitgestellter VM-Kapazität. Deshalb wird das Gastbudget nicht ein zweites Mal auf dem Mac verlangt;
+reclaimbare Seiten und eine angenommene VM-Residency werden aber auch nicht als Hostreserve gutgeschrieben.
+
+Mit diesen Messquellen bleibt die **Hostreserve in Byte unbekannt**. Vor jeder Betreiber-Ausführung separat
+entscheiden: Entweder ein begrenztes, durchgehend beobachtetes Testfenster trotz nicht quantifizierbarer
+Mac-Reserve ausdrücklich freigeben (`--accept-unquantified-host-reserve`), sofern ein sofortiger Abbruch bei
+Druck oder spürbaren Auswirkungen auf andere Dienste ausreicht; oder nicht starten und **nicht nachgewiesen**
+melden. Wenn eine harte Hostreserve Bedingung ist, braucht es zusätzlich einen belastbaren Nachweis physisch
+verfügbarer Hostreserve und der maximalen zusätzlichen physischen Belegung der Test-VM unter der tatsächlichen
+Nebenlast oder eine gesondert vereinbarte isolierte Testumgebung. Ohne Entscheidung startet kein Probecontainer.
+Die Option überstimmt keine Telemetrie- oder Abbruchgrenze. Keine Dienste stoppen, keine Caches leeren.
 
 **Reine Lesevorprüfungen** (in einem separaten, sauberen Checkout auf der unabhängig abgenommenen SHA; Variablen
 `SHA` und `IMAGE` auf genau die bestätigten vollständigen IDs setzen):
@@ -127,22 +145,25 @@ ersetzen. Wenn Profil/Socketeigentümer oder Image unklar sind, erst im Betreibe
 ```bash
 node --experimental-strip-types scripts/colima-load.ts \
   --socket "$SOCKET" --sha "$SHA" --image "$IMAGE" \
-  --out "$HOME/factory-last-${SHA}-$(date +%Y%m%d-%H%M%S)" --isolated-window
+  --out "$HOME/factory-last-${SHA}-$(date +%Y%m%d-%H%M%S)" --isolated-window \
+  --accept-unquantified-host-reserve
 ```
 
 - Der Helfer überprüft Checkout, lokale Image-ID und Socket, beobachtet Docker-Start-/Restart-/Unpause-Ereignisse
-  und fragt zusätzlich Containerzustände ab. Lesbare Telemetrie und ausreichende Reserven sind Voraussetzung.
-  Ein kurzlebiger, netzloser Probecontainer bestätigt VM-Boot-ID und cgroup-v2-Messquellen (`memory.peak`,
+  und fragt zusätzlich Containerzustände ab. Alle Docker-CLI-Aufrufe verwenden dieselbe private, temporäre
+  Clientkonfiguration ohne Proxy-, Credential- oder Kontextvorgaben; sie wird nach dem Cleanup entfernt. Die
+  persönliche Docker-Konfiguration wird nicht geändert. Ein kurzlebiger, netzloser Probecontainer bestätigt
+  VM-Boot-ID und cgroup-v2-Messquellen (`memory.peak`,
   `pids.peak`, `cpu.stat` und Eventzähler) sowie lokale Werkzeuge. Fehlende Kernelwerte sind keine Nullmessung;
   keine Änderung von VM oder Kernel für diesen Auftrag.
-- **2, 4 und 8 getrennte Container, je zwei Wellen.** Vor jeder Welle mindestens 20 % gemessene CPU-Ausgangsreserve
-  in beiden Systemen. macOS: `vm_stat`-Freiliste, ohne Annahme über reclaimbaren Cache; VM: `MemAvailable`.
-  Vor Start muss zusätzlich zur Reserve (Mac 8 GiB, VM 3 GiB) das volle Wellenlimit (N × 2,5 GiB) verfügbar sein.
-  Das ist bewusst konservativ; auch Cache oder andere aktive VMs können zur Ablehnung führen. Während der Arbeit
-  gelten die genannten Reserven ohne nochmalige Addition des Wellenlimits. Abbruch bei macOS-Speicherdruck ungleich
-  normal (`1`), VM Memory PSI `full avg10` > 1 %, verändertem VM-OOM-/Swap- oder Mac-Swapout-Zähler, Verlust einer
-  Messquelle oder Factory-Start. Die Beobachtung ist keine atomare Aufnahmeblockade. Bei Auswirkungen auf andere
-  Dienste zusätzlich manuell mit Strg+C abbrechen.
+- **2, 4 und 8 getrennte Container, je zwei Wellen.** Mindestens 20 % gemessene CPU-Ausgangsreserve auf Mac und
+  VM vor der Probe (fünf Messintervalle à mindestens zwei Sekunden) und vor jeder Welle. VM: `MemAvailable`
+  muss vor dem Start mindestens 3 GiB + N × 2,5 GiB betragen (Probe: N=1, Stufe 8: 23 GiB), während des Laufs
+  mindestens 3 GiB. macOS: Die Freiliste wird nur zur Diagnose protokolliert. Abbruch ab der Vorprüfung und
+  wiederholt während Probe und Wellen bei macOS-Speicherdruck ungleich normal (`1`), VM Memory PSI `full avg10`
+  > 1 %, verändertem VM-OOM-/Swapout- oder Mac-Swapout-Zähler, Verlust einer Messquelle oder Factory-Start.
+  Stichproben ersetzen keinen atomaren Schutz und können kurze Druckspitzen übersehen; Swapout-/OOM-Zähler
+  werden kumulativ verglichen. Bei Auswirkungen auf andere Dienste sofort manuell mit Strg+C abbrechen.
 - Je Job: 2,5 GiB ohne Swap, 4096 Tasks, 240 s Laufzeit plus 5 s Killfrist, 768 MiB temporäres `/tmp`.
   Nur interne tmpfs/Containerdateisysteme, keine Host-Mounts oder Secrets, keine Netzverbindung nach außen. Über
   stdin kommt ein Git-Archiv der festgelegten SHA; keine Daten aus dem laufenden Betrieb. Nach einer Startbarriere
@@ -156,7 +177,7 @@ node --experimental-strip-types scripts/colima-load.ts \
   label=sf.load-test=<token>` am selben Socket prüfen; vor manueller Entfernung Namen und IDs abgleichen.
 
 **Ergebnis:** `report.json` enthält Kontext (SHA, Image, VM, Baseline/Nebenlast), die Container-IDs, Zeitreihen der
-Host-/VM-Reserve, Druck-, CPU- und Swap-/OOM-Zähler, je erfolgreich abgeschlossener Welle Durchsatz und Überlappung
+Gastreserve und Mac-Freiliste, Druck-, CPU- und Swap-/OOM-Zähler, je erfolgreich abgeschlossener Welle Durchsatz und Überlappung
 sowie je Job TAP-Zahlen, CPU-Zeit, cgroup-RAM- und Task-Spitzen und Grenzereignisse. Ganzsystem-CPU enthält Nebenlast;
 Spitzen pro Container sind nicht notwendig gleichzeitig. Unvollständige Wellen zeigen vorhandene Stichproben und
 Abbruchursache, nicht geschätzte Jobabschlüsse. Keine Aussage zur Latenz einzelner anderer Dienste aus den Summen
