@@ -1,4 +1,6 @@
-# Studio-Testvorschau: PR156 und Exit 137
+# Studio-Testvorschau: PR156 und Exit 137 (historisch, vor dem Merge)
+
+Für den gemergten PR156 gilt der [separate Studio-Bereitstellungsweg](studio-pr156.md), nicht der Slot-Link aus diesem Befund.
 
 **Stand des Bau-Laufs #32:** GitHub meldet für `Budricks/entscheidungs-eingang` PR156 (`factory/155`) den erwarteten Head `174f27ddf9eb3c27a714dac4a3f5b1e5e4197a19`. Die Factory-Setup-Datei dieses Commits sieht `npm ci` und anschließend `npm run build && npm run start:demo` vor. Der Job hat weder Docker-CLI bzw. Docker-Socket noch Studio-/VM-Journalzugriff; der direkte HTTP-Aufruf auf `http://100.109.30.50:4001/` lieferte keine HTTP-Antwort (curl 7). Das belegt keine Nichterreichbarkeit aus dem Studio-Netz. `:4001` ist die bisherige Adresse, kein Startnachweis und keine garantierte Slotnummer.
 
