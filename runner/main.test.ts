@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  reworksSinceApproval, setFactoryLogin, syncPreviews, writeJobFile, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -179,6 +179,89 @@ const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCurs
     };
   },
 };
+
+test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im selben PR-Kommentar", async (t) => {
+  t.after(() => { respond = null; });
+  calls.length = 0;
+  const config = cfg({ preview: { host: "studio.test", password: "dummy", max: 3 } });
+  const review = { ...issue([]), labels: [{ name: "factory:review" }] };
+  const old = { slot: 1, repo: "a/b", running: true, finishedAt: "" };
+  const containers = new Map([["sf-preview-a-b-7", old]]);
+  const marker = "<!-- software-factory:preview -->";
+  const comments = [
+    { id: 10, user: { login: "human" }, body: `${marker}\nUnverändert lassen` },
+    { id: 11, user: { login: "alex" }, body: `${marker}\nhttp://studio.test:4001` },
+  ];
+  const routes: number[][] = [];
+  const poll = (issues = [review]) => syncPreviews(config, "a/b", issues, async (_cfg, slots) => { routes.push(slots); });
+  let failPatch = false;
+  respond = (cmd) => {
+    if (cmd[0] === "gh") {
+      if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify([{ number: 156, headRefOid: "abc" }]) };
+      if (cmd[1] === "pr" && cmd[2] === "comment") assert.fail("Der alte Kommentar soll aktualisiert werden");
+      if (cmd[2] === "repos/a/b/issues/156/comments?per_page=100") return { out: JSON.stringify([[comments[0]], [comments[1]]]) };
+      if (cmd[2] === "repos/a/b/issues/comments/11" && cmd.includes("PATCH")) {
+        return { out: "", code: failPatch ? 1 : 0 };
+      }
+      if (cmd[1] === "auth") return { out: "synthetisch" };
+      return { out: "", code: 1 };
+    }
+    if (cmd[1] === "ps") return { out: [...containers.keys()].join("\n") };
+    if (cmd[1] === "inspect") {
+      const p = containers.get(cmd.at(-1)!)!;
+      return { out: `${JSON.stringify({ "sf.repo": p.repo, "sf.issue": "7", "sf.sha": "abc", "sf.slot": p.slot })}\t${JSON.stringify({
+        Running: p.running, Status: p.running ? "running" : "exited", FinishedAt: p.finishedAt,
+        ExitCode: p.running ? 0 : 137, OOMKilled: false,
+      })}` };
+    }
+    if (cmd[1] === "rm") {
+      assert.equal(cmd.at(-1), "sf-preview-a-b-7");
+      containers.delete(cmd.at(-1)!);
+    }
+    if (cmd[1] === "run" && cmd.includes("--name")) {
+      assert.ok(cmd.includes("127.0.0.1:5003:3000"));
+      containers.set("sf-preview-a-b-7", { ...old, running: true, slot: 3 });
+    }
+    return { out: "" };
+  };
+  const patch = () => calls.filter(({ cmd }) => cmd.includes("PATCH"));
+  const applyPatch = () => { comments[1].body = JSON.parse(patch().at(-1)!.stdin).body; };
+
+  await poll(); // Runner kennt den laufenden Container bereits nach Neustart.
+  applyPatch();
+  assert.match(comments[1].body, /studio\.test:4001/);
+  old.running = false;
+  old.finishedAt = new Date().toISOString();
+  containers.set("sf-preview-c-d-7", { ...old, repo: "c/d", running: true });
+  containers.set("sf-preview-e-f-7", { ...old, repo: "e/f", slot: 2, running: true });
+  await poll();
+  applyPatch();
+  assert.doesNotMatch(comments[1].body, /studio\.test:4001/);
+  assert.match(comments[1].body, /nicht verfügbar/);
+  assert.ok(containers.has("sf-preview-a-b-7"));
+
+  old.finishedAt = new Date(Date.now() - 31 * 60_000).toISOString();
+  failPatch = true;
+  await poll();
+  assert.deepEqual(routes.at(-1), [1, 2, 3]);
+  assert.equal(containers.get("sf-preview-a-b-7")?.slot, 3);
+  const runCount = calls.filter(({ cmd }) => cmd.includes("--name")).length;
+  failPatch = false;
+  await poll(); // Kein Neustart nötig, um die fehlgeschlagene Änderung nachzuholen.
+  applyPatch();
+  assert.match(comments[1].body, /studio\.test:4003/);
+  assert.doesNotMatch(comments[1].body, /studio\.test:4001/);
+  const count = patch().length;
+  await poll();
+  assert.equal(patch().length, count);
+  assert.equal(calls.filter(({ cmd }) => cmd.includes("--name")).length, runCount);
+  assert.equal(comments[0].body, `${marker}\nUnverändert lassen`);
+
+  await poll([]); // Ende der Review-Phase entfernt auch den veröffentlichten Link.
+  applyPatch();
+  assert.match(comments[1].body, /nicht verfügbar/);
+  assert.doesNotMatch(comments[1].body, /studio\.test:4003/);
+});
 
 async function finishRun(phase: "check" | "build" | "accept", files: Record<string, string>, exitCode = 0, reason?: string,
   extra: { container?: Record<string, unknown>; config?: Partial<Config>; guard?: object | null } = {}) {
