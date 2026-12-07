@@ -16,6 +16,7 @@ import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./select
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
+import { previewRemovalReason, previewSlots, type PreviewState } from "./preview.ts";
 
 export { readJobFile };
 
@@ -698,17 +699,19 @@ const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mi
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
 let caddyHash: string | null = null;
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
-const previewNoticePosted = new Set<string>();
+let caddySlots: string | undefined;
 
-type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
+type Preview = PreviewState & { name: string; repo: string; issue: number; exitCode: number; oomKilled: boolean };
 
 async function listPreviews(): Promise<Preview[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=sf.preview=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Preview[] = [];
   for (const name of names) {
-    const info = JSON.parse(await docker(["inspect", name]))[0];
-    const l = info.Config.Labels;
-    result.push({ name, repo: l["sf.repo"], issue: Number(l["sf.issue"]), sha: l["sf.sha"], slot: Number(l["sf.slot"]), running: info.State.Running });
+    // Nur Vorschau-Metadaten abfragen, nicht Umgebungsvariablen oder Mount-Inhalte.
+    const [labels, state] = (await docker(["inspect", "--format", "{{json .Config.Labels}}\t{{json .State}}", name])).trim().split("\t").map((s) => JSON.parse(s));
+    result.push({ name, repo: labels["sf.repo"], issue: Number(labels["sf.issue"]), sha: labels["sf.sha"],
+      slot: Number(labels["sf.slot"]), running: state.Running, status: state.Status, finishedAt: state.FinishedAt,
+      exitCode: state.ExitCode, oomKilled: state.OOMKilled });
   }
   return result;
 }
@@ -726,10 +729,10 @@ export function caddyConfig(cfg: Config, slots: number[], hash: string): string 
   return `${global}\n\n${blocks.join("\n\n")}\n`;
 }
 
-async function writeCaddy(cfg: Config, previews: Preview[]) {
+async function writeCaddy(cfg: Config, slots: number[]) {
   if (!cfg.preview) return;
   if (!caddyHash) caddyHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", cfg.preview.password])).trim();
-  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), caddyHash));
+  writeFileSync(CADDYFILE, caddyConfig(cfg, slots, caddyHash));
   const running = (await docker(["ps", "--filter", "name=^sf-caddy$", "--format", "{{.Names}}"])).trim();
   if (!running || !caddyFresh) {
     await docker(["rm", "-f", "sf-caddy"]).catch(() => {});
@@ -744,72 +747,121 @@ async function writeCaddy(cfg: Config, previews: Preview[]) {
 
 const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", name);
 
+const PREVIEW_MARK = `${MARK}preview -->`;
+
+async function syncPreviewNotice(repo: string, pr: number, link?: string) {
+  const body = `${PREVIEW_MARK}\n### 🔍 Vorschau zum Durchklicken\n\n` + (link
+    ? `${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die App kann noch bauen oder starten. Der Port kann sich ändern; verwende den aktuellen Link in diesem Kommentar._`
+    : `_Die Vorschau ist derzeit nicht verfügbar. Die vorherige Adresse ist nicht mehr gültig._`);
+  // Der Kommentar auf GitHub ist maßgeblich, auch nach einem Runner-Neustart. Nur eigene Marker bearbeiten.
+  const pages = JSON.parse(await gh(["api", `repos/${repo}/issues/${pr}/comments?per_page=100`, "--paginate", "--slurp"])) as
+    { id: number; user: { login: string } | null; body: string }[][];
+  const notices = pages.flat().filter((c) => FACTORY_LOGIN && c.user?.login === FACTORY_LOGIN && c.body.startsWith(PREVIEW_MARK));
+  if (notices.length === 0 && link) {
+    await gh(["pr", "comment", String(pr), "-R", repo, "--body-file", "-"], body);
+  }
+  for (const notice of notices) {
+    if (notice.body !== body) {
+      await gh(["api", `repos/${repo}/issues/comments/${notice.id}`, "--method", "PATCH", "--input", "-"], JSON.stringify({ body }));
+    }
+  }
+}
+
+const previewPRs = async (repo: string, issue: number, state: "open" | "all") =>
+  JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue}`, "--state", state, "--json", "number,headRefOid"])) as
+    { number: number; headRefOid: string }[];
+
 /** Startet/aktualisiert Vorschauen für offene Factory-PRs und räumt alte weg. */
-async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
+export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], applyRoutes = writeCaddy) {
   if (!cfg.preview) return;
   const max = cfg.preview.max ?? 1;
   let previews = (await listPreviews()).filter((p) => p.repo === repo);
-  const wanted = new Map<number, { url: string; number: number; sha: string }>();
+  const wanted = new Map<number, { number: number; sha: string }>();
   for (const issue of issues.filter((i) => stageOf(i) === "review")) {
-    const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "open", "--json", "number,url,headRefOid"]))[0];
-    if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
+    const [pr] = await previewPRs(repo, issue.number, "open");
+    if (pr) wanted.set(issue.number, { number: pr.number, sha: pr.headRefOid });
   }
 
-  let changed = !caddyFresh;
-  // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
+  // Nur Container dieses Repos aufräumen. Beendete Container dürfen vorübergehend als Diagnosebeleg bleiben.
   for (const p of previews) {
-    const w = wanted.get(p.issue);
-    if (!w || w.sha !== p.sha || !p.running) {
-      await docker(["rm", "-f", p.name]).catch(() => {});
-      rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
-      log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt" });
-      changed = true;
+    const reason = previewRemovalReason(p, wanted.get(p.issue)?.sha, Date.now());
+    if (!reason) continue;
+    if (!wanted.has(p.issue)) {
+      // Vor dem Entfernen auch den Hinweis eines geschlossenen PRs zurückziehen.
+      for (const pr of await previewPRs(repo, p.issue, "all")) await syncPreviewNotice(repo, pr.number);
     }
+    if (p.status === "exited") {
+      log("preview:exit", { repo, issue: p.issue, sha: p.sha, slot: p.slot,
+        exitCode: p.exitCode, oomKilled: p.oomKilled, finishedAt: p.finishedAt });
+      await docker(["rm", p.name]);
+    } else {
+      await docker(["rm", "-f", p.name]);
+    }
+    rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
+    log("preview:stopped", { repo, issue: p.issue, reason });
   }
   const all = await listPreviews();
   previews = all.filter((p) => p.repo === repo);
-  const usedSlots = new Set(all.map((p) => p.slot));
+  const usedSlots = new Set(previewSlots(all));
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
-    const name = `sf-preview-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issueNr}`;
-    const image = await imageFor(cfg, repo);
-
-    // 1. Quellcode in einem kurzen Container mit GitHub-Zugang holen …
-    const src = previewDir(cfg, name);
-    rmSync(src, { recursive: true, force: true });
-    mkdirSync(src, { recursive: true });
-    chownSync(src, CONTAINER_UID, CONTAINER_UID);
-    const ghToken = (await gh(["auth", "token"])).trim();
-    await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", "GH_TOKEN",
-      "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
-      `gh auth setup-git >/dev/null && gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"`], { GH_TOKEN: ghToken });
-
-    // 2. … und die App ohne jegliche Zugangsdaten starten
-    await docker(["run", "-d", "--name", name,
-      "--label", "sf.preview=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issueNr}`,
-      "--label", `sf.sha=${pr.sha}`, "--label", `sf.slot=${slot}`,
-      "-p", `127.0.0.1:${INTERNAL_PORT(slot)}:3000`,
-      "--memory", cfg.preview.memory ?? "1500m", "--pids-limit", "2048",
-      "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
-    changed = true;
-    const link = previewLink(cfg, slot);
-    log("preview:started", { repo, issue: issueNr, pr: pr.number, url: link });
-
-    const key = `${repo}#${pr.number}`;
-    if (!previewNoticePosted.has(key)) {
-      const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as Comment[];
-      if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
-        await gh(["pr", "comment", String(pr.number), "-R", repo, "--body-file", "-"],
-          `${MARK}preview -->\n### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._`);
-      }
-      previewNoticePosted.add(key);
+    try { await startPreview(cfg, repo, issueNr, pr, slot); }
+    catch (e) { log("preview:error", { repo, issue: issueNr, pr: pr.number, error: String(e) }); }
+  }
+  const current = await listPreviews();
+  const slots = previewSlots(current);
+  const routeKey = slots.join(",");
+  let routesReady = true;
+  if (routeKey !== caddySlots) {
+    try {
+      await applyRoutes(cfg, slots);
+      caddySlots = routeKey;
+    } catch (e) {
+      routesReady = false;
+      caddySlots = undefined; // Der Proxy kann bereits teilweise geändert worden sein.
+      log("preview:error", { repo, error: String(e) });
     }
   }
-  if (changed) await writeCaddy(cfg, await listPreviews());
+  for (const [issueNr, pr] of wanted) {
+    const p = current.find((p) => p.repo === repo && p.issue === issueNr && p.sha === pr.sha && p.status === "running");
+    // Bei unbestätigten Routen keinen Link veröffentlichen, aber alte Links zurückziehen.
+    await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined)
+      .catch((e) => log("preview:notice-error", { repo, pr: pr.number, error: String(e) }));
+  }
+}
+
+async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { number: number; sha: string }, slot: number) {
+  const name = `sf-preview-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issueNr}`;
+  const image = await imageFor(cfg, repo);
+
+  // 1. Quellcode in einem kurzen Container mit GitHub-Zugang holen …
+  const src = previewDir(cfg, name);
+  rmSync(src, { recursive: true, force: true });
+  mkdirSync(src, { recursive: true });
+  chownSync(src, CONTAINER_UID, CONTAINER_UID);
+  const ghToken = (await gh(["auth", "token"])).trim();
+  await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", `PR_SHA=${pr.sha}`, "-e", "GH_TOKEN",
+    "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
+    `set -e
+    gh auth setup-git >/dev/null
+    gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"
+    if [ "$(git -C /src/app rev-parse HEAD)" != "$PR_SHA" ]; then
+      echo 'Vorschau abgebrochen: Der Checkout stimmt nicht mit dem abgefragten PR-Head überein.' >&2
+      exit 1
+    fi`], { GH_TOKEN: ghToken });
+
+  // 2. … und die App ohne jegliche Zugangsdaten starten
+  await docker(["run", "-d", "--name", name,
+    "--label", "sf.preview=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issueNr}`,
+    "--label", `sf.sha=${pr.sha}`, "--label", `sf.slot=${slot}`,
+    "-p", `127.0.0.1:${INTERNAL_PORT(slot)}:3000`,
+    "--memory", cfg.preview?.memory ?? "1500m", "--pids-limit", "2048",
+    "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
+  log("preview:started", { repo, issue: issueNr, pr: pr.number, url: previewLink(cfg, slot) });
 }
 
 // ---------- Verbesserungs-Lauf ----------
