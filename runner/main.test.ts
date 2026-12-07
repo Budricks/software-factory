@@ -1273,7 +1273,14 @@ for (const [file, fixture, reason, text] of [
   const h = cascadeWorld();
   await h.ticks();
   assert.equal(h.labels()?.["sf.access"], "anthropic-key-1");
-  h.stop(file, readFileSync(join(import.meta.dirname, "fixtures", fixture), "utf8"));
+  const input = readFileSync(join(import.meta.dirname, "fixtures", fixture), "utf8");
+  if (file === "claude.jsonl") {
+    const event = JSON.parse(input);
+    event.result += ` ${reflectedAccess}`;
+    h.stop(file, JSON.stringify(event));
+  } else {
+    h.stop(file, `${input.trimEnd()} ${reflectedAccess}\n`);
+  }
   await h.ticks();
   assert.equal(h.labels()?.["sf.access"], "anthropic-key-2");
   assert.equal(h.labels()?.["sf.phase"], "check");
@@ -1284,7 +1291,79 @@ for (const [file, fixture, reason, text] of [
   const notice = comments(calls).find((s) => s.startsWith(ACCESS_MARK));
   assert.match(notice ?? "", /`anthropic-key-1` → `anthropic-key-2`/);
   assert.match(notice ?? "", text);
-  assert.ok(!notice?.includes("[Testwert]"));
+  assert.ok(!notice?.includes(reflectedAccess));
+  const runs = join(h.conf.dataDir, "runs");
+  assert.ok(readdirSync(runs).every((name) => !readFileSync(join(runs, name), "utf8").includes("synthetischer-Zugang")));
+});
+
+const reflectedAccess = 'synthetischer-Zugang-"mit-Anführungszeichen"';
+
+/** Echter Entrypoint mit lokalen Ersatzbefehlen, ohne Docker, GitHub oder Anbieteraufrufe. */
+function pocockError(event: object, stderr = "") {
+  const work = tmp();
+  const bin = join(work, "bin");
+  mkdirSync(bin);
+  mkdirSync(join(work, "repo", ".git"), { recursive: true });
+  writeFileSync(join(work, "prompt.md"), "Testauftrag");
+  writeFileSync(join(work, "stream"), JSON.stringify(event) + "\n");
+  writeFileSync(join(work, "stderr"), stderr);
+  for (const [name, body] of Object.entries({
+    gh: 'case "$1" in api) echo test ;; repo) echo main ;; esac',
+    git: "exit 0",
+    "factory-report": "exit 0",
+    claude: 'cat "$FACTORY_WORK/stream"; cat "$FACTORY_WORK/stderr" >&2; exit 1',
+  })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
+    PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
+    WORKFLOW: "pocock", PHASE: "build", MODE: "rework", FACTORY_ACCESS_CASCADE: "1", ANTHROPIC_API_KEY: reflectedAccess,
+  } });
+  assert.equal(r.status, 1, r.stderr);
+  return { out: r.stdout + r.stderr, stream: readFileSync(join(work, "claude.jsonl"), "utf8"), err: readFileSync(join(work, "claude.err"), "utf8") };
+}
+
+test("Kaskade: fremde Fehlerdetails gelangen weder ins Laufarchiv noch in den Fehlerkommentar", async () => {
+  const h = cascadeWorld();
+  writeFileSync(h.cascade[0]!.keyFile!, reflectedAccess);
+  await h.ticks();
+  h.stop("claude.jsonl", JSON.stringify({ type: "result", is_error: true, result: `HTTP 403 Forbidden: ${reflectedAccess}` }));
+  h.stop("claude.err", `HTTP 403 Forbidden: ${reflectedAccess}`);
+  await h.ticks();
+  assert.equal(h.i.status, "failed");
+  assert.equal(accessMarks(h.conf).size, 0);
+  const notice = comments(calls).find((s) => s.startsWith("<!-- software-factory:failed:"));
+  assert.ok(notice);
+  assert.ok(!notice.includes(reflectedAccess));
+  const runs = join(h.conf.dataDir, "runs");
+  const [archive] = readdirSync(runs).map((name) => JSON.parse(readFileSync(join(runs, name), "utf8")));
+  assert.equal(archive.status, "failed");
+  assert.ok(!JSON.stringify(archive).includes("synthetischer-Zugang"));
+});
+
+for (const message of ["Your credit balance is too low to access the Anthropic API.", "HTTP 403 Forbidden"]) {
+  test(`Pocock-Entrypoint: kein reflektierter Zugangswert bei ${message}`, () => {
+    const text = `${message}: ${reflectedAccess}`;
+    const r = pocockError({ type: "result", is_error: true, result: text }, text + "\n");
+    for (const output of [r.out, r.stream, r.err]) assert.ok(!output.includes("synthetischer-Zugang"));
+    assert.ok(r.err.includes(message));
+    assert.ok(r.stream.includes(message));
+  });
+}
+
+test("Kaskade: echtes Pocock-Bauaggregat mit errors[] wechselt den Zugang ohne stderr-Hinweis", async () => {
+  const r = pocockError({ type: "result", subtype: "error_during_execution", is_error: true,
+    errors: ["Your credit balance is too low to access the Anthropic API."] });
+  assert.equal(r.err, "");
+  assert.equal(JSON.parse(r.stream.trim().split("\n").at(-1)!).subtype, "factory-total");
+  const h = cascadeWorld({ status: "approved" });
+  await h.ticks(1, { ...h.conf, workflow: "pocock" });
+  assert.equal(h.labels()?.["sf.access"], "anthropic-key-1");
+  assert.equal(h.labels()?.["sf.phase"], "build");
+  h.stop("claude.jsonl", r.stream);
+  await h.ticks(1, { ...h.conf, workflow: "pocock" });
+  assert.equal(h.labels()?.["sf.access"], "anthropic-key-2");
+  assert.equal(h.labels()?.["sf.phase"], "build");
+  assert.equal(accessMarks(h.conf).get("anthropic-key-1")?.reason, "budget");
+  assert.ok(!calls.some((x) => x.cmd.includes("factory:failed")));
 });
 
 test("Kaskade: erst nach Erschöpfung des letzten Zugangs pausiert dieselbe Phase bis factory-resume", async () => {

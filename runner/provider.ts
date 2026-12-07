@@ -90,7 +90,11 @@ function resetTime(value: unknown): number | undefined {
 
 function claudeError(r: any, tail: string, errTail: string, exitCode: number): Pick<RunResult, "errorKind" | "resetAt"> {
   if (!r.is_error && !exitCode) return {};
-  const errors = r.is_error ? [r.result, ...(Array.isArray(r.errors) ? r.errors : [])] : [];
+  // Das Bauaggregat sammelt Fehlermeldungen separat; sein result kann aus einem erfolgreichen Schritt stammen.
+  const errors = r.is_error ? [
+    ...(r.subtype === "factory-total" ? [] : [r.result]),
+    ...(Array.isArray(r.errors) ? r.errors : []),
+  ] : [];
   // Resultat eines Fehlers bzw. Fehlerausgabe, nie gewöhnliche erfolgreiche Agent-Antworten auswerten.
   const lines = [...errors.flatMap((e) => typeof e === "string" ? e.split("\n") : []), ...errTail.split("\n").reverse()];
   const line = lines.find((s) => BUDGET.test(s) || LIMIT.test(s));

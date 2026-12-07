@@ -13,6 +13,7 @@ log() { echo "[factory] $*"; }
 
 PROVIDER="${PROVIDER-claude}"
 WORK_DIR="${FACTORY_WORK:-/work}"
+ENTRYPOINT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 # Rechteabgabe an den Werkzeugnutzer. Nur als root möglich und nötig (OpenAI-Lauf); sonst läuft alles schon als pwuser.
 if [ "$(id -u)" = 0 ]; then
   DROP=(setpriv --reuid=pwuser --regid=pwuser --init-groups --inh-caps=-all --no-new-privs --)
@@ -185,7 +186,9 @@ PLAYBOOK="/factory/workflows/$WORKFLOW/playbook.md"
 
 # Ein Claude-Code-Aufruf. Alle Aufrufe eines Laufs landen hintereinander in $WORK_DIR/claude.jsonl.
 run_claude() {
-  claude -p "$1" \
+  local cmd=(claude)
+  if [ "${FACTORY_ACCESS_CASCADE:-}" = 1 ]; then cmd=(node "$ENTRYPOINT_DIR/claude-scrub.mjs"); fi
+  "${cmd[@]}" -p "$1" \
     --append-system-prompt-file "$PLAYBOOK" \
     --add-dir "/factory/workflows" \
     --model "$MODEL" \
@@ -252,6 +255,7 @@ $(step_text finish)"; CODE=$?
       is_error: (map(.is_error // false) | any), num_turns: (map(.num_turns // 0) | add // 0),
       duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
       result: (last.result // ""),
+      errors: [ .[] | select(.is_error == true) | .result, (if (.errors | type) == "array" then .errors[] else empty end) | strings ],
       usage: {input_tokens: total(.usage.input_tokens), output_tokens: total(.usage.output_tokens),
         cache_read_input_tokens: total(.usage.cache_read_input_tokens), cache_creation_input_tokens: total(.usage.cache_creation_input_tokens)},
       modelUsage: (reduce (map(.modelUsage // {} | keys_unsorted) | add // [])[] as $m ({}; .[$m] = {}))}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
@@ -261,5 +265,8 @@ else
 fi
 set -e
 log "Claude Code beendet mit Exit-Code $CODE"
-tail -n 1 "$WORK_DIR/claude.jsonl" | jq -r '"Ergebnis: " + ((.result // "-") | tostring | .[0:500])' 2>/dev/null || true
+# Kaskadenläufe veröffentlichen keine Anbietertexte über das Container-Log.
+if [ "${FACTORY_ACCESS_CASCADE:-}" != 1 ]; then
+  tail -n 1 "$WORK_DIR/claude.jsonl" | jq -r '"Ergebnis: " + ((.result // "-") | tostring | .[0:500])' 2>/dev/null || true
+fi
 exit $CODE

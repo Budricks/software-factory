@@ -586,7 +586,7 @@ export function dockerRunArgs(
       "run", "-d", "--name", name,
       "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
       ...providerLabel,
-      ...(entry ? ["--label", `sf.access=${entry.id}`] : []),
+      ...(entry ? ["--label", `sf.access=${entry.id}`, "-e", "FACTORY_ACCESS_CASCADE=1"] : []),
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
@@ -697,8 +697,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     minutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
     turns: result.turns, costUsd: result.costUsd,
   });
-  // Bei einem Zugangswechsel reicht die normalisierte Fehlerklasse; keine rohe Anbietermeldung archivieren.
-  const errTail = entry && exhaustion ? "" : redact(result.errTail);
+  // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
+  // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
+  const privateFailure = !!c.accessId && !ended;
+  const errTail = privateFailure ? "" : redact(result.errTail);
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   try {
     const runsDir = join(cfg.dataDir, "runs");
@@ -706,7 +708,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
-      result: result.resultText !== null && !(entry && exhaustion) ? redact(result.resultText.slice(0, 4000)) : null,
+      result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
@@ -726,7 +728,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
   } else {
-    let detail = result.resultText !== null ? result.resultText.slice(-1500) : "";
+    let detail = !privateFailure && result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
