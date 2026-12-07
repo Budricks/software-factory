@@ -1,0 +1,92 @@
+// Geordnete Zugänge und gemeinsame Erschöpfungsmarken. Keine Zugangswerte im Zustand.
+import { appendFileSync, constants, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import type { ProviderId } from "./provider.ts";
+
+export type AccessEntry = { id: string; provider: ProviderId } & (
+  { keyFile: string; oauthTokenFile?: never } | { provider: "claude"; oauthTokenFile: string; keyFile?: never }
+);
+export type AccessConfig = { cascade?: AccessEntry[]; stateFile?: string };
+type Options = { dataDir: string; access?: AccessConfig };
+export type Exhaustion = "budget" | "limit";
+export type AccessMark = { reason: Exhaustion; markedAt: number; resetAt?: number };
+export const ACCESS_MARK = "<!-- software-factory:access -->";
+const validPath = (v: unknown): v is string => typeof v === "string" && !!v.trim() && !v.includes("\0");
+
+const defaultMarksPath = (dataDir: string) => join(dataDir, "state", "access.jsonl");
+
+export function accessCascade(cfg: { dataDir?: string; access?: { cascade?: unknown; stateFile?: unknown } }): AccessEntry[] | undefined {
+  const entries = cfg.access?.cascade;
+  if (entries === undefined) return undefined;
+  if (!Array.isArray(entries) || !entries.length) throw new Error("access.cascade muss eine nicht leere Liste sein.");
+  if (cfg.access?.stateFile !== undefined && !validPath(cfg.access.stateFile)) throw new Error("access.stateFile muss ein Dateipfad sein.");
+  const statePath = resolve(cfg.access?.stateFile as string | undefined ?? defaultMarksPath(cfg.dataDir ?? "/var/lib/software-factory"));
+  const ids = new Set<string>();
+  const paths = new Set<string>();
+  for (const [i, e] of entries.entries()) {
+    const key = e?.keyFile;
+    const oauth = e?.oauthTokenFile;
+    if (!e || typeof e.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(e.id) || ids.has(e.id)
+      || (e.provider !== "claude" && e.provider !== "openai")
+      || !(validPath(key) && oauth === undefined || validPath(oauth) && key === undefined && e.provider === "claude")) {
+      throw new Error(`access.cascade[${i}]: erwartet eindeutige id, provider (claude/openai) und genau einen Dateipfad (OAuth nur für Claude).`);
+    }
+    const path = resolve(key ?? oauth);
+    if (paths.has(path)) throw new Error(`access.cascade[${i}]: Zugangsdatei ist bereits einem anderen Zugang zugeordnet.`);
+    if (path === statePath) {
+      throw new Error(`access.cascade[${i}]: Zugangsdatei und Zustandsdatei müssen getrennt sein.`);
+    }
+    ids.add(e.id);
+    paths.add(path);
+  }
+  return entries;
+}
+
+const marksPath = (cfg: Options) => cfg.access?.stateFile ?? defaultMarksPath(cfg.dataDir);
+
+/** Nur aktive Marken. Ein Budget bleibt auch bei einem späteren Limit (z. B. aus einem parallelen Lauf) bestehen. */
+export function accessMarks(cfg: Options, now = Date.now()): Map<string, AccessMark> {
+  const marks = new Map<string, AccessMark>();
+  let text: string;
+  try { text = readFileSync(marksPath(cfg), { encoding: "utf8", flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK }); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return marks; throw e; }
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let event: unknown;
+    try { event = JSON.parse(line); } catch { /* Keine Dateiinhalte in Fehlermeldungen ausgeben. */ }
+    if (!event || typeof event !== "object") throw new Error("Ungültige Zeile in der Zustandsdatei der Zugangs-Kaskade.");
+    const { id, reason, markedAt, resetAt } = event as { id: string; reason: Exhaustion | null; markedAt: number; resetAt?: number };
+    if (typeof id !== "string" || !Number.isFinite(markedAt)
+      || (reason !== null && reason !== "budget" && (reason !== "limit" || !Number.isFinite(resetAt)))) {
+      throw new Error("Ungültige Zeile in der Zustandsdatei der Zugangs-Kaskade.");
+    }
+    if (reason === null) marks.delete(id);
+    else if (reason === "budget") marks.set(id, { reason, markedAt });
+    else if (marks.get(id)?.reason !== "budget") marks.set(id, { reason, markedAt, resetAt });
+  }
+  for (const [id, mark] of marks) if (mark.resetAt !== undefined && mark.resetAt <= now) marks.delete(id);
+  return marks;
+}
+
+/** Append statt Read/Modify/Write: manuelle und automatische Änderungen überschreiben einander nicht. */
+export function markAccess(cfg: Options, id: string, reason: Exhaustion | null, markedAt = Date.now(), resetAt?: number) {
+  if (!accessCascade(cfg)?.some((e) => e.id === id)) throw new Error("Unbekannter Zugang in access.cascade.");
+  const file = marksPath(cfg);
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, JSON.stringify({ id, reason, markedAt,
+    ...(reason === "limit" ? { resetAt: resetAt ?? markedAt + 86_400_000 } : {}),
+  }) + "\n", { flag: constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, mode: 0o600 });
+}
+
+export function chooseAccess(cascade: AccessEntry[], marks: Map<string, AccessMark>, preferred?: AccessEntry) {
+  const ordered = preferred ? [preferred, ...cascade.filter((e) => e.id !== preferred.id)] : cascade;
+  const skipped: { id: string; reason: Exhaustion }[] = [];
+  for (const entry of ordered) {
+    const mark = marks.get(entry.id);
+    if (!mark) return { entry, skipped };
+    skipped.push({ id: entry.id, reason: mark.reason });
+  }
+  return { entry: undefined, skipped };
+}
+
+export const exhaustionText = (reason: Exhaustion) => reason === "budget" ? "Guthaben erschöpft" : "Nutzungslimit erreicht";

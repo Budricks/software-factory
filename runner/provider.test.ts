@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getProvider, providerOf } from "./provider.ts";
@@ -11,6 +11,37 @@ import { getProvider, providerOf } from "./provider.ts";
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-provider-"));
 const claude = getProvider("claude");
 const base = { model: "opus" } as any;
+
+const fixture = (name: string) => join(import.meta.dirname, "fixtures", name);
+test("Claude: Anthropic-Guthabenfehler im JSONL-Ergebnis", () => {
+  const dir = tmp();
+  copyFileSync(fixture("claude-credit-result.jsonl"), join(dir, "claude.jsonl"));
+  assert.equal(claude.readResult(dir).errorKind, "budget");
+});
+
+test("Claude: HV-Wochenlimit aus stderr, nicht ein allgemeiner HTTP 429", () => {
+  const dir = tmp();
+  copyFileSync(fixture("claude-usage-limit.err"), join(dir, "claude.err"));
+  assert.equal(claude.readResult(dir, 1).errorKind, "limit");
+  assert.equal(claude.readResult(dir, 0).errorKind, undefined);
+  writeFileSync(join(dir, "claude.err"), "HTTP 429 rate_limit_error");
+  assert.notEqual(claude.readResult(dir, 1).errorKind, "limit");
+});
+
+test("Claude: Reset als ISO-Zeit im Fehler und als Unix-Zeit im abgelehnten Rate-Limit-Ereignis", () => {
+  const dir = tmp();
+  const reset = "2026-12-09T20:00:00Z";
+  const file = join(dir, "claude.jsonl");
+  writeFileSync(file, JSON.stringify({ is_error: true, result: `Usage limit reached (seven_day), resets at ${reset}` }));
+  assert.equal(claude.readResult(dir).resetAt, Date.parse(reset));
+  writeFileSync(file, JSON.stringify({ type: "result", is_error: true, errors: [`Usage limit reached, resetsAt: ${reset}`] }));
+  assert.equal(claude.readResult(dir).resetAt, Date.parse(reset));
+  writeFileSync(file, [
+    { type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: Date.parse(reset) / 1000 } },
+    { type: "result", is_error: true, result: "API Error: 429 usage_limit_reached" },
+  ].map((v) => JSON.stringify(v)).join("\n"));
+  assert.equal(claude.readResult(dir).resetAt, Date.parse(reset));
+});
 
 test("Ohne Anbieterangabe ist Claude der Anbieter", () => {
   assert.equal(providerOf(undefined), "claude");

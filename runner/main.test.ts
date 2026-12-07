@@ -12,6 +12,8 @@ import {
   reworksSinceApproval, setFactoryLogin, syncPreviews, writeJobFile, type Config,
 } from "./main.ts";
 
+import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access.ts";
+
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
   repos: [], label: "factory", maxParallel: 1, model: "opus", workflow: "starter-kit", pollSeconds: 60,
@@ -1078,7 +1080,7 @@ test("OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlg
 // ---------- Faire Vergabe über alle Repos (Docker und GitHub simuliert) ----------
 
 const issueUrl = (repo: string, n: number) => `https://github.com/${repo}/issues/${n}`;
-type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[]; blockers?: string[] };
+type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[]; blockers?: string[]; body?: string };
 const blockersOf = (i: FakeIssue) => ({ totalCount: i.blockers?.length ?? 0, nodes: (i.blockers ?? []).map((state) => ({ state })) });
 /**
  * Ein Durchlauf über mehrere Repos. `issues` je Repo, `running` sind laufende Job-Container.
@@ -1153,7 +1155,7 @@ test("Vergabe: Reihum-Reihenfolge übersteht einen Neustart (letzter Start je Re
 
 // ---------- Reservierung und Störfälle (Docker und GitHub als zustandsbehaftete Welt simuliert) ----------
 
-type WorldJob = { repo: string; issue: number; running?: boolean };
+type WorldJob = { repo: string; issue: number; running?: boolean; labels?: Record<string, string>; env?: string[]; exitCode?: number };
 /**
  * Eine kleine simulierte Welt: Issues je Repo und Job-Container. `docker run -d` legt einen laufenden Container an
  * (außer `failStart` sagt nein), `docker kill`/`rm` entfernen ihn. So lassen sich mehrere Durchläufe hintereinander prüfen.
@@ -1179,14 +1181,16 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const j = containers.get(cmd[cmd.length - 1]);
       if (!j) return { out: "Error: No such object", code: 1 };
-      return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build" } },
-        State: { Running: j.running !== false, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
+      return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build", ...j.labels }, Env: j.env },
+        State: { Running: j.running !== false, StartedAt: new Date().toISOString(), FinishedAt: new Date().toISOString(), ExitCode: j.exitCode ?? 0 } }]) };
     }
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d")) {
       const repo = cmd.find((a) => a.startsWith("sf.repo="))!.slice(8);
       const n = Number(cmd.find((a) => a.startsWith("sf.issue="))!.slice(9));
       w.starts.push(`${repo}#${n}`);
-      if (!w.failStart(repo, n) || w.startDespiteError) containers.set(name({ repo, issue: n }), { repo, issue: n, running: true });
+      const options = (flag: string) => cmd.filter((_, i) => cmd[i - 1] === flag);
+      const labels = Object.fromEntries(options("--label").map((s) => s.split("=")));
+      if (!w.failStart(repo, n) || w.startDespiteError) containers.set(name({ repo, issue: n }), { repo, issue: n, running: true, labels, env: options("-e") });
       if (w.failStart(repo, n)) return { out: "docker: Fehler beim Start", code: 125 };
       return { out: "id\n" };
     }
@@ -1205,16 +1209,22 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       const detail = w.issueDetails.get(`${cmd[cmd.indexOf("-R") + 1]}#${cmd[3]}`);
       return detail ? { out: JSON.stringify(detail) } : { out: "Issue nicht lesbar", code: 1 };
     }
+    const materialize = (repo: string, i: FakeIssue) => ({
+      ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
+      author: { login: "chefin" }, body: i.body ?? "B", url: issueUrl(repo, i.number),
+      labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
+    });
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") {
+      const repo = cmd[cmd.indexOf("-R") + 1];
+      const i = issues[repo]?.find((x) => x.number === Number(cmd[3]));
+      if (i) return { out: JSON.stringify(materialize(repo, i)) };
+    }
     if (isOpenIssues(cmd)) {
       const repo = `${ghField(cmd, "owner")}/${ghField(cmd, "repo")}`;
       const list = issues[repo] ?? [];
       const offset = Number(ghField(cmd, "endCursor") ?? 0);
       if (w.githubPageError && offset > 0) return { out: "GitHub-Seitenabfrage fehlgeschlagen", code: 1 };
-      return issuePage(list.slice(offset, offset + 100).map((i) => ({
-        ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
-        url: issueUrl(repo, i.number),
-        labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
-      })), offset + 100 < list.length ? String(offset + 100) : null);
+      return issuePage(list.slice(offset, offset + 100).map((i) => materialize(repo, i)), offset + 100 < list.length ? String(offset + 100) : null);
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) return { out: "[]" };
     return boardRespond(cmd);
@@ -1230,6 +1240,127 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
   const running = () => [...containers.values()].filter((j) => j.running !== false).map((j) => `${j.repo}#${j.issue}`).sort();
   return { conf, containers, issues, name, w, ticks, running };
 }
+
+function cascadeWorld(extra: Partial<FakeIssue> = {}, enabled = true) {
+  const dataDir = tmp();
+  const key = (id: string) => {
+    const file = join(dataDir, `${id}.key`);
+    writeFileSync(file, "[Testwert]", { mode: 0o600 });
+    return file;
+  };
+  const cascade: AccessEntry[] = [
+    { id: "anthropic-key-1", provider: "claude", keyFile: key("anthropic-key-1") },
+    { id: "anthropic-key-2", provider: "claude", keyFile: key("anthropic-key-2") },
+    { id: "openai", provider: "openai", keyFile: key("openai") },
+    { id: "claude-oauth", provider: "claude", oauthTokenFile: key("claude-oauth") },
+  ];
+  const i: FakeIssue = { number: 7, status: "new", comments: [], ...extra };
+  const h = world({ "a/b": [i] }, [], { ...trustedCfg(), dataDir, ...(enabled ? { access: { cascade } } : {}) });
+  const stop = (file: string, result: string, exitCode = 1) => {
+    const j = h.containers.get("sf-a-b-7")!;
+    j.running = false;
+    j.exitCode = exitCode;
+    writeFileSync(join(dataDir, "jobs", "a__b__7", file), result);
+  };
+  const labels = () => h.containers.get("sf-a-b-7")?.labels;
+  return { ...h, cascade, i, stop, labels };
+}
+
+for (const [file, fixture, reason, text] of [
+  ["claude.jsonl", "claude-credit-result.jsonl", "budget", /Guthaben erschöpft/],
+  ["claude.err", "claude-usage-limit.err", "limit", /Nutzungslimit erreicht/],
+] as const) test(`Kaskade: Claude-${reason} startet dieselbe Phase und denselben Modus ohne factory:failed`, async () => {
+  const h = cascadeWorld();
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "anthropic-key-1");
+  h.stop(file, readFileSync(join(import.meta.dirname, "fixtures", fixture), "utf8"));
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "anthropic-key-2");
+  assert.equal(h.labels()?.["sf.phase"], "check");
+  assert.equal(h.labels()?.["sf.mode"], "new");
+  assert.equal(h.i.status, "checking");
+  assert.equal(accessMarks(h.conf).get("anthropic-key-1")?.reason, reason);
+  assert.ok(!calls.some((x) => x.cmd.includes("factory:failed")));
+  const notice = comments(calls).find((s) => s.startsWith(ACCESS_MARK));
+  assert.match(notice ?? "", /`anthropic-key-1` → `anthropic-key-2`/);
+  assert.match(notice ?? "", text);
+  assert.ok(!notice?.includes("[Testwert]"));
+});
+
+test("Kaskade: erst nach Erschöpfung des letzten Zugangs pausiert dieselbe Phase bis factory-resume", async () => {
+  const h = cascadeWorld();
+  for (const { id } of h.cascade.slice(0, -1)) markAccess(h.conf, id, "budget");
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "claude-oauth");
+  h.stop("claude.err", "HTTP 429 usage_limit_reached (seven_day)");
+  await h.ticks();
+  assert.equal(h.i.status, "paused");
+  assert.equal(jobStarts(calls).length, 0);
+  assert.match(comments(calls).join("\n"), /software-factory:paused:check/);
+  markAccess(h.conf, "anthropic-key-1", null);
+  h.i.comments = [bot("<!-- software-factory:paused:check -->\nAlle erschöpft")];
+  await h.ticks();
+  assert.equal(jobStarts(calls).length, 0);
+  h.i.comments.push(human("factory-resume"));
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "anthropic-key-1");
+  assert.equal(h.labels()?.["sf.phase"], "check");
+});
+
+test("Kaskade: ausdrückliche OpenAI-Wahl hat Vorrang, danach übernimmt der Ersatzzugang auch in der Folgephase", async () => {
+  const h = cascadeWorld({ body: "factory-provider: openai\nfactory-model: gpt-6.2-sol" });
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "openai");
+  assert.equal(envOf(jobStarts(calls)[0], "MODEL"), "gpt-6.2-sol");
+  h.stop("openai-result.json", oaiResult({ isError: true, errorKind: "budget" }));
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "anthropic-key-1");
+  assert.match(comments(calls).join("\n"), /`openai` → `anthropic-key-1`/);
+  markAccess(h.conf, "openai", null);
+  h.stop("status.json", '{"status":"approved"}', 0);
+  h.i.status = "approved";
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "anthropic-key-1");
+  assert.equal(h.labels()?.["sf.phase"], "build");
+});
+
+test("Kaskade: bereits vor dem Erststart erschöpft → pausiert ohne vorgetäuschten Fehlversuch", async () => {
+  const h = cascadeWorld({ body: "factory-provider: openai\nfactory-model: gpt-6.2-sol" });
+  for (const { id } of h.cascade) markAccess(h.conf, id, "budget");
+  await h.ticks();
+  assert.equal(h.i.status, "paused");
+  assert.equal(h.w.starts.length, 0);
+  markAccess(h.conf, "openai", null);
+  h.i.comments = [bot("<!-- software-factory:paused:check -->\nAlle erschöpft"), human("factory-resume")];
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "openai");
+  assert.equal(envOf(jobStarts(calls)[0], "MODEL"), "gpt-6.2-sol");
+  assert.doesNotMatch(comments(calls).join("\n"), /→/);
+});
+
+test("Kaskade: vormarkierte Claude-Zugänge werden ohne fingierten Fehlversuch übersprungen", async () => {
+  const h = cascadeWorld();
+  for (const { id } of h.cascade.filter((x) => x.provider === "claude")) markAccess(h.conf, id, "budget");
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], "openai");
+  assert.equal(h.w.starts.length, 1);
+  const notice = comments(calls).find((s) => s.startsWith(ACCESS_MARK));
+  assert.match(notice ?? "", /Übersprungen:.*anthropic-key-1.*anthropic-key-2/);
+  assert.doesNotMatch(notice ?? "", /→/);
+});
+
+test("Ohne access.cascade: Standard-Claude und Fehlerstatus wie bisher, keine Marken und kein Wechsel", async () => {
+  const h = cascadeWorld({}, false);
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.access"], undefined);
+  assert.equal(h.labels()?.["sf.provider"], undefined);
+  h.stop("claude.err", "HTTP 429 usage_limit_reached (seven_day)");
+  await h.ticks();
+  assert.equal(h.i.status, "failed");
+  assert.equal(h.w.starts.length, 1);
+  assert.equal(accessMarks(h.conf).size, 0);
+  assert.ok(!comments(calls).some((s) => s.startsWith(ACCESS_MARK)));
+});
 
 test("Störfall: schlägt ein Start fehl, ist der Platz im selben Durchlauf frei und der Auftrag kommt später wieder dran", async () => {
   await freshBoard();

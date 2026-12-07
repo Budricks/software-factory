@@ -281,6 +281,9 @@ Nicht `factory-rollout` verwenden: Das zieht per `git pull` den jeweils neuesten
 
 ### 1. OpenAI-Auswahl deaktivieren (ohne Versionswechsel)
 
+Ist die [Zugangs-Kaskade](#zugangs-kaskade) aktiv, zuerst den OpenAI-Eintrag aus `access.cascade` entfernen (bei einer Kaskade
+mit nur einem Eintrag stattdessen `access.cascade` entfernen). Für den Betrieb ohne Kaskade gilt:
+
 Eins von beiden reicht, beides ist am sichersten:
 
 - In der Config `openai.models` leeren (`[]`) oder den Block `openai` entfernen.
@@ -324,7 +327,31 @@ OpenAI-Aufträge** starten keinen weiteren Lauf mehr (die festgehaltene Auswahl 
 - OpenAI-Kosten sind nur über die Abrechnung im OpenAI-Konto verbindlich; die Factory schätzt höchstens mit einer selbst gepflegten Preistabelle.
 - Die Grenzen gelten je Lauf (nicht je Auftrag); einstellbar über `openai.limits`, eine Änderung gilt ab dem nächsten Lauf.
 - Modellnamen und Fehlercodes stammen aus der OpenAI-Doku mit Stand 06.12.2026 und können sich ändern.
-- Der Verbesserungs-Lauf und der Runner-Start bleiben an Claude gebunden.
+- Der Verbesserungs-Lauf bleibt am bisherigen Claude-Umgebungszugang. Ohne Kaskade braucht auch der Runner-Start diesen Zugang.
+
+## Zugangs-Kaskade
+
+Ohne `access.cascade` gilt der oben beschriebene OpenAI-Betrieb ohne automatischen Wechsel. Mit Kaskade ist OpenAI nach den beiden
+Anthropic-API-Zugängen und vor dem Claude-Abo an der Reihe. `factory-provider: openai` zieht OpenAI für den Erststart vor; bei
+Guthabenerschöpfung wechselt auch dieser Auftrag in die Kaskade. Konfiguration und Dateirechte: [providers.md](providers.md#zugangs-kaskade).
+
+**Probe nach einem vom Eigentümer freigegebenen Deploy:** Auf dem Runner-Host mit der `FACTORY_CONFIG` und den Rechten des Dienstes
+arbeiten. Die Marken gelten für alle Aufträge; die Probe daher in einem geeigneten Betriebsfenster durchführen.
+
+```bash
+bun scripts/factory-access.ts list
+bun scripts/factory-access.ts mark anthropic-key-1
+bun scripts/factory-access.ts mark anthropic-key-2
+bun scripts/factory-access.ts mark claude-oauth
+```
+
+Einen kleinen Probeauftrag **ohne** `factory-provider:` einstellen. Als Beleg den `software-factory:access`-Kommentar (Claude-API-Zugänge
+übersprungen, OpenAI gestartet) und den Status `done` nach dem üblichen, manuellen Abschluss des Probe-PRs festhalten.
+Anschließend nur die für diese Probe gesetzten Marken mit `bun scripts/factory-access.ts mark <id> --clear` löschen und mit `list` kontrollieren.
+Bei einem echten Budgetfehler erst aufladen und dann die Marke löschen. War der Auftrag schon pausiert, ist zusätzlich `factory-resume` nötig.
+
+**Rückweg:** `access.cascade` entfernen und die geänderte Runner-Konfiguration aktivieren. Ohne Kaskade gilt wieder `openaiKeyFile`
+für OpenAI und die bisherige Anbieterwahl; das Markenjournal wird nicht mehr ausgewertet.
 
 ## Erweiterbarkeit: späterer selbst gehosteter Anbieter
 

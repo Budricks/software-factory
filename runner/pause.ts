@@ -42,7 +42,11 @@ export function decidePaused(trustedSincePause: Comment[], marker: { status?: st
 }
 
 /** Kommentar beim Pausieren. `detail` muss bereits geschwärzt sein. */
-export function pauseNotice(phase: Phase, providerLabel: string, detail: string): string {
+export function pauseNotice(phase: Phase, providerLabel: string, detail: string, cascade = false): string {
+  if (cascade) return `### ⏸️ Auftrag pausiert: alle Zugänge erschöpft\n\n` +
+    `Für die ${PHASE_NAME[phase]} ist zurzeit kein Zugang der Zugangs-Kaskade verfügbar. ` +
+    `Nach Limit-Reset oder nach dem Aufladen und Löschen einer Budgetmarke kann eine berechtigte Person dieselbe Phase mit ` +
+    `\`${RESUME_COMMAND}\` auf einer eigenen Kommentarzeile fortsetzen. Die Factory setzt nicht automatisch fort.`;
   return `### ⏸️ Auftrag pausiert: Guthaben bzw. Kontingent beim Anbieter erschöpft\n\n` +
     `Die ${PHASE_NAME[phase]} mit **${providerLabel}** wurde abgebrochen, weil der Anbieter das Guthaben bzw. Kontingent als erschöpft meldet.\n\n` +
     (detail ? "Meldung:\n```\n" + detail.replace(/```/g, "'''").trim() + "\n```\n\n" : "") +
@@ -54,7 +58,7 @@ export function pauseNotice(phase: Phase, providerLabel: string, detail: string)
 }
 
 /** Protokoll-Kommentar der Fortsetzung. */
-export function resumeNotice(d: { by: string; at: string; phase: Phase }): string {
+export function resumeNotice(d: { by: string; at: string; phase: Phase }, cascade = false): string {
   return `### ▶️ Auftrag fortgesetzt\n\n\`${d.by}\` hat am ${d.at} mit \`${RESUME_COMMAND}\` die Fortsetzung ausgelöst. ` +
-    `Die Factory setzt die ${PHASE_NAME[d.phase]} (\`${d.phase}\`) mit demselben Anbieter fort.`;
+    `Die Factory setzt die ${PHASE_NAME[d.phase]} (\`${d.phase}\`) ${cascade ? "mit einem verfügbaren Zugang der Kaskade" : "mit demselben Anbieter"} fort.`;
 }
