@@ -822,13 +822,14 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
       caddySlots = routeKey;
     } catch (e) {
       routesReady = false;
+      caddySlots = undefined; // Der Proxy kann bereits teilweise geändert worden sein.
       log("preview:error", { repo, error: String(e) });
     }
   }
   for (const [issueNr, pr] of wanted) {
     const p = current.find((p) => p.repo === repo && p.issue === issueNr && p.sha === pr.sha && p.status === "running");
-    if (p && !routesReady) continue; // Keinen neuen Link veröffentlichen, solange der Proxy nicht abgeglichen ist.
-    await syncPreviewNotice(repo, pr.number, p ? previewLink(cfg, p.slot) : undefined)
+    // Bei unbestätigten Routen keinen Link veröffentlichen, aber alte Links zurückziehen.
+    await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined)
       .catch((e) => log("preview:notice-error", { repo, pr: pr.number, error: String(e) }));
   }
 }

@@ -193,8 +193,13 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
     { id: 11, user: { login: "alex" }, body: `${marker}\nhttp://studio.test:4001` },
   ];
   const routes: number[][] = [];
-  const poll = (issues = [review]) => syncPreviews(config, "a/b", issues, async (_cfg, slots) => { routes.push(slots); });
+  let failRoutes = false;
+  const poll = (issues = [review]) => syncPreviews(config, "a/b", issues, async (_cfg, slots) => {
+    routes.push(slots);
+    if (failRoutes) throw new Error("Proxy-Abgleich fehlgeschlagen");
+  });
   let failPatch = false;
+  let expectedStartSlot = 3;
   respond = (cmd) => {
     if (cmd[0] === "gh") {
       if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify([{ number: 156, headRefOid: "abc" }]) };
@@ -219,8 +224,8 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
       containers.delete(cmd.at(-1)!);
     }
     if (cmd[1] === "run" && cmd.includes("--name")) {
-      assert.ok(cmd.includes("127.0.0.1:5003:3000"));
-      containers.set("sf-preview-a-b-7", { ...old, running: true, slot: 3 });
+      assert.ok(cmd.includes(`127.0.0.1:${5000 + expectedStartSlot}:3000`));
+      containers.set("sf-preview-a-b-7", { ...old, running: true, slot: expectedStartSlot });
     }
     return { out: "" };
   };
@@ -257,10 +262,43 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
   assert.equal(calls.filter(({ cmd }) => cmd.includes("--name")).length, runCount);
   assert.equal(comments[0].body, `${marker}\nUnverändert lassen`);
 
+  // Zwischen zwei Polls endet die Vorschau, Slot 3 wird fremd belegt und Slot 1 wird frei.
+  const previous = containers.get("sf-preview-a-b-7")!;
+  previous.running = false;
+  previous.finishedAt = new Date(Date.now() - 31 * 60_000).toISOString();
+  containers.delete("sf-preview-c-d-7");
+  containers.delete("sf-preview-e-f-7");
+  containers.set("sf-preview-g-h-7", { ...previous, repo: "g/h", running: true });
+  expectedStartSlot = 1;
+  failRoutes = true;
+  await poll();
+  assert.deepEqual(routes.at(-1), [1, 3]);
+  assert.equal(containers.get("sf-preview-a-b-7")?.slot, 1);
+  assert.equal(patch().length, count + 1, "Alter Link muss trotz Proxy-Fehler zurückgezogen werden");
+  applyPatch();
+  assert.match(comments[1].body, /nicht mehr gültig/);
+  assert.doesNotMatch(comments[1].body, /studio\.test:400[13]/);
+
+  const routeCount = routes.length;
+  await poll();
+  assert.equal(routes.length, routeCount + 1, "Fehlgeschlagenen Proxy-Abgleich erneut versuchen");
+  assert.equal(patch().length, count + 1, "Bei anhaltendem Fehler keinen neuen Link posten");
+
+  // Auch wenn die Slotliste wieder dem Stand vor dem Fehler entspricht, muss Caddy abgeglichen werden.
+  containers.set("sf-preview-e-f-7", { ...previous, repo: "e/f", slot: 2, running: true });
+  failRoutes = false;
+  await poll();
+  assert.equal(routes.length, routeCount + 2);
+  assert.deepEqual(routes.at(-1), [1, 2, 3]);
+  assert.equal(patch().length, count + 2);
+  applyPatch();
+  assert.match(comments[1].body, /studio\.test:4001/);
+  assert.doesNotMatch(comments[1].body, /studio\.test:4003/);
+
   await poll([]); // Ende der Review-Phase entfernt auch den veröffentlichten Link.
   applyPatch();
   assert.match(comments[1].body, /nicht verfügbar/);
-  assert.doesNotMatch(comments[1].body, /studio\.test:4003/);
+  assert.doesNotMatch(comments[1].body, /studio\.test:4001/);
 });
 
 async function finishRun(phase: "check" | "build" | "accept", files: Record<string, string>, exitCode = 0, reason?: string,
