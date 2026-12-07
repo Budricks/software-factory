@@ -16,6 +16,7 @@ import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./select
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
+import { previewRemovalReason, previewSlots, type PreviewState } from "./preview.ts";
 
 export { readJobFile };
 
@@ -698,17 +699,20 @@ const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mi
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
 let caddyHash: string | null = null;
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
+let caddySlots: string | undefined;
 const previewNoticePosted = new Set<string>();
 
-type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
+type Preview = PreviewState & { name: string; repo: string; issue: number; exitCode: number; oomKilled: boolean };
 
 async function listPreviews(): Promise<Preview[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=sf.preview=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Preview[] = [];
   for (const name of names) {
-    const info = JSON.parse(await docker(["inspect", name]))[0];
-    const l = info.Config.Labels;
-    result.push({ name, repo: l["sf.repo"], issue: Number(l["sf.issue"]), sha: l["sf.sha"], slot: Number(l["sf.slot"]), running: info.State.Running });
+    // Nur Vorschau-Metadaten abfragen, nicht Umgebungsvariablen oder Mount-Inhalte.
+    const [labels, state] = (await docker(["inspect", "--format", "{{json .Config.Labels}}\t{{json .State}}", name])).trim().split("\t").map((s) => JSON.parse(s));
+    result.push({ name, repo: labels["sf.repo"], issue: Number(labels["sf.issue"]), sha: labels["sf.sha"],
+      slot: Number(labels["sf.slot"]), running: state.Running, status: state.Status, finishedAt: state.FinishedAt,
+      exitCode: state.ExitCode, oomKilled: state.OOMKilled });
   }
   return result;
 }
@@ -726,10 +730,10 @@ export function caddyConfig(cfg: Config, slots: number[], hash: string): string 
   return `${global}\n\n${blocks.join("\n\n")}\n`;
 }
 
-async function writeCaddy(cfg: Config, previews: Preview[]) {
+async function writeCaddy(cfg: Config, slots: number[]) {
   if (!cfg.preview) return;
   if (!caddyHash) caddyHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", cfg.preview.password])).trim();
-  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), caddyHash));
+  writeFileSync(CADDYFILE, caddyConfig(cfg, slots, caddyHash));
   const running = (await docker(["ps", "--filter", "name=^sf-caddy$", "--format", "{{.Names}}"])).trim();
   if (!running || !caddyFresh) {
     await docker(["rm", "-f", "sf-caddy"]).catch(() => {});
@@ -755,20 +759,23 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
   }
 
-  let changed = !caddyFresh;
-  // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
+  // Nur Container dieses Repos aufräumen. Beendete Container dürfen vorübergehend als Diagnosebeleg bleiben.
   for (const p of previews) {
-    const w = wanted.get(p.issue);
-    if (!w || w.sha !== p.sha || !p.running) {
-      await docker(["rm", "-f", p.name]).catch(() => {});
-      rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
-      log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt" });
-      changed = true;
+    const reason = previewRemovalReason(p, wanted.get(p.issue)?.sha, Date.now());
+    if (!reason) continue;
+    if (p.status === "exited") {
+      log("preview:exit", { repo, issue: p.issue, sha: p.sha, slot: p.slot,
+        exitCode: p.exitCode, oomKilled: p.oomKilled, finishedAt: p.finishedAt });
+      await docker(["rm", p.name]);
+    } else {
+      await docker(["rm", "-f", p.name]);
     }
+    rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
+    log("preview:stopped", { repo, issue: p.issue, reason });
   }
   const all = await listPreviews();
   previews = all.filter((p) => p.repo === repo);
-  const usedSlots = new Set(all.map((p) => p.slot));
+  const usedSlots = new Set(previewSlots(all));
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
@@ -784,9 +791,15 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     mkdirSync(src, { recursive: true });
     chownSync(src, CONTAINER_UID, CONTAINER_UID);
     const ghToken = (await gh(["auth", "token"])).trim();
-    await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", "GH_TOKEN",
+    await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", `PR_SHA=${pr.sha}`, "-e", "GH_TOKEN",
       "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
-      `gh auth setup-git >/dev/null && gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"`], { GH_TOKEN: ghToken });
+      `set -e
+      gh auth setup-git >/dev/null
+      gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"
+      if [ "$(git -C /src/app rev-parse HEAD)" != "$PR_SHA" ]; then
+        echo 'Vorschau abgebrochen: Der Checkout stimmt nicht mit dem abgefragten PR-Head überein.' >&2
+        exit 1
+      fi`], { GH_TOKEN: ghToken });
 
     // 2. … und die App ohne jegliche Zugangsdaten starten
     await docker(["run", "-d", "--name", name,
@@ -795,7 +808,6 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       "-p", `127.0.0.1:${INTERNAL_PORT(slot)}:3000`,
       "--memory", cfg.preview.memory ?? "1500m", "--pids-limit", "2048",
       "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
-    changed = true;
     const link = previewLink(cfg, slot);
     log("preview:started", { repo, issue: issueNr, pr: pr.number, url: link });
 
@@ -809,7 +821,12 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       previewNoticePosted.add(key);
     }
   }
-  if (changed) await writeCaddy(cfg, await listPreviews());
+  const slots = previewSlots(await listPreviews());
+  const routeKey = slots.join(",");
+  if (!caddyFresh || routeKey !== caddySlots) {
+    await writeCaddy(cfg, slots);
+    caddySlots = routeKey;
+  }
 }
 
 // ---------- Verbesserungs-Lauf ----------
