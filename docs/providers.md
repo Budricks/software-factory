@@ -237,8 +237,9 @@ Diese Tests werden in der normalen Testumgebung übersprungen und laufen mit `im
 
 **Weitere Restgrenzen:**
 
-- **Budget-Pause nur für OpenAI.** Pausieren (statt Fehlschlag) setzt die Fehlerart `budget` voraus. Claude Code meldet keine Fehlerart;
-  ein erschöpftes Claude-Kontingent bleibt ein normaler Fehlschlag.
+- **Ohne `access.cascade`:** Ein OpenAI-Budgetfehler (`budget`) pausiert den Auftrag. Ein erschöpftes Claude-Kontingent bleibt ein
+  normaler Fehlschlag. Mit [Zugangs-Kaskade](#zugangs-kaskade) wechselt die Factory bei Guthaben- und Nutzungslimitfehlern auch von
+  Claude zum nächsten verfügbaren Zugang. Sind alle Zugänge erschöpft, pausiert der Auftrag unabhängig vom letzten Anbieter.
 - **Korrektur einer abgelehnten Auswahl:** Die abgelehnte Angabe steht weiter im Issue und würde wieder gelesen. Den alten Kommentar
   (bzw. die Zeilen im Issue-Text) **bearbeiten oder löschen** und danach einen neuen Kommentar schreiben; nur eine zusätzliche
   richtige Angabe ergibt einen Widerspruch.
@@ -321,7 +322,8 @@ gibt es keine, sind die User Stories der Spec die Arbeitsliste.
 
 **Technisch geprüfte Regeln (nicht nur per Prompt)** – für OpenAI dieselben wie für Claude:
 - `/scenarios` wird nur in der Prüfung (schreibend) und in der Abnahme (`:ro`) eingehängt, im Bau nicht (`dockerRunArgs`).
-- `finish()` wertet Endstatus, Fehlschlag, Zeitlimit und Budgetfehler (→ pausiert) über den Anbietervertrag aus; `checkBuild` verlangt
+- `finish()` wertet Endstatus, Fehlschlag und Zeitlimit über den Anbietervertrag aus. Bei Erschöpfung gelten die Regeln der
+  [Zugangs-Kaskade](#zugangs-kaskade) bzw. ohne Kaskade die OpenAI-Budgetpause. `checkBuild` verlangt
   grünes `verify.json` mit genau der gepushten SHA und lehnt PRs ab, die die Spec ändern.
 - `factory-report` und `factory-verify` schreiben nach `$FACTORY_WORK` (Standard `/work`).
 - **Prüftore nur für OpenAI-Läufe** (`runner/guard.ts`): Vor dem Start hält der Runner den SHA-256 des Issue-Texts (Spec) und den SHA des
@@ -390,7 +392,8 @@ Meldungen enthalten keine Zugangswerte: Der Arbeiter entfernt den eigenen Schlü
   ```
 
   Die Factory protokolliert das mit einem Kommentar (Marker `<!-- software-factory:resumed:<phase> -->`: wer, wann, welche Phase) und setzt
-  die pausierte Phase im Modus `retry` mit demselben Anbieter fort. Scheitert der Start danach, gilt der Protokoll-Kommentar weiter als Freigabe.
+  die pausierte Phase im Modus `retry` fort: ohne Kaskade mit demselben Anbieter, mit Kaskade mit einem verfügbaren Zugang.
+  Scheitert der Start danach, gilt der Protokoll-Kommentar weiter als Freigabe.
 
 ### Belege (offizielle Doku, abgerufen am 2026-12-06)
 
