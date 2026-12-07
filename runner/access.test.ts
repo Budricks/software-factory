@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accessCascade, accessMarks, chooseAccess, markAccess } from "./access.ts";
 import { dockerRunArgs, type Config } from "./main.ts";
+import { getProvider } from "./provider.ts";
 
 const now = Date.parse("2026-12-07T19:00:00Z");
 const day = 24 * 60 * 60 * 1000;
@@ -31,6 +32,22 @@ test("Limit läuft exakt am Reset ab und der vordere Zugang wird wieder wählbar
   markAccess(cfg, order[0].id, "limit", now);
   assert.equal(pick(now + day - 1), order[1].id);
   assert.equal(pick(now + day), order[0].id);
+});
+
+test("Mehrzeiliger Claude-Limitfehler hält den Zugang bis zum gemeldeten Reset gesperrt", (t) => {
+  const cfg = config(t);
+  const markedAt = Date.parse("2026-12-07T20:00:00Z");
+  const reset = "2026-12-09T20:00:00Z";
+  writeFileSync(join(cfg.dataDir, "claude.jsonl"), JSON.stringify({
+    type: "result", is_error: true, result: `Usage limit reached (seven_day)\nResets at ${reset}`,
+  }) + "\n");
+  const error = getProvider("claude").readResult(cfg.dataDir, 1);
+  assert.equal(error.errorKind, "limit");
+  markAccess(cfg, order[0].id, error.errorKind, markedAt, error.resetAt);
+  const pick = (at: number) => chooseAccess(cfg.access.cascade, accessMarks(cfg, at)).entry?.id;
+  assert.equal(pick(markedAt + day + 3_600_000), order[1].id);
+  assert.equal(pick(Date.parse(reset) - 1), order[1].id);
+  assert.equal(pick(Date.parse(reset)), order[0].id);
 });
 
 test("Budgetmarke bleibt aktiv bis zum manuellen Löschen", (t) => {

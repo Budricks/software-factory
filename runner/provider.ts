@@ -96,11 +96,14 @@ function claudeError(r: any, tail: string, errTail: string, exitCode: number): P
     ...(Array.isArray(r.errors) ? r.errors : []),
   ] : [];
   // Resultat eines Fehlers bzw. Fehlerausgabe, nie gewöhnliche erfolgreiche Agent-Antworten auswerten.
-  const lines = [...errors.flatMap((e) => typeof e === "string" ? e.split("\n") : []), ...errTail.split("\n").reverse()];
-  const line = lines.find((s) => BUDGET.test(s) || LIMIT.test(s));
-  if (!line) return r.is_error ? { errorKind: "other" } : {};
+  // Strukturierte Fehler können mehrzeilig sein; unstrukturiertes stderr bleibt zeilenweise (neueste zuerst).
+  const isExhaustion = (s: string) => BUDGET.test(s) || LIMIT.test(s);
+  const message = [...errors, ...errTail.split("\n").reverse()].find((s): s is string => typeof s === "string" && isExhaustion(s));
+  if (!message) return r.is_error ? { errorKind: "other" } : {};
+  const line = message.split("\n").find(isExhaustion)!;
   if (BUDGET.test(line)) return { errorKind: "budget" };
-  const raw = line.match(/\breset(?:s)?(?:_at|At|\s+at|\s+time)?["']?\s*[:=]?\s*["']?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)|\d{10}(?:\d{3})?\b)/i)?.[1];
+  const reset = /\breset(?:s)?(?:_at|At|\s+at|\s+time)?["']?\s*[:=]?\s*["']?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)|\d{10}(?:\d{3})?\b)/i;
+  const raw = (line.match(reset) ?? message.match(reset))?.[1];
   let resetAt = resetTime(raw);
   if (resetAt === undefined) {
     for (const event of tail.trim().split("\n").reverse()) {

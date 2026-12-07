@@ -43,6 +43,26 @@ test("Claude: Reset als ISO-Zeit im Fehler und als Unix-Zeit im abgelehnten Rate
   assert.equal(claude.readResult(dir).resetAt, Date.parse(reset));
 });
 
+test("Claude: mehrzeiliger Reset bleibt auf den zugehörigen Fehler beschränkt", () => {
+  const dir = tmp();
+  const file = join(dir, "claude.jsonl");
+  const reset = "2026-12-09T20:00:00Z";
+  const limit = "Usage limit reached (seven_day)";
+  const continuation = `Resets at ${reset}`;
+  const message = `${limit}\n${continuation}`;
+  const read = (fields: object) => {
+    writeFileSync(file, JSON.stringify({ type: "result", ...fields }));
+    return claude.readResult(dir, 1);
+  };
+  assert.equal(read({ subtype: "factory-total", is_error: true, errors: [message] }).resetAt, Date.parse(reset));
+  const separate = read({ subtype: "factory-total", is_error: true, result: message, errors: [limit, continuation] });
+  assert.equal(separate.errorKind, "limit");
+  assert.equal(separate.resetAt, undefined);
+  const successful = read({ is_error: false, result: message });
+  assert.equal(successful.errorKind, undefined);
+  assert.equal(successful.resetAt, undefined);
+});
+
 test("Ohne Anbieterangabe ist Claude der Anbieter", () => {
   assert.equal(providerOf(undefined), "claude");
   assert.equal(providerOf({}), "claude");
