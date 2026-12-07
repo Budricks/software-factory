@@ -38,7 +38,7 @@ Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt [Anbieterwahl je A
 | Feld | Bedeutung |
 |---|---|
 | `isError` | Der Anbieter selbst meldet einen Fehler. Zusammen mit dem Exit-Code des Containers entscheidet das über Fehlschlag. |
-| `errorKind` | Nur bei Fehler: `access`, `budget` (→ Auftrag pausiert), `model`, `request`, `rate_limit`, `api`, `timeout` oder `other` |
+| `errorKind` | Nur bei Fehler: `access`, `budget`, `limit`, `model`, `request`, `rate_limit`, `api`, `timeout` oder `other`; `budget` und `limit` können einen Kaskadenwechsel auslösen. |
 | `resultText` | Abschlusstext des Agenten (ungeschwärzt; der Runner schwärzt vor jeder Veröffentlichung) |
 | `turns`, `durationMs` | Anzahl Runden und Laufzeit laut Anbieter |
 | `usage` | Tokens, normalisiert (siehe [Verbrauchsausweis](#verbrauchsausweis)) |
@@ -58,7 +58,8 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
 
 - **Zugang:** `CLAUDE_CODE_OAUTH_TOKEN` oder `ANTHROPIC_API_KEY` in der Umgebung des Runners. Sind beide gesetzt, bekommt der Container nur das OAuth-Token.
 - **Eingaben:** `-e MODEL=<model>`, `-e CLAUDE_CODE_OAUTH_TOKEN` bzw. `-e ANTHROPIC_API_KEY`. Keine zusätzlichen Container-Argumente; der Container läuft als `pwuser`.
-- **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf (unverändert).
+- **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf. Im Pocock-Bau summiert
+  eine zusätzliche Ergebniszeile den Verbrauch der Schritte und übernimmt ihre gemeldeten Fehler (`errors[]`).
 - **Ergebnis:** letzte Zeile von `/work/claude.jsonl` (Ergebniszeile von Claude Code: `is_error`, `result`, `num_turns`, `duration_ms`,
   `total_cost_usd`, `usage`, `modelUsage`), Fehlerausgabe aus `/work/claude.err`. Ohne Kaskade hat ein gemeldeter Fehler wie bisher die Fehlerart `other`.
 
@@ -99,6 +100,8 @@ Die Factory startet dieselbe Phase erneut, schreibt den Wechsel mit Grund und Zu
 und setzt kein `factory:failed`. Bereits markierte Zugänge werden im Kommentar als übersprungen aufgeführt, nicht als Fehlversuch.
 Sind alle Zugänge erschöpft, pausiert der Auftrag. Nach Reset bzw. Aufladen und Löschen der Budgetmarke mit `factory-resume` fortsetzen.
 Der neue Container arbeitet vom bereits gepushten Stand des Issue-Branches; ungesicherte Arbeit im alten Container wird nicht übernommen.
+Claude-Ausgaben werden bei Kaskadenläufen vor dem Schreiben der Job-Dateien um den verwendeten Zugangswert bereinigt. Der Runner
+übernimmt bei fehlgeschlagenen Kaskadenläufen keine Anbietertexte in Fehlerkommentare oder Laufarchive.
 
 Betriebsbefehle und Probe: [OpenAI-Betrieb – Zugangs-Kaskade](openai-betrieb.md#zugangs-kaskade).
 **Rückweg:** `access.cascade` entfernen und die geänderte Runner-Konfiguration aktivieren. Dann gelten wieder die bisherige Anbieterwahl
