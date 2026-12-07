@@ -50,9 +50,10 @@ Der Issue-Text zählt nur, wenn der Issue-Autor berechtigt ist. Kommentare ander
 **Bestätigung.** Vor dem ersten Lauf schreibt die Factory einen Kommentar „Anbieter festgelegt“ mit der Zeile
 `provider=openai model=<modell>`. Ab dann sieht man im Issue, womit der Auftrag läuft.
 
-**Festhalten.** Die Auswahl gilt für den ganzen Auftrag: Prüfung, Bau und Abnahme sowie jede Wiederaufnahme (Antwort, Änderungswunsch,
-Retry, Rework, Fortsetzung nach Pause). Spätere Kommentare, Änderungen am Issue-Text, Labels oder eine geänderte Config (`model`,
-`openai.defaultModel`) wechseln weder Anbieter noch Modell eines begonnenen Auftrags. Das gilt auch für Claude-Aufträge ohne Angabe.
+**Festhalten.** Ohne `access.cascade` gilt die Auswahl für den ganzen Auftrag: Prüfung, Bau und Abnahme sowie jede Wiederaufnahme
+(Antwort, Änderungswunsch, Retry, Rework, Fortsetzung nach Pause). Mit [Zugangs-Kaskade](#zugangs-kaskade) hat eine ausdrückliche Wahl
+beim Erststart Vorrang; bei Erschöpfung übernimmt die Kaskade auch für Folgephasen. Spätere Kommentare, Änderungen am Issue-Text,
+Labels oder neue Standardmodelle (`model`, `openai.defaultModel`) überschreiben die festgehaltene Auswahl nicht.
 Quelle der Wahrheit ist die Datei des Runners (`state/<repo>__<n>.provider.json`, nie im Job-Container sichtbar). Der Bestätigungskommentar
 zählt nur, wenn die Datei fehlt und er vor dem ersten Lauf liegt. Altaufträge ohne festgehaltenes Modell laufen wie bisher mit dem
 jeweiligen Config-Modell. Einzelheiten: [providers.md – Anbieterwahl je Auftrag](providers.md#anbieterwahl-je-auftrag).
@@ -159,10 +160,12 @@ und meldet einen Fehlschlag. Das Arbeiter-Limit von 80 Minuten liegt bewusst dar
 - Backoff und Timeout je API-Aufruf bleiben fest (nur als Arbeiter-Option `--request-timeout-s`).
 
 Welche Fehler wiederholt werden und welche nicht:
-[providers.md – Fehlerarten](providers.md#fehlerarten-errorkind). Es gibt nie einen Wechsel auf einen anderen Anbieter.
+[providers.md – Fehlerarten](providers.md#fehlerarten-errorkind). Ohne Kaskade gibt es keinen automatischen Anbieterwechsel.
+Mit [Zugangs-Kaskade](#zugangs-kaskade) kann bei Erschöpfung ein anderer Anbieter übernehmen; gewöhnliche Fehler lösen keinen Wechsel aus.
 
 Die Grenzen begrenzen einen **Lauf**, nicht den ganzen Auftrag und nicht die Rechnung. Ein hartes Ausgabenlimit setzt man bei OpenAI
-selbst (Projekt- bzw. Organisationslimit); wird es erreicht, pausiert der Auftrag (siehe [Pause](#pause-bei-budgetfehlern-und-fortsetzung)).
+selbst (Projekt- bzw. Organisationslimit). Wird es erreicht, wechselt die Kaskade zum nächsten verfügbaren Zugang. Ohne Kaskade
+oder ohne verfügbaren Zugang pausiert der Auftrag (siehe [Pause](#pause-bei-budgetfehlern-und-fortsetzung)).
 
 ## Kosten und Verbrauch
 
@@ -205,20 +208,22 @@ Lauf (einmal automatisch neu starten, danach Status „Fehlgeschlagen“). Die f
 ## Pause bei Budgetfehlern und Fortsetzung
 
 Meldet OpenAI, dass Guthaben oder Ausgabenlimit erschöpft ist (`errorKind: budget`, z. B. `insufficient_quota`,
-`project_spend_limit_exceeded`), wird der Auftrag **nicht** „Fehlgeschlagen“, sondern **pausiert**: Label `factory:paused`,
-Board-Spalte „Pausiert“, Kommentar „Auftrag pausiert“. Danach passiert nichts automatisch – kein Anbieterwechsel, keine Wiederholung,
-auch gewöhnliche Kommentare lösen nichts aus.
+`project_spend_limit_exceeded`), wird der Auftrag ohne Kaskade **pausiert**, nicht „Fehlgeschlagen“. Mit [Zugangs-Kaskade](#zugangs-kaskade)
+startet dieselbe Phase mit dem nächsten verfügbaren Zugang neu; erst wenn keiner verfügbar ist, pausiert der Auftrag.
+Eine Pause setzt das Label `factory:paused`, die Board-Spalte „Pausiert“ und den Kommentar „Auftrag pausiert“. Danach passiert
+nichts automatisch – kein Anbieterwechsel, keine Wiederholung, auch gewöhnliche Kommentare lösen nichts aus.
 
 Fortsetzen:
 
-1. Guthaben bzw. Limit im OpenAI-Konto klären.
+1. Guthaben bzw. Limit klären. Mit Kaskade eine Budgetmarke nach dem Aufladen löschen; eine Limitmarke läuft von selbst ab.
 2. Als berechtigte Person einen Kommentar mit dieser eigenen Zeile schreiben:
 
    ```
    factory-resume
    ```
 
-3. Die Factory protokolliert die Fortsetzung (wer, wann, welche Phase) und setzt die pausierte Phase mit demselben Anbieter und Modell fort.
+3. Die Factory protokolliert die Fortsetzung (wer, wann, welche Phase) und setzt dieselbe Phase fort: ohne Kaskade mit demselben Anbieter
+   und Modell, mit Kaskade mit einem wieder verfügbaren Zugang.
 
 Ein Abbruch durch das Zeitlimit des Runners pausiert nie, sondern ist ein Fehlschlag. Einzelheiten:
 [providers.md – Pausierte Aufträge](providers.md#pausierte-aufträge).
@@ -281,6 +286,9 @@ Nicht `factory-rollout` verwenden: Das zieht per `git pull` den jeweils neuesten
 
 ### 1. OpenAI-Auswahl deaktivieren (ohne Versionswechsel)
 
+Ist die [Zugangs-Kaskade](#zugangs-kaskade) aktiv, zuerst den OpenAI-Eintrag aus `access.cascade` entfernen (bei einer Kaskade
+mit nur einem Eintrag stattdessen `access.cascade` entfernen). Für den Betrieb ohne Kaskade gilt:
+
 Eins von beiden reicht, beides ist am sichersten:
 
 - In der Config `openai.models` leeren (`[]`) oder den Block `openai` entfernen.
@@ -306,13 +314,15 @@ OpenAI-Aufträge** starten keinen weiteren Lauf mehr (die festgehaltene Auswahl 
 ## Architekturentscheidungen
 
 - **Anbietervertrag statt Sonderfall.** Der Runner kennt nur einen Vertrag (`runner/provider.ts`); Claude und OpenAI sind Adapter.
-  Ohne Angabe bleibt der Claude-Weg unverändert (Regressionstests). Siehe [providers.md – Der Vertrag](providers.md#der-vertrag).
+  Ohne Kaskade und ohne Anbieterangabe bleibt der Claude-Weg unverändert (Regressionstests). Siehe [providers.md – Der Vertrag](providers.md#der-vertrag).
 - **Auswahl je Auftrag, ausdrücklich und festgehalten.** Nur berechtigte Personen, nur vor dem ersten Lauf, festgehalten im
-  Bestätigungskommentar; nie ein automatischer Wechsel oder Fallback, auch nicht bei Fehlern.
+  Bestätigungskommentar. Diese Wahl bindet den Auftrag dauerhaft nur ohne Kaskade; mit Kaskade hat sie beim Erststart Vorrang,
+  bei Erschöpfung kann ein anderer Zugang übernehmen.
 - **Eigener, schlanker OpenAI-Arbeiter** im Job-Image (`image/openai-worker/`, nur `fetch` gegen die Responses API, keine npm-Abhängigkeiten),
   mit festen Grenzen und benannten Abbruchgründen.
 - **Technische Zugangstrennung:** Schlüssel in einer 0600-Datei, nur im API-Prozess, Werkzeuge als eigener Nutzer ohne Schlüssel.
-- **Budgetfehler pausieren** statt zu scheitern; Fortsetzung nur ausdrücklich (`factory-resume`) und protokolliert.
+- **Budgetfehler wechseln mit Kaskade** zum nächsten verfügbaren Zugang; ohne Kaskade oder ohne Ersatz pausiert der Auftrag.
+  Aus der Pause geht es nur ausdrücklich (`factory-resume`) und protokolliert weiter.
 - **Ehrlicher Kostenausweis:** gemeldete Kosten und Schätzung getrennt, unbekannt bleibt `null`, keine Preise im Code.
 - **Allowlist ohne Code-Voreinstellung:** OpenAI ist aus, bis der Betreiber Modelle und Schlüssel einträgt.
 
@@ -324,7 +334,31 @@ OpenAI-Aufträge** starten keinen weiteren Lauf mehr (die festgehaltene Auswahl 
 - OpenAI-Kosten sind nur über die Abrechnung im OpenAI-Konto verbindlich; die Factory schätzt höchstens mit einer selbst gepflegten Preistabelle.
 - Die Grenzen gelten je Lauf (nicht je Auftrag); einstellbar über `openai.limits`, eine Änderung gilt ab dem nächsten Lauf.
 - Modellnamen und Fehlercodes stammen aus der OpenAI-Doku mit Stand 06.12.2026 und können sich ändern.
-- Der Verbesserungs-Lauf und der Runner-Start bleiben an Claude gebunden.
+- Der Verbesserungs-Lauf bleibt am bisherigen Claude-Umgebungszugang. Ohne Kaskade braucht auch der Runner-Start diesen Zugang.
+
+## Zugangs-Kaskade
+
+Ohne `access.cascade` gilt der oben beschriebene OpenAI-Betrieb ohne automatischen Wechsel. Mit Kaskade ist OpenAI nach den beiden
+Anthropic-API-Zugängen und vor dem Claude-Abo an der Reihe. `factory-provider: openai` zieht OpenAI für den Erststart vor; bei
+Guthabenerschöpfung wechselt auch dieser Auftrag in die Kaskade. Konfiguration und Dateirechte: [providers.md](providers.md#zugangs-kaskade).
+
+**Probe nach einem vom Eigentümer freigegebenen Deploy:** Auf dem Runner-Host mit der `FACTORY_CONFIG` und den Rechten des Dienstes
+arbeiten. Die Marken gelten für alle Aufträge; die Probe daher in einem geeigneten Betriebsfenster durchführen.
+
+```bash
+bun scripts/factory-access.ts list
+bun scripts/factory-access.ts mark anthropic-key-1
+bun scripts/factory-access.ts mark anthropic-key-2
+bun scripts/factory-access.ts mark claude-oauth
+```
+
+Einen kleinen Probeauftrag **ohne** `factory-provider:` einstellen. Als Beleg den `software-factory:access`-Kommentar (Claude-API-Zugänge
+übersprungen, OpenAI gestartet) und den Status `done` nach dem üblichen, manuellen Abschluss des Probe-PRs festhalten.
+Anschließend nur die für diese Probe gesetzten Marken mit `bun scripts/factory-access.ts mark <id> --clear` löschen und mit `list` kontrollieren.
+Bei einem echten Budgetfehler erst aufladen und dann die Marke löschen. War der Auftrag schon pausiert, ist zusätzlich `factory-resume` nötig.
+
+**Rückweg:** `access.cascade` entfernen und die geänderte Runner-Konfiguration aktivieren. Ohne Kaskade gilt wieder `openaiKeyFile`
+für OpenAI und die bisherige Anbieterwahl; das Markenjournal wird nicht mehr ausgewertet.
 
 ## Erweiterbarkeit: späterer selbst gehosteter Anbieter
 
@@ -334,5 +368,5 @@ Ein dritter Anbieter (z. B. ein selbst gehostetes Modell) wird wie OpenAI als Ad
 konfigurierbare Basis-URL; im Betrieb ist sie heute fest auf die OpenAI-API gesetzt.
 
 Ein GPU-Server bei Hostinger ist nur als **spätere dritte Reserve** für den Fall erschöpfter Claude- und OpenAI-Budgets vorgesehen.
-Er ist **nicht gebucht und nicht angebunden**. Auch dann gäbe es **keinen automatischen Wechsel**: Bei Budgetfehlern pausiert der Auftrag,
-und ein anderer Anbieter wird nur ausdrücklich für einen neuen Auftrag gewählt.
+Er ist **nicht gebucht und nicht angebunden**. Eine spätere Anbindung ändert den Betrieb ohne `access.cascade` nicht: Bei Budgetfehlern
+pausiert der Auftrag, und ein anderer Anbieter wird nur ausdrücklich für einen neuen Auftrag gewählt.

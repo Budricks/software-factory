@@ -5,14 +5,15 @@
 
 import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
-  rmSync, statSync, writeFileSync, writeSync, chownSync,
+  rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
 import { join } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
-import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
+import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
+import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
@@ -54,6 +55,8 @@ export type Config = {
   openai?: { models?: string[]; defaultModel?: string; /** Grenzen je Lauf (runner/limits.ts); fehlt: Standardwerte des Arbeiters */ limits?: OpenaiLimits };
   /** Datei mit dem OpenAI-Schlüssel (Standard: /etc/software-factory/openai.key) */
   openaiKeyFile?: string;
+  /** Optionale, geordnete Zugangs-Kaskade für Aufträge. */
+  access?: AccessConfig;
   /**
    * Preistabelle für Kostenschätzungen (USD je 1 Mio. Tokens) je Modellname, mit Quelle und Stand.
    * Fehlt sie oder das Modell, bleibt die Schätzung unbekannt. Beschreibung: docs/providers.md (Verbrauchsausweis)
@@ -67,7 +70,7 @@ type Issue = {
   blockedBy?: { nodes: { state: string }[]; totalCount: number };
   parent?: { number: number } | null; author?: { login: string } | null;
 };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -109,11 +112,13 @@ function log(event: string, data: Record<string, unknown> = {}) {
 
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
-  return {
+  const cfg: Config = {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
   };
+  accessCascade(cfg);
+  return cfg;
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -182,6 +187,24 @@ export function getSelection(cfg: Config, repo: string, n: number): ProviderSele
   } catch {}
   return getState(cfg, repo, n).selection; // Altbestand
 }
+// Der verwendete Zugang ist getrennt von der ursprünglichen Anbieterwahl. Ein ausstehender Wechsel
+// behält Phase und Modus auch bei einem Runner-Neustart oder fehlgeschlagenen Docker-Start.
+type AccessProgress = {
+  active?: ProviderSelection & { id: string };
+  pending?: { phase: Phase; mode: Mode; from?: string; reason?: Exhaustion };
+};
+const issueAccessFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.access.json`);
+function getAccessProgress(cfg: Config, repo: string, n: number): AccessProgress {
+  try { return JSON.parse(readFileSync(issueAccessFile(cfg, repo, n), "utf8")); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return {}; throw e; }
+}
+function setAccessProgress(cfg: Config, repo: string, n: number, progress: AccessProgress) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  const file = issueAccessFile(cfg, repo, n);
+  writeFileSync(`${file}.tmp`, JSON.stringify(progress), { mode: 0o600 });
+  renameSync(`${file}.tmp`, file);
+}
+
 // Prüftore eines laufenden OpenAI-Laufs (runner/guard.ts): beim Start festgehalten, in finish() verglichen und entfernt.
 const guardFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.guard.json`);
 function setSelection(cfg: Config, repo: string, n: number, sel: ProviderSelection) {
@@ -217,7 +240,7 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
   for (let i = issue.comments.length - 1; i >= 0; i--) {
     if (!isFactoryComment(issue.comments[i])) continue;
     const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
-    if (m?.[1] === "provider") continue; // Bestätigung der Anbieterwahl ist kein Status
+    if (m?.[1] === "provider" || m?.[1] === "access") continue; // Anbieterwahl/Zugangswechsel sind kein Status
     if (m) return { status: m[1], phase: m[2] as Phase | undefined };
   }
   return null;
@@ -236,7 +259,7 @@ export function reworksSinceApproval(issue: Issue): number {
 /** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. */
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
   let last = -1;
-  issue.comments.forEach((c, i) => { if (isFactoryComment(c)) last = i; });
+  issue.comments.forEach((c, i) => { if (isFactoryComment(c) && !c.body.startsWith(ACCESS_MARK)) last = i; });
   return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
 }
 
@@ -410,7 +433,7 @@ async function listContainers(): Promise<Container[]> {
       name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
-      provider: providerOf(info.Config.Labels),
+      provider: providerOf(info.Config.Labels), accessId: info.Config.Labels["sf.access"],
       model: modelOf(info.Config.Env),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
@@ -477,8 +500,8 @@ async function imageFor(cfg: Config, repo: string): Promise<string> {
  * Zugang/Container-Umgebung (containerEnv wirft z. B. bei fehlender Schlüsseldatei) und bei OpenAI die Ausgangswerte
  * der Prüftore (Hash des Issue-Texts, SHA des Standardzweigs). Fehler → Meldung, kein Start.
  */
-export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection): Promise<{ error: string } | { guard?: GuardStart }> {
-  try { getProvider(sel.provider).containerEnv(cfg, sel, process.env); } catch (e) { return { error: (e as Error).message }; }
+export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection, entry?: AccessEntry): Promise<{ error: string } | { guard?: GuardStart }> {
+  try { getProvider(sel.provider).containerEnv(cfg, sel, process.env, entry); } catch (e) { return { error: (e as Error).message }; }
   if (sel.provider !== "openai") return {};
   let defaultBranch = "", defaultSha = "";
   try {
@@ -497,12 +520,14 @@ export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardS
 }
 
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
-  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart) {
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
+  for (const f of ["status.json", "verify.json", "verify.md", ...(entry ? ["claude.jsonl", "claude.err", "openai-result.json", "openai.err"] : [])]) {
+    rmSync(join(dir, f), { force: true });
+  }
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
   // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
@@ -513,8 +538,12 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
-  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
-  await docker(args, { ...processEnv, GH_TOKEN: ghToken });
+  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel, process.env, entry);
+  try { await docker(args, { ...processEnv, GH_TOKEN: ghToken }); }
+  catch (e) {
+    if (entry) throw new Error(`Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
+    throw e;
+  }
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
 
   // Status und Übernahme-Kommentar erst, wenn der Container wirklich läuft: Ein fehlgeschlagener Start lässt Label,
@@ -543,9 +572,10 @@ export function dockerRunArgs(
   job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string },
   sel: ProviderSelection = DEFAULT_SELECTION,
   env: Env = process.env,
+  entry?: AccessEntry,
 ): { args: string[]; processEnv: Record<string, string> } {
   const { name, repo, issue, phase, mode, dir, scen } = job;
-  const p = getProvider(sel.provider).containerEnv(cfg, sel, env);
+  const p = getProvider(sel.provider).containerEnv(cfg, sel, env, entry);
   const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   // Nur abweichende Anbieter bekommen ein Label; fehlt es, wertet finish() den Lauf als Claude-Lauf aus
   const providerLabel = sel.provider === "claude" ? [] : ["--label", `sf.provider=${sel.provider}`];
@@ -556,6 +586,7 @@ export function dockerRunArgs(
       "run", "-d", "--name", name,
       "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
       ...providerLabel,
+      ...(entry ? ["--label", `sf.access=${entry.id}`, "-e", "FACTORY_ACCESS_CASCADE=1"] : []),
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
@@ -611,7 +642,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   const provider = getProvider(c.provider);
-  const result = provider.readResult(dir);
+  const cascade = accessCascade(cfg);
+  // Eine alte (nicht mit Zugangs-ID gestartete) Instanz darf keinem Dateizugang zugerechnet werden.
+  const entry = cascade?.find((e) => e.id === c.accessId && e.provider === provider.id);
+  const result = provider.readResult(dir, c.exitCode, !!entry);
 
   const endStates: Record<Phase, string[]> = {
     check: ["approved", "question", "rejected", "failed"],
@@ -626,9 +660,25 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const violation = c.provider === "openai" ? await checkGuardsAfterRun(cfg, c) : null;
   if (violation) problem = violation;
   const ended = !problem;
-  // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts); Prüftor-Verstoß nie pausieren
-  const failStage = violation ? "failed" : failureStage(result, reason);
-  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : failStage;
+  const exhaustion = !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
+    ? result.errorKind : undefined;
+  let switching = false;
+  if (entry && exhaustion && cascade) {
+    const finishedAt = Date.parse(c.finishedAt);
+    markAccess(cfg, entry.id, exhaustion, Number.isFinite(finishedAt) ? finishedAt : Date.now(), result.resetAt);
+    setAccessProgress(cfg, c.repo, c.issue, {
+      active: { id: entry.id, provider: entry.provider, model: c.model },
+      pending: { phase: c.phase, mode: c.mode, from: entry.id, reason: exhaustion },
+    });
+    switching = !!chooseAccess(cascade, accessMarks(cfg)).entry;
+  } else if (c.accessId && cascade) {
+    // Auch nach einem abrupten Ende zwischen Docker-Start und Speicherung gilt der tatsächlich gestartete Zugang.
+    setAccessProgress(cfg, c.repo, c.issue, { active: { id: c.accessId, provider: provider.id, model: c.model } });
+  }
+  const failStage = violation ? "failed" : entry && exhaustion ? "paused"
+    : provider.id === "openai" ? failureStage(result, reason) : "failed";
+  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status)
+    : switching ? "access-retry" : failStage;
   // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
   const requestedModel = c.model ?? getSelection(cfg, c.repo, c.issue)?.model
     ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
@@ -647,7 +697,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     minutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
     turns: result.turns, costUsd: result.costUsd,
   });
-  const errTail = redact(result.errTail);
+  // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
+  // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
+  const privateFailure = !!c.accessId && !ended;
+  const errTail = privateFailure ? "" : redact(result.errTail);
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   try {
     const runsDir = join(cfg.dataDir, "runs");
@@ -655,7 +708,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
-      result: result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
+      result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
@@ -668,17 +721,22 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     turns: result.turns, costUsd: result.costUsd, model: requestedModel, ...usageReport,
   }) + "\n");
 
+  if (switching) {
+    await docker(["rm", "-f", c.name]);
+    return; // Der Planer startet dieselbe Phase mit dem nächsten Zugang, ohne lostJob.
+  }
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
   } else {
-    let detail = result.resultText !== null ? result.resultText.slice(-1500) : "";
+    let detail = !privateFailure && result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
     if (failStage === "paused") {
       await setStage(c.repo, issue, "paused");
       await syncBoard(cfg, issue.url, "paused");
-      await comment(c.repo, c.issue, `paused:${c.phase}`, pauseNotice(c.phase, provider.label, detail));
+      await comment(c.repo, c.issue, `paused:${c.phase}`, entry && exhaustion
+        ? pauseNotice(c.phase, provider.label, "", true) : pauseNotice(c.phase, provider.label, detail));
       await docker(["rm", "-f", c.name]).catch(() => {});
       return;
     }
@@ -1021,6 +1079,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
       rmSync(selectionFile(cfg, repo, issue.number), { force: true });
+      rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
       log("job:done", { repo, issue: issue.number });
     }
   }
@@ -1074,6 +1133,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
     }
+    const cascade = accessCascade(cfg);
+    const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};
+    const pending = progress.pending;
+    if (pending && (current !== "paused" || resume) && current !== "review") {
+      ({ phase, mode } = pending);
+      lost = false;
+      if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+    }
     if (!phase) {
       // Board von Kandidaten und Wartenden schreibt tick() samt Wartegrund, nur bei Änderung
       if (current === "question" || current === "rejected") {
@@ -1085,15 +1152,59 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
     const nextPhase = phase;
     candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current, start: async () => {
-      // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
-      const decision = decideSelection({
-        cfg, env: process.env, status: current, state: { selection: getSelection(cfg, repo, issue.number) },
+      const original = getSelection(cfg, repo, issue.number);
+      const useOriginal = !progress.active && !pending;
+      const decision: Decision = useOriginal ? decideSelection({
+        cfg, env: process.env, cascade: !!cascade, status: current, state: { selection: original },
         trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
-      }, issue);
-      // Alle Anbieter-Prüfungen vor Status, Board und Kommentaren (auch vor lostJob, damit kein Versuch verbraucht wird)
-      const pre = decision.kind === "error" ? decision : await preflight(cfg, repo, issue, decision.sel);
+      }, issue) : { kind: "run", sel: DEFAULT_SELECTION, confirm: false };
+      const pinOriginal = async () => {
+        if (!useOriginal || decision.kind !== "run") return;
+        if (decision.confirm) {
+          await comment(repo, issue.number, "provider", confirmationBody(decision.sel, !!cascade));
+          log("selection:confirmed", { repo, issue: issue.number, provider: decision.sel.provider, model: decision.sel.model ?? null });
+        }
+        // Die ursprüngliche Wahl gilt wieder, falls die Kaskade entfernt wird.
+        if (original?.provider !== decision.sel.provider || original?.model !== decision.sel.model) {
+          setSelection(cfg, repo, issue.number, decision.sel);
+        }
+      };
+      let sel = decision.kind === "run" ? decision.sel : DEFAULT_SELECTION;
+      let entry: AccessEntry | undefined;
+      let skipped: ReturnType<typeof chooseAccess>["skipped"] = [];
+      let accessError: string | undefined;
+      if (cascade && decision.kind === "run") {
+        const active = progress.active;
+        const preferred = pending ? undefined : active ? cascade.find((e) => e.id === active.id && e.provider === active.provider)
+          : decision.explicit ? cascade.find((e) => e.provider === sel.provider) : undefined;
+        if (decision.explicit && !preferred) accessError = "Für den gewählten Anbieter fehlt ein Eintrag in access.cascade.";
+        else {
+          ({ entry, skipped } = chooseAccess(cascade, accessMarks(cfg), preferred));
+          if (!entry) {
+            if (!pending) {
+              await pinOriginal();
+              setAccessProgress(cfg, repo, issue.number, { ...progress,
+                pending: { phase: nextPhase, mode, from: active?.id, reason: skipped.find((s) => s.id === active?.id)?.reason } });
+            }
+            if (current !== "paused") {
+              await setStage(repo, issue, "paused");
+              await syncBoard(cfg, issue.url, "paused");
+              await comment(repo, issue.number, `paused:${nextPhase}`, pauseNotice(nextPhase, "", "", true));
+            }
+            return false;
+          }
+          const requested = useOriginal ? decision.sel : original;
+          const selected = checkSelection(cfg, entry.id === active?.id && entry.provider === active.provider ? active
+            : requested?.provider === entry.provider ? requested : { provider: entry.provider }, "pinned");
+          if (!selected.ok) accessError = selected.error;
+          else sel = selected.sel!;
+        }
+      }
+      // Fehlkonfiguration und Prüftore lösen keinen Zugangstausch aus.
+      const pre = decision.kind === "error" ? decision : accessError ? { error: accessError } : await preflight(cfg, repo, issue, sel, entry);
       if ("error" in pre || decision.kind === "error") {
         const message = "message" in pre ? pre.message : (pre as { error: string }).error;
+        if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
         log("selection:error", { repo, issue: issue.number, error: message });
         await setStage(repo, issue, "failed");
         await syncBoard(cfg, issue.url, "failed");
@@ -1105,19 +1216,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       }
       const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
       if (lost && !(await lostJob(cfg, repo, issue))) return false;
-      const sel = decision.sel;
       const guard = "guard" in pre ? pre.guard : undefined;
-      if (decision.confirm) {
-        // Vor dem ersten Lauf: Bestätigung im Issue (Quelle der Wahrheit) und im Runner-Zustand festhalten
-        await comment(repo, issue.number, "provider", confirmationBody(sel));
-        log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
-      }
-      // Auswahl festhalten (auch Claude: neue Aufträge mit Modell, Altaufträge ohne), damit spätere Kommentare
-      // und eine geänderte Config (cfg.model) Anbieter und Modell eines begonnenen Auftrags nicht mehr ändern (US-4)
-      const stored = getSelection(cfg, repo, issue.number);
-      if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
-      // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
-      if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }));
+      await pinOriginal();
+      if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }, !!cascade));
 
       try {
         if (nextPhase === "accept") {
@@ -1125,9 +1226,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           const reworks = reworksSinceApproval(issue);
           const last = reworks >= cfg.maxReworks;
           await launch(cfg, repo, issue, "accept", mode, prUrl,
-            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
+            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry);
         } else {
-          await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard);
+          await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard, entry);
         }
       } catch (e) {
         // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
@@ -1135,6 +1236,18 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
         }
         throw e;
+      }
+      if (entry) {
+        setAccessProgress(cfg, repo, issue.number, { active: { ...sel, id: entry.id } });
+        const from = pending?.from ?? progress.active?.id;
+        const reason = pending?.reason ?? skipped.find((s) => s.id === from)?.reason;
+        const switched = from && from !== entry.id;
+        const details = [
+          switched ? `Zugang: \`${from}\` → \`${entry.id}\` (${reason ? exhaustionText(reason) : "nicht mehr konfiguriert"}).` : "",
+          skipped.length ? `Übersprungen: ${skipped.map(({ id, reason }) => `\`${id}\` (${exhaustionText(reason)})`).join(", ")}. Gestartet mit \`${entry.id}\`.` : "",
+        ].filter(Boolean);
+        if (details.length) await comment(repo, issue.number, "access", details.join("\n\n"))
+          .catch(() => log("access:comment-error", { repo, issue: issue.number, access: entry.id }));
       }
       return true;
     } });
@@ -1311,7 +1424,7 @@ async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
   const accessError = getProvider("claude").checkAccess(process.env);
-  if (accessError) {
+  if (accessError && !accessCascade(cfg)) {
     log("config:error", { error: accessError });
     process.exit(1);
   }

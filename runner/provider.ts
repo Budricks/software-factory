@@ -5,6 +5,7 @@
 import { limitsEnv, validateOpenaiLimits } from "./limits.ts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AccessEntry } from "./access.ts";
 import { readJobFile } from "./jobfile.ts";
 import type { Config } from "./main.ts";
 import { fromClaudeUsage, fromWorkerUsage, type Usage } from "./usage.ts";
@@ -23,7 +24,7 @@ export type { Usage };
  * `budget` = Guthaben/Kontingent erschöpft → der Runner pausiert den Auftrag (runner/pause.ts) statt ihn als fehlgeschlagen zu markieren.
  * `request` = ungültige Anfrage (nicht wiederholbar). Klassen des OpenAI-Arbeiters: image/openai-worker/errors.ts.
  */
-export type ErrorKind = "access" | "budget" | "model" | "request" | "rate_limit" | "api" | "timeout" | "other";
+export type ErrorKind = "access" | "budget" | "limit" | "model" | "request" | "rate_limit" | "api" | "timeout" | "other";
 const ERROR_KINDS: string[] = ["access", "budget", "model", "request", "rate_limit", "api", "timeout", "other"] satisfies ErrorKind[];
 
 /** Einheitliches Ergebnis eines beendeten Laufs, unabhängig vom Anbieter. Unbekannt = null. */
@@ -42,6 +43,8 @@ export type RunResult = {
   /** Modell laut Anbieter (kann vom gewünschten abweichen) */
   reportedModel: string | null;
   errorKind?: ErrorKind;
+  /** Gemeldete Reset-Zeit als Unixzeit in Millisekunden. */
+  resetAt?: number;
   /** Ende der Fehlerausgabe des Laufs (ungeschwärzt) */
   errTail: string;
 };
@@ -68,11 +71,73 @@ export type Provider = {
   requiredAccess: string[];
   /** Prüft den Zugang vor dem Start. null = in Ordnung, sonst die Fehlermeldung. */
   checkAccess(env: Env, cfg?: Config): string | null;
-  containerEnv(cfg: Config, sel: ProviderSelection, env?: Env): ContainerEnv;
-  readResult(jobDir: string): RunResult;
+  containerEnv(cfg: Config, sel: ProviderSelection, env?: Env, entry?: AccessEntry): ContainerEnv;
+  readResult(jobDir: string, exitCode?: number, detectClaudeExhaustion?: boolean): RunResult;
 };
 
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+const LIMIT = /\busage(?:_| )limit(?:_| )reached\b|\byou['’]ve hit your limit\b/i;
+const BUDGET = /\bcredit balance is too low\b/i;
+
+function resetTime(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value < 1e12 ? value * 1000 : value;
+  if (typeof value !== "string") return;
+  if (/^\d{10}(?:\d{3})?$/.test(value)) return resetTime(Number(value));
+  const time = Date.parse(value);
+  if (Number.isFinite(time)) return time;
+}
+
+function claudeError(r: any, tail: string, errTail: string, exitCode: number): Pick<RunResult, "errorKind" | "resetAt"> {
+  if (!r.is_error && !exitCode) return {};
+  // Das Bauaggregat sammelt Fehlermeldungen separat; sein result kann aus einem erfolgreichen Schritt stammen.
+  const errors = r.is_error ? [
+    ...(r.subtype === "factory-total" ? [] : [r.result]),
+    ...(Array.isArray(r.errors) ? r.errors : []),
+  ] : [];
+  // Resultat eines Fehlers bzw. Fehlerausgabe, nie gewöhnliche erfolgreiche Agent-Antworten auswerten.
+  // Strukturierte Fehler können mehrzeilig sein; unstrukturiertes stderr bleibt zeilenweise (neueste zuerst).
+  const isExhaustion = (s: string) => BUDGET.test(s) || LIMIT.test(s);
+  const message = [...errors, ...errTail.split("\n").reverse()].find((s): s is string => typeof s === "string" && isExhaustion(s));
+  if (!message) return r.is_error ? { errorKind: "other" } : {};
+  const line = message.split("\n").find(isExhaustion)!;
+  if (BUDGET.test(line)) return { errorKind: "budget" };
+  const reset = /\breset(?:s)?(?:_at|At|\s+at|\s+time)?["']?\s*[:=]?\s*["']?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)|\d{10}(?:\d{3})?\b)/i;
+  const raw = (line.match(reset) ?? message.match(reset))?.[1];
+  let resetAt = resetTime(raw);
+  if (resetAt === undefined) {
+    for (const event of tail.trim().split("\n").reverse()) {
+      if (!event.includes('"rate_limit_event"')) continue;
+      try {
+        const parsed = JSON.parse(event);
+        if (parsed.type !== "rate_limit_event" || parsed.rate_limit_info?.status !== "rejected") continue;
+        resetAt = resetTime(parsed.rate_limit_info.resetsAt);
+        if (resetAt !== undefined) break;
+      } catch {}
+    }
+  }
+  return { errorKind: "limit", ...(resetAt !== undefined ? { resetAt } : {}) };
+}
+
+/** Kaskadenzugänge sind strikt 0600; bestehende openaiKeyFile-Regeln bleiben separat. */
+function accessValue(entry: AccessEntry): string {
+  const file = entry.keyFile ?? entry.oauthTokenFile;
+  const prefix = `Zugangsdatei für ${entry.id}`;
+  let fd: number;
+  try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ELOOP") throw new Error(`${prefix} ist ein Symlink.`);
+    throw new Error(`${prefix} fehlt oder ist nicht lesbar.`);
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${prefix} ist keine reguläre Datei.`);
+    if ((st.mode & 0o7777) !== 0o600) throw new Error(`${prefix} muss Modus 0600 haben.`);
+    const value = readFileSync(fd, "utf8").split(/\r?\n/)[0].trim();
+    if (!value || value.includes("\0")) throw new Error(`${prefix} enthält keinen gültigen Zugangswert.`);
+    return value;
+  } finally { closeSync(fd); }
+}
 
 const claude: Provider = {
   id: "claude",
@@ -80,19 +145,20 @@ const claude: Provider = {
   requiredAccess: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
   checkAccess: (env) =>
     env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY ? null : "Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt",
-  containerEnv: (cfg, sel, env = process.env) => ({
-    model: sel.model ?? cfg.model,
-    // Bei beiden Login-Arten gewinnt das OAuth-Token (wie bisher)
-    env: [env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY"],
-    args: [],
-    processEnv: {},
-  }),
-  readResult(jobDir) {
+  containerEnv(cfg, sel, env = process.env, entry) {
+    // Ohne Kaskade gewinnt bei beiden Login-Arten weiter das OAuth-Token.
+    const name = (entry ? entry.oauthTokenFile !== undefined : env.CLAUDE_CODE_OAUTH_TOKEN)
+      ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
+    return { model: sel.model ?? cfg.model, env: [name], args: [], processEnv: entry ? { [name]: accessValue(entry) } : {} };
+  },
+  readResult(jobDir, exitCode = 0, detectClaudeExhaustion = true) {
     // Alle Claude-Aufrufe eines Laufs landen in claude.jsonl, die letzte Zeile ist das Ergebnis
     let r: any = {};
     const tail = readJobFile(join(jobDir, "claude.jsonl"), 500_000) ?? "";
     try { r = JSON.parse(tail.trim().split("\n").pop() ?? "") ?? {}; } catch {}
-    const isError = !!r.is_error;
+    const errTail = readJobFile(join(jobDir, "claude.err"), 1500) ?? "";
+    const error = detectClaudeExhaustion ? claudeError(r, tail, errTail, exitCode) : r.is_error ? { errorKind: "other" as const } : {};
+    const isError = !!r.is_error || error.errorKind === "limit" || error.errorKind === "budget";
     return {
       isError,
       resultText: typeof r.result === "string" ? r.result : null,
@@ -101,8 +167,8 @@ const claude: Provider = {
       costUsd: num(r.total_cost_usd),
       usage: fromClaudeUsage(r.usage),
       reportedModel: r.modelUsage && typeof r.modelUsage === "object" ? Object.keys(r.modelUsage)[0] ?? null : null,
-      ...(isError ? { errorKind: "other" as const } : {}),
-      errTail: readJobFile(join(jobDir, "claude.err"), 1500) ?? "",
+      ...error,
+      errTail,
     };
   },
 };
@@ -151,8 +217,8 @@ const openai: Provider = {
     const r = readOpenaiKey(cfg);
     return "error" in r ? r.error : null;
   },
-  containerEnv(cfg, sel) {
-    const r = readOpenaiKey(cfg);
+  containerEnv(cfg, sel, _env, entry) {
+    const r = entry ? { key: accessValue(entry) } : readOpenaiKey(cfg);
     if ("error" in r) throw new Error(r.error);
     const limitsError = validateOpenaiLimits(cfg.openai?.limits, cfg.jobTimeoutMinutes);
     if (limitsError) throw new Error(limitsError);

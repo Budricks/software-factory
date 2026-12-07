@@ -38,7 +38,7 @@ Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt [Anbieterwahl je A
 | Feld | Bedeutung |
 |---|---|
 | `isError` | Der Anbieter selbst meldet einen Fehler. Zusammen mit dem Exit-Code des Containers entscheidet das über Fehlschlag. |
-| `errorKind` | Nur bei Fehler: `access`, `budget` (→ Auftrag pausiert), `model`, `request`, `rate_limit`, `api`, `timeout` oder `other` |
+| `errorKind` | Nur bei Fehler: `access`, `budget`, `limit`, `model`, `request`, `rate_limit`, `api`, `timeout` oder `other`; `budget` und `limit` können einen Kaskadenwechsel auslösen. |
 | `resultText` | Abschlusstext des Agenten (ungeschwärzt; der Runner schwärzt vor jeder Veröffentlichung) |
 | `turns`, `durationMs` | Anzahl Runden und Laufzeit laut Anbieter |
 | `usage` | Tokens, normalisiert (siehe [Verbrauchsausweis](#verbrauchsausweis)) |
@@ -58,11 +58,59 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
 
 - **Zugang:** `CLAUDE_CODE_OAUTH_TOKEN` oder `ANTHROPIC_API_KEY` in der Umgebung des Runners. Sind beide gesetzt, bekommt der Container nur das OAuth-Token.
 - **Eingaben:** `-e MODEL=<model>`, `-e CLAUDE_CODE_OAUTH_TOKEN` bzw. `-e ANTHROPIC_API_KEY`. Keine zusätzlichen Container-Argumente; der Container läuft als `pwuser`.
-- **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf (unverändert).
+- **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf. Im Pocock-Bau summiert
+  eine zusätzliche Ergebniszeile den Verbrauch der Schritte und übernimmt ihre gemeldeten Fehler (`errors[]`).
 - **Ergebnis:** letzte Zeile von `/work/claude.jsonl` (Ergebniszeile von Claude Code: `is_error`, `result`, `num_turns`, `duration_ms`,
-  `total_cost_usd`, `usage`, `modelUsage`), Fehlerausgabe aus `/work/claude.err`. Ein gemeldeter Fehler hat die Fehlerart `other`.
+  `total_cost_usd`, `usage`, `modelUsage`), Fehlerausgabe aus `/work/claude.err`. Ohne Kaskade hat ein gemeldeter Fehler wie bisher die Fehlerart `other`.
+
+## Zugangs-Kaskade
+
+`access.cascade` aktiviert die Kaskade für Prüfung, Bau und Abnahme. Der Runner durchsucht die Liste in der konfigurierten Reihenfolge:
+API-Zugänge zuerst, Claude-Abo zuletzt. Eine ausdrückliche `factory-provider:`-Wahl zieht beim ersten Start den ersten Eintrag dieses
+Anbieters vor (der Anbieter muss in der Liste stehen). Ist dieser Zugang erschöpft, gilt auch für diesen Auftrag die normale Reihenfolge.
+Der tatsächlich gestartete Zugang bleibt in den Folgephasen aktiv, solange er verfügbar ist.
+
+Beispiel für `factory.config.json` bzw. die vom Runner unter `FACTORY_CONFIG` gelesene Datei (nur Pfade, keine Werte):
+
+```json
+{
+  "access": {
+    "stateFile": "/var/lib/software-factory/state/access.jsonl",
+    "cascade": [
+      { "id": "anthropic-key-1", "provider": "claude", "keyFile": "/etc/software-factory/anthropic-1.key" },
+      { "id": "anthropic-key-2", "provider": "claude", "keyFile": "/etc/software-factory/anthropic-2.key" },
+      { "id": "openai", "provider": "openai", "keyFile": "/etc/software-factory/openai.key" },
+      { "id": "claude-oauth", "provider": "claude", "oauthTokenFile": "/etc/software-factory/claude.token" }
+    ]
+  }
+}
+```
+
+Jede ID muss eindeutig und dauerhaft demselben Zugang zugeordnet sein. Jeder Eintrag hat genau eine eigene reguläre Datei
+(kein Symlink) mit Modus `0600` und lesbar für den Runner. Nur der Eigentümer trägt den Zugangswert in deren erste Zeile ein.
+Für OpenAI bleiben `openai.defaultModel` und `openai.models` nötig. Für Kaskadenläufe werden weder der alte Claude-Umgebungszugang
+noch `openaiKeyFile` zur Auswahl herangezogen. Andere Anmelde-, Datei-, Modell- und gewöhnliche Rate-Limit-Fehler lösen keinen Wechsel aus.
+
+Ein Guthaben- (`budget`) oder Nutzungslimitfehler (`limit`) markiert den verwendeten Zugang für alle Aufträge. Eine Limitmarke gilt
+bis zum gemeldeten Reset, sonst 24 Stunden ab dem fehlgeschlagenen Lauf. Budgetmarken bleiben bis zum manuellen Löschen aktiv.
+`access.stateFile` ist optional (Standard: `state/access.jsonl` unter `dataDir`). Die Datei ist ein Journal ohne Zugangswerte:
+Markieren und Löschen werden angehängt. Sie gehört in einen nur für die Factory-Verwaltung beschreibbaren Ordner auf dem Runner-Host.
+
+Die Factory startet dieselbe Phase erneut, schreibt den Wechsel mit Grund und Zugang-IDs unter `<!-- software-factory:access -->`
+und setzt kein `factory:failed`. Bereits markierte Zugänge werden im Kommentar als übersprungen aufgeführt, nicht als Fehlversuch.
+Sind alle Zugänge erschöpft, pausiert der Auftrag. Nach Reset bzw. Aufladen und Löschen der Budgetmarke mit `factory-resume` fortsetzen.
+Der neue Container arbeitet vom bereits gepushten Stand des Issue-Branches; ungesicherte Arbeit im alten Container wird nicht übernommen.
+Claude-Ausgaben werden bei Kaskadenläufen vor dem Schreiben der Job-Dateien um den verwendeten Zugangswert bereinigt. Der Runner
+übernimmt bei fehlgeschlagenen Kaskadenläufen keine Anbietertexte in Fehlerkommentare oder Laufarchive.
+
+Betriebsbefehle und Probe: [OpenAI-Betrieb – Zugangs-Kaskade](openai-betrieb.md#zugangs-kaskade).
+**Rückweg:** `access.cascade` entfernen und die geänderte Runner-Konfiguration aktivieren. Dann gelten wieder die bisherige Anbieterwahl
+und die bisherigen Zugänge; das Journal wird nicht mehr ausgewertet. Änderungen an der Kaskade möglichst ohne laufende Aufträge aktivieren:
+Ein noch mit Altzugang gestarteter Container wird keinem Kaskadeneintrag nachträglich zugeordnet.
 
 ## Anbieterwahl je Auftrag
+
+Der folgende Abschnitt beschreibt die feste Anbieterwahl ohne `access.cascade`. Mit Kaskade gilt die Ausnahme bei Erschöpfung wie oben beschrieben.
 
 Ohne Angabe läuft jeder Auftrag mit Claude wie bisher (kein zusätzlicher Kommentar). Wer OpenAI möchte, schreibt **vor dem ersten Lauf**
 (solange das Issue den Status „Neu“ hat) eigene Zeilen in den Issue-Text oder in einen Kommentar:
@@ -189,8 +237,9 @@ Diese Tests werden in der normalen Testumgebung übersprungen und laufen mit `im
 
 **Weitere Restgrenzen:**
 
-- **Budget-Pause nur für OpenAI.** Pausieren (statt Fehlschlag) setzt die Fehlerart `budget` voraus. Claude Code meldet keine Fehlerart;
-  ein erschöpftes Claude-Kontingent bleibt ein normaler Fehlschlag.
+- **Ohne `access.cascade`:** Ein OpenAI-Budgetfehler (`budget`) pausiert den Auftrag. Ein erschöpftes Claude-Kontingent bleibt ein
+  normaler Fehlschlag. Mit [Zugangs-Kaskade](#zugangs-kaskade) wechselt die Factory bei Guthaben- und Nutzungslimitfehlern auch von
+  Claude zum nächsten verfügbaren Zugang. Sind alle Zugänge erschöpft, pausiert der Auftrag unabhängig vom letzten Anbieter.
 - **Korrektur einer abgelehnten Auswahl:** Die abgelehnte Angabe steht weiter im Issue und würde wieder gelesen. Den alten Kommentar
   (bzw. die Zeilen im Issue-Text) **bearbeiten oder löschen** und danach einen neuen Kommentar schreiben; nur eine zusätzliche
   richtige Angabe ergibt einen Widerspruch.
@@ -273,7 +322,8 @@ gibt es keine, sind die User Stories der Spec die Arbeitsliste.
 
 **Technisch geprüfte Regeln (nicht nur per Prompt)** – für OpenAI dieselben wie für Claude:
 - `/scenarios` wird nur in der Prüfung (schreibend) und in der Abnahme (`:ro`) eingehängt, im Bau nicht (`dockerRunArgs`).
-- `finish()` wertet Endstatus, Fehlschlag, Zeitlimit und Budgetfehler (→ pausiert) über den Anbietervertrag aus; `checkBuild` verlangt
+- `finish()` wertet Endstatus, Fehlschlag und Zeitlimit über den Anbietervertrag aus. Bei Erschöpfung gelten die Regeln der
+  [Zugangs-Kaskade](#zugangs-kaskade) bzw. ohne Kaskade die OpenAI-Budgetpause. `checkBuild` verlangt
   grünes `verify.json` mit genau der gepushten SHA und lehnt PRs ab, die die Spec ändern.
 - `factory-report` und `factory-verify` schreiben nach `$FACTORY_WORK` (Standard `/work`).
 - **Prüftore nur für OpenAI-Läufe** (`runner/guard.ts`): Vor dem Start hält der Runner den SHA-256 des Issue-Texts (Spec) und den SHA des
@@ -313,7 +363,7 @@ Tests: `image/openai-worker/errors.test.ts` (gegen den Nachbau, Aufrufzähler `a
 | 401 (Schlüssel ungültig/widerrufen, IP nicht freigegeben) | nein, genau 1 Aufruf | `access` | `api_error` |
 | 403 (Region, Projekt, Modellfreigabe) | nein | `access` | `api_error` |
 | Modell unbekannt/nicht verfügbar (`model_not_found` oder `param: "model"`, HTTP 400/404) | nein | `model` | `api_error` |
-| 429 mit Budget-Code: `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded`, `organization_usage_limit_exceeded` | nein | `budget` → **Auftrag pausiert** | `api_error` |
+| 429 mit Budget-Code: `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded`, `organization_usage_limit_exceeded` | nein | `budget` → **Wechsel mit Kaskade, sonst Pause** | `api_error` |
 | sonstige 4xx (ungültige Anfrage) | nein | `request` | `api_error` |
 | 429 Rate-Limit (`rate_limit_exceeded`, `slow_down`, …) | ja | `rate_limit` | `api_error` |
 | 408, 409, 5xx (z. B. 500, 503 `server_is_overloaded`) | ja | `api` | `api_error` |
@@ -324,15 +374,16 @@ Tests: `image/openai-worker/errors.test.ts` (gegen den Nachbau, Aufrufzähler `a
 Wiederholt wird höchstens `maxRetries` mal pro Schritt (Standard 4; CLI `--max-retries`), mit exponentiellem Backoff und Jitter
 (`retryBaseDelayMs` 2 s, Stufe höchstens `retryMaxDelayMs` 60 s). Ein `Retry-After` des Servers (Sekunden oder HTTP-Datum) hat Vorrang.
 Würde die Wartezeit das Laufzeitbudget (`maxDurationMs`) überschreiten, endet der Lauf sofort mit der Fehlerart des letzten Fehlers.
-Wiederholungen zählen nicht als Schritt (`turns`), sondern im zusätzlichen Ergebnisfeld `retries`. Es gibt nie einen Wechsel auf einen anderen Anbieter.
+Wiederholungen zählen nicht als Schritt (`turns`), sondern im zusätzlichen Ergebnisfeld `retries`. Nur die optionale [Zugangs-Kaskade](#zugangs-kaskade) kann nach einem Budgetfehler den Zugang wechseln.
 
 Meldungen enthalten keine Zugangswerte: Der Arbeiter entfernt den eigenen Schlüssel und alles im Format `sk-…` aus Ergebnis und Verlauf
 (auch wenn der Server ihn zurückspiegelt); der Runner schwärzt zusätzlich in `redact` (`sk-…`, `OPENAI_API_KEY=…`) vor Issue-Kommentar, Runs-Datei und Log.
 
 ### Pausierte Aufträge
 
-- Meldet ein Lauf `errorKind: "budget"` (und hat der Runner ihn nicht selbst beendet), setzt der Runner Status **`paused`**
-  (Label `factory:paused`, Board-Spalte „Pausiert“) und schreibt einen Kommentar mit Marker `<!-- software-factory:paused:<phase> -->`.
+- Ohne Kaskade setzt der Runner bei `errorKind: "budget"` (außer bei selbst beendeten Läufen) Status **`paused`**.
+  Mit Kaskade gilt das erst, wenn kein Zugang mehr verfügbar ist. Die Factory setzt das Label `factory:paused`, aktualisiert
+  die Board-Spalte auf „Pausiert“ und schreibt einen Kommentar mit Marker `<!-- software-factory:paused:<phase> -->`.
 - Danach startet **nichts automatisch**: kein Anbieterwechsel, keine Wiederholung, auch gewöhnliche Kommentare lösen nichts aus.
 - **Fortsetzung:** eine berechtigte Person (Factory-Login oder `allowedUsers`) schreibt einen Kommentar mit der eigenen Zeile
 
@@ -341,7 +392,8 @@ Meldungen enthalten keine Zugangswerte: Der Arbeiter entfernt den eigenen Schlü
   ```
 
   Die Factory protokolliert das mit einem Kommentar (Marker `<!-- software-factory:resumed:<phase> -->`: wer, wann, welche Phase) und setzt
-  die pausierte Phase im Modus `retry` mit demselben Anbieter fort. Scheitert der Start danach, gilt der Protokoll-Kommentar weiter als Freigabe.
+  die pausierte Phase im Modus `retry` fort: ohne Kaskade mit demselben Anbieter, mit Kaskade mit einem verfügbaren Zugang.
+  Scheitert der Start danach, gilt der Protokoll-Kommentar weiter als Freigabe.
 
 ### Belege (offizielle Doku, abgerufen am 2026-12-06)
 
