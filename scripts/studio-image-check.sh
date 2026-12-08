@@ -36,7 +36,8 @@ cleanup() {
     labeled=$(d ps -aq --filter "label=$label=$run_id") || failed=1
     for id in $labeled; do ids+=("$id"); done
   fi
-  for id in ${ids[@]+"${ids[@]}"}; do d rm -f "$id" >/dev/null || failed=1; done
+  # -v: auch anonyme Volumes der eigenen Container entfernen.
+  for id in ${ids[@]+"${ids[@]}"}; do d rm -f -v "$id" >/dev/null || failed=1; done
   if [[ -n "$work" ]]; then rm -rf -- "$work" || failed=1; fi
   # Unvollständige Ergebnisse dieses Laufs nicht liegen lassen.
   if "$out_created" && ! "$finished"; then rm -rf -- "$out" || failed=1; fi
@@ -56,7 +57,8 @@ spec="$work/checks.json"
 # Format 1: {"version":1,"checks":[Check, …]} mit zwei Arten von Checks:
 #   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?}
 #   eingebauter Negativfall, vom Skript selbst ausgeführt: {name, builtin: "wrong-digest", expect?: "fail"}
-# Mindestens ein Negativfall (expect "fail" oder builtin) ist Pflicht: Eine Prüfung, die nicht scheitern kann, gilt nicht.
+# Pflicht ist mindestens ein Negativfall im Container (argv mit expect "fail"), der die Abschottung belegt; der eingebaute
+# wrong-digest allein reicht nicht. Ein Negativfall im Container braucht exit_code oder output_contains (belegtes Scheitern).
 # Unbekannte Felder werden abgelehnt.
 problem=$(jq -r '
   def check_problems:
@@ -73,6 +75,7 @@ problem=$(jq -r '
       elif (.argv[0] | length) == 0 or (.argv[0] | startswith("-")) then "argv[0] muss ein Befehl sein"
       elif has("exit_code") and ((.exit_code | type) != "number" or .exit_code != (.exit_code | floor) or .exit_code < 0 or .exit_code > 255) then "exit_code muss eine ganze Zahl 0–255 sein"
       elif .expect == "fail" and has("exit_code") and .exit_code == 0 then "Negativfall braucht exit_code 1–255 oder keinen"
+      elif .expect == "fail" and (has("exit_code") or has("output_contains") | not) then "Negativfall braucht exit_code oder output_contains als Beleg des Scheiterns"
       elif has("output_contains") and ((.output_contains | type) != "string" or .output_contains == "") then "output_contains muss eine nicht leere Zeichenkette sein"
       elif has("timeout_seconds") and ((.timeout_seconds | type) != "number" or .timeout_seconds != (.timeout_seconds | floor) or .timeout_seconds < 1 or .timeout_seconds > 600) then "timeout_seconds muss eine ganze Zahl 1–600 sein"
       else empty end;
@@ -84,8 +87,8 @@ problem=$(jq -r '
   else
     ([.checks | to_entries[] | (.value | check_problems) as $p | "Check \(.key + 1): \($p)"] | first // null)
     // (if ([.checks[].name] | length) != ([.checks[].name] | unique | length) then "Check-Namen müssen eindeutig sein" else empty end)
-    // (if any(.checks[]; has("builtin") or .expect == "fail") then empty
-        else "mindestens ein Negativfall fehlt (expect \"fail\" oder builtin \"wrong-digest\")" end)
+    // (if any(.checks[]; has("argv") and .expect == "fail") then empty
+        else "mindestens ein Negativfall im Container fehlt (argv mit expect \"fail\"; builtin \"wrong-digest\" allein reicht nicht)" end)
     // empty
   end' "$spec" 2>/dev/null) || fail "Prüfdatei ist kein gültiges JSON: $checks"
 [[ -z "$problem" ]] || fail "Prüfdatei ungültig ($checks): $problem"
@@ -98,6 +101,8 @@ commit=$(git -C "$here" rev-parse HEAD)
 checks_abs="$(cd -- "$(dirname -- "$checks")" && pwd)/$(basename -- "$checks")"
 case "$checks_abs" in "$top"/*) ;; *) fail "Prüfdatei liegt nicht im Repo $top: $checks";; esac
 checks_rel=${checks_abs#"$top"/}
+git -C "$top" ls-files --error-unmatch -- "$checks_rel" >/dev/null 2>&1 ||
+  fail "Prüfdatei ist nicht von git verfolgt (untracked oder ignoriert); nur eingecheckte Stände prüfen: $checks"
 dirty=$(git -C "$here" status --porcelain --untracked-files=all -- "$self" "$checks_abs")
 [[ -z "$dirty" ]] || fail "Skript oder Prüfdatei weicht vom Commit $commit ab; nur eingecheckte Stände prüfen."
 checks_sha=$(sha256 "$spec" | cut -d' ' -f1)
@@ -119,7 +124,8 @@ image_gate() {
 gate_message=$(image_gate "$ref" "$name" "$digest" 2>&1) || fail "$gate_message Abbruch vor dem Containerlauf."
 
 # Ein Check-Ergebnis anhängen. Die Ausgabe ($work/output) wird erst redigiert, dann auf $output_limit Zeichen gekürzt.
-# Redigiert: Zuweisungen an Umgebungsvariablen (NAME=…), Schlüssel-/Token-/Passwort-Felder jeder Schreibweise und
+# Redigiert: Zuweisungen an Umgebungsvariablen (NAME=…), Schlüssel-/Token-/Passwort-Felder jeder Schreibweise (auch
+# JSON/YAML wie "api_key": "…" oder token: …, und Schlüsselwort mit Leerraum wie TOKEN …) und
 # typische Geheimnisformen (GitHub-, OpenAI-/Anthropic-, AWS-, Slack-Token, Bearer/Basic, JWT, private Schlüssel).
 record() { # name expect builtin exit_code passed timed_out
   head -c 1048576 "$work/output" > "$work/head"
@@ -131,7 +137,8 @@ record() { # name expect builtin exit_code passed timed_out
       | gsub("(?<k>(?i:bearer|basic))\\s+[A-Za-z0-9._~+/=-]{8,}"; "\(.k) " + r)
       | gsub("\\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]*)"; r)
       | gsub("(?<k>\\b[A-Z_][A-Z0-9_]*=)[^\\s]*"; "\(.k)" + r)
-      | gsub("(?<k>(?i:[A-Za-z0-9_.-]*(key|token|secret|passw(or)?d|pwd|credential|auth)[A-Za-z0-9_.-]*)\\s*[:=]\\s*)(?!\\[REDIGIERT\\])[^\\s]+"; "\(.k)" + r)
+      | gsub("(?<k>(?i:\"?[A-Za-z0-9_.-]*(key|token|secret|passw(or)?d|pwd|credential|auth)[A-Za-z0-9_.-]*\"?)\\s*[:=]\\s*)(?!\"?\\[REDIGIERT\\])(\"[^\"\\n]*\"|[^\\s]+)"; "\(.k)" + r)
+      | gsub("(?<k>\\b(?i:[A-Za-z0-9_.-]*(key|token|secret|passw(or)?d|pwd|credential|auth)[A-Za-z0-9_.-]*)[ \\t]+)(?!\\[REDIGIERT\\])[^\\s]+"; "\(.k)" + r)
     ) as $clean
     | {name: $name, expect: $expect} + (if $builtin != "" then {builtin: $builtin} else {} end)
       + {exit_code: $code, result: (if $passed then "pass" else "fail" end),
@@ -164,14 +171,23 @@ for ((i = 0; i < count; i++)); do
   want_output=$(jq -r ".checks[$i].output_contains // \"\"" "$spec")
   timeout=$(jq -r ".checks[$i].timeout_seconds // 60" "$spec")
 
-  id=$(d create --name "sf-image-check-$run_id-$((i + 1))" --label "$label=$run_id" \
+  # Scheitert create oder start, ist der Check rot (Fehlermeldung von docker als Ausgabe); der Lauf geht weiter.
+  if ! id=$(d create --name "sf-image-check-$run_id-$((i + 1))" --label "$label=$run_id" \
     --pull never --platform "$platform" --network none --user "$uid_gid" \
     --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --workdir /tmp \
     --cap-drop ALL --security-opt no-new-privileges \
     --memory 512m --memory-swap 512m --pids-limit 256 --cpus 1 \
-    --entrypoint "${argv[0]}" "$ref" "${argv[@]:1}")
+    --entrypoint "${argv[0]}" "$ref" "${argv[@]:1}" 2> "$work/output"); then
+    record "$check_name" "$expect" "" null false false
+    continue
+  fi
   ids+=("$id")
-  d start "$id" >/dev/null
+  if ! d start "$id" > /dev/null 2> "$work/output"; then
+    d rm -f -v "$id" >/dev/null
+    ids=("${ids[@]:0:${#ids[@]}-1}")
+    record "$check_name" "$expect" "" null false false
+    continue
+  fi
   deadline=$((SECONDS + timeout)) timed_out=false
   while :; do
     read -r state code < <(d container inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$id")
@@ -184,7 +200,7 @@ for ((i = 0; i < count; i++)); do
     sleep 1
   done
   d logs "$id" > "$work/output" 2>&1
-  d rm -f "$id" >/dev/null
+  d rm -f -v "$id" >/dev/null
   ids=("${ids[@]:0:${#ids[@]}-1}")
 
   passed=false

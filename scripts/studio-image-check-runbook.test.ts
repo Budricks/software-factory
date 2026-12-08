@@ -43,6 +43,7 @@ function runExample(t: { after: (fn: () => void) => void }) {
   'rev-parse HEAD') echo ${commit};;
   'rev-parse --show-toplevel') echo '${repo}';;
   'status '*) ;;
+  'ls-files --error-unmatch') ;;
   *) exit 9;;
 esac`);
   mock('docker', `[[ "$1 $2" == '--context colima-factory' ]] || exit 99; shift 2
@@ -61,13 +62,15 @@ esac`);
   mock('id', 'echo 501');
   writeFileSync(join(dir, 'trace'), '');
   const result = spawnSync('bash', [script, ref, checksFile, out], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
-  return { ...result, dir, out, spec, trace: readFileSync(join(dir, 'trace'), 'utf8') };
+  return { ...result, dir, out, spec, checksFile, trace: readFileSync(join(dir, 'trace'), 'utf8') };
 }
 
 test('Beispiel-Prüfdatei im Runbook hat Positiv- und Negativfälle und wird vom Skript akzeptiert', (t) => {
   const r = runExample(t);
   assert.ok(r.spec.checks.some((c) => !c.builtin && (c.expect ?? 'pass') === 'pass'), 'mindestens ein Positivfall');
-  assert.ok(r.spec.checks.some((c) => c.expect === 'fail' && !c.builtin), 'mindestens ein Negativfall im Container');
+  const negatives = r.spec.checks.filter((c) => c.expect === 'fail' && !c.builtin);
+  assert.ok(negatives.length > 0, 'mindestens ein Negativfall im Container');
+  for (const c of negatives) assert.ok('exit_code' in c || 'output_contains' in c, `${c.name}: belegtes Scheitern`);
   assert.ok(r.spec.checks.some((c) => c.builtin === 'wrong-digest'), 'eingebauter Negativfall falscher Digest');
   assert.equal(r.status, 0, r.stderr);
   const json = JSON.parse(readFileSync(join(r.out, 'result.json'), 'utf8'));
@@ -95,6 +98,8 @@ case "$*" in
   'api --paginate repos/Budricks/software-factory/issues/30/comments') cat '${r.dir}/comments.json';;
   'api repos/Budricks/software-factory') echo '{"owner":{"login":"Budricks"},"default_branch":"main"}';;
   'api repos/Budricks/software-factory/compare/main...${commit}') echo '{"status":"behind"}';;
+  'api repos/Budricks/software-factory/contents/checks/30.json?ref=${commit}')
+    printf '{"encoding":"base64","content":"%s"}' "$(base64 -w 60 '${r.checksFile}' | sed 's/$/\\\\n/' | tr -d '\\n')";;
   *) echo "unerwarteter gh-Aufruf: $*" >&2; exit 97;;
 esac`, { mode: 0o700 });
   const check = spawnSync('bash', [helper, '30', '--repo', 'Budricks/software-factory'], { encoding: 'utf8',
@@ -105,9 +110,13 @@ esac`, { mode: 0o700 });
 
 test('Runbook nennt Voraussetzungen, Befehle, Rückbau, Kommentar-Format und was nie gepostet wird', () => {
   for (const needed of ['colima-factory', '`jq`', 'bash scripts/studio-image-check.sh', 'result.json.sha256', marker,
-    'factory-image-check', 'gh issue comment']) {
+    'factory-image-check', 'gh issue comment', 'checks/<ticket>.json']) {
     assert.ok(runbook.includes(needed), needed);
   }
+  assert.match(runbook, /`jq` ab 1\.6/, 'Mindestversion jq');
+  assert.match(runbook, /Prüfdatei[^.]*`checks\/<ticket>\.json`[^.]*gemergt/, 'Prüfdatei gehört nach checks/<ticket>.json und ist gemergt');
+  assert.match(runbook, /rm -f -v/, 'Notrückbau entfernt auch anonyme Volumes');
+  assert.doesNotMatch(runbook, /rm -f(?! -v)/);
   assert.match(runbook, /^## .*Rückbau/m);
   const never = runbook.split(/^## /m).find((s) => /^Was nie gepostet wird/.test(s));
   assert.ok(never, 'Abschnitt „Was nie gepostet wird“');

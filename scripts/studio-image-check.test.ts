@@ -20,6 +20,8 @@ const validChecks = {
   ],
 };
 const wrongDigestOnly = { name: 'falscher-digest', builtin: 'wrong-digest' };
+// Kleinster gültiger Negativfall im Container: belegtes Scheitern über exit_code.
+const negativeInContainer = { name: 'kein-schreibzugriff', argv: ['touch', '/etc/x'], expect: 'fail', exit_code: 1 };
 
 type Env = Record<string, string>;
 
@@ -39,9 +41,11 @@ case "$1" in
       --arg os "\${IMAGE_OS:-linux}" --arg arch "\${IMAGE_ARCH:-arm64}" \\
       '{Id: $id, RepoDigests: $rd, Os: $os, Architecture: $arch, Config: {Env: ["GEHEIM=nie-ausgeben"]}}';;
   create)
-    n=$(cat "$TRACE.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$TRACE.n"; echo "ctr-$n";;
+    n=$(cat "$TRACE.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$TRACE.n"
+    [[ "\${FAIL_CREATE:-}" != "ctr-$n" ]] || { echo "Error response from daemon: create ctr-$n" >&2; exit 1; }
+    echo "ctr-$n";;
   start)
-    [[ "\${FAIL_START:-}" != "$2" ]] || exit 1
+    [[ "\${FAIL_START:-}" != "$2" ]] || { echo "Error response from daemon: start $2" >&2; exit 1; }
     if [[ "\${TERM_AT:-}" == "$2" ]]; then kill -"\${SIGNAL:-TERM}" "$PPID"; fi;;
   container)
     v="EXIT_\${!##ctr-}"; s="STATE_\${!##ctr-}"; echo "\${!s:-exited} \${!v:-0}";;
@@ -63,6 +67,7 @@ case "$3 \${4:-}" in
   'rev-parse HEAD') echo "$TEST_COMMIT";;
   'rev-parse --show-toplevel') echo "$REPO_TOP";;
   'status '*) printf '%s' "\${DIRTY:-}";;
+  'ls-files --error-unmatch') [[ -z "\${UNTRACKED:-}" ]] || { echo "error: pathspec did not match any file(s) known to git" >&2; exit 1; };;
   *) exit 9;;
 esac`);
   mock('docker', dockerMock);
@@ -149,8 +154,10 @@ test('jeder Containerlauf ist abgeschottet, ohne Socket- oder Host-Mounts', (t) 
   assert.match(creates[0], new RegExp(`--entrypoint node ${ref} --version$`));
   assert.match(creates[1], new RegExp(`--entrypoint touch ${ref} /etc/x$`));
   // Rückbau: jeder eigene Container wird entfernt, nie prune.
-  assert.match(result.trace, /docker rm -f ctr-1\n/);
-  assert.match(result.trace, /docker rm -f ctr-2\n/);
+  // Rückbau mit -v: auch anonyme Volumes des Containers werden entfernt.
+  assert.match(result.trace, /docker rm -f -v ctr-1\n/);
+  assert.match(result.trace, /docker rm -f -v ctr-2\n/);
+  assert.doesNotMatch(result.trace, /docker rm -f (?!-v )/);
   assert.doesNotMatch(result.trace, /prune/);
 });
 
@@ -188,7 +195,7 @@ test('Plattform-Abweichung bricht vor dem Containerlauf ab', (t) => {
 
 test('ungültige Prüfdatei bricht vor jedem Docker-Aufruf ab', (t) => {
   const check = { name: 'ok', argv: ['true'] };
-  const neg = wrongDigestOnly;
+  const neg = negativeInContainer;
   const invalid: unknown[] = [
     'kein json',
     [],
@@ -219,6 +226,9 @@ test('ungültige Prüfdatei bricht vor jedem Docker-Aufruf ab', (t) => {
     { version: 1, checks: [check, { name: 'y', builtin: 'wrong-digest', expect: 'pass' }] },
     { version: 1, checks: [check, { name: 'y', builtin: 'wrong-digest', argv: ['true'] }] },
     { version: 1, checks: [check, { name: 'y', builtin: 'wrong-digest', exit_code: 1 }] },
+    // Negativfall im Container ist Pflicht und muss belegt scheitern (exit_code oder output_contains).
+    { version: 1, checks: [check, wrongDigestOnly] },
+    { version: 1, checks: [check, { name: 'y', argv: ['false'], expect: 'fail' }, wrongDigestOnly] },
   ];
   for (const content of invalid) {
     const f = fixture(t);
@@ -235,16 +245,36 @@ test('Rückbau nach Abbruch entfernt nur eigene, gekennzeichnete Container und n
   for (const [env, status] of [
     [{ TERM_AT: 'ctr-2', SIGNAL: 'TERM' }, 143],
     [{ TERM_AT: 'ctr-2', SIGNAL: 'INT' }, 130],
-    [{ FAIL_START: 'ctr-2' }, 1],
   ] as const) {
     const f = fixture(t, { ...env, LEFTOVER: 'ctr-9' });
     const result = f.run([ref, f.checksFile, f.out]);
     assert.equal(result.status, status, JSON.stringify(env));
     const label = result.trace.match(/--label (com\.budricks\.studio-image-check=[0-9a-f]{16}) /)![1];
     // Erster Check regulär entfernt; nach dem Abbruch: gemerkter Container plus Label-Treffer dieses Laufs.
-    assert.match(result.trace, new RegExp(`docker rm -f ctr-1\\n[\\s\\S]*docker ps -aq --filter label=${label}\\ndocker rm -f ctr-2\\ndocker rm -f ctr-9\\n$`));
-    assert.doesNotMatch(result.trace, /prune|docker rm -f (?!ctr-)/);
+    assert.match(result.trace, new RegExp(`docker rm -f -v ctr-1\\n[\\s\\S]*docker ps -aq --filter label=${label}\\ndocker rm -f -v ctr-2\\ndocker rm -f -v ctr-9\\n$`));
+    assert.doesNotMatch(result.trace, /prune|docker rm -f (?!-v ctr-)/);
     assert.equal(existsSync(f.out), false, 'kein halbes Ergebnis');
+  }
+});
+
+test('scheitert docker create oder start, ist der Check rot und result.json wird trotzdem geschrieben', (t) => {
+  for (const env of [{ FAIL_START: 'ctr-2' }, { FAIL_CREATE: 'ctr-2' }]) {
+    const f = fixture(t, { ...env, EXIT_3: '1', OUT_3: 'Read-only file system' });
+    f.writeChecks({ version: 1, checks: [
+      { name: 'node-version', argv: ['node', '--version'], output_contains: 'v22' },
+      { name: 'startet-nicht', argv: ['node', '--version'] },
+      { name: 'kein-schreibzugriff', argv: ['touch', '/etc/x'], expect: 'fail', output_contains: 'Read-only' },
+    ] });
+    const result = f.run([ref, f.checksFile, f.out]);
+    assert.equal(result.status, 1, JSON.stringify(env) + result.stderr);
+    assert.match(result.stdout, /Ergebnis: rot/);
+    const json = readChecks(f.out);
+    assert.equal(json.result, 'fail');
+    assert.deepEqual(json.checks.map((c) => [c.name, c.result, c.exit_code]),
+      [['node-version', 'pass', 0], ['startet-nicht', 'fail', null], ['kein-schreibzugriff', 'pass', 1]], JSON.stringify(env));
+    assert.match(json.checks[1].output, /Error response from daemon/);
+    assert.ok(existsSync(join(f.out, 'result.json.sha256')));
+    if (env.FAIL_START) assert.match(result.trace, /docker rm -f -v ctr-2\n/);
   }
 });
 
@@ -264,7 +294,7 @@ test('lange Ausgabe wird gekürzt; Zeitüberschreitung wird beendet und ist rot'
   f.writeChecks({ version: 1, checks: [
     { name: 'lang', argv: ['node', '--version'], output_contains: 'v22' },
     { name: 'haengt', argv: ['sleep', '9999'], timeout_seconds: 1 },
-    wrongDigestOnly,
+    negativeInContainer,
   ] });
   const result = f.run([ref, f.checksFile, f.out]);
   assert.equal(result.status, 1);
@@ -279,8 +309,8 @@ test('lange Ausgabe wird gekürzt; Zeitüberschreitung wird beendet und ist rot'
 });
 
 test('argv bleibt Argumentliste: Leerzeichen und Zeilenumbrüche werden nicht zerlegt', (t) => {
-  const f = fixture(t);
-  f.writeChecks({ version: 1, checks: [{ name: 'argv', argv: ['sh', '-c', 'echo a b\necho c'] }, wrongDigestOnly] });
+  const f = fixture(t, { EXIT_2: '1' });
+  f.writeChecks({ version: 1, checks: [{ name: 'argv', argv: ['sh', '-c', 'echo a b\necho c'] }, negativeInContainer] });
   const result = f.run([ref, f.checksFile, f.out]);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.trace, new RegExp(`--entrypoint sh ${ref} -c echo a b\\necho c\\n`));
@@ -301,6 +331,15 @@ test('Ergebnisordner muss frisch sein; Prüfdatei und Skript müssen eingecheckt
   assert.notEqual(r2.status, 0);
   assert.match(r2.stderr, /Commit/);
   assert.doesNotMatch(r2.trace, /docker/);
+
+  // Gitignorierte oder nicht verfolgte Prüfdatei: git status meldet sie nicht, ls-files --error-unmatch schon.
+  const untracked = fixture(t, { UNTRACKED: '1' });
+  const r5 = untracked.run([ref, untracked.checksFile, untracked.out]);
+  assert.notEqual(r5.status, 0);
+  assert.match(r5.stderr, /nicht von git verfolgt/);
+  assert.match(r5.trace, /git -C \S+ ls-files --error-unmatch -- checks\/30\.json\n/);
+  assert.doesNotMatch(r5.trace, /docker/);
+  assert.equal(existsSync(untracked.out), false);
 
   // UID-Trennung: Betreiber und Prüf-UID dürfen nicht übereinstimmen.
   const same = fixture(t, { OPERATOR_UID: '65532' });
@@ -333,10 +372,10 @@ const readChecks = (out: string): { result: string; checks: CheckResult[] } => J
 
 test('Negativfall: erwartetes Scheitern ist grün, Nicht-Scheitern macht Check und Gesamtergebnis rot', (t) => {
   const checks = { version: 1, checks: [
-    { name: 'muss-scheitern', argv: ['wget', 'http://example.org'], expect: 'fail' },
+    { name: 'muss-scheitern', argv: ['wget', 'http://example.org'], expect: 'fail', output_contains: 'bad address' },
     { name: 'scheitert-anders', argv: ['touch', '/etc/x'], expect: 'fail', exit_code: 2 },
     { name: 'scheitert-ohne-grund', argv: ['touch', '/etc/x'], expect: 'fail', output_contains: 'Read-only' },
-    { name: 'haengt', argv: ['sleep', '9999'], expect: 'fail', timeout_seconds: 1 },
+    { name: 'haengt', argv: ['sleep', '9999'], expect: 'fail', exit_code: 1, timeout_seconds: 1 },
     wrongDigestOnly,
   ] };
   const green = fixture(t, { EXIT_1: '1', OUT_1: 'wget: bad address', EXIT_2: '2', EXIT_3: '1', OUT_3: 'Read-only file system', EXIT_4: '1' });
@@ -365,8 +404,8 @@ test('Negativfall: erwartetes Scheitern ist grün, Nicht-Scheitern macht Check u
 });
 
 test('eingebauter Negativfall „falscher Digest“ läuft im Skript selbst und erscheint im result.json', (t) => {
-  const f = fixture(t);
-  f.writeChecks({ version: 1, checks: [wrongDigestOnly] });
+  const f = fixture(t, { EXIT_1: '1' });
+  f.writeChecks({ version: 1, checks: [negativeInContainer, wrongDigestOnly] });
   const result = f.run([ref, f.checksFile, f.out]);
   assert.equal(result.status, 0, result.stderr);
   const inspects = [...result.trace.matchAll(/^docker image inspect --format \{\{json \.\}\} (.*)$/gm)].map((m) => m[1]);
@@ -374,23 +413,24 @@ test('eingebauter Negativfall „falscher Digest“ läuft im Skript selbst und 
   assert.equal(inspects[0], ref);
   assert.match(inspects[1], /^factory30-candidate@sha256:[0-9a-f]{64}$/);
   assert.notEqual(inspects[1], ref);
-  assert.doesNotMatch(result.trace, /docker (create|start|run)/);
+  // Nur der Negativfall im Container startet einen Container, der eingebaute Fall nicht.
+  assert.equal([...result.trace.matchAll(/^docker create /gm)].length, 1);
   const json = readChecks(f.out);
   assert.equal(json.result, 'pass');
-  assert.equal(json.checks.length, 1);
-  const [c] = json.checks;
+  assert.equal(json.checks.length, 2);
+  const [, c] = json.checks;
   assert.deepEqual([c.name, c.builtin, c.expect, c.result, c.exit_code], ['falscher-digest', 'wrong-digest', 'fail', 'pass', 1]);
   assert.match(c.output, /No such image/);
 
   // Nimmt das Tor den falschen Digest an, ist der Fall rot – und die Inspect-Daten landen nicht im Ergebnis.
-  const accepted = fixture(t, { WRONG_DIGEST_FOUND: '1' });
-  accepted.writeChecks({ version: 1, checks: [wrongDigestOnly] });
+  const accepted = fixture(t, { WRONG_DIGEST_FOUND: '1', EXIT_1: '1' });
+  accepted.writeChecks({ version: 1, checks: [negativeInContainer, wrongDigestOnly] });
   const r2 = accepted.run([ref, accepted.checksFile, accepted.out]);
   assert.equal(r2.status, 1);
   const raw = readFileSync(join(accepted.out, 'result.json'), 'utf8');
   const j2 = JSON.parse(raw);
   assert.equal(j2.result, 'fail');
-  assert.deepEqual([j2.checks[0].result, j2.checks[0].exit_code], ['fail', 0]);
+  assert.deepEqual([j2.checks[1].result, j2.checks[1].exit_code], ['fail', 0]);
   assert.doesNotMatch(raw, /GEHEIM|RepoDigests/);
 });
 
@@ -400,22 +440,26 @@ test('Check-Ausgaben werden redigiert und danach auf feste Länge gekürzt', (t)
     'password: hunter3', 'HOME=/home/pruef', 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl',
     'sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789', 'github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz',
     'AKIAIOSFODNN7EXAMPLE', '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----',
+    // JSON-/YAML-artig und Schlüsselwort mit Leerraum
+    '{"api_key": "jsonwert1", "password":"jsonwert2"}', 'token: yamlwert3', 'TOKEN leerwert4',
   ];
   const f = fixture(t, { OUT_1: `v22\n${secrets.join('\n')}\nok`, OUT_2: `${'TOKEN=x '.repeat(10)}${'y'.repeat(5000)}`, EXIT_2: '1' });
   f.writeChecks({ version: 1, checks: [
     { name: 'env', argv: ['env'], output_contains: 'v22' },
-    { name: 'lang', argv: ['cat', '/x'], expect: 'fail' },
+    { name: 'lang', argv: ['cat', '/x'], expect: 'fail', exit_code: 1 },
   ] });
   const result = f.run([ref, f.checksFile, f.out]);
   assert.equal(result.status, 0, result.stderr);
   const raw = readFileSync(join(f.out, 'result.json'), 'utf8');
   for (const leak of ['abc123geheim', 'ghp_0123', 'hunter2', 'hunter3', '/home/pruef', 'eyJhbGci', 'sk-ant-api03', 'github_pat_11',
-    'AKIAIOSFODNN7EXAMPLE', 'b3BlbnNzaC1rZXktdjEAAAA']) {
+    'AKIAIOSFODNN7EXAMPLE', 'b3BlbnNzaC1rZXktdjEAAAA', 'jsonwert1', 'jsonwert2', 'yamlwert3', 'leerwert4']) {
     assert.ok(!raw.includes(leak), `${leak} nicht redigiert`);
   }
   const [env, lang] = readChecks(f.out).checks;
   assert.match(env.output, /^v22\n/);
   assert.match(env.output, /API_KEY=\[REDIGIERT\]/);
+  assert.match(env.output, /"api_key": \[REDIGIERT\], "password":\[REDIGIERT\]/);
+  assert.match(env.output, /\nTOKEN \[REDIGIERT\]\n/);
   assert.match(env.output, /\nok$/);
   assert.equal(env.output_truncated, false);
   assert.equal(lang.output.length, 4000);

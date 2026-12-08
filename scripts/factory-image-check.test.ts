@@ -11,6 +11,9 @@ const command = new URL('../image/bin/factory-image-check', import.meta.url).pat
 const digest = `sha256:${'a'.repeat(64)}`;
 const commit = '0123456789abcdef0123456789abcdef01234567';
 const marker = '<!-- software-factory:image-check -->';
+// Prüfdatei des Tickets, wie sie beim Skript-Commit in software-factory liegt (genau diese Bytes hasht das Studio-Skript).
+const checksContent = '{\n  "version": 1,\n  "checks": []\n}\n';
+const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
 type Result = Record<string, unknown>;
 
@@ -19,16 +22,16 @@ function resultJson(overrides: Result = {}): string {
   return JSON.stringify({
     format: 1, image: `factory30-candidate@${digest}`, digest, platform: 'linux/arm64',
     timestamp: '2026-12-08T10:00:00Z', script_commit: commit,
-    checks_file: { path: 'checks/30.json', sha256: 'c'.repeat(64) }, result: 'pass',
+    checks_file: { path: 'checks/37.json', sha256: sha(checksContent) }, result: 'pass',
     checks: [
-      { name: 'node-version', exit_code: 0, result: 'pass', output: 'v22.1.0\n', output_truncated: false, expect: 'pass' },
-      { name: 'kein-netz', exit_code: 1, result: 'pass', output: '', output_truncated: false, expect: 'fail', builtin: true },
+      { name: 'node-version', expect: 'pass', exit_code: 0, result: 'pass', output: 'v22.1.0\n', output_truncated: false },
+      { name: 'kein-netz', expect: 'fail', exit_code: 1, result: 'pass', output: '', output_truncated: false },
+      { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', exit_code: 1, result: 'pass',
+        output: 'Abbild factory30-candidate@sha256:… ist im lokalen Speicher nicht vorhanden.\n', output_truncated: false },
     ],
     ...overrides,
   }, null, 2) + '\n';
 }
-
-const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
 // Kommentarformat für den Betreiber: Marke, ```json-Block mit result.json, Inhalt von result.json.sha256.
 function evidence(json = resultJson(), hash = sha(json)): string {
@@ -39,7 +42,8 @@ type Comment = { login: string; body: string; created_at: string };
 const comment = (body: string, created_at = '2026-12-08T11:00:00Z', login = 'Budricks'): Comment =>
   ({ login, body, created_at });
 
-type Setup = { issueBody?: string; comments?: Comment[]; compare?: string; env?: Record<string, string> };
+// contents: Inhalt der Prüfdatei beim Skript-Commit; null = Datei fehlt dort (404).
+type Setup = { issueBody?: string; comments?: Comment[]; compare?: string; contents?: string | null; env?: Record<string, string> };
 
 function run(t: { after: (fn: () => void) => void }, setup: Setup = {}, args = ['37']) {
   const dir = mkdtempSync(join(tmpdir(), 'factory-image-check-test-'));
@@ -48,6 +52,12 @@ function run(t: { after: (fn: () => void) => void }, setup: Setup = {}, args = [
   const comments = (setup.comments ?? [comment(evidence())]).map((c, i) =>
     ({ id: i + 1, user: { login: c.login }, body: c.body, created_at: c.created_at }));
   writeFileSync(join(dir, 'issue.json'), JSON.stringify(issue));
+  const contents = setup.contents === undefined ? checksContent : setup.contents;
+  // Wie die GitHub-Contents-API: base64 mit Zeilenumbrüchen alle 60 Zeichen.
+  if (contents !== null) {
+    writeFileSync(join(dir, 'contents.json'), JSON.stringify({ path: 'checks/37.json', encoding: 'base64',
+      content: Buffer.from(contents).toString('base64').replace(/.{60}/g, '$&\n') + '\n' }));
+  }
   // Zwei Seiten wie bei gh api --paginate (aneinandergehängte Arrays).
   writeFileSync(join(dir, 'comments.json'),
     JSON.stringify(comments.slice(0, 1)) + JSON.stringify(comments.slice(1)));
@@ -63,6 +73,9 @@ case "$*" in
       404) echo 'gh: Not Found (HTTP 404)' >&2; exit 1;;
       *) printf '{"status":"%s"}\\n' "\${COMPARE:-behind}";;
     esac;;
+  'api repos/Budricks/software-factory/contents/checks/37.json?ref=${commit}')
+    [ -f "${dir}/contents.json" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
+    cat "${dir}/contents.json";;
   *) echo "unerwarteter gh-Aufruf: $*" >&2; exit 97;;
 esac
 `, { mode: 0o700 });
@@ -81,7 +94,9 @@ test('gültiger, grüner Beleg → Exit 0 mit Zusammenfassung', (t) => {
   assert.match(r.stdout, new RegExp(commit));
   assert.match(r.stdout, /node-version: pass/);
   assert.match(r.stdout, /kein-netz: pass/);
-  assert.match(r.stdout, /2\/2 Checks grün/);
+  assert.match(r.stdout, /falscher-digest: pass/);
+  assert.match(r.stdout, /3\/3 Checks grün/);
+  assert.match(r.stdout, /checks\/37\.json/);
 });
 
 function fails(r: { status: number | null; stdout: string; stderr: string; out: string }, diagnosis: RegExp) {
@@ -121,6 +136,28 @@ test('Issue-Text ohne oder mit mehreren verschiedenen Digests → Exit 1', (t) =
   fails(run(t, { issueBody: `${digest} und sha256:${'b'.repeat(64)}` }), /mehrere verschiedene Digests/);
   const r = run(t, { issueBody: `${digest}\nnochmal: x@${digest}` });
   assert.equal(r.status, 0, r.out);
+  // Nur genau 64 Hex-Zeichen zählen: eine längere Hex-Folge liefert keinen Präfix-Treffer.
+  fails(run(t, { issueBody: `Abbild x@${digest}b prüfen.` }), /kein Digest/);
+  const longer = run(t, { issueBody: `${digest} (nicht sha256:${'b'.repeat(65)})` });
+  assert.equal(longer.status, 0, longer.out);
+});
+
+test('Plattform im Beleg muss linux/arm64 sein', (t) => {
+  fails(run(t, { comments: [comment(evidence(resultJson({ platform: 'linux/amd64' })))] }),
+    /Plattform im Beleg ist linux\/amd64, verlangt ist linux\/arm64/);
+});
+
+test('Prüfdatei ist an Ticket und gemergten Stand gebunden', (t) => {
+  // Falscher Pfad: Prüfdatei eines anderen Tickets.
+  fails(run(t, { comments: [comment(evidence(resultJson({ checks_file: { path: 'checks/30.json', sha256: sha(checksContent) } })))] }),
+    /Prüfdatei im Beleg ist checks\/30\.json, verlangt ist checks\/37\.json/);
+  // Prüfdatei beim Skript-Commit nicht vorhanden (nicht gemergt).
+  fails(run(t, { contents: null }), new RegExp(`checks/37\\.json fehlt in Budricks/software-factory beim Skript-Commit ${commit}`));
+  // Inhalt beim Skript-Commit weicht ab.
+  fails(run(t, { contents: checksContent.replace('[]', '[ ]') }),
+    new RegExp(`sha256 der Prüfdatei checks/37\\.json passt nicht zum Stand beim Skript-Commit \\(Beleg ${sha(checksContent)}, Repo ${sha(checksContent.replace('[]', '[ ]'))}\\)`));
+  // checks_file fehlt im Beleg.
+  fails(run(t, { comments: [comment(evidence(resultJson({ checks_file: undefined })))] }), /nicht das erwartete Format 1/);
 });
 
 test('manipulierte sha256 oder verändertes result.json → Exit 1', (t) => {

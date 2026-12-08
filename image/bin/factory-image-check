@@ -14,7 +14,8 @@
 #
 # Die sha256 wird über die Zeilen des json-Blocks plus abschließendes Newline gerechnet (= exakte Bytes der
 # result.json; CR aus Zeilenenden wird vorher entfernt). Geprüft werden: sha256, Digest gegen den Issue-Text,
-# Skript-Commit im Standard-Branch von software-factory, Gesamtergebnis und alle Checks grün.
+# Plattform linux/arm64, Skript-Commit im Standard-Branch von software-factory, Prüfdatei checks/<issue-nr>.json
+# beim Skript-Commit vorhanden und byte-gleich (sha256) mit checks_file.sha256, Gesamtergebnis und alle Checks grün.
 # Exit 0 nur bei gültigem, grünem Beleg; 1 bei ungültigem oder rotem Beleg; 2 bei Aufruf- oder gh-Fehlern.
 set -euo pipefail
 
@@ -43,7 +44,8 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum 
 
 # ---------- Ticket-Digest aus dem Issue-Text ----------
 gh api "repos/$TARGET/issues/$ISSUE" > "$work/issue.json" || broken "Issue $TARGET#$ISSUE nicht lesbar"
-mapfile -t digests < <(jq -r '.body // ""' "$work/issue.json" | grep -oE 'sha256:[0-9a-f]{64}' | sort -u || true)
+# Ganze Hex-Folgen greifen und nur genau 64 Zeichen zulassen: kein Präfix-Treffer bei längeren Folgen.
+mapfile -t digests < <(jq -r '.body // ""' "$work/issue.json" | grep -oE 'sha256:[0-9a-f]+' | grep -xE 'sha256:[0-9a-f]{64}' | sort -u || true)
 [ "${#digests[@]}" -gt 0 ] || invalid "im Text von $TARGET#$ISSUE steht kein Digest (sha256:<64 hex>)"
 [ "${#digests[@]}" -eq 1 ] || invalid "im Text von $TARGET#$ISSUE stehen mehrere verschiedene Digests, eindeutige Zuordnung unmöglich: ${digests[*]}"
 ticket_digest="${digests[0]}"
@@ -91,12 +93,14 @@ actual_sha=$(sha256 "$work/result.json" | cut -d' ' -f1)
 jq -e 'type == "object"' "$work/result.json" >/dev/null 2>&1 || invalid "$comment_url: result.json ist kein lesbares JSON-Objekt"
 jq -e '.format == 1 and (.digest | type) == "string" and (.platform | type) == "string"
        and (.script_commit | type) == "string" and (.result | type) == "string"
+       and (.checks_file.path | type) == "string" and (.checks_file.sha256 | type) == "string"
        and (.checks | type) == "array" and all(.checks[]; (.name | type) == "string" and (.result | type) == "string")' \
   "$work/result.json" >/dev/null 2>&1 ||
-  invalid "$comment_url: result.json hat nicht das erwartete Format 1 (format, digest, platform, script_commit, result, checks[].name/result)"
+  invalid "$comment_url: result.json hat nicht das erwartete Format 1 (format, digest, platform, script_commit, checks_file.path/sha256, result, checks[].name/result)"
 digest=$(jq -r .digest "$work/result.json")
 platform=$(jq -r .platform "$work/result.json")
 commit=$(jq -r .script_commit "$work/result.json")
+[ "$platform" = linux/arm64 ] || invalid "$comment_url: Plattform im Beleg ist $platform, verlangt ist linux/arm64"
 [ "$digest" = "$ticket_digest" ] || invalid "$comment_url: Digest im Beleg ($digest) entspricht nicht dem Digest im Ticket ($ticket_digest)"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || invalid "$comment_url: script_commit ist keine vollständige Commit-ID: $commit"
 
@@ -110,6 +114,22 @@ case "$status" in
   *) invalid "Skript-Commit $commit ist nicht im Standard-Branch $default_branch von $FACTORY_REPO enthalten (Vergleich: ${status:-unbekannt}) – Prüfung lief nicht mit gemergtem Stand" ;;
 esac
 
+# ---------- Prüfdatei: gehört zum Ticket und liegt so beim Skript-Commit im Repo ----------
+checks_path=$(jq -r .checks_file.path "$work/result.json")
+checks_sha=$(jq -r .checks_file.sha256 "$work/result.json")
+[ "$checks_path" = "checks/$ISSUE.json" ] ||
+  invalid "$comment_url: Prüfdatei im Beleg ist $checks_path, verlangt ist checks/$ISSUE.json (Prüfdatei des Tickets)"
+gh api "repos/$FACTORY_REPO/contents/$checks_path?ref=$commit" > "$work/contents.json" 2>/dev/null ||
+  invalid "$comment_url: $checks_path fehlt in $FACTORY_REPO beim Skript-Commit $commit – Prüfdatei nicht gemergt"
+jq -e '.encoding == "base64" and (.content | type) == "string"' "$work/contents.json" >/dev/null 2>&1 ||
+  broken "Inhalt von $checks_path beim Skript-Commit $commit nicht lesbar"
+# Exakt die Bytes der Datei (wie das Studio-Skript sie hasht): base64 ohne Zeilenumbrüche dekodieren.
+jq -r .content "$work/contents.json" | tr -d '\n\r' | base64 -d > "$work/checks.json" ||
+  broken "Inhalt von $checks_path beim Skript-Commit $commit nicht dekodierbar"
+repo_checks_sha=$(sha256 "$work/checks.json" | cut -d' ' -f1)
+[ "$checks_sha" = "$repo_checks_sha" ] ||
+  invalid "$comment_url: sha256 der Prüfdatei $checks_path passt nicht zum Stand beim Skript-Commit (Beleg $checks_sha, Repo $repo_checks_sha)"
+
 total=$(jq '.checks | length' "$work/result.json")
 [ "$total" -gt 0 ] || invalid "$comment_url: result.json enthält keine Checks"
 red=$(jq -r '[.checks[] | select(.result != "pass") | "\(.name) (\(.result))"] | join(", ")' "$work/result.json")
@@ -121,5 +141,6 @@ echo "Image-Check grün ($comment_url)"
 echo "  Digest:        $digest"
 echo "  Plattform:     $platform"
 echo "  Skript-Commit: $commit (im Standard-Branch $default_branch von $FACTORY_REPO)"
+echo "  Prüfdatei:     $checks_path (sha256 $checks_sha, beim Skript-Commit)"
 echo "  Checks:        $total/$total Checks grün"
 jq -r '.checks[] | "    \(.name): \(.result)"' "$work/result.json"

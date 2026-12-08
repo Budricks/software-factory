@@ -12,9 +12,9 @@ Manueller Studio-Betrieb (#37), **kein Einstiegspunkt des Runners**. Ein Betreib
 ## 1. Voraussetzungen (Studio, nicht im Worker)
 
 - macOS mit laufendem Profil `factory` und Docker-Kontext `colima-factory`; das zu prüfende Abbild liegt dort im lokalen Speicher.
-- `jq`, `git`, `bash` und `sha256sum` oder `shasum`; `gh` mit Schreibrecht für Kommentare im Ticket-Repo.
+- `jq` ab 1.6, `git`, `bash` (auch macOS-Bash 3.2) und `sha256sum` oder `shasum`; `gh` mit Schreibrecht für Kommentare im Ticket-Repo.
 - Ein sauberer Checkout von `Budricks/software-factory` auf dem **gemergten Stand** des Standard-Branchs (keine lokalen Änderungen an Skript oder Prüfdatei). Die Abnahme akzeptiert nur Belege, deren `script_commit` im Standard-Branch liegt.
-- Die Prüfdatei des Tickets ist eingecheckt, z. B. `checks/30.json`. Das Skript liest sie nur aus dem Repo und verweigert abweichende, nicht eingecheckte Stände.
+- Die Prüfdatei des Tickets liegt unter `checks/<ticket>.json` (z. B. `checks/30.json` für Ticket 30) und ist gemergt. Das Skript liest sie nur aus dem Repo und verweigert abweichende, nicht von git verfolgte (auch gitignorierte) Stände.
 - Als normaler Betreiber arbeiten, nicht als UID 65532 (Prüf-UID im Container).
 - Bei Druck auf laufende Aufträge (Speicher, CPU) verschieben, nicht andere Container stoppen.
 
@@ -37,7 +37,7 @@ Format 1, unbekannte Felder werden abgelehnt. Jeder Check hat einen eindeutigen 
 - **Befehl im Container:** `argv` (Liste, `argv[0]` ist der Befehl, wird als Entrypoint gesetzt), `expect` (`"pass"` Standard oder `"fail"`), optional `exit_code` (0–255; Standard bei `pass` ist 0, bei `fail` jeder Code ≠ 0), `output_contains` (Text, der in der Ausgabe stehen muss) und `timeout_seconds` (1–600, Standard 60). Eine Zeitüberschreitung ist immer rot, auch bei Negativfällen.
 - **Eingebauter Negativfall:** `{"name": …, "builtin": "wrong-digest"}`. Das Skript fragt mit einem bewusst falschen Digest nach; das Tor muss ablehnen.
 
-Pflicht ist **mindestens ein Negativfall** (`expect: "fail"` oder `builtin`). Scheitert ein Negativfall nicht, ist das Gesamtergebnis rot. Beispiel (Befehle an das Abbild anpassen; `node` und `touch` müssen darin vorhanden sein):
+Pflicht ist **mindestens ein Negativfall im Container** (Befehl mit `expect: "fail"`), der die Abschottung belegt; der eingebaute `wrong-digest` allein reicht nicht. Jeder Negativfall im Container muss belegt scheitern: `exit_code` (≠ 0) oder `output_contains` ist Pflicht. Scheitert ein Negativfall nicht wie belegt, ist das Gesamtergebnis rot. Scheitert `docker create` oder `docker start` für einen Check, ist dieser Check rot; `result.json` wird trotzdem geschrieben. Beispiel (Befehle an das Abbild anpassen; `node` und `touch` müssen darin vorhanden sein):
 
 ```json
 {
@@ -45,13 +45,13 @@ Pflicht ist **mindestens ein Negativfall** (`expect: "fail"` oder `builtin`). Sc
   "checks": [
     { "name": "node-version", "argv": ["node", "--version"], "output_contains": "v22" },
     { "name": "kein-netz", "argv": ["node", "-e", "fetch('https://example.com').then(() => process.exit(0), () => process.exit(1))"], "expect": "fail", "exit_code": 1, "timeout_seconds": 30 },
-    { "name": "kein-schreibzugriff", "argv": ["touch", "/etc/sf-image-check"], "expect": "fail" },
+    { "name": "kein-schreibzugriff", "argv": ["touch", "/etc/sf-image-check"], "expect": "fail", "output_contains": "Read-only" },
     { "name": "falscher-digest", "builtin": "wrong-digest" }
   ]
 }
 ```
 
-Die Prüfdatei kommt per PR ins Repo (z. B. `checks/<ticket>.json`) und ist vor dem Lauf gemergt.
+Die Prüfdatei gehört nach `checks/<ticket>.json` (Nummer des Tickets, in dem der Beleg gepostet wird), kommt per PR ins Repo und ist vor dem Lauf gemergt. Die Abnahme verlangt genau diesen Pfad und prüft, dass die Datei beim `script_commit` mit derselben sha256 im Repo liegt.
 
 ## 3. Prüfung ausführen
 
@@ -93,7 +93,7 @@ Der Kommentar hat genau dieses Format: Marke auf eigener Zeile, `result.json` **
 gh issue comment 30 -R Budricks/software-factory --body-file "$OUT/kommentar.md"
 ```
 
-Die Abnahme ruft im Job `factory-image-check <issue-nr>` (Repo aus `$REPO` oder `--repo owner/name`) auf. Grün (Exit 0) nur, wenn die sha256 zum geposteten JSON passt, der Digest dem einzigen Digest im Issue-Text entspricht, `script_commit` im Standard-Branch von software-factory liegt und alle Checks sowie das Gesamtergebnis `pass` sind. Exit 1: Beleg fehlt, ungültig oder rot. Exit 2: Aufruf- oder gh-Fehler. Beides zählt in der Abnahme nie als bestanden.
+Die Abnahme ruft im Job `factory-image-check <issue-nr>` (Repo aus `$REPO` oder `--repo owner/name`) auf. Grün (Exit 0) nur, wenn die sha256 zum geposteten JSON passt, der Digest dem einzigen Digest im Issue-Text entspricht, die Plattform `linux/arm64` ist, `script_commit` im Standard-Branch von software-factory liegt, `checks_file` auf `checks/<issue-nr>.json` zeigt und diese Datei beim `script_commit` mit derselben sha256 im Repo liegt und alle Checks sowie das Gesamtergebnis `pass` sind. Exit 1: Beleg fehlt, ungültig oder rot. Exit 2: Aufruf- oder gh-Fehler. Beides zählt in der Abnahme nie als bestanden.
 
 ## Was nie gepostet wird
 
@@ -104,11 +104,11 @@ Die Abnahme ruft im Job `factory-image-check <issue-nr>` (Repo aus `$REPO` oder 
 
 ## Rückbau und Notrückbau
 
-Das Skript räumt per `trap` selbst auf, auch nach Abbruch oder `Ctrl-C`: Es entfernt nur seine gemerkten Container und Container mit dem Label dieses Laufs, nie per prune, und löscht einen unvollständigen Ergebnisordner. Meldet es „Rückbau unvollständig“, nur die eigenen, gekennzeichneten Container entfernen:
+Das Skript räumt per `trap` selbst auf, auch nach Abbruch oder `Ctrl-C`: Es entfernt nur seine gemerkten Container und Container mit dem Label dieses Laufs samt anonymer Volumes (`rm -f -v`), nie per prune, und löscht einen unvollständigen Ergebnisordner. Meldet es „Rückbau unvollständig“, nur die eigenen, gekennzeichneten Container entfernen:
 
 ```bash
 docker --context colima-factory ps -a --filter label=com.budricks.studio-image-check --format '{{.ID}} {{.Names}} {{.Labels}}'
-docker --context colima-factory ps -aq --filter label=com.budricks.studio-image-check | xargs -r docker --context colima-factory rm -f
+docker --context colima-factory ps -aq --filter label=com.budricks.studio-image-check | xargs -r docker --context colima-factory rm -f -v
 ```
 
 Kein `docker system prune`, kein Entfernen fremder Container, Netze oder Abbilder; das geprüfte Abbild bleibt im Speicher. Nach dem Posten den Ergebnisordner löschen (`rm -rf "$OUT"`).
