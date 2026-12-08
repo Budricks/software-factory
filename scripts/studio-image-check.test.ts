@@ -15,9 +15,11 @@ const validChecks = {
   version: 1,
   checks: [
     { name: 'node-version', argv: ['node', '--version'], output_contains: 'v22' },
-    { name: 'kein-schreibzugriff', argv: ['touch', '/etc/x'], exit_code: 1 },
+    { name: 'kein-schreibzugriff', argv: ['touch', '/etc/x'], expect: 'fail', output_contains: 'Read-only' },
+    { name: 'falscher-digest', builtin: 'wrong-digest' },
   ],
 };
+const wrongDigestOnly = { name: 'falscher-digest', builtin: 'wrong-digest' };
 
 type Env = Record<string, string>;
 
@@ -29,6 +31,10 @@ case "$1" in
   image)
     [[ "$2 $3 $4" == 'inspect --format {{json .}}' ]] || exit 98
     [[ -z "\${INSPECT_FAIL:-}" ]] || exit 1
+    if [[ "$5" != 'factory30-candidate@${digest}' && -z "\${WRONG_DIGEST_FOUND:-}" ]]; then
+      echo "Error response from daemon: No such image: $5" >&2; exit 1
+    fi
+    [[ -z "\${WRONG_DIGEST_FOUND:-}" ]] || REPO_DIGESTS="[\\"$5\\"]"
     jq -cn --arg id "\${IMAGE_ID:-sha256:${'b'.repeat(64)}}" --argjson rd "\${REPO_DIGESTS:-[\\"factory30-candidate@${digest}\\"]}" \\
       --arg os "\${IMAGE_OS:-linux}" --arg arch "\${IMAGE_ARCH:-arm64}" \\
       '{Id: $id, RepoDigests: $rd, Os: $os, Architecture: $arch, Config: {Env: ["GEHEIM=nie-ausgeben"]}}';;
@@ -115,15 +121,18 @@ test('gültiger Lauf schreibt result.json mit passender sha256 und ohne Umgebung
   assert.equal(json.checks_file.sha256, createHash('sha256').update(readFileSync(f.checksFile)).digest('hex'));
   assert.equal(json.result, 'pass');
   assert.deepEqual(json.checks, [
-    { name: 'node-version', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
-    { name: 'kein-schreibzugriff', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
+    { name: 'node-version', expect: 'pass', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
+    { name: 'kein-schreibzugriff', expect: 'fail', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
+    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', exit_code: 1, result: 'pass',
+      output: json.checks[2].output, output_truncated: false },
   ]);
+  assert.match(json.checks[2].output, /No such image/);
   assert.doesNotMatch(raw.toString(), /GEHEIM|PATH|HOME/);
   assert.match(result.stdout, /Ergebnis: grün/);
 });
 
 test('jeder Containerlauf ist abgeschottet, ohne Socket- oder Host-Mounts', (t) => {
-  const f = fixture(t, { EXIT_2: '1' });
+  const f = fixture(t, { EXIT_2: '1', OUT_2: 'Read-only file system' });
   const result = f.run([ref, f.checksFile, f.out]);
   assert.equal(result.status, 0, result.stderr);
   const creates = result.trace.split('\n').filter((line) => line.startsWith('docker create '));
@@ -164,7 +173,7 @@ test('Digest-Abweichung bricht vor dem Containerlauf ab', (t) => {
     assert.match(result.stderr, /Digest/);
   }
   // Lokal gebautes Abbild ohne Registry-Digest: die Abbild-ID ist der Digest.
-  const local = fixture(t, { REPO_DIGESTS: '[]', IMAGE_ID: digest, EXIT_2: '1' });
+  const local = fixture(t, { REPO_DIGESTS: '[]', IMAGE_ID: digest, EXIT_2: '1', OUT_2: 'Read-only file system' });
   assert.equal(local.run([ref, local.checksFile, local.out]).status, 0);
 });
 
@@ -179,27 +188,37 @@ test('Plattform-Abweichung bricht vor dem Containerlauf ab', (t) => {
 
 test('ungültige Prüfdatei bricht vor jedem Docker-Aufruf ab', (t) => {
   const check = { name: 'ok', argv: ['true'] };
+  const neg = wrongDigestOnly;
   const invalid: unknown[] = [
     'kein json',
     [],
-    { version: 2, checks: [check] },
+    { version: 2, checks: [check, neg] },
     { version: 1, checks: [] },
     { version: 1, checks: [check], extra: 1 },
-    { version: 1, checks: [{ argv: ['true'] }] },
-    { version: 1, checks: [{ name: '', argv: ['true'] }] },
-    { version: 1, checks: [{ name: 'a b', argv: ['true'] }] },
-    { version: 1, checks: [check, check] },
-    { version: 1, checks: [{ name: 'x' }] },
-    { version: 1, checks: [{ name: 'x', argv: [] }] },
-    { version: 1, checks: [{ name: 'x', argv: 'sh -c true' }] },
-    { version: 1, checks: [{ name: 'x', argv: ['true', 1] }] },
-    { version: 1, checks: [{ name: 'x', argv: ['--privileged'] }] },
-    { version: 1, checks: [{ name: 'x', argv: ['true'], exit_code: 256 }] },
-    { version: 1, checks: [{ name: 'x', argv: ['true'], exit_code: '0' }] },
-    { version: 1, checks: [{ name: 'x', argv: ['true'], output_contains: '' }] },
-    { version: 1, checks: [{ name: 'x', argv: ['true'], timeout_seconds: 0 }] },
-    { version: 1, checks: [{ name: 'x', argv: ['true'], timeout_seconds: 601 }] },
-    { version: 1, checks: [{ name: 'x', argv: ['true'], unbekannt: true }] },
+    { version: 1, checks: [{ argv: ['true'] }, neg] },
+    { version: 1, checks: [{ name: '', argv: ['true'] }, neg] },
+    { version: 1, checks: [{ name: 'a b', argv: ['true'] }, neg] },
+    { version: 1, checks: [check, check, neg] },
+    { version: 1, checks: [{ name: 'x' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: [] }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: 'sh -c true' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true', 1] }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['--privileged'] }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], exit_code: 256 }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], exit_code: '0' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], output_contains: '' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], timeout_seconds: 0 }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], timeout_seconds: 601 }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], unbekannt: true }, neg] },
+    // Pflicht-Negativfall und eingebaute Fälle
+    { version: 1, checks: [check] },
+    { version: 1, checks: [check, { name: 'y', argv: ['true'], expect: 'pass' }] },
+    { version: 1, checks: [check, { name: 'y', argv: ['true'], expect: 'vielleicht' }] },
+    { version: 1, checks: [check, { name: 'y', argv: ['false'], expect: 'fail', exit_code: 0 }] },
+    { version: 1, checks: [check, { name: 'y', builtin: 'unbekannt' }] },
+    { version: 1, checks: [check, { name: 'y', builtin: 'wrong-digest', expect: 'pass' }] },
+    { version: 1, checks: [check, { name: 'y', builtin: 'wrong-digest', argv: ['true'] }] },
+    { version: 1, checks: [check, { name: 'y', builtin: 'wrong-digest', exit_code: 1 }] },
   ];
   for (const content of invalid) {
     const f = fixture(t);
@@ -236,7 +255,7 @@ test('nicht erfüllter Check macht das Ergebnis rot, result.json bleibt als Bele
   assert.match(result.stdout, /Ergebnis: rot/);
   const json = JSON.parse(readFileSync(join(f.out, 'result.json'), 'utf8'));
   assert.equal(json.result, 'fail');
-  assert.deepEqual(json.checks.map((c: { result: string; exit_code: number }) => [c.result, c.exit_code]), [['fail', 0], ['fail', 0]]);
+  assert.deepEqual(json.checks.map((c: { result: string; exit_code: number }) => [c.result, c.exit_code]), [['fail', 0], ['fail', 0], ['pass', 1]]);
   assert.ok(existsSync(join(f.out, 'result.json.sha256')));
 });
 
@@ -245,6 +264,7 @@ test('lange Ausgabe wird gekürzt; Zeitüberschreitung wird beendet und ist rot'
   f.writeChecks({ version: 1, checks: [
     { name: 'lang', argv: ['node', '--version'], output_contains: 'v22' },
     { name: 'haengt', argv: ['sleep', '9999'], timeout_seconds: 1 },
+    wrongDigestOnly,
   ] });
   const result = f.run([ref, f.checksFile, f.out]);
   assert.equal(result.status, 1);
@@ -260,7 +280,7 @@ test('lange Ausgabe wird gekürzt; Zeitüberschreitung wird beendet und ist rot'
 
 test('argv bleibt Argumentliste: Leerzeichen und Zeilenumbrüche werden nicht zerlegt', (t) => {
   const f = fixture(t);
-  f.writeChecks({ version: 1, checks: [{ name: 'argv', argv: ['sh', '-c', 'echo a b\necho c'] }] });
+  f.writeChecks({ version: 1, checks: [{ name: 'argv', argv: ['sh', '-c', 'echo a b\necho c'] }, wrongDigestOnly] });
   const result = f.run([ref, f.checksFile, f.out]);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.trace, new RegExp(`--entrypoint sh ${ref} -c echo a b\\necho c\\n`));
@@ -296,4 +316,109 @@ test('Ergebnisordner muss frisch sein; Prüfdatei und Skript müssen eingecheckt
   assert.notEqual(r3.status, 0);
   assert.match(r3.stderr, /nicht im Repo/);
   assert.doesNotMatch(r3.trace, /docker/);
+});
+
+test('Prüfdatei ohne Negativfall wird vor jedem Docker-Aufruf abgelehnt', (t) => {
+  const f = fixture(t);
+  f.writeChecks({ version: 1, checks: [{ name: 'nur-positiv', argv: ['true'] }, { name: 'auch-positiv', argv: ['false'], exit_code: 1 }] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Prüfdatei ungültig.*Negativfall/);
+  assert.doesNotMatch(result.trace, /docker/);
+  assert.equal(existsSync(f.out), false);
+});
+
+type CheckResult = { name: string; expect: string; result: string; exit_code: number | null; output: string; output_truncated: boolean; builtin?: string };
+const readChecks = (out: string): { result: string; checks: CheckResult[] } => JSON.parse(readFileSync(join(out, 'result.json'), 'utf8'));
+
+test('Negativfall: erwartetes Scheitern ist grün, Nicht-Scheitern macht Check und Gesamtergebnis rot', (t) => {
+  const checks = { version: 1, checks: [
+    { name: 'muss-scheitern', argv: ['wget', 'http://example.org'], expect: 'fail' },
+    { name: 'scheitert-anders', argv: ['touch', '/etc/x'], expect: 'fail', exit_code: 2 },
+    { name: 'scheitert-ohne-grund', argv: ['touch', '/etc/x'], expect: 'fail', output_contains: 'Read-only' },
+    { name: 'haengt', argv: ['sleep', '9999'], expect: 'fail', timeout_seconds: 1 },
+    wrongDigestOnly,
+  ] };
+  const green = fixture(t, { EXIT_1: '1', OUT_1: 'wget: bad address', EXIT_2: '2', EXIT_3: '1', OUT_3: 'Read-only file system', EXIT_4: '1' });
+  green.writeChecks(checks);
+  const ok = green.run([ref, green.checksFile, green.out]);
+  assert.equal(ok.status, 0, ok.stderr);
+  const okJson = readChecks(green.out);
+  assert.equal(okJson.result, 'pass');
+  assert.deepEqual(okJson.checks.map((c) => [c.name, c.expect, c.result]), [
+    ['muss-scheitern', 'fail', 'pass'], ['scheitert-anders', 'fail', 'pass'], ['scheitert-ohne-grund', 'fail', 'pass'],
+    ['haengt', 'fail', 'pass'], ['falscher-digest', 'fail', 'pass'],
+  ]);
+
+  // Exit 0, falscher Exitcode, fehlender Grund, Zeitüberschreitung: jeweils kein belegtes Scheitern.
+  const red = fixture(t, { EXIT_1: '0', OUT_1: 'heruntergeladen', EXIT_2: '1', EXIT_3: '1', OUT_3: 'Permission denied', STATE_4: 'running' });
+  red.writeChecks(checks);
+  const bad = red.run([ref, red.checksFile, red.out]);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /Ergebnis: rot/);
+  const badJson = readChecks(red.out);
+  assert.equal(badJson.result, 'fail');
+  assert.deepEqual(badJson.checks.map((c) => [c.name, c.result, c.exit_code]), [
+    ['muss-scheitern', 'fail', 0], ['scheitert-anders', 'fail', 1], ['scheitert-ohne-grund', 'fail', 1],
+    ['haengt', 'fail', null], ['falscher-digest', 'pass', 1],
+  ]);
+});
+
+test('eingebauter Negativfall „falscher Digest“ läuft im Skript selbst und erscheint im result.json', (t) => {
+  const f = fixture(t);
+  f.writeChecks({ version: 1, checks: [wrongDigestOnly] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const inspects = [...result.trace.matchAll(/^docker image inspect --format \{\{json \.\}\} (.*)$/gm)].map((m) => m[1]);
+  assert.equal(inspects.length, 2);
+  assert.equal(inspects[0], ref);
+  assert.match(inspects[1], /^factory30-candidate@sha256:[0-9a-f]{64}$/);
+  assert.notEqual(inspects[1], ref);
+  assert.doesNotMatch(result.trace, /docker (create|start|run)/);
+  const json = readChecks(f.out);
+  assert.equal(json.result, 'pass');
+  assert.equal(json.checks.length, 1);
+  const [c] = json.checks;
+  assert.deepEqual([c.name, c.builtin, c.expect, c.result, c.exit_code], ['falscher-digest', 'wrong-digest', 'fail', 'pass', 1]);
+  assert.match(c.output, /No such image/);
+
+  // Nimmt das Tor den falschen Digest an, ist der Fall rot – und die Inspect-Daten landen nicht im Ergebnis.
+  const accepted = fixture(t, { WRONG_DIGEST_FOUND: '1' });
+  accepted.writeChecks({ version: 1, checks: [wrongDigestOnly] });
+  const r2 = accepted.run([ref, accepted.checksFile, accepted.out]);
+  assert.equal(r2.status, 1);
+  const raw = readFileSync(join(accepted.out, 'result.json'), 'utf8');
+  const j2 = JSON.parse(raw);
+  assert.equal(j2.result, 'fail');
+  assert.deepEqual([j2.checks[0].result, j2.checks[0].exit_code], ['fail', 0]);
+  assert.doesNotMatch(raw, /GEHEIM|RepoDigests/);
+});
+
+test('Check-Ausgaben werden redigiert und danach auf feste Länge gekürzt', (t) => {
+  const secrets = [
+    'API_KEY=abc123geheim', 'GITHUB_TOKEN=ghp_0123456789abcdefghijABCDEFGHIJ012345', 'DB_PASSWORD=hunter2',
+    'password: hunter3', 'HOME=/home/pruef', 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl',
+    'sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789', 'github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz',
+    'AKIAIOSFODNN7EXAMPLE', '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----',
+  ];
+  const f = fixture(t, { OUT_1: `v22\n${secrets.join('\n')}\nok`, OUT_2: `${'TOKEN=x '.repeat(10)}${'y'.repeat(5000)}`, EXIT_2: '1' });
+  f.writeChecks({ version: 1, checks: [
+    { name: 'env', argv: ['env'], output_contains: 'v22' },
+    { name: 'lang', argv: ['cat', '/x'], expect: 'fail' },
+  ] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const raw = readFileSync(join(f.out, 'result.json'), 'utf8');
+  for (const leak of ['abc123geheim', 'ghp_0123', 'hunter2', 'hunter3', '/home/pruef', 'eyJhbGci', 'sk-ant-api03', 'github_pat_11',
+    'AKIAIOSFODNN7EXAMPLE', 'b3BlbnNzaC1rZXktdjEAAAA']) {
+    assert.ok(!raw.includes(leak), `${leak} nicht redigiert`);
+  }
+  const [env, lang] = readChecks(f.out).checks;
+  assert.match(env.output, /^v22\n/);
+  assert.match(env.output, /API_KEY=\[REDIGIERT\]/);
+  assert.match(env.output, /\nok$/);
+  assert.equal(env.output_truncated, false);
+  assert.equal(lang.output.length, 4000);
+  assert.equal(lang.output_truncated, true);
+  assert.match(lang.output, /^(TOKEN=\[REDIGIERT\] ){10}y/);
 });

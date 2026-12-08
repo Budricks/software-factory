@@ -53,16 +53,26 @@ work=$(mktemp -d)
 # Einmal einlesen: alle weiteren Schritte nutzen nur diese Kopie.
 cp -- "$checks" "$work/checks.json"
 spec="$work/checks.json"
-# Format 1: {"version":1,"checks":[{name, argv, exit_code?, output_contains?, timeout_seconds?}]}.
-# Unbekannte Felder werden abgelehnt; spätere Formate (z. B. eingebaute Negativfälle) erweitern gezielt.
+# Format 1: {"version":1,"checks":[Check, …]} mit zwei Arten von Checks:
+#   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?}
+#   eingebauter Negativfall, vom Skript selbst ausgeführt: {name, builtin: "wrong-digest", expect?: "fail"}
+# Mindestens ein Negativfall (expect "fail" oder builtin) ist Pflicht: Eine Prüfung, die nicht scheitern kann, gilt nicht.
+# Unbekannte Felder werden abgelehnt.
 problem=$(jq -r '
   def check_problems:
-    (keys - ["name", "argv", "exit_code", "output_contains", "timeout_seconds"]) as $extra
+    (if has("builtin") then ["name", "builtin", "expect"]
+     else ["name", "argv", "expect", "exit_code", "output_contains", "timeout_seconds"] end) as $allowed
+    | (keys - $allowed) as $extra
     | if ($extra | length) > 0 then "unbekannte Felder \($extra | join(", "))"
       elif (.name | type) != "string" or (.name | test("^[A-Za-z0-9._-]{1,64}$") | not) then "name fehlt oder ist ungültig ([A-Za-z0-9._-], 1–64 Zeichen)"
+      elif has("builtin") and .builtin != "wrong-digest" then "builtin muss \"wrong-digest\" sein"
+      elif has("builtin") and has("expect") and .expect != "fail" then "eingebaute Fälle sind Negativfälle (expect \"fail\")"
+      elif has("builtin") then empty
+      elif has("expect") and .expect != "pass" and .expect != "fail" then "expect muss \"pass\" oder \"fail\" sein"
       elif (.argv | type) != "array" or (.argv | length) == 0 or any(.argv[]; type != "string") then "argv muss eine nicht leere Liste von Zeichenketten sein"
       elif (.argv[0] | length) == 0 or (.argv[0] | startswith("-")) then "argv[0] muss ein Befehl sein"
       elif has("exit_code") and ((.exit_code | type) != "number" or .exit_code != (.exit_code | floor) or .exit_code < 0 or .exit_code > 255) then "exit_code muss eine ganze Zahl 0–255 sein"
+      elif .expect == "fail" and has("exit_code") and .exit_code == 0 then "Negativfall braucht exit_code 1–255 oder keinen"
       elif has("output_contains") and ((.output_contains | type) != "string" or .output_contains == "") then "output_contains muss eine nicht leere Zeichenkette sein"
       elif has("timeout_seconds") and ((.timeout_seconds | type) != "number" or .timeout_seconds != (.timeout_seconds | floor) or .timeout_seconds < 1 or .timeout_seconds > 600) then "timeout_seconds muss eine ganze Zahl 1–600 sein"
       else empty end;
@@ -74,6 +84,8 @@ problem=$(jq -r '
   else
     ([.checks | to_entries[] | (.value | check_problems) as $p | "Check \(.key + 1): \($p)"] | first // null)
     // (if ([.checks[].name] | length) != ([.checks[].name] | unique | length) then "Check-Namen müssen eindeutig sein" else empty end)
+    // (if any(.checks[]; has("builtin") or .expect == "fail") then empty
+        else "mindestens ein Negativfall fehlt (expect \"fail\" oder builtin \"wrong-digest\")" end)
     // empty
   end' "$spec" 2>/dev/null) || fail "Prüfdatei ist kein gültiges JSON: $checks"
 [[ -z "$problem" ]] || fail "Prüfdatei ungültig ($checks): $problem"
@@ -91,14 +103,41 @@ dirty=$(git -C "$here" status --porcelain --untracked-files=all -- "$self" "$che
 checks_sha=$(sha256 "$spec" | cut -d' ' -f1)
 run_id=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 
-# Digest- und Plattform-Tor vor jedem Containerlauf.
-info=$(d image inspect --format '{{json .}}' "$ref") || fail "Abbild $ref ist im lokalen Speicher nicht vorhanden."
-# Treffer: Registry-Digest desselben Namens oder (lokal gebaut) die Abbild-ID selbst.
-jq -e --arg name "$name" --arg digest "$digest" '
-  .Id == $digest or any(.RepoDigests[]?; . == "\($name)@\($digest)" or endswith("/\($name)@\($digest)"))' \
-  <<< "$info" >/dev/null || fail "Digest $digest passt nicht zum lokalen Abbild $name; Abbruch vor dem Containerlauf."
-image_platform=$(jq -r '"\(.Os)/\(.Architecture)"' <<< "$info")
-[[ "$image_platform" == "$platform" ]] || fail "Plattform $image_platform statt $platform; Abbruch vor dem Containerlauf."
+# Digest- und Plattform-Tor: Erfolg nur, wenn genau dieser Digest lokal liegt und die Plattform stimmt.
+# Meldet nur eigene Texte und die Fehlerausgabe von docker, nie die Inspect-Daten (Config.Env u. a.).
+image_gate() {
+  local ref=$1 name=$2 digest=$3 info image_platform
+  info=$(d image inspect --format '{{json .}}' "$ref") || { echo "Abbild $ref ist im lokalen Speicher nicht vorhanden."; return 1; }
+  # Treffer: Registry-Digest desselben Namens oder (lokal gebaut) die Abbild-ID selbst.
+  jq -e --arg name "$name" --arg digest "$digest" '
+    .Id == $digest or any(.RepoDigests[]?; . == "\($name)@\($digest)" or endswith("/\($name)@\($digest)"))' \
+    <<< "$info" >/dev/null || { echo "Digest $digest passt nicht zum lokalen Abbild $name."; return 1; }
+  image_platform=$(jq -r '"\(.Os)/\(.Architecture)"' <<< "$info")
+  [[ "$image_platform" == "$platform" ]] || { echo "Plattform $image_platform statt $platform."; return 1; }
+  echo "Abbild $ref angenommen (Digest und Plattform passen)."
+}
+gate_message=$(image_gate "$ref" "$name" "$digest" 2>&1) || fail "$gate_message Abbruch vor dem Containerlauf."
+
+# Ein Check-Ergebnis anhängen. Die Ausgabe ($work/output) wird erst redigiert, dann auf $output_limit Zeichen gekürzt.
+# Redigiert: Zuweisungen an Umgebungsvariablen (NAME=…), Schlüssel-/Token-/Passwort-Felder jeder Schreibweise und
+# typische Geheimnisformen (GitHub-, OpenAI-/Anthropic-, AWS-, Slack-Token, Bearer/Basic, JWT, private Schlüssel).
+record() { # name expect builtin exit_code passed timed_out
+  head -c 1048576 "$work/output" > "$work/head"
+  jq -cn --arg name "$1" --arg expect "$2" --arg builtin "$3" --argjson code "$4" --argjson passed "$5" \
+    --argjson timed_out "$6" --rawfile output "$work/head" --argjson limit "$output_limit" '
+    def r: "[REDIGIERT]";
+    ($output
+      | gsub("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"; r)
+      | gsub("(?<k>(?i:bearer|basic))\\s+[A-Za-z0-9._~+/=-]{8,}"; "\(.k) " + r)
+      | gsub("\\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]*)"; r)
+      | gsub("(?<k>\\b[A-Z_][A-Z0-9_]*=)[^\\s]*"; "\(.k)" + r)
+      | gsub("(?<k>(?i:[A-Za-z0-9_.-]*(key|token|secret|passw(or)?d|pwd|credential|auth)[A-Za-z0-9_.-]*)\\s*[:=]\\s*)(?!\\[REDIGIERT\\])[^\\s]+"; "\(.k)" + r)
+    ) as $clean
+    | {name: $name, expect: $expect} + (if $builtin != "" then {builtin: $builtin} else {} end)
+      + {exit_code: $code, result: (if $passed then "pass" else "fail" end),
+         output: $clean[:$limit], output_truncated: (($clean | length) > $limit)}
+      + (if $timed_out then {timed_out: true} else {} end)' >> "$work/results.jsonl"
+}
 
 mkdir -- "$out"
 out_created=true
@@ -106,10 +145,22 @@ count=$(jq '.checks | length' "$spec")
 : > "$work/results.jsonl"
 for ((i = 0; i < count; i++)); do
   check_name=$(jq -r ".checks[$i].name" "$spec")
+  builtin=$(jq -r ".checks[$i].builtin // \"\"" "$spec")
+  expect=$(jq -r ".checks[$i] | if has(\"builtin\") then \"fail\" else .expect // \"pass\" end" "$spec")
+  if [[ "$builtin" == wrong-digest ]]; then
+    # Bewusst falscher Digest (aus dem echten abgeleitet, also sicher verschieden): das Tor MUSS ablehnen.
+    wrong="sha256:$(printf '%s' "$digest" | sha256 | cut -d' ' -f1)"
+    code=0
+    image_gate "$name@$wrong" "$name" "$wrong" > "$work/output" 2>&1 || code=1
+    passed=false
+    [[ "$code" == 0 ]] || passed=true
+    record "$check_name" "$expect" "$builtin" "$code" "$passed" false
+    continue
+  fi
   # argv NUL-getrennt lesen (auch Zeilenumbrüche bleiben ein Argument; läuft unter macOS-Bash 3.2).
   argv=()
   while IFS= read -r -d '' arg; do argv+=("$arg"); done < <(jq -j ".checks[$i].argv[] | (., \"\\u0000\")" "$spec")
-  want_exit=$(jq -r ".checks[$i].exit_code // 0" "$spec")
+  want_exit=$(jq -r ".checks[$i].exit_code // (if \"$expect\" == \"fail\" then \"\" else 0 end)" "$spec")
   want_output=$(jq -r ".checks[$i].output_contains // \"\"" "$spec")
   timeout=$(jq -r ".checks[$i].timeout_seconds // 60" "$spec")
 
@@ -136,17 +187,16 @@ for ((i = 0; i < count; i++)); do
   d rm -f "$id" >/dev/null
   ids=("${ids[@]:0:${#ids[@]}-1}")
 
-  head -c "$output_limit" "$work/output" > "$work/short"
-  truncated=false
-  (( $(wc -c < "$work/output") > output_limit )) && truncated=true
   passed=false
-  if ! "$timed_out" && [[ "$code" == "$want_exit" ]]; then
-    if [[ -z "$want_output" ]] || grep -Fq -- "$want_output" "$work/output"; then passed=true; fi
+  # Positivfall: genau der erwartete Exitcode. Negativfall: belegtes Scheitern (≠ 0, ggf. genau exit_code);
+  # eine Zeitüberschreitung belegt kein Scheitern und ist immer rot.
+  if ! "$timed_out"; then
+    if [[ "$expect" == pass && "$code" == "$want_exit" ]] ||
+      [[ "$expect" == fail && "$code" != 0 && ( -z "$want_exit" || "$code" == "$want_exit" ) ]]; then
+      if [[ -z "$want_output" ]] || grep -Fq -- "$want_output" "$work/output"; then passed=true; fi
+    fi
   fi
-  jq -cn --arg name "$check_name" --argjson code "$code" --argjson passed "$passed" \
-    --rawfile output "$work/short" --argjson truncated "$truncated" --argjson timed_out "$timed_out" \
-    '{name: $name, exit_code: $code, result: (if $passed then "pass" else "fail" end), output: $output, output_truncated: $truncated}
-     + (if $timed_out then {timed_out: true} else {} end)' >> "$work/results.jsonl"
+  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out"
 done
 
 jq -s --arg image "$ref" --arg digest "$digest" --arg platform "$platform" \
