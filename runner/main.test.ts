@@ -1084,6 +1084,9 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     hidden: new Set<string>(),
     issueDetails: new Map<string, { state: string; labels: { name: string }[] }>(),
     githubPageError: false,
+    prLookupError: false,
+    prMissing: false,
+    failFailurePublication: false,
     failStop: false,
     startDespiteError: false,
     starts: [] as string[], kills: [] as string[], logs: [] as any[],
@@ -1105,6 +1108,14 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       if (!w.failStart(repo, n) || w.startDespiteError) containers.set(name({ repo, issue: n }), { repo, issue: n, running: true });
       if (w.failStart(repo, n)) return { out: "docker: Fehler beim Start", code: 125 };
       return { out: "id\n" };
+    }
+    if (cmd.slice(0, 3).join(" ") === "gh pr list" && cmd.includes("open")) {
+      if (w.prLookupError) return { out: "SYNTHETISCHER_ROHTEXT_NICHT_VEROEFFENTLICHEN", code: 1 };
+      if (w.prMissing) return { out: "[]" };
+    }
+    if (w.failFailurePublication && cmd[0] === "gh" && cmd[1] === "issue" &&
+        (cmd[2] === "comment" || (cmd[2] === "edit" && cmd.includes("factory:failed")))) {
+      return { out: "SYNTHETISCHER_ROHTEXT_NICHT_VEROEFFENTLICHEN", code: 1 };
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("--add-label")) {
       const i = issues[cmd[cmd.indexOf("-R") + 1]]?.find((x) => x.number === Number(cmd[3]));
@@ -1146,6 +1157,47 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
   const running = () => [...containers.values()].filter((j) => j.running !== false).map((j) => `${j.repo}#${j.issue}`).sort();
   return { conf, containers, issues, name, w, ticks, running };
 }
+
+test("Abnahme: fehlgeschlagene Start-PR-Abfrage stoppt bis zu neuer berechtigter Freigabe", async () => {
+  for (const [prMissing, failFailurePublication] of [[false, false], [false, true], [true, false]]) {
+    const errorClass = prMissing ? "pr-missing-or-invalid" : "pr-query-failed";
+    const comments = [c("alex", "<!-- software-factory:accepting:build -->\nBau fertig"),
+      c("wartung", "Alter Hinweis, keine neue Freigabe")];
+    const i = { number: 7, status: "accepting", comments };
+    const s = world({ "a/b": [i] }, [], { allowedUsers: ["wartung"] });
+    const isQuery = ({ cmd }: Call) => cmd.slice(0, 3).join(" ") === "gh pr list" && cmd.includes("open");
+    s.w.prLookupError = !prMissing;
+    s.w.prMissing = prMissing;
+    s.w.failFailurePublication = failFailurePublication;
+    const before = Date.now();
+    await s.ticks();
+    assert.equal(calls.filter(isQuery).length, 1);
+    const posted = ghWrites(calls).filter(({ cmd }) => cmd[2] === "comment").map(({ stdin }) => stdin);
+    const after = Date.now();
+
+    comments.push({ ...c("fremd", "Unberechtigter Neustart"), createdAt: new Date(after + 1000).toISOString() });
+    await s.ticks();
+    assert.equal(calls.filter(isQuery).length, 0, "zweiter Tick fragt den PR nicht erneut ab");
+    assert.deepEqual(s.w.starts, []);
+    assert.equal(i.status, failFailurePublication ? "accepting" : "failed");
+    assert.ok(posted.some((text) => text.includes("software-factory:failed:accept") && text.includes(errorClass)));
+    const [file, ...others] = readdirSync(join(s.conf.dataDir, "runs"));
+    assert.deepEqual(others, []);
+    const evidence = JSON.parse(readFileSync(join(s.conf.dataDir, "runs", file), "utf8"));
+    assert.deepEqual([evidence.phase, evidence.mode, evidence.status, evidence.step, evidence.errorClass],
+      ["accept", "new", "failed", "resolve-pr", errorClass]);
+    assert.ok(Date.parse(evidence.at) >= before && Date.parse(evidence.at) <= after);
+    assert.doesNotMatch(JSON.stringify([evidence, posted, s.w.logs]), /SYNTHETISCHER_ROHTEXT/);
+
+    s.w.prLookupError = false;
+    s.w.prMissing = false;
+    comments.push({ ...c("wartung", "Abnahme erneut freigegeben"), createdAt: new Date(after + 2000).toISOString() });
+    await s.ticks();
+    assert.equal(calls.filter(isQuery).length, 1);
+    assert.deepEqual(s.w.starts, ["a/b#7"]);
+    assert.ok(calls.some(({ cmd }) => cmd.includes("sf.phase=accept") && cmd.includes("sf.mode=retry")));
+  }
+});
 
 test("Störfall: schlägt ein Start fehl, ist der Platz im selben Durchlauf frei und der Auftrag kommt später wieder dran", async () => {
   await freshBoard();

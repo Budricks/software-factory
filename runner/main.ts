@@ -162,7 +162,12 @@ export function redact(text: string): string {
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
-type IssueState = { lostRetries?: number; /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */ selection?: ProviderSelection };
+type IssueState = {
+  lostRetries?: number;
+  acceptPrFailureAt?: string;
+  /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */
+  selection?: ProviderSelection;
+};
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
@@ -507,10 +512,45 @@ export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardS
   else rmSync(guardFile(cfg, repo, n), { force: true });
 }
 
+async function failAcceptanceStart(cfg: Config, repo: string, issue: Issue, mode: Mode,
+  errorClass: "pr-query-failed" | "pr-missing-or-invalid"): Promise<false> {
+  const at = new Date().toISOString();
+  const failure = { at, repo, issue: issue.number, phase: "accept", mode, status: "failed", step: "resolve-pr", errorClass };
+  // Sperre zuerst lokal: Ein GitHub-Ausfall kann auch Kommentar und Label verhindern.
+  setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), acceptPrFailureAt: at });
+  log("job:start-failed", failure);
+  try {
+    const dir = join(cfg.dataDir, "runs");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${at.replace(/[:.]/g, "-")}__${repo.replace("/", "__")}__${issue.number}__accept.json`), JSON.stringify(failure, null, 2));
+  } catch {
+    log("runs:error", { repo, issue: issue.number, phase: "accept", step: "resolve-pr" });
+  }
+  // Keine gh-Ausgaben übernehmen; beide Veröffentlichungen unabhängig versuchen, aber nicht automatisch wiederholen.
+  await comment(repo, issue.number, "failed:accept",
+    `### ⚠️ Abnahme nicht gestartet\n\nDie Factory konnte keinen gültigen offenen PR für den Arbeitsbranch ermitteln. ` +
+    `Stufe: \`resolve-pr\`, Fehlerklasse: \`${errorClass}\`, UTC: \`${at}\`. ` +
+    `Kein Container wurde gestartet; es gibt keine automatische Wiederholung.\n\n` +
+    `_Nach der Klärung kann eine berechtigte Person die Abnahme mit einem neuen Kommentar fortsetzen._`)
+    .catch(() => log("job:start-failure-publication-failed", { repo, issue: issue.number, phase: "accept", step: "comment" }));
+  try {
+    await setStage(repo, issue, "failed");
+    await syncBoard(cfg, issue.url, "failed");
+  } catch {
+    log("job:start-failure-publication-failed", { repo, issue: issue.number, phase: "accept", step: "stage" });
+  }
+  return false;
+}
+
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
-  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart) {
-  const acceptance = phase === "accept" ? await openAcceptancePr(repo, issue.number) : undefined;
-  if (phase === "accept") prUrl = acceptance?.url;
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart): Promise<boolean> {
+  let acceptance: Acceptance | undefined;
+  if (phase === "accept") {
+    try { acceptance = await openAcceptancePr(repo, issue.number); }
+    catch { return failAcceptanceStart(cfg, repo, issue, mode, "pr-query-failed"); }
+    if (!acceptance) return failAcceptanceStart(cfg, repo, issue, mode, "pr-missing-or-invalid");
+    prUrl = acceptance.url;
+  }
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -543,11 +583,16 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
         `🏭 Die Factory hat das Issue übernommen und prüft es jetzt. Den Fortschritt siehst du am Status (Label bzw. Board).`);
     }
     const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
+    if (phase === "accept") {
+      const { acceptPrFailureAt, ...state } = getState(cfg, repo, issue.number);
+      if (acceptPrFailureAt) setState(cfg, repo, issue.number, state);
+    }
     await setStage(repo, issue, status);
     await syncBoard(cfg, issue.url, status);
   } catch (e) {
     log("job:stage-error", { repo, issue: issue.number, error: redact(String(e)) });
   }
+  return true;
 }
 
 /**
@@ -1072,8 +1117,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     let lost = false;
     let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
-    const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
-    if (current === "new") phase = "check";
+    const answers = humanCommentsSinceFactory(cfg, issue);
+    const answered = answers.length > 0;
+    const prFailureAt = getState(cfg, repo, issue.number).acceptPrFailureAt;
+    if (prFailureAt) {
+      // Ein schon vor dem Startversuch geschriebener Kommentar gilt auch bei fehlendem GitHub-Marker nicht erneut.
+      if (answers.some((c) => Date.parse(c.createdAt) > Date.parse(prFailureAt))) { phase = "accept"; mode = "retry"; }
+    }
+    else if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
     else if (current === "working") {
@@ -1144,7 +1195,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         if (nextPhase === "accept") {
           const reworks = reworksSinceApproval(issue);
           const last = reworks >= cfg.maxReworks;
-          await launch(cfg, repo, issue, "accept", mode, prUrl,
+          return await launch(cfg, repo, issue, "accept", mode, prUrl,
             `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
         } else {
           await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard);
