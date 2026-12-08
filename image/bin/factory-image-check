@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Wertet den Image-Check-Beleg (scripts/studio-image-check.sh, Issue #37) im Ticket aus.
+#
+#   factory-image-check <issue-nr> [--repo owner/name]      (Standard: $REPO)
+#
+# Es zählt nur der neueste Kommentar des Repo-Eigentümers mit der Marke <!-- software-factory:image-check -->.
+# Kommentarformat (so postet der Betreiber, siehe docs/studio-image-check.md):
+#
+#   <!-- software-factory:image-check -->
+#   ```json
+#   <Inhalt von result.json, unverändert>
+#   ```
+#   <Inhalt von result.json.sha256, also "<64 hex>  result.json">
+#
+# Die sha256 wird über die Zeilen des json-Blocks plus abschließendes Newline gerechnet (= exakte Bytes der
+# result.json; CR aus Zeilenenden wird vorher entfernt). Geprüft werden: sha256, Digest gegen den Issue-Text,
+# Plattform linux/arm64, Skript-Commit im Standard-Branch von software-factory, Prüfdatei checks/<issue-nr>.json
+# beim Skript-Commit vorhanden und byte-gleich (sha256) mit checks_file.sha256, Gesamtergebnis und alle Checks grün.
+# Exit 0 nur bei gültigem, grünem Beleg; 1 bei ungültigem oder rotem Beleg; 2 bei Aufruf- oder gh-Fehlern.
+set -euo pipefail
+
+MARKER='<!-- software-factory:image-check -->'
+FACTORY_REPO="${FACTORY_REPO:-Budricks/software-factory}"
+
+usage() { echo "Aufruf: factory-image-check <issue-nr> [--repo owner/name]" >&2; exit 2; }
+invalid() { echo "Image-Check-Beleg ungültig: $*" >&2; exit 1; }
+broken() { echo "Image-Check nicht auswertbar: $*" >&2; exit 2; }
+
+ISSUE=""; TARGET="${REPO:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) [ $# -ge 2 ] || usage; TARGET="$2"; shift 2 ;;
+    -*) usage ;;
+    *) [ -z "$ISSUE" ] || usage; ISSUE="$1"; shift ;;
+  esac
+done
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || usage
+[[ "$TARGET" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Repo fehlt oder ungültig (--repo owner/name oder \$REPO): '$TARGET'" >&2; exit 2; }
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+
+# ---------- Ticket-Digest aus dem Issue-Text ----------
+gh api "repos/$TARGET/issues/$ISSUE" > "$work/issue.json" || broken "Issue $TARGET#$ISSUE nicht lesbar"
+# Ganze Hex-Folgen greifen und nur genau 64 Zeichen zulassen: kein Präfix-Treffer bei längeren Folgen.
+mapfile -t digests < <(jq -r '.body // ""' "$work/issue.json" | grep -oE 'sha256:[0-9a-f]+' | grep -xE 'sha256:[0-9a-f]{64}' | sort -u || true)
+[ "${#digests[@]}" -gt 0 ] || invalid "im Text von $TARGET#$ISSUE steht kein Digest (sha256:<64 hex>)"
+[ "${#digests[@]}" -eq 1 ] || invalid "im Text von $TARGET#$ISSUE stehen mehrere verschiedene Digests, eindeutige Zuordnung unmöglich: ${digests[*]}"
+ticket_digest="${digests[0]}"
+
+# ---------- Neuester Kommentar des Eigentümers mit Marke ----------
+gh api "repos/$TARGET" > "$work/repo.json" || broken "Repo $TARGET nicht lesbar"
+owner=$(jq -r '.owner.login // empty' "$work/repo.json")
+[ -n "$owner" ] || broken "Eigentümer von $TARGET nicht ermittelbar"
+gh api --paginate "repos/$TARGET/issues/$ISSUE/comments" > "$work/comments.json" || broken "Kommentare von $TARGET#$ISSUE nicht lesbar"
+jq -s --arg marker "$MARKER" --arg owner "$owner" '
+  [add // [] | .[] | select((.body // "") | split("\n") | map(sub("\r$"; "") | gsub("^\\s+|\\s+$"; "")) | index($marker) != null)]
+  | {foreign: [.[] | select(.user.login != $owner) | .user.login] | unique,
+     latest: ([.[] | select(.user.login == $owner)] | sort_by(.created_at, .id) | last)}' \
+  "$work/comments.json" > "$work/pick.json"
+foreign=$(jq -r '.foreign | join(", ")' "$work/pick.json")
+[ -z "$foreign" ] || echo "Hinweis: Image-Check-Kommentare fremder Autoren ignoriert: $foreign" >&2
+jq -e '.latest != null' "$work/pick.json" >/dev/null ||
+  invalid "kein Kommentar von $owner mit der Marke $MARKER in $TARGET#$ISSUE (Beleg fehlt)"
+jq -r '.latest.body' "$work/pick.json" | tr -d '\r' > "$work/body"
+comment_url=$(jq -r '.latest.html_url // "Kommentar \(.latest.id)"' "$work/pick.json")
+
+# ---------- Beleg zerlegen: Marke, ```json-Block, sha256-Zeile ----------
+awk -v marker="$MARKER" -v json="$work/result.json" -v hash="$work/hash" '
+  function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+  state == 0 && trim($0) == marker { state = 1; next }
+  state == 1 && trim($0) == "```json" { state = 2; printf "" > json; next }
+  state == 2 && trim($0) == "```" { state = 3; next }
+  state == 2 { print > json; next }
+  state == 3 && trim($0) != "" { print trim($0) > hash; state = 4; next }
+  END { exit state == 4 ? 0 : 10 + state }' "$work/body" || case $? in
+    11) invalid "$comment_url: nach der Marke fehlt der \`\`\`json-Block mit result.json" ;;
+    12) invalid "$comment_url: der \`\`\`json-Block ist nicht geschlossen" ;;
+    13) invalid "$comment_url: nach dem json-Block fehlt die sha256-Zeile (Inhalt von result.json.sha256)" ;;
+    *) invalid "$comment_url: Beleg nicht lesbar" ;;
+  esac
+hash_line=$(cat "$work/hash")
+[[ "$hash_line" =~ ^([0-9a-f]{64})[[:space:]]+\*?result\.json$ ]] ||
+  invalid "$comment_url: sha256-Zeile hat nicht das Format '<64 hex>  result.json': $hash_line"
+posted_sha="${BASH_REMATCH[1]}"
+actual_sha=$(sha256 "$work/result.json" | cut -d' ' -f1)
+[ "$posted_sha" = "$actual_sha" ] ||
+  invalid "$comment_url: sha256 passt nicht zum geposteten result.json (gepostet $posted_sha, berechnet $actual_sha) – Beleg verändert oder unvollständig kopiert"
+
+# ---------- Inhalt prüfen ----------
+jq -e 'type == "object"' "$work/result.json" >/dev/null 2>&1 || invalid "$comment_url: result.json ist kein lesbares JSON-Objekt"
+jq -e '.format == 1 and (.digest | type) == "string" and (.platform | type) == "string"
+       and (.script_commit | type) == "string" and (.result | type) == "string"
+       and (.checks_file.path | type) == "string" and (.checks_file.sha256 | type) == "string"
+       and (.checks | type) == "array" and all(.checks[]; (.name | type) == "string" and (.result | type) == "string")' \
+  "$work/result.json" >/dev/null 2>&1 ||
+  invalid "$comment_url: result.json hat nicht das erwartete Format 1 (format, digest, platform, script_commit, checks_file.path/sha256, result, checks[].name/result)"
+digest=$(jq -r .digest "$work/result.json")
+platform=$(jq -r .platform "$work/result.json")
+commit=$(jq -r .script_commit "$work/result.json")
+[ "$platform" = linux/arm64 ] || invalid "$comment_url: Plattform im Beleg ist $platform, verlangt ist linux/arm64"
+[ "$digest" = "$ticket_digest" ] || invalid "$comment_url: Digest im Beleg ($digest) entspricht nicht dem Digest im Ticket ($ticket_digest)"
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || invalid "$comment_url: script_commit ist keine vollständige Commit-ID: $commit"
+
+default_branch=$(gh api "repos/$FACTORY_REPO" | jq -r '.default_branch // empty') || broken "Repo $FACTORY_REPO nicht lesbar"
+[ -n "$default_branch" ] || broken "Standard-Branch von $FACTORY_REPO nicht ermittelbar"
+compare=$(gh api "repos/$FACTORY_REPO/compare/$default_branch...$commit" 2>/dev/null) ||
+  invalid "Skript-Commit $commit ist in $FACTORY_REPO unbekannt (nicht im Standard-Branch $default_branch)"
+status=$(jq -r '.status // empty' <<< "$compare")
+case "$status" in
+  identical|behind) ;;
+  *) invalid "Skript-Commit $commit ist nicht im Standard-Branch $default_branch von $FACTORY_REPO enthalten (Vergleich: ${status:-unbekannt}) – Prüfung lief nicht mit gemergtem Stand" ;;
+esac
+
+# ---------- Prüfdatei: gehört zum Ticket und liegt so beim Skript-Commit im Repo ----------
+checks_path=$(jq -r .checks_file.path "$work/result.json")
+checks_sha=$(jq -r .checks_file.sha256 "$work/result.json")
+[ "$checks_path" = "checks/$ISSUE.json" ] ||
+  invalid "$comment_url: Prüfdatei im Beleg ist $checks_path, verlangt ist checks/$ISSUE.json (Prüfdatei des Tickets)"
+gh api "repos/$FACTORY_REPO/contents/$checks_path?ref=$commit" > "$work/contents.json" 2>/dev/null ||
+  invalid "$comment_url: $checks_path fehlt in $FACTORY_REPO beim Skript-Commit $commit – Prüfdatei nicht gemergt"
+jq -e '.encoding == "base64" and (.content | type) == "string"' "$work/contents.json" >/dev/null 2>&1 ||
+  broken "Inhalt von $checks_path beim Skript-Commit $commit nicht lesbar"
+# Exakt die Bytes der Datei (wie das Studio-Skript sie hasht): base64 ohne Zeilenumbrüche dekodieren.
+jq -r .content "$work/contents.json" | tr -d '\n\r' | base64 -d > "$work/checks.json" ||
+  broken "Inhalt von $checks_path beim Skript-Commit $commit nicht dekodierbar"
+repo_checks_sha=$(sha256 "$work/checks.json" | cut -d' ' -f1)
+[ "$checks_sha" = "$repo_checks_sha" ] ||
+  invalid "$comment_url: sha256 der Prüfdatei $checks_path passt nicht zum Stand beim Skript-Commit (Beleg $checks_sha, Repo $repo_checks_sha)"
+
+total=$(jq '.checks | length' "$work/result.json")
+[ "$total" -gt 0 ] || invalid "$comment_url: result.json enthält keine Checks"
+red=$(jq -r '[.checks[] | select(.result != "pass") | "\(.name) (\(.result))"] | join(", ")' "$work/result.json")
+overall=$(jq -r .result "$work/result.json")
+[ -z "$red" ] || invalid "$comment_url: Ergebnis rot – Checks nicht grün: $red"
+[ "$overall" = pass ] || invalid "$comment_url: Gesamtergebnis ist '$overall', nicht 'pass'"
+
+echo "Image-Check grün ($comment_url)"
+echo "  Digest:        $digest"
+echo "  Plattform:     $platform"
+echo "  Skript-Commit: $commit (im Standard-Branch $default_branch von $FACTORY_REPO)"
+echo "  Prüfdatei:     $checks_path (sha256 $checks_sha, beim Skript-Commit)"
+echo "  Checks:        $total/$total Checks grün"
+jq -r '.checks[] | "    \(.name): \(.result)"' "$work/result.json"

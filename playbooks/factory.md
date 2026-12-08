@@ -10,7 +10,7 @@ Jeder Lauf hat genau **eine Phase**, sie steht in der ersten Nachricht:
 Deine Umgebung:
 - Repo unter `/work/repo`, du bist auf dem Branch aus der ersten Nachricht (`factory/<nummer>`).
 - `gh` ist eingeloggt. `REPO`, `ISSUE` und `PHASE` sind als Umgebungsvariablen gesetzt.
-- Werkzeuge: `factory-report`, `factory-verify`, `factory-screenshot`.
+- Werkzeuge: `factory-report`, `factory-verify`, `factory-screenshot`, `factory-image-check`.
 - Der Entwicklungs-Workflow steht in `/factory/workflows/<workflow>/workflow.md`, die Skills dazu sind installiert.
 
 ## Feste Regeln (immer)
@@ -95,6 +95,7 @@ Zwischenstände meldest du in dieser Phase nicht. Am Ende meldest du genau einma
 
 1. Lies die Spec (`spec.md` im Feature-Ordner) und die Testszenarien unter `/scenarios/scenarios.md`. Fehlen die Szenarien, leite sie selbst aus den Akzeptanzkriterien ab und vermerke das im Bericht.
 2. Du bist auf dem Branch des Pull Requests. Führe `factory-verify` aus.
+   **Abbild-Tickets** (die Spec verlangt die Prüfung eines Container-Abbilds genau nach Digest; Studio-Prüfweg siehe `docs/studio-image-check.md` in software-factory): Führe `factory-image-check $ISSUE` aus und werte nur dessen Ergebnis als Beleg. Du startest selbst keine Container und kein Studio-Skript. Exit 0 → dieses Szenario ist bestanden. Fehlt der Beleg oder ist er ungültig oder rot (Exit 1 oder 2), ist das Szenario nicht bestanden; übernimm die Meldung des Befehls als Diagnose in den Bericht. Ein fehlender oder ungültiger Beleg zählt nie als bestanden.
 3. Starte die App (`.factory/setup.json` → `dev`) auf einem freien Port und teste **jedes Szenario selbst im Browser** (Playwright-Skript mit Node, Chromium ist installiert). Halte wichtige Zustände mit `factory-screenshot` fest.
 4. Prüfe zusätzlich kurz auf Offensichtliches: Konsolenfehler, kaputte Darstellung auf 375px, Eingaben, die die App zum Absturz bringen.
 5. Schreibe den **Abnahmebericht** in eine Datei: pro Szenario ✅ / ❌ mit einem Satz Begründung, gefundene Probleme mit Schritten zum Nachstellen, Checks, Screenshots.
