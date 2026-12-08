@@ -5,16 +5,19 @@
 
 import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
-  rmSync, statSync, writeFileSync, writeSync, chownSync,
+  rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
 import { join } from "node:path";
+import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
-import { confirmationBody, decideSelection, PROVIDER_ERROR_MARK } from "./selection.ts";
+import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
+import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
+import { previewRemovalReason, previewSlots, type PreviewState } from "./preview.ts";
 
 export { readJobFile };
 
@@ -23,6 +26,8 @@ export type Config = {
   label: string;
   /** Wie viele Agent-Läufe gleichzeitig, über alle Phasen und Repos (Prüfung, Bau, Abnahme, Verbesserung) */
   maxParallel: number;
+  /** Höchstens so viele gleichzeitige Läufe je Repo. Nicht gesetzt: nur maxParallel gilt (bisheriges Verhalten). */
+  maxParallelPerRepo?: number;
   model: string;
   workflow: string;
   pollSeconds: number;
@@ -50,6 +55,8 @@ export type Config = {
   openai?: { models?: string[]; defaultModel?: string; /** Grenzen je Lauf (runner/limits.ts); fehlt: Standardwerte des Arbeiters */ limits?: OpenaiLimits };
   /** Datei mit dem OpenAI-Schlüssel (Standard: /etc/software-factory/openai.key) */
   openaiKeyFile?: string;
+  /** Optionale, geordnete Zugangs-Kaskade für Aufträge. */
+  access?: AccessConfig;
   /**
    * Preistabelle für Kostenschätzungen (USD je 1 Mio. Tokens) je Modellname, mit Quelle und Stand.
    * Fehlt sie oder das Modell, bleibt die Schätzung unbekannt. Beschreibung: docs/providers.md (Verbrauchsausweis)
@@ -60,9 +67,10 @@ export type Config = {
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
+  blockedBy?: { nodes: { state: string }[]; totalCount: number };
   parent?: { number: number } | null; author?: { login: string } | null;
 };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -83,6 +91,11 @@ const STATUS: Record<string, { name: string; color: string; description: string 
   paused: { name: "Pausiert", color: "YELLOW", description: "Guthaben/Kontingent beim Anbieter erschöpft, weiter nur mit factory-resume" },
 };
 const STEPS: Record<string, string> = { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" };
+// Wartegrund als Schritt auf dem Board (Bedeutung: docs/scheduler.md, „Wartegründe“). Gilt in jeder Spalte, nicht nur „In Arbeit“.
+const WAIT_STEPS: Record<WaitReason, string> = {
+  "global-limit": "Wartet: globales Limit", "repo-limit": "Wartet: Projektlimit",
+  "next-round": "Wartet: nächste Runde", dependency: "Wartet: Abhängigkeit/Antwort",
+};
 // Alte Labels (vor dem neuen Status-Modell) → neue
 const LEGACY: Record<string, string> = {
   queued: "new", triage: "checking", investigating: "working", implementing: "working",
@@ -99,11 +112,13 @@ function log(event: string, data: Record<string, unknown> = {}) {
 
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
-  return {
+  const cfg: Config = {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
   };
+  accessCascade(cfg);
+  return cfg;
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -172,6 +187,24 @@ export function getSelection(cfg: Config, repo: string, n: number): ProviderSele
   } catch {}
   return getState(cfg, repo, n).selection; // Altbestand
 }
+// Der verwendete Zugang ist getrennt von der ursprünglichen Anbieterwahl. Ein ausstehender Wechsel
+// behält Phase und Modus auch bei einem Runner-Neustart oder fehlgeschlagenen Docker-Start.
+type AccessProgress = {
+  active?: ProviderSelection & { id: string };
+  pending?: { phase: Phase; mode: Mode; from?: string; reason?: Exhaustion };
+};
+const issueAccessFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.access.json`);
+function getAccessProgress(cfg: Config, repo: string, n: number): AccessProgress {
+  try { return JSON.parse(readFileSync(issueAccessFile(cfg, repo, n), "utf8")); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return {}; throw e; }
+}
+function setAccessProgress(cfg: Config, repo: string, n: number, progress: AccessProgress) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  const file = issueAccessFile(cfg, repo, n);
+  writeFileSync(`${file}.tmp`, JSON.stringify(progress), { mode: 0o600 });
+  renameSync(`${file}.tmp`, file);
+}
+
 // Prüftore eines laufenden OpenAI-Laufs (runner/guard.ts): beim Start festgehalten, in finish() verglichen und entfernt.
 const guardFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.guard.json`);
 function setSelection(cfg: Config, repo: string, n: number, sel: ProviderSelection) {
@@ -207,7 +240,7 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
   for (let i = issue.comments.length - 1; i >= 0; i--) {
     if (!isFactoryComment(issue.comments[i])) continue;
     const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
-    if (m?.[1] === "provider") continue; // Bestätigung der Anbieterwahl ist kein Status
+    if (m?.[1] === "provider" || m?.[1] === "access") continue; // Anbieterwahl/Zugangswechsel sind kein Status
     if (m) return { status: m[1], phase: m[2] as Phase | undefined };
   }
   return null;
@@ -226,19 +259,62 @@ export function reworksSinceApproval(issue: Issue): number {
 /** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. */
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
   let last = -1;
-  issue.comments.forEach((c, i) => { if (isFactoryComment(c)) last = i; });
+  issue.comments.forEach((c, i) => { if (isFactoryComment(c) && !c.body.startsWith(ACCESS_MARK)) last = i; });
   return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
 }
 
+// Repository-Verbindung statt GitHub-Suche: `gh issue list --label` nutzt die auf 1000 Treffer begrenzte Suche.
+const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: String!, $label: String!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    issues(first: 100, after: $endCursor, states: OPEN, labels: [$label], orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title body url author { login } parent { number }
+        labels(first: 100) { nodes { name } }
+        comments(first: 100) { nodes { author { login } body createdAt } }
+        blockedBy(first: 50) { totalCount nodes { state } }
+      }
+    }
+  }
+}`;
+
+type IssuePage = {
+  nodes: (Omit<Issue, "labels" | "comments"> & { labels: { nodes: Issue["labels"] }; comments: { nodes: Comment[] } })[];
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+};
+
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
-  const args = ["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open", "--limit", "100", "--json"];
-  // author: Eine Anbieterwahl im Issue-Text zählt nur, wenn der Autor berechtigt ist
-  try { return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,parent,author"])); }
-  catch (e) {
-    // Ältere GitHub CLI kennt das Feld "parent" noch nicht
-    if (!String(e).includes("parent")) throw e;
-    log("gh:no-parent-field", { hint: "GitHub CLI aktualisieren (ab 2.94), sonst werden Sub-Issues nicht erkannt" });
-    return JSON.parse(await gh([...args, "number,title,body,url,labels,comments,author"]));
+  const [owner, name] = repo.split("/");
+  const issues = new Map<number, Issue>();
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  for (;;) {
+    const response = JSON.parse(await gh(["api", "graphql", "-f", `query=${OPEN_ISSUES_QUERY}`,
+      "-f", `owner=${owner}`, "-f", `repo=${name}`, "-f", `label=${cfg.label}`, ...(cursor ? ["-f", `endCursor=${cursor}`] : [])]));
+    const page: IssuePage | undefined = response.data?.repository?.issues;
+    // Keine Teilmenge zur Vergabe freigeben, wenn eine Folgeseite oder die Cursor-Angabe fehlt.
+    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error("Unvollständige GitHub-Issue-Seite");
+    }
+    for (const { labels, comments, ...issue } of page.nodes) {
+      issues.set(issue.number, { ...issue, labels: labels.nodes, comments: comments.nodes });
+    }
+    if (!page.pageInfo.hasNextPage) return [...issues.values()];
+    cursor = page.pageInfo.endCursor;
+    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Ungültiger GitHub-Issue-Cursor");
+    cursors.add(cursor);
+  }
+}
+
+async function confirmedStopReason(cfg: Config, repo: string, n: number): Promise<string | undefined> {
+  try {
+    const { state, labels } = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "state,labels"]));
+    if (state === "CLOSED") return "Issue geschlossen";
+    // gh liefert höchstens 100 Labels. Eine abgeschnittene Liste beweist keinen Labelentzug.
+    if (state === "OPEN" && Array.isArray(labels) && labels.length < 100 &&
+        labels.every((l) => typeof l?.name === "string" && l.name.toLowerCase() !== cfg.label.toLowerCase())) return "Label entfernt";
+  } catch (e) {
+    log("job:issue-unconfirmed", { repo, issue: n, error: redact(String(e)) });
   }
 }
 
@@ -258,6 +334,14 @@ async function fieldList(owner: string, number: number) {
   return JSON.parse(await gh(["project", "field-list", String(number), "--owner", owner, "--format", "json"])).fields as any[];
 }
 const toField = (f: any): BoardField => ({ id: f.id, options: Object.fromEntries((f.options ?? []).map((o: any) => [o.name, o.id])) });
+/**
+ * Optionen für updateProjectV2Field. Ersetzt die Liste vollständig; vorhandene Optionen gleichen Namens behalten ihre ID,
+ * sonst verlören Items ihren gesetzten Wert (ProjectV2SingleSelectFieldOptionInput hat ein optionales `id`).
+ */
+const optionInputs = (field: any, options: { name: string; color: string; description: string }[]) => {
+  const ids = toField(field).options;
+  return options.map((o) => `{${ids[o.name] ? `id: ${JSON.stringify(ids[o.name])}, ` : ""}name: ${JSON.stringify(o.name)}, color: ${o.color}, description: ${JSON.stringify(o.description)}}`).join(", ");
+};
 
 async function initBoard(cfg: Config) {
   if (!cfg.project) return;
@@ -270,13 +354,22 @@ async function initBoard(cfg: Config) {
     const status = fields.find((f) => f.name === "Status");
     const have = new Set((status?.options ?? []).map((o: any) => o.name));
     if (status && Object.values(STATUS).some((s) => !have.has(s.name))) {
-      const options = Object.values(STATUS).map((s) => `{name: ${JSON.stringify(s.name)}, color: ${s.color}, description: ${JSON.stringify(s.description)}}`).join(", ");
+      const options = optionInputs(status, Object.values(STATUS));
       await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${status.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
       log("board:columns", { columns: Object.values(STATUS).map((s) => s.name) });
     }
-    if (!fields.find((f) => f.name === "Schritt")) {
+    const stepNames = [...Object.values(STEPS), ...Object.values(WAIT_STEPS)];
+    const stepField = fields.find((f) => f.name === "Schritt");
+    if (!stepField) {
       await gh(["project", "field-create", String(number), "--owner", owner, "--name", "Schritt",
-        "--data-type", "SINGLE_SELECT", "--single-select-options", Object.values(STEPS).join(",")]);
+        "--data-type", "SINGLE_SELECT", "--single-select-options", stepNames.join(",")]);
+    } else {
+      // Ältere Boards: Wartegründe als Schritte ergänzen
+      const haveSteps = new Set((stepField.options ?? []).map((o: any) => o.name));
+      if (stepNames.some((n) => !haveSteps.has(n))) {
+        const options = optionInputs(stepField, stepNames.map((name) => ({ name, color: "GRAY", description: "" })));
+        await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${stepField.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
+      }
     }
     // Altes Zusatzfeld aus der ersten Version entfernen
     const legacy = fields.find((f) => f.name === "Factory");
@@ -290,13 +383,14 @@ async function initBoard(cfg: Config) {
   }
 }
 
-async function syncBoard(cfg: Config, url: string, status: string, step?: string) {
-  if (!board || !cfg.project) return;
+/** Setzt Spalte und Schritt eines Board-Items. `wait`: Wartegrund statt Job-Schritt. true, wenn das Board jetzt so steht. */
+async function syncBoard(cfg: Config, url: string, status: string, step?: string, wait?: WaitReason): Promise<boolean> {
+  if (!board || !cfg.project) return false;
   const optionId = board.status.options[STATUS[status]?.name];
-  if (!optionId) return;
-  const key = `${status}:${step ?? ""}`;
+  if (!optionId) return false;
+  const key = `${status}:${wait ? `wait:${wait}` : step ?? ""}`;
   let entry = boardItems.get(url);
-  if (entry?.key === key) return;
+  if (entry?.key === key) return true;
   try {
     if (!entry) {
       const item = JSON.parse(await gh(["project", "item-add", String(cfg.project.number), "--owner", cfg.project.owner, "--url", url, "--format", "json"]));
@@ -304,14 +398,18 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
       boardItems.set(url, entry);
     }
     await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
-    const stepId = status === "working" && step ? board.step.options[STEPS[step]] : undefined;
+    const stepId = wait ? board.step.options[WAIT_STEPS[wait]] : status === "working" && step ? board.step.options[STEPS[step]] : undefined;
     if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
     else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
     entry.key = key;
+    return true;
   } catch (e) {
     log("board:sync-error", { url, error: String(e) });
+    return false;
   }
 }
+/** Nur für Tests: vergisst die im Speicher gemerkten Board-Items (wie ein Neustart des Runners). */
+const resetBoardCache = () => boardItems.clear();
 
 // ---------- Jobs ----------
 
@@ -335,7 +433,7 @@ async function listContainers(): Promise<Container[]> {
       name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
-      provider: providerOf(info.Config.Labels),
+      provider: providerOf(info.Config.Labels), accessId: info.Config.Labels["sf.access"],
       model: modelOf(info.Config.Env),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
@@ -432,8 +530,8 @@ export async function imageFor(cfg: Config, repo: string): Promise<string> {
  * Zugang/Container-Umgebung (containerEnv wirft z. B. bei fehlender Schlüsseldatei) und bei OpenAI die Ausgangswerte
  * der Prüftore (Hash des Issue-Texts, SHA des Standardzweigs). Fehler → Meldung, kein Start.
  */
-export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection): Promise<{ error: string } | { guard?: GuardStart }> {
-  try { getProvider(sel.provider).containerEnv(cfg, sel, process.env); } catch (e) { return { error: (e as Error).message }; }
+export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection, entry?: AccessEntry): Promise<{ error: string } | { guard?: GuardStart }> {
+  try { getProvider(sel.provider).containerEnv(cfg, sel, process.env, entry); } catch (e) { return { error: (e as Error).message }; }
   if (sel.provider !== "openai") return {};
   let defaultBranch = "", defaultSha = "";
   try {
@@ -452,32 +550,46 @@ export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardS
 }
 
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
-  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart) {
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md"]) rmSync(join(dir, f), { force: true });
+  for (const f of ["status.json", "verify.json", "verify.md", ...(entry ? ["claude.jsonl", "claude.err", "openai-result.json", "openai.err"] : [])]) {
+    rmSync(join(dir, f), { force: true });
+  }
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
 
-  if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
-    await comment(repo, issue.number, "claimed",
-      `🏭 Die Factory hat das Issue übernommen und prüft es jetzt. Den Fortschritt siehst du am Status (Label bzw. Board).`);
-  }
-  const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
   // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
   const scen = scenarioDir(cfg, repo, issue.number);
   mkdirSync(scen, { recursive: true });
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
-  await setStage(repo, issue, status);
-  await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  await docker(["rm", "-f", name]).catch(() => {});
+  await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
-  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
-  await docker(args, { ...processEnv, GH_TOKEN: ghToken });
+  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel, process.env, entry);
+  try { await docker(args, { ...processEnv, GH_TOKEN: ghToken }); }
+  catch (e) {
+    if (entry) throw new Error(`Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
+    throw e;
+  }
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
+
+  // Status und Übernahme-Kommentar erst, wenn der Container wirklich läuft: Ein fehlgeschlagener Start lässt Label,
+  // Spalte und Wartebeginn unverändert, und der nächste Durchlauf hält den Auftrag nicht für einen verlorenen Lauf.
+  // Ein GitHub-Fehler hier macht den Start nicht ungeschehen (der Job läuft und belegt seinen Platz).
+  try {
+    if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
+      await comment(repo, issue.number, "claimed",
+        `🏭 Die Factory hat das Issue übernommen und prüft es jetzt. Den Fortschritt siehst du am Status (Label bzw. Board).`);
+    }
+    const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
+    await setStage(repo, issue, status);
+    await syncBoard(cfg, issue.url, status);
+  } catch (e) {
+    log("job:stage-error", { repo, issue: issue.number, error: redact(String(e)) });
+  }
 }
 
 /**
@@ -490,9 +602,10 @@ export function dockerRunArgs(
   job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string },
   sel: ProviderSelection = DEFAULT_SELECTION,
   env: Env = process.env,
+  entry?: AccessEntry,
 ): { args: string[]; processEnv: Record<string, string> } {
   const { name, repo, issue, phase, mode, dir, scen } = job;
-  const p = getProvider(sel.provider).containerEnv(cfg, sel, env);
+  const p = getProvider(sel.provider).containerEnv(cfg, sel, env, entry);
   const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   // Nur abweichende Anbieter bekommen ein Label; fehlt es, wertet finish() den Lauf als Claude-Lauf aus
   const providerLabel = sel.provider === "claude" ? [] : ["--label", `sf.provider=${sel.provider}`];
@@ -503,6 +616,7 @@ export function dockerRunArgs(
       "run", "-d", "--name", name,
       "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
       ...providerLabel,
+      ...(entry ? ["--label", `sf.access=${entry.id}`, "-e", "FACTORY_ACCESS_CASCADE=1"] : []),
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
@@ -558,7 +672,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   const provider = getProvider(c.provider);
-  const result = provider.readResult(dir);
+  const cascade = accessCascade(cfg);
+  // Eine alte (nicht mit Zugangs-ID gestartete) Instanz darf keinem Dateizugang zugerechnet werden.
+  const entry = cascade?.find((e) => e.id === c.accessId && e.provider === provider.id);
+  const result = provider.readResult(dir, c.exitCode, !!entry);
 
   const endStates: Record<Phase, string[]> = {
     check: ["approved", "question", "rejected", "failed"],
@@ -573,9 +690,25 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const violation = c.provider === "openai" ? await checkGuardsAfterRun(cfg, c) : null;
   if (violation) problem = violation;
   const ended = !problem;
-  // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts); Prüftor-Verstoß nie pausieren
-  const failStage = violation ? "failed" : failureStage(result, reason);
-  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : failStage;
+  const exhaustion = !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
+    ? result.errorKind : undefined;
+  let switching = false;
+  if (entry && exhaustion && cascade) {
+    const finishedAt = Date.parse(c.finishedAt);
+    markAccess(cfg, entry.id, exhaustion, Number.isFinite(finishedAt) ? finishedAt : Date.now(), result.resetAt);
+    setAccessProgress(cfg, c.repo, c.issue, {
+      active: { id: entry.id, provider: entry.provider, model: c.model },
+      pending: { phase: c.phase, mode: c.mode, from: entry.id, reason: exhaustion },
+    });
+    switching = !!chooseAccess(cascade, accessMarks(cfg)).entry;
+  } else if (c.accessId && cascade) {
+    // Auch nach einem abrupten Ende zwischen Docker-Start und Speicherung gilt der tatsächlich gestartete Zugang.
+    setAccessProgress(cfg, c.repo, c.issue, { active: { id: c.accessId, provider: provider.id, model: c.model } });
+  }
+  const failStage = violation ? "failed" : entry && exhaustion ? "paused"
+    : provider.id === "openai" ? failureStage(result, reason) : "failed";
+  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status)
+    : switching ? "access-retry" : failStage;
   // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
   const requestedModel = c.model ?? getSelection(cfg, c.repo, c.issue)?.model
     ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
@@ -594,7 +727,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     minutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
     turns: result.turns, costUsd: result.costUsd,
   });
-  const errTail = redact(result.errTail);
+  // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
+  // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
+  const privateFailure = !!c.accessId && !ended;
+  const errTail = privateFailure ? "" : redact(result.errTail);
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   try {
     const runsDir = join(cfg.dataDir, "runs");
@@ -602,7 +738,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
-      result: result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
+      result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
@@ -615,17 +751,22 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     turns: result.turns, costUsd: result.costUsd, model: requestedModel, ...usageReport,
   }) + "\n");
 
+  if (switching) {
+    await docker(["rm", "-f", c.name]);
+    return; // Der Planer startet dieselbe Phase mit dem nächsten Zugang, ohne lostJob.
+  }
   if (ended) {
     setState(cfg, c.repo, c.issue, {});
   } else {
-    let detail = result.resultText !== null ? result.resultText.slice(-1500) : "";
+    let detail = !privateFailure && result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
     if (failStage === "paused") {
       await setStage(c.repo, issue, "paused");
       await syncBoard(cfg, issue.url, "paused");
-      await comment(c.repo, c.issue, `paused:${c.phase}`, pauseNotice(c.phase, provider.label, detail));
+      await comment(c.repo, c.issue, `paused:${c.phase}`, entry && exhaustion
+        ? pauseNotice(c.phase, provider.label, "", true) : pauseNotice(c.phase, provider.label, detail));
       await docker(["rm", "-f", c.name]).catch(() => {});
       return;
     }
@@ -646,17 +787,19 @@ const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mi
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
 let caddyHash: string | null = null;
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
-const previewNoticePosted = new Set<string>();
+let caddySlots: string | undefined;
 
-type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
+type Preview = PreviewState & { name: string; repo: string; issue: number; exitCode: number; oomKilled: boolean };
 
 async function listPreviews(): Promise<Preview[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=sf.preview=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Preview[] = [];
   for (const name of names) {
-    const info = JSON.parse(await docker(["inspect", name]))[0];
-    const l = info.Config.Labels;
-    result.push({ name, repo: l["sf.repo"], issue: Number(l["sf.issue"]), sha: l["sf.sha"], slot: Number(l["sf.slot"]), running: info.State.Running });
+    // Nur Vorschau-Metadaten abfragen, nicht Umgebungsvariablen oder Mount-Inhalte.
+    const [labels, state] = (await docker(["inspect", "--format", "{{json .Config.Labels}}\t{{json .State}}", name])).trim().split("\t").map((s) => JSON.parse(s));
+    result.push({ name, repo: labels["sf.repo"], issue: Number(labels["sf.issue"]), sha: labels["sf.sha"],
+      slot: Number(labels["sf.slot"]), running: state.Running, status: state.Status, finishedAt: state.FinishedAt,
+      exitCode: state.ExitCode, oomKilled: state.OOMKilled });
   }
   return result;
 }
@@ -674,10 +817,10 @@ export function caddyConfig(cfg: Config, slots: number[], hash: string): string 
   return `${global}\n\n${blocks.join("\n\n")}\n`;
 }
 
-async function writeCaddy(cfg: Config, previews: Preview[]) {
+async function writeCaddy(cfg: Config, slots: number[]) {
   if (!cfg.preview) return;
   if (!caddyHash) caddyHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", cfg.preview.password])).trim();
-  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), caddyHash));
+  writeFileSync(CADDYFILE, caddyConfig(cfg, slots, caddyHash));
   const running = (await docker(["ps", "--filter", "name=^sf-caddy$", "--format", "{{.Names}}"])).trim();
   if (!running || !caddyFresh) {
     await docker(["rm", "-f", "sf-caddy"]).catch(() => {});
@@ -692,72 +835,121 @@ async function writeCaddy(cfg: Config, previews: Preview[]) {
 
 const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", name);
 
+const PREVIEW_MARK = `${MARK}preview -->`;
+
+async function syncPreviewNotice(repo: string, pr: number, link?: string) {
+  const body = `${PREVIEW_MARK}\n### 🔍 Vorschau zum Durchklicken\n\n` + (link
+    ? `${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die App kann noch bauen oder starten. Der Port kann sich ändern; verwende den aktuellen Link in diesem Kommentar._`
+    : `_Die Vorschau ist derzeit nicht verfügbar. Die vorherige Adresse ist nicht mehr gültig._`);
+  // Der Kommentar auf GitHub ist maßgeblich, auch nach einem Runner-Neustart. Nur eigene Marker bearbeiten.
+  const pages = JSON.parse(await gh(["api", `repos/${repo}/issues/${pr}/comments?per_page=100`, "--paginate", "--slurp"])) as
+    { id: number; user: { login: string } | null; body: string }[][];
+  const notices = pages.flat().filter((c) => FACTORY_LOGIN && c.user?.login === FACTORY_LOGIN && c.body.startsWith(PREVIEW_MARK));
+  if (notices.length === 0 && link) {
+    await gh(["pr", "comment", String(pr), "-R", repo, "--body-file", "-"], body);
+  }
+  for (const notice of notices) {
+    if (notice.body !== body) {
+      await gh(["api", `repos/${repo}/issues/comments/${notice.id}`, "--method", "PATCH", "--input", "-"], JSON.stringify({ body }));
+    }
+  }
+}
+
+const previewPRs = async (repo: string, issue: number, state: "open" | "all") =>
+  JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue}`, "--state", state, "--json", "number,headRefOid"])) as
+    { number: number; headRefOid: string }[];
+
 /** Startet/aktualisiert Vorschauen für offene Factory-PRs und räumt alte weg. */
-async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
+export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], applyRoutes = writeCaddy) {
   if (!cfg.preview) return;
   const max = cfg.preview.max ?? 1;
   let previews = (await listPreviews()).filter((p) => p.repo === repo);
-  const wanted = new Map<number, { url: string; number: number; sha: string }>();
+  const wanted = new Map<number, { number: number; sha: string }>();
   for (const issue of issues.filter((i) => stageOf(i) === "review")) {
-    const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "open", "--json", "number,url,headRefOid"]))[0];
-    if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
+    const [pr] = await previewPRs(repo, issue.number, "open");
+    if (pr) wanted.set(issue.number, { number: pr.number, sha: pr.headRefOid });
   }
 
-  let changed = !caddyFresh;
-  // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
+  // Nur Container dieses Repos aufräumen. Beendete Container dürfen vorübergehend als Diagnosebeleg bleiben.
   for (const p of previews) {
-    const w = wanted.get(p.issue);
-    if (!w || w.sha !== p.sha || !p.running) {
-      await docker(["rm", "-f", p.name]).catch(() => {});
-      rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
-      log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt" });
-      changed = true;
+    const reason = previewRemovalReason(p, wanted.get(p.issue)?.sha, Date.now());
+    if (!reason) continue;
+    if (!wanted.has(p.issue)) {
+      // Vor dem Entfernen auch den Hinweis eines geschlossenen PRs zurückziehen.
+      for (const pr of await previewPRs(repo, p.issue, "all")) await syncPreviewNotice(repo, pr.number);
     }
+    if (p.status === "exited") {
+      log("preview:exit", { repo, issue: p.issue, sha: p.sha, slot: p.slot,
+        exitCode: p.exitCode, oomKilled: p.oomKilled, finishedAt: p.finishedAt });
+      await docker(["rm", p.name]);
+    } else {
+      await docker(["rm", "-f", p.name]);
+    }
+    rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
+    log("preview:stopped", { repo, issue: p.issue, reason });
   }
   const all = await listPreviews();
   previews = all.filter((p) => p.repo === repo);
-  const usedSlots = new Set(all.map((p) => p.slot));
+  const usedSlots = new Set(previewSlots(all));
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
-    const name = `sf-preview-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issueNr}`;
-    const image = await imageFor(cfg, repo);
-
-    // 1. Quellcode in einem kurzen Container mit GitHub-Zugang holen …
-    const src = previewDir(cfg, name);
-    rmSync(src, { recursive: true, force: true });
-    mkdirSync(src, { recursive: true });
-    chownSync(src, CONTAINER_UID, CONTAINER_UID);
-    const ghToken = (await gh(["auth", "token"])).trim();
-    await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", "GH_TOKEN",
-      "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
-      `gh auth setup-git >/dev/null && gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"`], { GH_TOKEN: ghToken });
-
-    // 2. … und die App ohne jegliche Zugangsdaten starten
-    await docker(["run", "-d", "--name", name,
-      "--label", "sf.preview=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issueNr}`,
-      "--label", `sf.sha=${pr.sha}`, "--label", `sf.slot=${slot}`,
-      "-p", `127.0.0.1:${INTERNAL_PORT(slot)}:3000`,
-      "--memory", cfg.preview.memory ?? "1500m", "--pids-limit", "2048",
-      "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
-    changed = true;
-    const link = previewLink(cfg, slot);
-    log("preview:started", { repo, issue: issueNr, pr: pr.number, url: link });
-
-    const key = `${repo}#${pr.number}`;
-    if (!previewNoticePosted.has(key)) {
-      const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as Comment[];
-      if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
-        await gh(["pr", "comment", String(pr.number), "-R", repo, "--body-file", "-"],
-          `${MARK}preview -->\n### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._`);
-      }
-      previewNoticePosted.add(key);
+    try { await startPreview(cfg, repo, issueNr, pr, slot); }
+    catch (e) { log("preview:error", { repo, issue: issueNr, pr: pr.number, error: String(e) }); }
+  }
+  const current = await listPreviews();
+  const slots = previewSlots(current);
+  const routeKey = slots.join(",");
+  let routesReady = true;
+  if (routeKey !== caddySlots) {
+    try {
+      await applyRoutes(cfg, slots);
+      caddySlots = routeKey;
+    } catch (e) {
+      routesReady = false;
+      caddySlots = undefined; // Der Proxy kann bereits teilweise geändert worden sein.
+      log("preview:error", { repo, error: String(e) });
     }
   }
-  if (changed) await writeCaddy(cfg, await listPreviews());
+  for (const [issueNr, pr] of wanted) {
+    const p = current.find((p) => p.repo === repo && p.issue === issueNr && p.sha === pr.sha && p.status === "running");
+    // Bei unbestätigten Routen keinen Link veröffentlichen, aber alte Links zurückziehen.
+    await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined)
+      .catch((e) => log("preview:notice-error", { repo, pr: pr.number, error: String(e) }));
+  }
+}
+
+async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { number: number; sha: string }, slot: number) {
+  const name = `sf-preview-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issueNr}`;
+  const image = await imageFor(cfg, repo);
+
+  // 1. Quellcode in einem kurzen Container mit GitHub-Zugang holen …
+  const src = previewDir(cfg, name);
+  rmSync(src, { recursive: true, force: true });
+  mkdirSync(src, { recursive: true });
+  chownSync(src, CONTAINER_UID, CONTAINER_UID);
+  const ghToken = (await gh(["auth", "token"])).trim();
+  await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", `PR_SHA=${pr.sha}`, "-e", "GH_TOKEN",
+    "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
+    `set -e
+    gh auth setup-git >/dev/null
+    gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"
+    if [ "$(git -C /src/app rev-parse HEAD)" != "$PR_SHA" ]; then
+      echo 'Vorschau abgebrochen: Der Checkout stimmt nicht mit dem abgefragten PR-Head überein.' >&2
+      exit 1
+    fi`], { GH_TOKEN: ghToken });
+
+  // 2. … und die App ohne jegliche Zugangsdaten starten
+  await docker(["run", "-d", "--name", name,
+    "--label", "sf.preview=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issueNr}`,
+    "--label", `sf.sha=${pr.sha}`, "--label", `sf.slot=${slot}`,
+    "-p", `127.0.0.1:${INTERNAL_PORT(slot)}:3000`,
+    "--memory", cfg.preview?.memory ?? "1500m", "--pids-limit", "2048",
+    "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
+  log("preview:started", { repo, issue: issueNr, pr: pr.number, url: previewLink(cfg, slot) });
 }
 
 // ---------- Verbesserungs-Lauf ----------
@@ -879,19 +1071,25 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   return false;
 }
 
-async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }, net: NetGate) {
-  const issues: Issue[] = (await listOpenIssues(cfg, repo))
-    // Sub-Issues (z. B. Tickets aus /to-tickets) sind Teil ihrer Spec und keine eigenen Aufgaben
-    .filter((i) => !i.parent);
-  issues.sort((a, b) => a.number - b.number); // älteste zuerst
-  const openNumbers = new Set(issues.map((i) => i.number));
+/** Startfähiger Auftrag eines Repos. `start` startet ihn (false: verlorener Lauf wird nicht noch einmal gestartet). */
+type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; start: () => Promise<boolean> };
 
-  // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
+/** Pflege eines Repos (Stoppen, Labels, Fertig, Board, Vorschau) und Einsammeln der startfähigen Aufträge. Startet selbst nichts. */
+async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; blocked: StartCandidate[] }> {
+  const candidates: StartCandidate[] = [];
+  const blocked: StartCandidate[] = []; // warten auf Antwort: nur für Wartegrund in Log und Board, starten nie
+  const listed = await listOpenIssues(cfg, repo);
+  const openNumbers = new Set(listed.map((i) => i.number));
+  // Sub-Issues sind keine Kandidaten. Ihr Ausschluss ist aber kein Grund, einen Altjob zu stoppen.
+  const issues = listed.filter((i) => !i.parent).sort((a, b) => a.number - b.number);
+
+  // Ein fehlender Listeneintrag allein rechtfertigt keinen Stopp (z. B. bei Änderungen während der Paginierung).
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
-    log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
+    const reason = await confirmedStopReason(cfg, repo, c.issue);
+    if (!reason) continue;
+    log("job:stopped", { repo, issue: c.issue, reason });
     await docker(["kill", c.name]).catch(() => {});
     await docker(["rm", "-f", c.name]).catch(() => {});
-    slots.free++;
   }
 
   // Alte Labels aus der ersten Version umstellen
@@ -911,13 +1109,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
       rmSync(selectionFile(cfg, repo, issue.number), { force: true });
+      rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
       log("job:done", { repo, issue: issue.number });
     }
   }
 
   for (const issue of issues) {
     const status = stageOf(issue);
-    const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
+    const running = containers.find((c) => c.repo === repo && c.issue === issue.number);
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;
@@ -926,8 +1125,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     if (!status) { await setStage(repo, issue, "new"); }
     const current = stageOf(issue)!;
-    await syncBoard(cfg, issue.url, current);
-    if (current === "done") continue;
+    if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
+
+    const deps = issue.blockedBy;
+    if (deps && (deps.totalCount > deps.nodes.length || deps.nodes.some((d) => d.state !== "CLOSED"))) {
+      blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
+      continue;
+    }
 
     // Was als Nächstes zu tun ist
     let phase: Phase | null = null;
@@ -959,61 +1163,147 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
     }
-    if (!phase) continue;
-    // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
-    if (slots.free <= 0) continue;
-    // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
-    if (!(await net.ok())) { slots.free = 0; continue; }
-
-    // Anbieter für diesen Lauf: festgehalten, Altauftrag (Claude) oder neue Auswahl. Fehler → kein Start, kein Fallback.
-    const decision = decideSelection({
-      cfg, env: process.env, status: current, state: { selection: getSelection(cfg, repo, issue.number) },
-      trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
-    }, issue);
-    // Alle Anbieter-Prüfungen vor Status, Board und Kommentaren (auch vor lostJob, damit kein Versuch verbraucht wird)
-    const pre = decision.kind === "error" ? decision : await preflight(cfg, repo, issue, decision.sel);
-    if ("error" in pre || decision.kind === "error") {
-      const message = "message" in pre ? pre.message : (pre as { error: string }).error;
-      log("selection:error", { repo, issue: issue.number, error: message });
-      await setStage(repo, issue, "failed");
-      await syncBoard(cfg, issue.url, "failed");
-      await comment(repo, issue.number, `failed:${phase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
-        `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
-        `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
-        `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
+    const cascade = accessCascade(cfg);
+    const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};
+    const pending = progress.pending;
+    if (pending && (current !== "paused" || resume) && current !== "review") {
+      ({ phase, mode } = pending);
+      lost = false;
+      if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+    }
+    if (!phase) {
+      // Board von Kandidaten und Wartenden schreibt tick() samt Wartegrund, nur bei Änderung
+      if (current === "question" || current === "rejected") {
+        blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
+      } else await syncBoard(cfg, issue.url, current);
       continue;
     }
-    if (lost && !(await lostJob(cfg, repo, issue))) continue;
-    const sel = decision.sel;
-    const guard = "guard" in pre ? pre.guard : undefined;
-    if (decision.confirm) {
-      // Vor dem ersten Lauf: Bestätigung im Issue (Quelle der Wahrheit) und im Runner-Zustand festhalten
-      await comment(repo, issue.number, "provider", confirmationBody(sel));
-      log("selection:confirmed", { repo, issue: issue.number, provider: sel.provider, model: sel.model ?? null });
-    }
-    // Auswahl festhalten (auch Claude: neue Aufträge mit Modell, Altaufträge ohne), damit spätere Kommentare
-    // und eine geänderte Config (cfg.model) Anbieter und Modell eines begonnenen Auftrags nicht mehr ändern (US-4)
-    const stored = getSelection(cfg, repo, issue.number);
-    if (stored?.provider !== sel.provider || stored?.model !== sel.model) setSelection(cfg, repo, issue.number, sel);
-    // Fortsetzung eines pausierten Auftrags im Issue protokollieren (erst jetzt, wo wirklich gestartet wird; derselbe Anbieter)
-    if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${phase}`, resumeNotice({ ...resume, phase }));
+    // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
+    // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
+    const nextPhase = phase;
+    candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current, start: async () => {
+      const original = getSelection(cfg, repo, issue.number);
+      const useOriginal = !progress.active && !pending;
+      const decision: Decision = useOriginal ? decideSelection({
+        cfg, env: process.env, cascade: !!cascade, status: current, state: { selection: original },
+        trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
+      }, issue) : { kind: "run", sel: DEFAULT_SELECTION, confirm: false };
+      const pinOriginal = async () => {
+        if (!useOriginal || decision.kind !== "run") return;
+        if (decision.confirm) {
+          await comment(repo, issue.number, "provider", confirmationBody(decision.sel, !!cascade));
+          log("selection:confirmed", { repo, issue: issue.number, provider: decision.sel.provider, model: decision.sel.model ?? null });
+        }
+        // Die ursprüngliche Wahl gilt wieder, falls die Kaskade entfernt wird.
+        if (original?.provider !== decision.sel.provider || original?.model !== decision.sel.model) {
+          setSelection(cfg, repo, issue.number, decision.sel);
+        }
+      };
+      let sel = decision.kind === "run" ? decision.sel : DEFAULT_SELECTION;
+      let entry: AccessEntry | undefined;
+      let skipped: ReturnType<typeof chooseAccess>["skipped"] = [];
+      let accessError: string | undefined;
+      if (cascade && decision.kind === "run") {
+        const active = progress.active;
+        const preferred = pending ? undefined : active ? cascade.find((e) => e.id === active.id && e.provider === active.provider)
+          : decision.explicit ? cascade.find((e) => e.provider === sel.provider) : undefined;
+        if (decision.explicit && !preferred) accessError = "Für den gewählten Anbieter fehlt ein Eintrag in access.cascade.";
+        else {
+          ({ entry, skipped } = chooseAccess(cascade, accessMarks(cfg), preferred));
+          if (!entry) {
+            if (!pending) {
+              await pinOriginal();
+              setAccessProgress(cfg, repo, issue.number, { ...progress,
+                pending: { phase: nextPhase, mode, from: active?.id, reason: skipped.find((s) => s.id === active?.id)?.reason } });
+            }
+            if (current !== "paused") {
+              await setStage(repo, issue, "paused");
+              await syncBoard(cfg, issue.url, "paused");
+              await comment(repo, issue.number, `paused:${nextPhase}`, pauseNotice(nextPhase, "", "", true));
+            }
+            return false;
+          }
+          const requested = useOriginal ? decision.sel : original;
+          const selected = checkSelection(cfg, entry.id === active?.id && entry.provider === active.provider ? active
+            : requested?.provider === entry.provider ? requested : { provider: entry.provider }, "pinned");
+          if (!selected.ok) accessError = selected.error;
+          else sel = selected.sel!;
+        }
+      }
+      // Fehlkonfiguration und Prüftore lösen keinen Zugangstausch aus.
+      const pre = decision.kind === "error" ? decision : accessError ? { error: accessError } : await preflight(cfg, repo, issue, sel, entry);
+      if ("error" in pre || decision.kind === "error") {
+        const message = "message" in pre ? pre.message : (pre as { error: string }).error;
+        if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
+        log("selection:error", { repo, issue: issue.number, error: message });
+        await setStage(repo, issue, "failed");
+        await syncBoard(cfg, issue.url, "failed");
+        await comment(repo, issue.number, `failed:${nextPhase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
+          `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
+          `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
+          `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
+        return false; // kein Start: der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten
+      }
+      const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
+      if (lost && !(await lostJob(cfg, repo, issue))) return false;
+      const guard = "guard" in pre ? pre.guard : undefined;
+      await pinOriginal();
+      if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }, !!cascade));
 
-    if (phase === "accept") {
-      if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
-      const reworks = reworksSinceApproval(issue);
-      const last = reworks >= cfg.maxReworks;
-      await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard);
-    } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, sel, guard);
-    }
-    slots.free--;
+      try {
+        if (nextPhase === "accept") {
+          if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
+          const reworks = reworksSinceApproval(issue);
+          const last = reworks >= cfg.maxReworks;
+          await launch(cfg, repo, issue, "accept", mode, prUrl,
+            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry);
+        } else {
+          await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard, entry);
+        }
+      } catch (e) {
+        // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
+        if (lost && !(await jobRunning(repo, issue.number))) {
+          setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
+        }
+        throw e;
+      }
+      if (entry) {
+        setAccessProgress(cfg, repo, issue.number, { active: { ...sel, id: entry.id } });
+        const from = pending?.from ?? progress.active?.id;
+        const reason = pending?.reason ?? skipped.find((s) => s.id === from)?.reason;
+        const switched = from && from !== entry.id;
+        const details = [
+          switched ? `Zugang: \`${from}\` → \`${entry.id}\` (${reason ? exhaustionText(reason) : "nicht mehr konfiguriert"}).` : "",
+          skipped.length ? `Übersprungen: ${skipped.map(({ id, reason }) => `\`${id}\` (${exhaustionText(reason)})`).join(", ")}. Gestartet mit \`${entry.id}\`.` : "",
+        ].filter(Boolean);
+        if (details.length) await comment(repo, issue.number, "access", details.join("\n\n"))
+          .catch(() => log("access:comment-error", { repo, issue: issue.number, access: entry.id }));
+      }
+      return true;
+    } });
   }
 
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
+  return { candidates, blocked };
 }
 
+/** Läuft für diesen Auftrag gerade ein Job-Container? Fragt Docker direkt, unabhängig von der Liste des Durchlaufs. */
+async function jobRunning(repo: string, n: number): Promise<boolean> {
+  try {
+    const info = JSON.parse(await docker(["inspect", containerName(repo, n)]))[0];
+    return !!info?.State?.Running && info.Config?.Labels?.["sf.repo"] === repo && info.Config?.Labels?.["sf.issue"] === String(n);
+  } catch { return false; }
+}
+
+// Höchstens ein Durchlauf gleichzeitig: Ein überlappender Durchlauf würde dieselben Container nicht sehen und doppelt starten
+let ticking = false;
 async function tick(cfg: Config) {
+  if (ticking) { log("tick:skipped", { reason: "voriger Durchlauf läuft noch" }); return; }
+  ticking = true;
+  try { await tickOnce(cfg); } finally { ticking = false; }
+}
+
+async function tickOnce(cfg: Config) {
   let containers = await listContainers();
 
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
@@ -1033,24 +1323,138 @@ async function tick(cfg: Config) {
   }
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
-  const slots = { free: cfg.maxParallel - containers.length - (improving ? 1 : 0) };
   // Ein Neustart der Docker-VM würde laufende Jobs abbrechen, deshalb nur, wenn keiner läuft
   const net = networkGate(cfg, containers.length === 0 && !improving);
 
-  // Ein fehlerhaftes Repo darf die anderen nicht blockieren
+  // 2. Alle Repos pflegen und ihre startfähigen Aufträge einsammeln. Ein fehlerhaftes Repo darf die anderen nicht blockieren.
+  const candidates: StartCandidate[] = [];
+  const blocked: StartCandidate[] = [];
+  const seenRepos: string[] = [];
   for (const repo of cfg.repos) {
-    try { await tickRepo(cfg, repo, containers, slots, net); }
-    catch (e) { log("repo:error", { repo, error: String(e) }); }
+    try {
+      const r = await tickRepo(cfg, repo, containers);
+      seenRepos.push(repo);
+      candidates.push(...r.candidates);
+      blocked.push(...r.blocked);
+    } catch (e) { log("repo:error", { repo, error: String(e) }); }
   }
 
-  await maybeImprove(cfg, slots.free, net).catch((e) => log("improve:error", { error: String(e) }));
+  // 3. Erst jetzt die Plätze fair über alle Repos verteilen (siehe scheduler.ts) und die Gewinner starten.
+  // Belegt ist ein Platz nur durch einen tatsächlich laufenden Container (aus `docker ps`, nie hochgezählt).
+  // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
+  // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
+  const running = (await listContainers()).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
+  const lastStarted = readStateJson<Record<string, string>>(cfg, LAST_STARTED_FILE);
+  // Wartebeginn je Auftrag aus dem Datenordner fortschreiben (Priorität und Alterung, siehe docs/scheduler.md)
+  const now = new Date().toISOString();
+  const waits = trackWaiting(readStateJson<WaitingState>(cfg, WAITING_FILE), candidates, now, seenRepos);
+  writeStateJson(cfg, WAITING_FILE, waits);
+  for (const c of candidates) c.waitingSince = waits[jobKey(c)]?.since;
+  const otherBusy = improving ? 1 : 0;
+  const tried = new Set<StartCandidate>();
+  const resolved = new Set<StartCandidate>(); // Starttor hat den Status bereits geändert; nicht mehr wartend
+  let startFailed = false;
+  const hadFree = running.length + otherBusy < cfg.maxParallel;
+  for (let first = true; ; first = false) {
+    const planned = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), running, otherBusy,
+      maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
+    if (first && (candidates.length || blocked.length)) log("plan", { start: planned.start.map(jobKey) });
+    const c = planned.start[0];
+    if (!c) break;
+    tried.add(c);
+    // Die Docker-Liste kann nach einem früheren Fehlstart bereits aktualisiert worden sein.
+    if (running.some((r) => jobKey(r) === jobKey(c))) continue;
+    // Läuft der Container doch schon (nach dem Auflisten aufgetaucht), belegt er den Platz; nie ersetzen oder doppelt starten
+    if (await jobRunning(c.repo, c.issue)) {
+      log("job:already-running", { repo: c.repo, issue: c.issue });
+      running.push(c);
+      continue;
+    }
+    // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
+    if (!(await net.ok())) break;
+    try {
+      // Kein Start, aber Status schon selbst gesetzt (Anbieterwahl abgelehnt oder verlorener Lauf → failed):
+      // nicht als gestartet zählen, das Board aber auch nicht auf die alte Spalte zurücksetzen
+      if (!(await c.start())) { resolved.add(c); continue; }
+      running.push(c);
+      lastStarted[c.repo] = new Date().toISOString();
+      writeStateJson(cfg, LAST_STARTED_FILE, lastStarted);
+    } catch (e) {
+      // Platz zurückgeben: nicht als gestartet zählen, halb angelegten Container entfernen; das Issue kommt später wieder dran
+      log("job:start-failed", { repo: c.repo, issue: c.issue, error: redact(String(e)) });
+      startFailed = true;
+      if (await jobRunning(c.repo, c.issue)) {
+        running.push(c);
+      } else {
+        // Ohne -f: auch bei einem unklaren Inspect-Ergebnis niemals einen laufenden Job löschen.
+        await docker(["rm", containerName(c.repo, c.issue)]).catch(() => {});
+        // Docker muss die freie Kapazität bestätigen, bevor ein weiterer Start versucht wird.
+        // Erfolgreiche Starts in diesem Durchlauf bleiben aber bis zum nächsten Poll reserviert.
+        for (const live of (await listContainers()).filter((j) => j.running)) {
+          if (!running.some((j) => jobKey(j) === jobKey(live))) running.push(live);
+        }
+      }
+    }
+  }
+
+  // Erst nach der Neuvergabe berichten. Ein fehlgeschlagener Start ohne Container wartet weiter; ein
+  // nachgerückter oder erst jetzt entdeckter laufender Auftrag wartet nicht (auch nicht auf dem Board).
+  const free = cfg.maxParallel - running.length - otherBusy;
+  const live = new Set(running.map(jobKey));
+  const load = new Map<string, number>();
+  for (const r of running) load.set(r.repo, (load.get(r.repo) ?? 0) + 1);
+  const waiting: { candidate: StartCandidate; reason: WaitReason }[] = [];
+  for (const c of candidates) {
+    if (live.has(jobKey(c)) || resolved.has(c)) continue;
+    const atRepoLimit = (load.get(c.repo) ?? 0) >= (cfg.maxParallelPerRepo ?? Infinity);
+    // Ohne Startversuch kann die faire Auswahl der Grund sein. Nach einem Fehlstart zählt dagegen
+    // die nun tatsächlich verfügbare Kapazität. Bei freiem Platz wird erst im nächsten Poll erneut versucht.
+    const reason = atRepoLimit ? "repo-limit" : free <= 0 && (!hadFree || tried.has(c)) ? "global-limit" : "next-round";
+    waiting.push({ candidate: c, reason });
+  }
+  const regularWaiting = waiting.length > 0;
+  for (const c of blocked) if (!live.has(jobKey(c))) waiting.push({ candidate: c, reason: "dependency" });
+  if (candidates.length || blocked.length) {
+    log("plan:result", { waiting: waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason })) });
+  }
+  await showWaitReasons(cfg, waiting, seenRepos);
+
+  // Improve belegt keinen Platz, den ein regulärer Auftrag im nächsten Durchlauf brauchen könnte.
+  await maybeImprove(cfg, improving || startFailed || regularWaiting ? 0 : free, net).catch((e) => log("improve:error", { error: String(e) }));
+}
+
+// Kleine JSON-Zustandsdateien im Datenordner (Wartebeginn, Wartegründe, letzter Start je Repo). Fehlt oder kaputt: leer.
+function readStateJson<T extends object>(cfg: Config, file: string): T {
+  try { return JSON.parse(readFileSync(join(cfg.dataDir, file), "utf8")); } catch { return {} as T; }
+}
+function writeStateJson(cfg: Config, file: string, data: object) {
+  mkdirSync(cfg.dataDir, { recursive: true });
+  writeFileSync(join(cfg.dataDir, file), JSON.stringify(data));
+}
+// Wartebeginn je startfähigem Auftrag, dauerhaft gespeichert: Alterung übersteht so einen Neustart
+const WAITING_FILE = "waiting-since.json";
+// Letzter Jobstart je Repo, dauerhaft gespeichert: Reihum-Reihenfolge des Planers übersteht so einen Neustart
+const LAST_STARTED_FILE = "last-started.json";
+// Zuletzt aufs Board geschriebener Wartegrund je Auftrag ("Spalte:Grund"), dauerhaft gespeichert: gleichbleibende Gründe
+// erzeugen so auch nach einem Neustart keine Board-Aufrufe. Wartegründe gehen nie als Issue-Kommentar raus.
+const WAIT_REASONS_FILE = "wait-reasons.json";
+
+async function showWaitReasons(cfg: Config, waiting: { candidate: StartCandidate; reason: WaitReason }[], seenRepos: string[]) {
+  const prev = readStateJson<Record<string, string>>(cfg, WAIT_REASONS_FILE);
+  const next: Record<string, string> = {};
+  for (const [key, v] of Object.entries(prev)) if (!seenRepos.includes(repoOfKey(key))) next[key] = v;
+  for (const { candidate: c, reason } of waiting) {
+    const key = jobKey(c), shown = `${c.status}:${reason}`;
+    if (prev[key] === shown || await syncBoard(cfg, c.url, c.status, undefined, reason)) next[key] = shown;
+  }
+  if (JSON.stringify(next) !== JSON.stringify(prev)) writeStateJson(cfg, WAIT_REASONS_FILE, next);
 }
 
 async function main() {
   const once = process.argv.includes("--once");
   let cfg = loadConfig();
   const accessError = getProvider("claude").checkAccess(process.env);
-  if (accessError) {
+  if (accessError && !accessCascade(cfg)) {
     log("config:error", { error: accessError });
     process.exit(1);
   }
@@ -1082,6 +1486,6 @@ async function main() {
   }
 }
 
-export { finish, tick }; // für Tests
+export { finish, initBoard, resetBoardCache, tick }; // für Tests
 
 if ((import.meta as any).main) main();

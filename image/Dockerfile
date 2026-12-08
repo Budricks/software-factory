@@ -18,7 +18,7 @@ ENV NODE_PATH=/usr/lib/node_modules
 
 # Factory-Werkzeuge, Playbook und Workflow
 COPY image/bin/ /usr/local/bin/
-COPY image/entrypoint.sh /factory/entrypoint.sh
+COPY image/entrypoint.sh image/claude-scrub.mjs /factory/
 COPY image/preview.sh /factory/preview.sh
 COPY image/improve.sh /factory/improve.sh
 # OpenAI-Arbeiter (nur Node, keine Abhängigkeiten); Tests liegen bei, damit image/zugangstrennung-pruefen.sh sie im Image ausführen kann

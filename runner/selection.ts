@@ -8,6 +8,7 @@
 
 import { getProvider, isProviderId, type Env, type ProviderSelection } from "./provider.ts";
 import type { Config } from "./main.ts";
+import { ACCESS_MARK } from "./access.ts";
 
 type Comment = { author: { login: string } | null; body: string; createdAt?: string };
 type IssueLike = { body: string; author?: { login: string } | null; comments: Comment[] };
@@ -60,7 +61,7 @@ export function validateRequests(cfg: Config, sources: { providers: string[]; mo
  * origin "pinned": schon festgehaltene Auswahl (Runner-Zustand oder frühe Bestätigung). Ein Claude-Modell bleibt, wie es ist;
  * fehlt es (Altauftrag vor dem Festhalten des Modells), gilt weiter das Config-Modell wie bisher.
  */
-function checkSelection(cfg: Config, sel: ProviderSelection, origin: "request" | "pinned"): Validation {
+export function checkSelection(cfg: Config, sel: ProviderSelection, origin: "request" | "pinned"): Validation {
   if (sel.model !== undefined && !MODEL_RE.test(sel.model)) return { ok: false, error: `Modellangabe \`${sel.model || "(leer)"}\` ist ungültig.` };
   if (sel.provider === "claude") {
     if (origin === "pinned") return { ok: true, sel: sel.model !== undefined ? { provider: "claude", model: sel.model } : { provider: "claude" } };
@@ -86,10 +87,12 @@ function claudeFromConfig(cfg: Config): ProviderSelection {
 }
 
 /** Text des Bestätigungskommentars (ohne Marker). Die letzte Zeile ist maschinenlesbar. */
-export function confirmationBody(sel: ProviderSelection): string {
+export function confirmationBody(sel: ProviderSelection, cascade = false): string {
   const what = sel.provider === "openai" ? `**OpenAI**, Modell \`${sel.model}\``
     : sel.model ? `**Claude**, Modell \`${sel.model}\`` : "**Claude** (Modell aus der Config)";
-  return `### Anbieter festgelegt\n\nDieser Auftrag läuft in allen Phasen mit ${what}. ` +
+  return `### Anbieter festgelegt\n\n` + (cascade
+    ? `Dieser Auftrag startet bevorzugt mit ${what}. Bei erschöpftem Zugang übernimmt die Zugangs-Kaskade. `
+    : `Dieser Auftrag läuft in allen Phasen mit ${what}. `) +
     `Spätere Angaben in Kommentaren oder Labels ändern das nicht.\n\n` +
     `provider=${sel.provider}${sel.model ? ` model=${sel.model}` : ""}`;
 }
@@ -105,6 +108,8 @@ export function parseConfirmation(body: string): ProviderSelection | null {
 export type SelectionContext = {
   cfg: Config;
   env: Env;
+  /** Bei einer Kaskade prüft der Runner stattdessen den ausgewählten Dateizugang. */
+  cascade?: boolean;
   /** Status des Issues (Label factory:<status>) vor dem Start */
   status: string;
   state: { selection?: ProviderSelection };
@@ -113,7 +118,7 @@ export type SelectionContext = {
 };
 
 export type Decision =
-  | { kind: "run"; sel: ProviderSelection; confirm: boolean }
+  | { kind: "run"; sel: ProviderSelection; confirm: boolean; explicit?: boolean }
   | { kind: "error"; message: string };
 
 /**
@@ -129,10 +134,11 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
   const factory = issue.comments.filter(ctx.isFactory);
   let sel: ProviderSelection;
   let confirm = false;
+  let explicit = false;
   // Der Job arbeitet mit dem Token des Factory-Logins und könnte selbst einen Bestätigungskommentar posten.
   // Deshalb zählt eine Bestätigung nur, wenn sie vor dem ersten Lauf liegt, d. h. vor dem ersten sonstigen
   // Factory-Statuskommentar (claimed, question, failed, …; abgelehnte Anbieterwahl zählt nicht als Lauf).
-  const firstRun = factory.findIndex((c) => !c.body.includes(PROVIDER_MARK) && !c.body.includes(PROVIDER_ERROR_MARK));
+  const firstRun = factory.findIndex((c) => !c.body.includes(PROVIDER_MARK) && !c.body.includes(PROVIDER_ERROR_MARK) && !c.body.startsWith(ACCESS_MARK));
   const earlyConfirmation = factory.find((c, i) => c.body.includes(PROVIDER_MARK) && (firstRun < 0 || i < firstRun));
   const anyConfirmation = factory.some((c) => c.body.includes(PROVIDER_MARK));
   if (ctx.state.selection) {
@@ -140,7 +146,9 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
     // (nicht für Claude ohne ausdrückliche Wahl: die bekommt wie bisher keinen Kommentar)
     sel = ctx.state.selection;
     confirm = !anyConfirmation && sel.provider !== "claude";
+    explicit = !!earlyConfirmation || sel.provider === "openai";
   } else if (earlyConfirmation) {
+    explicit = true;
     const parsed = parseConfirmation(earlyConfirmation.body);
     if (!parsed) return { kind: "error", message: "Der Bestätigungskommentar zur Anbieterwahl ist nicht lesbar." };
     sel = parsed;
@@ -163,7 +171,7 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
       }
       const v = validateRequests(ctx.cfg, sources);
       if (!v.ok) return { kind: "error", message: v.error };
-      if (v.sel) { sel = v.sel; confirm = true; }
+      if (v.sel) { sel = v.sel; confirm = true; explicit = true; }
       // Neuer Auftrag ohne Angabe: Claude wie bisher, aber das Modell wird ab dem ersten Lauf festgehalten (US-4)
       else sel = claudeFromConfig(ctx.cfg);
     }
@@ -171,6 +179,7 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
   const v = checkSelection(ctx.cfg, sel, "pinned");
   if (!v.ok) return { kind: "error", message: v.error };
   sel = v.sel!;
+  if (ctx.cascade) return { kind: "run", sel, confirm, explicit };
   const access = getProvider(sel.provider).checkAccess(ctx.env, ctx.cfg);
   if (access) return { kind: "error", message: `Zugang für den gewählten Anbieter fehlt: ${access}` };
   return { kind: "run", sel, confirm };

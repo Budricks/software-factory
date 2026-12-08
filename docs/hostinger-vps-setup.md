@@ -265,6 +265,7 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | Feld | Standard | Bedeutung |
 |---|---|---|
 | `maxParallel` | `2` | Wie viele Agent-Läufe gleichzeitig laufen (Prüfung, Entwicklung, Abnahme, Verbesserung), über alle Repos zusammen |
+| `maxParallelPerRepo` | nicht gesetzt | Höchstens so viele Läufe gleichzeitig je Repo. Nicht gesetzt: nur `maxParallel` gilt. Freie Plätze werden reihum vergeben: zuerst das Repo mit den wenigsten laufenden Jobs, bei Gleichstand das am längsten nicht bediente |
 | `model` | `opus` | Modell für alle Agents |
 | `jobTimeoutMinutes` | `90` | Danach wird ein Lauf abgebrochen |
 | `containerMemory` | `3g` | Arbeitsspeicher pro Agent-Container |
@@ -278,6 +279,8 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 Nach Änderungen: `systemctl restart software-factory`.
 
 Der Standard `maxParallel: 2` passt zum KVM 2: zwei Läufe mit je bis zu 3 GB plus eine Vorschau. Mehr Parallelität braucht mehr Arbeitsspeicher und verbraucht vor allem schneller deine Claude-Limits. Mit einem Pro-Abo ist `1` die sicherere Wahl.
+
+Höhere Werte (Zielprofil `maxParallel: 8` / `maxParallelPerRepo: 2`) erst nach Belastungsnachweis auf deinem Host und ausdrücklicher Freigabe. Aktivierung, Rückweg und was beim Senken im laufenden Betrieb passiert: [docs/scheduler.md, „Start- und Rückwegkonfiguration“](scheduler.md#start--und-rückwegkonfiguration).
 
 ## 13. Absichern
 
