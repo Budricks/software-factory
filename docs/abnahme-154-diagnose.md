@@ -18,8 +18,27 @@ Bei einem neuen fatalen OpenAI-Vorbereitungsfehler sichert der Entrypoint festen
 
 Der Runner übernimmt die bereinigte Diagnose vor dem Container-Aufräumen in das bestehende `runs/*__<Repo>__<Issue>__<Phase>.json` (`errTail`, verknüpft über `runId`, `phase`, `mode` und `exitCode`). Diese Felder genügen für einen späteren begrenzten Export, ohne Rohlogs zu sichern oder auszugeben. Ein weiterer Start leert `openai.err`, nicht den Laufbeleg. Der Nachbau bestätigt dies für einen DNS-Fehler bei `git-fetch` und einen unbekannten Fehler bei `git-checkout` mit Exit 42. Beide erreichen den Worker nicht. Keiner dieser Fehler ist ein neuer Hostbefund zu #154.
 
+## Befund aus der unabhängigen Abnahme von PR #31
+
+`git ls-remote` mit Exit 128 wurde zuvor wie „Branch fehlt“ behandelt. Dadurch konnte die Abnahme den Standardbranch prüfen und ohne passenden Verify-SHA `review` melden. Das ist im Nachbau reproduziert, **nicht** als damaliger Auslöser von #154 belegt.
+
+Der Runner ermittelt für `accept/new` und `accept/retry` den offenen PR des Arbeitsbranches im selben Repo und hält URL und Head-SHA in Container-Labels fest. Der Entrypoint vergleicht die exakte Remote-Ref, den lokal geholten Ref und den vorbereiteten Checkout mit diesem SHA. Bei fehlender Ref (Exit 2) oder technischem Git-Fehler wird vor dem Arbeiter abgebrochen. Für OpenAI bleibt der Laufbeleg auf Stufe, UTC, Exitcode und Fehlerklasse begrenzt. Im Bau ist ein noch nicht existierender Arbeitsbranch zulässig, ein technischer Abfragefehler dagegen kein Grund für einen Basis-Fallback.
+
+`factory-report accepted` reicht den Bericht ein, ohne Review-Label oder Erfolgskommentar zu veröffentlichen. Der Runner veröffentlicht erst nach sauberem Laufabschluss: Abnahmephase und frischer Bericht für die festgehaltene PR-URL, frische grüne Pflichtchecks auf genau dem Start-SHA und erneute Bestätigung des offenen PR-Heads auf GitHub. Die Meldung nennt den geprüften SHA explizit. `rework` und `unresolved` bleiben negative Ergebnisse und brauchen keine grünen Pflichtchecks.
+
 ## Freigabesperre und Rückweg (kein Rollout)
 
 Diese Änderung korrigiert den falschen Laufbezug der Ausgabe und macht einen frühen Abbruch diagnostizierbar. Sie behebt **nicht nachweislich** den damaligen Auslöser. Kein Neustart von #154 zur Diagnose. Ein späteres Freigabepaket muss den unabhängig geprüften vollständigen Kandidaten-Commit (Runner) und den daraus gebauten und unabhängig geprüften Job-Image-Digest als Paar festhalten. Zusätzlich den unmittelbar vor Freigabe tatsächlich geladenen Runner-Stand und den effektiven Image-Digest als Rückweg sichern; `latest` und der im Export nur aktuell beobachtete Runner-Stand sind keine Rückrollreferenzen. Die Paketprüfung muss die offene Ursache und die Auswirkungen gemeinsam mit überlappenden PRs #24/#29 bewerten. Eine Diagnosekorrektur allein ist keine Freigabe für #154.
+
+### Ausstehende Freigabeakte für Runner und Job-Image
+
+| Eintrag | Nachweis vor Freigabe |
+|---|---|
+| Kandidat: Runner | Vollständiger Commit des unabhängig geprüften PR-Heads; keine Übernahme auf einen abweichenden Merge-Commit ohne erneute Prüfung. |
+| Kandidat: Job-Image | Aus genau diesem Commit gebautes Image, unveränderliche Referenz `…@sha256:…`, Plattform und Nachweis der Paketprüfung (Startbindung, beide Branch-Fehler, gültige und negative Abnahme, falscher Verify-SHA). |
+| Rückweg | Tatsächlich geladenen Runner-Commit und effektiven unveränderlichen Digest des gleichzeitigen Job-Images vor dem Wechsel durch den bereits berechtigten Betreiber bestätigen und verfügbar halten. |
+| Entscheidung | Separate Betreiberfreigabe für das geprüfte Paar, dokumentierter Wechsel **beider** Komponenten und dokumentierter Rückweg. Kein Mischbetrieb: altes Job-Image veröffentlicht `accepted` sofort, neues Job-Image erwartet die Head-Übergabe des neuen Runners. |
+
+Im Bau-Worker fehlen Docker/Image-Build und belastbare Hostdaten für das aktive Rückrollpaar. Die Quellchecks ersetzen daher weder den geprüften Kandidaten-Digest noch das Rückrollpaar. Keine Ersatzwerte aus Tags, simulierten Digests oder dem historischen Auszug verwenden; Freigabe bleibt gesperrt.
 
 Erst nach belegter Behebung, unabhängiger Factory-Prüfung und separater Betreiberfreigabe: den versionsgebundenen Wechsel nur ohne laufende betroffene Jobs planen (insbesondere #155 nicht unterbrechen); bei Rücknahme das zuvor dokumentierte Runner-/Image-Paar wiederherstellen, keine Job-/Prüfartefakte bearbeiten. Danach für #154 Draft-PR #157, `factory/154` und den erwarteten SHA `601645aa9e1f632af644327d59b30de568c204bf` lesend abgleichen. Nur bei Übereinstimmung Startlabel und berechtigten `failed:accept`-Fortsetzungshinweis **einmal** setzen. Die neue unabhängige Abnahme prüft Pflichtchecks und Akzeptanzkriterien am Draft-Head und meldet ein phasenbezogenes Ergebnis mit SHA, auch bei Nichtbestehen. Bei Blockade Evidenz sichern und melden, nicht wiederholen. Kein App-Neubau im Rahmen dieser Korrektur.

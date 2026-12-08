@@ -56,7 +56,7 @@ test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit f
   mkdirSync(home);
   const bare = bareRepo(d, {
     "README.md": "# Ziel\n",
-    ".factory/setup.json": JSON.stringify({ install: "true", checks: { "hallo-da": "test -f hallo.txt" } }),
+    ".factory/setup.json": JSON.stringify({ install: "true", checks: { "readme-da": "test -f README.md" } }),
   });
   gh = fakeGh(d, bare);
   const mainBefore = refOf(bare, "refs/heads/main");
@@ -78,11 +78,16 @@ test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit f
   writeFileSync(join(faultBin, "git"), `#!/usr/bin/env bash
 if [ "$FAULT" = fetch ] && [ "$1" = fetch ]; then echo 'fatal: Could not resolve host: ROHE-FETCH-AUSGABE' >&2; exit 1; fi
 if [ "$FAULT" = checkout ] && [ "$1" = checkout ]; then echo 'ROHE-CHECKOUT-AUSGABE' >&2; exit 42; fi
+if [ "$1" = ls-remote ]; then
+  if [ "$FAULT" = branch-dns ]; then echo 'fatal: Could not resolve host: ROHE-BRANCH-AUSGABE' >&2; exit 128; fi
+  if [ "$FAULT" = branch-missing ]; then exit 2; fi
+fi
 exec "${gitPath}" "$@"
 `, { mode: 0o755 });
 
+  let startedAt: string;
   /** Ein Lauf wie launch() + Container + finish(): Mounts und Umgebung aus den echten docker-Argumenten. */
-  async function phase(p: Phase, script: ScriptStep[], prUrl?: string, fault?: "fetch" | "checkout") {
+  async function phase(p: Phase, script: ScriptStep[], prUrl?: string, fault?: "fetch" | "checkout" | "branch-dns" | "branch-missing") {
     // Wie launch(): Vorabprüfung (Prüftor-Startwerte: Issue-Text wie von gh geliefert, Standardzweig) und festhalten
     const ghIssue = JSON.parse(spawnSync(join(gh.bin, "gh"), ["issue", "view", "7", "-R", "a/b", "--json", "body"], { encoding: "utf8" }).stdout);
     const pre = await preflight(cfg, "a/b", { ...issue, body: ghIssue.body } as any, { provider: "openai", model: "gpt-test" });
@@ -104,6 +109,7 @@ exec "${gitPath}" "$@"
       }
     }
     const api = await startFakeApi(script);
+    startedAt = new Date().toISOString();
     if (ro) { for (const f of ["scenarios.md"]) chmodSync(join(scen, f), 0o444); chmodSync(scen, 0o555); }
     let r;
     try {
@@ -120,13 +126,14 @@ exec "${gitPath}" "$@"
     }
     assert.equal(api.calls, script.length, `${p}: Skript vollständig abgearbeitet\n${r.out}`);
     requests.push(...api.requests);
-    assert.equal(r.code, fault === "fetch" ? 1 : fault === "checkout" ? 42 : 0, `${p}: ${r.out}`);
-    assert.doesNotMatch(r.out, /ROHE-(FETCH|CHECKOUT)-AUSGABE/);
+    assert.equal(r.code, fault === "fetch" ? 1 : fault === "checkout" ? 42 : fault === "branch-dns" ? 128 : fault === "branch-missing" ? 2 : 0, `${p}: ${r.out}`);
+    assert.doesNotMatch(r.out, /ROHE-(FETCH|CHECKOUT|BRANCH)-AUSGABE/);
     return { api, toolOutputs: api.requests.length ? outputsOf(api.requests[api.requests.length - 1]) : [] };
   }
   async function evaluate(p: Phase, exitCode = 0, mode = "new") {
+    const label = (key: string) => dockerStart.args.find((arg) => arg.startsWith(`${key}=`))?.slice(key.length + 1);
     await finish(cfg, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: p, mode, provider: "openai", model: "gpt-test", running: false,
-      startedAt: "2026-12-06T10:00:00Z", finishedAt: "2026-12-06T10:05:00Z", exitCode } as any);
+      startedAt, finishedAt: new Date().toISOString(), exitCode, acceptance: { sha: label("sf.accept.sha"), url: label("sf.accept.pr") } } as any);
     const lines = readFileSync(join(dataDir, "metrics.jsonl"), "utf8").trim().split("\n");
     return JSON.parse(lines[lines.length - 1]);
   }
@@ -200,6 +207,13 @@ exec "${gitPath}" "$@"
   assert.match(gh.comments(), /Vorbereitungsschritt: git-checkout \(Exit-Code 42\)\. UTC: .*; Fehlerklasse: unclassified\./);
   assert.doesNotMatch(gh.comments(), /ROHE-CHECKOUT-AUSGABE/);
 
+  for (const [fault, code, kind] of [["branch-dns", 128, "dns"], ["branch-missing", 2, "git-ref"]] as const) {
+    await phase("accept", [], PR, fault);
+    assert.equal((await evaluate("accept", code, "retry")).status, "failed");
+    assert.match(gh.comments(), new RegExp(`Vorbereitungsschritt: git-ls-remote \\(Exit-Code ${code}\\)\\. UTC: .*; Fehlerklasse: ${kind}\\.`));
+    assert.notEqual(git(join(jobDir, "repo"), "rev-parse", "HEAD"), mainBefore, "kein Checkout des Standard-Branch");
+  }
+
   // ---------- Abnahme: sieht die Szenarien nur lesend, prüft den gepushten Stand, meldet accepted ----------
   const accept = await phase("accept", [
     respond([functionCall("run_command", { command:
@@ -210,13 +224,24 @@ exec "${gitPath}" "$@"
   ], PR);
   for (const s of [SECRET_SCENARIO, "NUR-LESEND", `sha=${pushed}`, "VERIFY-GRUEN"]) assert.ok(accept.toolOutputs[0].includes(s), `${s}: ${accept.toolOutputs[0]}`);
   assert.ok(!accept.toolOutputs[0].includes("SCHREIBBAR"));
+  assert.match(accept.toolOutputs[1], /Gemeldet: accepted/);
+  assert.ok(!gh.labels().includes("factory:review"), "Status erst nach Runner-Auswertung");
+  assert.doesNotMatch(gh.comments(), /Abnahme bestanden/);
   assert.equal((await evaluate("accept")).status, "review");
+  assert.match(gh.comments(), new RegExp(`Geprüfter PR-Head: \`${pushed}\``));
   assert.deepEqual(JSON.parse(readFileSync(failedRun, "utf8")), archived, "spätere Läufe löschen die archivierte Diagnose nicht");
   assert.ok(gh.labels().includes("factory:review"), gh.labels().join(","));
 
   assert.equal(JSON.parse(readFileSync(join(jobDir, "verify.json"), "utf8")).sha, pushed);
   assert.equal(JSON.parse(readFileSync(join(jobDir, "status.json"), "utf8")).phase, "accept");
   assert.equal(JSON.parse(readFileSync(join(jobDir, "openai-result.json"), "utf8")).resultText, "Abnahme fertig");
+
+  // Freitext bei Exit 0 ist kein Report, auch wenn der vorangehende Lauf accepted war.
+  await phase("accept", [respond([message("Nur Freitext")])], PR);
+  assert.equal((await evaluate("accept")).status, "failed");
+  assert.ok(!existsSync(join(jobDir, "status.json")));
+  assert.ok(!existsSync(join(jobDir, "verify.json")));
+  assert.match(gh.comments(), /kein Ergebnis gemeldet\./);
 
   // Echte negative Abnahme: ein zusätzliches Akzeptanzkriterium schlägt fehl, kein Review-Erfolg.
   const negative = await phase("accept", [
@@ -254,8 +279,8 @@ exec "${gitPath}" "$@"
   assert.ok(!history.includes(SECRET_SCENARIO), "Szenarien nie im Repo");
   // Bau sah die Szenarien nie (weder in Anfragen noch in Werkzeugausgaben)
   for (const q of build.api.requests) assert.ok(!q.rawBody.includes(SECRET_SCENARIO));
-  // Alle API-Anfragen gingen an den lokalen Nachbau (11 = Summe der Skripte), alle an POST /v1/responses, Schlüssel nur synthetisch
-  assert.equal(requests.length, 11);
+  // Alle API-Anfragen gingen an den lokalen Nachbau (12 = Summe der Skripte), alle an POST /v1/responses, Schlüssel nur synthetisch
+  assert.equal(requests.length, 12);
   for (const q of requests) {
     assert.equal(`${q.method} ${q.path}`, "POST /v1/responses");
     assert.equal(q.headers.authorization, `Bearer ${KEY}`);

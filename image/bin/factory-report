@@ -48,6 +48,20 @@ case "$STAGE" in built|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$
 : "${REPO:?}" "${ISSUE:?}"
 PHASE="${PHASE:-build}"
 
+# Positive Abnahme nur einreichen. Erst der Runner veröffentlicht sie nach Exit,
+# Prüftoren und Abgleich der laufbezogenen Pflichtchecks mit dem aktuellen PR-Head.
+if [ "$STAGE" = accepted ] || [ "$STAGE" = review ]; then
+  if [ "$PHASE" != accept ] || [ -z "$BODY_FILE" ] || [ ! -f "$BODY_FILE" ] || [ ! -s "$BODY_FILE" ]; then
+    echo "$STAGE braucht Phase accept und einen nichtleeren --body-file Abnahmebericht" >&2
+    exit 2
+  fi
+  jq -n --arg pr "$PR_URL" --arg summary "$SUMMARY" --rawfile report "$BODY_FILE" \
+    '{status:"review", step:"", phase:"accept", pr:$pr, summary:$summary, report:$report, unresolved:false, at:(now|todate)}' \
+    > "${FACTORY_WORK:-/work}/status.json"
+  echo "Gemeldet: $STAGE (Veröffentlichung nach Prüfung durch den Runner)"
+  exit 0
+fi
+
 # Status-Label tauschen
 CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
 ARGS=(--add-label "factory:$STATUS")
@@ -70,15 +84,6 @@ case "$STAGE" in
       echo "_Wenn du die Spec angepasst hast, schreib hier einen kurzen Kommentar. Dann prüft die Factory erneut._"; } | comment ;;
   built)
     { echo "$MARK"; echo "### 🔎 Pull Request erstellt, unabhängige Abnahme folgt: $PR_URL"; echo; echo "$SUMMARY"; } | comment ;;
-  accepted|review)
-    REPORT=""; [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && REPORT=$(cat "$BODY_FILE")
-    { echo "$MARK"; echo "### 👀 Abnahme bestanden, bereit zum Review: $PR_URL"; echo; echo "$SUMMARY";
-      [ -n "$REPORT" ] && { echo; echo "$REPORT"; }
-      echo; echo "_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben._"; } | comment
-    if [ -n "$REPORT" ]; then
-      PR_NR="${PR_URL##*/}"
-      { echo "<!-- software-factory:acceptance -->"; echo "### ✅ Unabhängige Abnahme"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true
-    fi ;;
   unresolved)
     REPORT=$(cat "$BODY_FILE")
     { echo "$MARK"; echo "### ⚠️ Abnahme nicht bestanden, du entscheidest: $PR_URL"; echo; echo "$SUMMARY"; echo; echo "$REPORT"; echo;

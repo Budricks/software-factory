@@ -89,7 +89,12 @@ case "$1" in
       create)
         while [ $# -gt 0 ]; do case "$1" in --head) echo "$2" > "$S/pr-head"; shift 2 ;; --base) echo "$2" > "$S/pr-base"; shift 2 ;; *) shift ;; esac; done
         echo https://github.com/a/b/pull/1 | tee "$S/pr" ;;
-      list) cat "$S/pr" 2>/dev/null; exit 0 ;;
+      list)
+        if [ ! -f "$S/pr" ]; then echo '[]'; exit 0; fi
+        HEAD_REF=$(cat "$S/pr-head")
+        SHA=$(git --git-dir "$BARE" rev-parse --verify -q "refs/heads/$HEAD_REF")
+        jq -nc --arg url "$(cat "$S/pr")" --arg ref "$HEAD_REF" --arg sha "$SHA" \
+          '[{number:1, url:$url, state:"OPEN", headRefName:$ref, headRefOid:$sha, isCrossRepository:false}]' ;;
       diff) git --git-dir "$BARE" diff --name-only "refs/heads/$(cat "$S/pr-base")...refs/heads/$(cat "$S/pr-head")" ;;
       comment) cat >> "$S/pr-comments" ;;
       edit|ready|view) exit 0 ;;

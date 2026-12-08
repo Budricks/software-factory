@@ -66,7 +66,8 @@ type Issue = {
   blockedBy?: { nodes: { state: string }[]; totalCount: number };
   parent?: { number: number } | null; author?: { login: string } | null;
 };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string };
+type Acceptance = { url: string; sha: string };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string; acceptance?: Acceptance };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -295,8 +296,16 @@ async function confirmedStopReason(cfg: Config, repo: string, n: number): Promis
 }
 
 async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
-  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state"]));
-  return prs[0] as { number: number; url: string; state: string } | undefined;
+  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state,headRefName,headRefOid,isCrossRepository"]));
+  return prs[0] as { number: number; url: string; state: string; headRefName: string; headRefOid: string; isCrossRepository: boolean } | undefined;
+}
+
+async function openAcceptancePr(repo: string, n: number): Promise<Acceptance | undefined> {
+  const pr = await findPr(repo, n, "open");
+  if (pr?.state === "OPEN" && pr.headRefName === `factory/${n}` && pr.isCrossRepository === false &&
+      typeof pr.url === "string" && pr.url && /^[0-9a-f]{40}$/.test(pr.headRefOid)) {
+    return { url: pr.url, sha: pr.headRefOid };
+  }
 }
 
 // ---------- Board (GitHub Projects, optional) ----------
@@ -411,6 +420,9 @@ async function listContainers(): Promise<Container[]> {
       mode: info.Config.Labels["sf.mode"] ?? "new",
       provider: providerOf(info.Config.Labels),
       model: modelOf(info.Config.Env),
+      acceptance: info.Config.Labels["sf.accept.sha"] && info.Config.Labels["sf.accept.pr"] ? {
+        sha: info.Config.Labels["sf.accept.sha"], url: info.Config.Labels["sf.accept.pr"],
+      } : undefined,
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -497,6 +509,8 @@ export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardS
 
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
   sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart) {
+  const acceptance = phase === "accept" ? await openAcceptancePr(repo, issue.number) : undefined;
+  if (phase === "accept") prUrl = acceptance?.url;
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -516,7 +530,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
-  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel);
+  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, acceptance, image: await imageFor(cfg, repo) }, sel);
   await docker(args, { ...processEnv, GH_TOKEN: ghToken });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
 
@@ -543,7 +557,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
  */
 export function dockerRunArgs(
   cfg: Config,
-  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string },
+  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string; acceptance?: Acceptance },
   sel: ProviderSelection = DEFAULT_SELECTION,
   env: Env = process.env,
 ): { args: string[]; processEnv: Record<string, string> } {
@@ -559,6 +573,10 @@ export function dockerRunArgs(
       "run", "-d", "--name", name,
       "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
       ...providerLabel,
+      ...(phase === "accept" && job.acceptance ? [
+        "--label", `sf.accept.sha=${job.acceptance.sha}`, "--label", `sf.accept.pr=${job.acceptance.url}`,
+        "-e", `FACTORY_PR_HEAD=${job.acceptance.sha}`,
+      ] : []),
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
@@ -609,10 +627,54 @@ async function checkGuardsAfterRun(cfg: Config, c: Container): Promise<string | 
   }
 }
 
+type JobStatus = { status?: string; phase?: string; at?: string; step?: string; pr?: string; unresolved?: boolean; summary?: string; report?: string };
+
+function freshFor(c: Container, at: unknown): boolean {
+  if (typeof at !== "string") return false;
+  const stamp = Date.parse(at);
+  // factory-report und factory-verify schreiben UTC mit Sekundengenauigkeit.
+  return stamp >= Math.floor(Date.parse(c.startedAt) / 1000) * 1000 && stamp <= Date.parse(c.finishedAt);
+}
+
+async function checkAcceptance(c: Container, status: JobStatus, dir: string): Promise<string | null> {
+  if (status.phase !== "accept" || !freshFor(c, status.at)) return "Kein frischer Report für die Phase Abnahme.";
+  // Ein negativer Befund braucht keine grünen Pflichtchecks.
+  if (status.status !== "review" || status.unresolved === true) return null;
+  const expected = c.acceptance;
+  if (!expected || status.pr !== expected.url || status.unresolved !== false || typeof status.summary !== "string" ||
+      !status.summary.trim() || typeof status.report !== "string" || !status.report.trim()) {
+    return "Kein gültiger positiver Abnahmereport für den erwarteten Pull Request.";
+  }
+  const verify = readJobJson(join(dir, "verify.json"));
+  if (!verify || !freshFor(c, verify.at) || Date.parse(verify.at) > Date.parse(status.at!) || verify.ok !== true ||
+      !Array.isArray(verify.results) || !verify.results.length || !verify.results.every((r: any) => r?.exit === 0)) {
+    return "Kein frischer grüner Pflichtcheck-Nachweis für die Abnahme (factory-verify).";
+  }
+  if (verify.sha !== expected.sha) return `Die Pflicht-Checks der Abnahme liefen nicht auf dem erwarteten PR-Head \`${expected.sha}\`.`;
+  try {
+    const current = await openAcceptancePr(c.repo, c.issue);
+    if (current?.url === expected.url && current.sha === expected.sha) return null;
+    return "Der offene Pull Request oder sein Head hat sich seit Abnahmestart geändert.";
+  } catch {
+    return "Der aktuelle PR-Head konnte zum Abschluss der Abnahme nicht bestätigt werden.";
+  }
+}
+
+async function publishAcceptance(c: Container, status: JobStatus) {
+  const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
+  const report = `Geprüfter PR-Head: \`${c.acceptance!.sha}\`\n\n${redact(status.report!)}`;
+  await setStage(c.repo, issue, "review");
+  await comment(c.repo, c.issue, "review:accept",
+    `### 👀 Abnahme bestanden, bereit zum Review: ${c.acceptance!.url}\n\n${redact(status.summary!)}\n\n${report}\n\n` +
+    "_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben._");
+  await gh(["pr", "comment", c.acceptance!.url, "-R", c.repo, "--body-file", "-"],
+    `<!-- software-factory:acceptance -->\n### ✅ Unabhängige Abnahme\n\n${report}`).catch(() => {});
+}
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
-  const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
+  const status: JobStatus = readJobJson(join(dir, "status.json")) ?? {};
   const provider = getProvider(c.provider);
   const result = provider.readResult(dir);
 
@@ -630,6 +692,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   // Prüftore des OpenAI-Laufs (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
   const violation = c.provider === "openai" ? await checkGuardsAfterRun(cfg, c) : null;
   if (violation) problem = violation;
+  if (!problem && c.phase === "accept") problem = await checkAcceptance(c, status, dir);
+  if (!problem && c.phase === "accept" && status.status === "review" && status.unresolved === false) {
+    try { await publishAcceptance(c, status); } catch { problem = "Das geprüfte Abnahmeergebnis konnte nicht veröffentlicht werden."; }
+  }
   const ended = !problem;
   // Budgetfehler des Anbieters: Auftrag pausieren statt Fehlschlag (runner/pause.ts); Prüftor-Verstoß nie pausieren
   const failStage = violation ? "failed" : failureStage(result, reason);
@@ -653,13 +719,14 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     turns: result.turns, costUsd: result.costUsd,
   });
   const errTail = redact(result.errTail);
+  const { report: _report, ...reported } = status;
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   try {
     const runsDir = join(cfg.dataDir, "runs");
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
-      status: metricStatus, problem, reported: status,
+      status: metricStatus, problem, reported,
       result: result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
     }, null, 2));
@@ -1015,7 +1082,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       lost = mode === "retry";
       if (mode === "rework") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
-    else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
+    else if (current === "accepting") phase = "accept";
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
@@ -1075,7 +1142,6 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
 
       try {
         if (nextPhase === "accept") {
-          if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
           const reworks = reworksSinceApproval(issue);
           const last = reworks >= cfg.maxReworks;
           await launch(cfg, repo, issue, "accept", mode, prUrl,

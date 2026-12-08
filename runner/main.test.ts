@@ -170,6 +170,9 @@ const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCurs
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
     if (cmd[0] === "gh" && cmd[1] === "api" && cmd[4] === ".default_branch") out = "main\n";
+    if (cmd.slice(0, 3).join(" ") === "gh pr list" && cmd.includes("open")) out = JSON.stringify([
+      { url: acceptance.url, state: "OPEN", isCrossRepository: false, headRefName: "factory/7", headRefOid: acceptance.sha },
+    ]);
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
     const r = respond?.(cmd);
     if (r) { out = r.out; code = r.code ?? 0; }
@@ -224,8 +227,36 @@ test("Abnahme mit gemeldetem Erfolg, aber CLI-Fehler zählt als Fehlschlag", asy
   assert.equal(r.metric.status, "failed");
 });
 
+const acceptance = { sha: "a".repeat(40), url: "https://github.com/a/b/pull/1" };
+const acceptReport = { status: "review", phase: "accept", at: "2026-11-11T10:03:00Z", pr: acceptance.url,
+  unresolved: false, summary: "Bestanden", report: "S-1 bestanden" };
+const statusWithoutBody = (({ report, ...rest }) => rest)(acceptReport);
+const acceptVerify = { sha: acceptance.sha, at: "2026-11-11T10:02:00Z", ok: true, results: [{ name: "test", exit: 0 }] };
+
+test("Positive Abnahme verwirft falsche Phase, alte oder falsche Checks und verschobenen PR-Head", async () => {
+  for (const [status, verify, current] of [
+    [{ ...acceptReport, phase: "build" }, acceptVerify, acceptance.sha],
+    [{ ...acceptReport, at: "2026-11-11T09:59:59Z" }, acceptVerify, acceptance.sha],
+    [acceptReport, { ...acceptVerify, at: "2026-11-11T09:59:59Z" }, acceptance.sha],
+    [acceptReport, { ...acceptVerify, sha: "b".repeat(40) }, acceptance.sha],
+    [acceptReport, undefined, acceptance.sha],
+    [acceptReport, acceptVerify, "b".repeat(40)],
+    [{ ...acceptReport, report: "" }, acceptVerify, acceptance.sha],
+  ] as const) {
+    respond = (cmd) => cmd.slice(0, 3).join(" ") === "gh pr list" ? { out: JSON.stringify([
+      { url: acceptance.url, state: "OPEN", isCrossRepository: false, headRefName: "factory/7", headRefOid: current },
+    ]) } : undefined;
+    try {
+      const r = await finishRun("accept", { "status.json": JSON.stringify(status), "claude.jsonl": result(),
+        ...(verify ? { "verify.json": JSON.stringify(verify) } : {}) }, 0, undefined, { container: { acceptance } });
+      assert.equal(r.metric.status, "failed", JSON.stringify({ status, verify, current }));
+      assert.ok(!calls.some((x) => x.cmd.includes("factory:review") || x.stdin?.includes("Abnahme bestanden")));
+    } finally { respond = null; }
+  }
+});
+
 test("Nicht bestandene letzte Abnahme wird nicht als bestanden gezählt", async () => {
-  const r = await finishRun("accept", { "status.json": '{"status":"review","unresolved":true}', "claude.jsonl": result() });
+  const r = await finishRun("accept", { "status.json": JSON.stringify({ ...statusWithoutBody, unresolved: true }), "claude.jsonl": result() });
   assert.equal(r.metric.status, "unresolved");
 });
 
@@ -235,8 +266,8 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
   console.log = (s: string) => logs.push(String(s));
   let r;
   try {
-    r = await finishRun("accept", { "status.json": '{"status":"review"}', "claude.err": "warnung",
-      "claude.jsonl": result({ num_turns: 4, duration_ms: 150000, total_cost_usd: 0.25 }) });
+    r = await finishRun("accept", { "status.json": JSON.stringify(acceptReport), "verify.json": JSON.stringify(acceptVerify), "claude.err": "warnung",
+      "claude.jsonl": result({ num_turns: 4, duration_ms: 150000, total_cost_usd: 0.25 }) }, 0, undefined, { container: { acceptance } });
   } finally { console.log = orig; }
   // Bisherige Felder mit bisherigen Werten …
   const legacy = ["repo", "issue", "phase", "mode", "status", "exitCode", "seconds", "turns", "costUsd", "model"];
@@ -250,7 +281,7 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
   const runsDir = join(dataDir, "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.deepEqual(runs, { repo: "a/b", issue: 7, phase: "accept", mode: "new", exitCode: 0, status: "review", problem: null,
-    reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
+    reported: statusWithoutBody, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
     provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
   assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
@@ -597,7 +628,7 @@ async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; 
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: "" };
     if (isOpenIssues(cmd)) return issuePage([i]);
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: "[]" };
-    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("merged") ? [] : [{ number: 1, url: "https://x/pull/1", state: "OPEN" }]) };
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("merged") ? [] : [{ number: 1, url: "https://x/pull/1", state: "OPEN", headRefName: "factory/7", headRefOid: acceptance.sha, isCrossRepository: false }]) };
     if (cmd[0] === "gh" && cmd[1] === "auth") return { out: "ghs_test\n" };
     return undefined;
   };
@@ -692,6 +723,7 @@ const PHASES: [string, any[], string, string][] = [
   ["working", [bot("<!-- software-factory:rework:accept -->\nBefunde")], "build", "rework"],
   ["accepting", [bot("<!-- software-factory:accepting:build -->\nPR")], "accept", "new"],
   ["question", [bot("<!-- software-factory:question:build -->\nFrage?"), human("Antwort")], "build", "answer"],
+  ["failed", [bot("<!-- software-factory:failed:accept -->\nkaputt"), human("Abnahme erneut")], "accept", "retry"],
   ["failed", [bot("<!-- software-factory:failed:check -->\nkaputt"), human("Nochmal")], "check", "retry"],
   ["review", [bot("<!-- software-factory:review:accept -->\nfertig"), human("Bitte Farbe ändern")], "build", "change-request"],
 ];
@@ -704,6 +736,10 @@ test("Festgehaltene Auswahl gilt in allen Phasen und Modi, auch nach zurückgese
     const start = jobStarts(r.calls)[0];
     assert.ok(start, `${status}/${mode}: Job gestartet`);
     assert.ok(start.cmd.includes(`sf.phase=${phase}`) && start.cmd.includes(`sf.mode=${mode}`), `${status}: ${phase}/${mode}`);
+    if (phase === "accept") {
+      assert.equal(envOf(start, "FACTORY_PR_HEAD"), acceptance.sha);
+      assert.ok(start.cmd.includes(`sf.accept.sha=${acceptance.sha}`));
+    }
     assert.equal(envOf(start, "PROVIDER"), "openai", `${status}/${mode}`);
     assert.equal(envOf(start, "MODEL"), "gpt-6.2-sol", `${status}/${mode}`);
     assert.ok(!comments(r.calls).some((b) => b.includes("software-factory:provider")), "keine zweite Bestätigung");
@@ -932,7 +968,8 @@ test("OpenAI-Bau: PR ändert die Spec → Fehlschlag (Spec-Schutz)", async () =>
 
 test("OpenAI-Läufe: Endstatus je Phase, fehlender Endstatus, Arbeiterfehler und Zeitlimit wie bei Claude", async () => {
   assert.equal((await finishRun("check", { "status.json": '{"status":"approved"}', "openai-result.json": oaiResult() }, 0, undefined, oai)).metric.status, "approved");
-  assert.equal((await finishRun("accept", { "status.json": '{"status":"review"}', "openai-result.json": oaiResult() }, 0, undefined, oai)).metric.status, "review");
+  assert.equal((await finishRun("accept", { "status.json": JSON.stringify(acceptReport), "verify.json": JSON.stringify(acceptVerify),
+    "openai-result.json": oaiResult() }, 0, undefined, { container: { ...oai.container, acceptance } })).metric.status, "review");
   const wrong = await finishRun("accept", { "status.json": '{"status":"accepting"}', "openai-result.json": oaiResult() }, 0, undefined, oai);
   assert.equal(wrong.metric.status, "failed");
   assert.ok(wrong.failedComment.includes("kein Ergebnis"));

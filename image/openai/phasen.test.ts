@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeApi, respond, functionCall, message } from "../openai-worker/fake-api.ts";
-import { bareRepo, fakeGh, IMAGE_BIN, REPO_ROOT, runEntrypoint } from "./testkit.ts";
+import { bareRepo, fakeGh, refOf, git, IMAGE_BIN, REPO_ROOT, runEntrypoint } from "./testkit.ts";
 
 const DIR = import.meta.dirname;
 const isRoot = process.getuid?.() === 0;
@@ -50,7 +50,9 @@ for (const k of CASES) {
     const work = join(d, "work"), home = join(d, "home");
     for (const x of [work, home]) mkdirSync(x);
     writeFileSync(join(work, "prompt.md"), "# Auftrag\n- Issue: #7\nAUFTRAG-AUS-PROMPT");
-    const gh = fakeGh(d, bareRepo(d));
+    const bare = bareRepo(d);
+    const gh = fakeGh(d, bare);
+    if (k.phase === "accept") git(bare, "branch", "factory/7", "main");
     const api = await startFakeApi([
       respond([functionCall("run_command", { command: 'echo "base=$FACTORY_DEFAULT_BRANCH issue=$ISSUE phase=$PHASE"' }, "c1")]),
       respond([message("fertig")]),
@@ -59,6 +61,7 @@ for (const k of CASES) {
       const r = await runEntrypoint({
         PATH: `${gh.bin}:${IMAGE_BIN}:${process.env.PATH}`, HOME: home, FACTORY_WORK: work,
         REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: "gpt-test", PHASE: k.phase, MODE: k.mode, WORKFLOW: k.workflow,
+        FACTORY_PR_HEAD: refOf(bare, "refs/heads/factory/7"),
         PROVIDER: "openai", GH_TOKEN: "ghs_synthetisch", OPENAI_API_KEY: "sk-proj-SYNTHETISCH-phase-0000",
         OPENAI_WORKER_TEST_MODE: "1", OPENAI_BASE_URL: api.baseUrl, FACTORY_PLAYBOOK: k.playbook,
       });

@@ -150,6 +150,7 @@ prepare_failure() {
     *"Failed to connect"*|*"Connection timed out"*|*"Connection reset"*|*"SSL certificate problem"*) kind=connection ;;
     *"couldn't find remote ref"*|*"is not a commit"*|*"unknown revision"*) kind=git-ref ;;
   esac
+  if [ "$PREP_STEP" = git-ls-remote ] && [ "$rc" = 2 ]; then kind=git-ref; fi
   utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) || utc=unbekannt
   append_err openai.err "Vorbereitungsschritt: $PREP_STEP (Exit-Code $rc). UTC: $utc; Fehlerklasse: $kind."
 }
@@ -204,13 +205,31 @@ PREP_STEP=git-fetch
 prepare_command git fetch --quiet origin || exit $?
 PREP_STEP=gh-default-branch
 DEFAULT_BRANCH=$(prepare_command gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name) || exit $?
+PREP_STEP=git-ls-remote
+LS_ARGS=(--heads origin "refs/heads/$BRANCH")
+# Nur außerhalb der Abnahme ist ein noch nicht angelegter Arbeitsbranch normal.
+if [ "$PHASE" = accept ]; then LS_ARGS=(--exit-code "${LS_ARGS[@]}"); fi
+REMOTE_REF=$(prepare_command git ls-remote "${LS_ARGS[@]}") || exit $?
+
+require_pr_head() {
+  if [[ ! "${FACTORY_PR_HEAD:-}" =~ ^[0-9a-f]{40}$ ]] || [ "$1" != "$FACTORY_PR_HEAD" ]; then
+    if [ "$PROVIDER" = openai ]; then prepare_failure 1 "unknown revision"; fi
+    log "Der erwartete PR-Head fehlt oder stimmt nicht mit dem Branch überein." >&2
+    exit 1
+  fi
+}
+if [ "$PHASE" = accept ]; then
+  PREP_STEP=git-pr-head
+  require_pr_head "${REMOTE_REF%%$'\t'*}"
+  FETCHED_HEAD=$(prepare_command git rev-parse --verify "refs/remotes/origin/$BRANCH") || exit $?
+  require_pr_head "$FETCHED_HEAD"
+fi
 PREP_STEP=git-checkout
-if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
-  prepare_command git checkout --quiet -B "$BRANCH" "origin/$BRANCH" || exit $?
-  # Die Abnahme startet immer mit genau dem gepushten Stand, ohne Reste früherer Läufe
-  if [ "$PHASE" = "accept" ]; then
+if [ -n "$REMOTE_REF" ]; then
+  prepare_command git checkout --quiet -B "$BRANCH" "refs/remotes/origin/$BRANCH" || exit $?
+  if [ "$PHASE" = accept ]; then
     PREP_STEP=git-reset
-    prepare_command git reset --quiet --hard "origin/$BRANCH" || exit $?
+    prepare_command git reset --quiet --hard "$FACTORY_PR_HEAD" || exit $?
     PREP_STEP=git-clean
     prepare_command git clean -ffdxq || exit $?
   fi
@@ -226,6 +245,12 @@ if [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
     log "Setup: $INSTALL"
     bash -lc "$INSTALL" > "$WORK_DIR/setup.log" 2>&1 || log "Setup fehlgeschlagen (siehe $WORK_DIR/setup.log), der Agent kümmert sich"
   fi
+fi
+
+if [ "$PHASE" = accept ]; then
+  PREP_STEP=git-pr-head
+  CHECKED_OUT_HEAD=$(prepare_command git rev-parse --verify HEAD) || exit $?
+  require_pr_head "$CHECKED_OUT_HEAD"
 fi
 
 export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
