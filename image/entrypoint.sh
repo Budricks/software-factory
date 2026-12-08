@@ -93,9 +93,14 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   fi
 
   set +e
-  "${DROP[@]}" env FACTORY_STAGE=prepare bash "$0"; CODE=$?
+  "${DROP[@]}" env FACTORY_STAGE=prepare bash "$0" 2>/dev/null; CODE=$?
   set -e
-  [ $CODE -eq 0 ] || { append_err openai.err "Vorbereitung des Repos fehlgeschlagen (Exit-Code $CODE)."; exit $CODE; }
+  if [ "$CODE" -ne 0 ]; then
+    PREP_ERROR="Vorbereitung des Repos fehlgeschlagen (Exit-Code $CODE)."
+    log "$PREP_ERROR" >&2  # Rückfall, falls die Rechteabgabe/der Schreibzugriff auf /work selbst scheitert
+    append_err openai.err "$PREP_ERROR"
+    exit "$CODE"
+  fi
 
   # Anweisungen für den Arbeiter (#11): keine Slash-Commands/Skills/Sub-Agents, sondern ausdrückliche Schritte je Phase
   # (image/openai/). Auftrag = prompt.md + Phasenanweisung; Instruktionen = Playbook + OpenAI-Zusatz.
@@ -132,9 +137,39 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   exit $CODE
 fi
 
-# Nur feste Schrittnamen in die auswertbare Fehlerdatei schreiben, keine Befehle, Argumente oder Rohlogs.
+# Nur feste Schrittnamen und Fehlerklassen sichern. Der Runner übernimmt openai.err in den Laufbeleg.
+prepare_failure() {
+  local rc="$1" stderr="${2:-}" kind=unclassified utc
+  # Bei nicht umhüllten Shell-Schritten ist stderr unbekannt, nicht nachweislich leer.
+  if [ $# -eq 2 ] && [ -z "$stderr" ]; then kind=no-stderr; fi
+  case "$stderr" in
+    *"No space left on device"*|*"Read-only file system"*) kind=filesystem ;;
+    *"dubious ownership"*|*"Permission denied"*|*"Operation not permitted"*) kind=permissions ;;
+    *"Authentication failed"*|*"Bad credentials"*|*"HTTP 401"*|*"HTTP 403"*) kind=auth ;;
+    *"Could not resolve host"*|*"Could not resolve proxy"*) kind=dns ;;
+    *"Failed to connect"*|*"Connection timed out"*|*"Connection reset"*|*"SSL certificate problem"*) kind=connection ;;
+    *"couldn't find remote ref"*|*"is not a commit"*|*"unknown revision"*) kind=git-ref ;;
+  esac
+  utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) || utc=unbekannt
+  append_err openai.err "Vorbereitungsschritt: $PREP_STEP (Exit-Code $rc). UTC: $utc; Fehlerklasse: $kind."
+}
+
+# stdout unverändert durchreichen (u.a. für gh/JQ-Abfragen). Nur die ersten 8 KiB stderr
+# des fehlgeschlagenen Befehls klassifizieren; den Rest ablesen, damit sich dessen Exitcode nicht ändert.
+prepare_command() {
+  if [ "$PROVIDER" != openai ]; then "$@"; return; fi
+  local stderr rc
+  if { stderr=$("$@" 2>&1 1>&4 4>&- | { head -c 8192 | tr -d '\000'; cat >/dev/null; }; exit "${PIPESTATUS[0]}"); } 4>&1; then
+    return 0
+  else
+    rc=$?
+  fi
+  prepare_failure "$rc" "$stderr"
+  return "$rc"
+}
+
 if [ "$PROVIDER" = openai ]; then
-  trap 'rc=$?; append_err openai.err "Vorbereitungsschritt: $PREP_STEP (Exit-Code $rc)."; exit "$rc"' ERR
+  trap 'rc=$?; prepare_failure "$rc"; exit "$rc"' ERR
 fi
 PREP_STEP=workflow
 MODEL="${MODEL:-opus}"
@@ -142,51 +177,51 @@ export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept =
 WORKFLOW="${WORKFLOW:-starter-kit}"
 
 # Workflow-Skills als Nutzer-Skills bereitstellen (landen nicht im Ziel-Repo)
-mkdir -p "$HOME/.claude/skills"
+prepare_command mkdir -p "$HOME/.claude/skills" || exit $?
 if [ -d "/factory/workflows/$WORKFLOW/skills" ]; then
-  cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.claude/skills/"
+  prepare_command cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.claude/skills/" || exit $?
 fi
 
 PREP_STEP=gh-auth
-gh auth setup-git >/dev/null
-GH_LOGIN=$(gh api user --jq .login)
-GH_ID=$(gh api user --jq .id)
+prepare_command gh auth setup-git >/dev/null || exit $?
+GH_LOGIN=$(prepare_command gh api user --jq .login) || exit $?
+GH_ID=$(prepare_command gh api user --jq .id) || exit $?
 PREP_STEP=git-config
-git config --global user.name "$GH_LOGIN (Software Factory)"
-git config --global user.email "${GH_ID}+${GH_LOGIN}@users.noreply.github.com"
-git config --global init.defaultBranch main
+prepare_command git config --global user.name "$GH_LOGIN (Software Factory)" || exit $?
+prepare_command git config --global user.email "${GH_ID}+${GH_LOGIN}@users.noreply.github.com" || exit $?
+prepare_command git config --global init.defaultBranch main || exit $?
 
 PREP_STEP=work-dir
 cd "$WORK_DIR"
 if [ ! -d repo/.git ]; then
   PREP_STEP=clone
   log "Klone $REPO"
-  gh repo clone "$REPO" repo -- --quiet
+  prepare_command gh repo clone "$REPO" repo -- --quiet || exit $?
 fi
 PREP_STEP=repo-dir
 cd repo
 PREP_STEP=git-fetch
-git fetch --quiet origin
+prepare_command git fetch --quiet origin || exit $?
 PREP_STEP=gh-default-branch
-DEFAULT_BRANCH=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
+DEFAULT_BRANCH=$(prepare_command gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name) || exit $?
 PREP_STEP=git-checkout
 if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
-  git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+  prepare_command git checkout --quiet -B "$BRANCH" "origin/$BRANCH" || exit $?
   # Die Abnahme startet immer mit genau dem gepushten Stand, ohne Reste früherer Läufe
   if [ "$PHASE" = "accept" ]; then
     PREP_STEP=git-reset
-    git reset --quiet --hard "origin/$BRANCH"
+    prepare_command git reset --quiet --hard "origin/$BRANCH" || exit $?
     PREP_STEP=git-clean
-    git clean -ffdxq
+    prepare_command git clean -ffdxq || exit $?
   fi
 else
-  git checkout --quiet -B "$BRANCH" "origin/$DEFAULT_BRANCH"
+  prepare_command git checkout --quiet -B "$BRANCH" "origin/$DEFAULT_BRANCH" || exit $?
 fi
 
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
 if [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
   PREP_STEP=setup-config
-  INSTALL=$(jq -r '.install // empty' .factory/setup.json)
+  INSTALL=$(prepare_command jq -r '.install // empty' .factory/setup.json) || exit $?
   if [ -n "$INSTALL" ]; then
     log "Setup: $INSTALL"
     bash -lc "$INSTALL" > "$WORK_DIR/setup.log" 2>&1 || log "Setup fehlgeschlagen (siehe $WORK_DIR/setup.log), der Agent kümmert sich"

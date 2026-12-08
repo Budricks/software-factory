@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeApi, respond, functionCall, message, type ScriptStep, type FakeRequest } from "../openai-worker/fake-api.ts";
@@ -76,17 +76,18 @@ test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit f
   mkdirSync(faultBin);
   const gitPath = execFileSync("bash", ["-c", "command -v git"]).toString().trim();
   writeFileSync(join(faultBin, "git"), `#!/usr/bin/env bash
-if [ "$1" = fetch ]; then echo ROHE-FETCH-AUSGABE >&2; exit 1; fi
+if [ "$FAULT" = fetch ] && [ "$1" = fetch ]; then echo 'fatal: Could not resolve host: ROHE-FETCH-AUSGABE' >&2; exit 1; fi
+if [ "$FAULT" = checkout ] && [ "$1" = checkout ]; then echo 'ROHE-CHECKOUT-AUSGABE' >&2; exit 42; fi
 exec "${gitPath}" "$@"
 `, { mode: 0o755 });
 
   /** Ein Lauf wie launch() + Container + finish(): Mounts und Umgebung aus den echten docker-Argumenten. */
-  async function phase(p: Phase, script: ScriptStep[], prUrl?: string, failFetch = false) {
+  async function phase(p: Phase, script: ScriptStep[], prUrl?: string, fault?: "fetch" | "checkout") {
     // Wie launch(): Vorabprüfung (Prüftor-Startwerte: Issue-Text wie von gh geliefert, Standardzweig) und festhalten
     const ghIssue = JSON.parse(spawnSync(join(gh.bin, "gh"), ["issue", "view", "7", "-R", "a/b", "--json", "body"], { encoding: "utf8" }).stdout);
     const pre = await preflight(cfg, "a/b", { ...issue, body: ghIssue.body } as any, { provider: "openai", model: "gpt-test" });
     assert.ok(!("error" in pre), JSON.stringify(pre));
-    await launch(cfg, "a/b", issue as any, p, failFetch ? "retry" : "new", prUrl, undefined,
+    await launch(cfg, "a/b", issue as any, p, fault ? "retry" : "new", prUrl, undefined,
       { provider: "openai", model: "gpt-test" }, pre.guard);
     const { args, env: processEnv } = dockerStart;
     const env: Record<string, string> = {};
@@ -108,7 +109,8 @@ exec "${gitPath}" "$@"
     try {
       r = await runEntrypoint({
         ...env, FACTORY_WORK: work, ...(scen ? { FACTORY_SCENARIOS: scen } : {}),
-        PATH: `${failFetch ? `${faultBin}:` : ""}${gh.bin}:${IMAGE_BIN}:${process.env.PATH}`, HOME: home,
+        PATH: `${fault ? `${faultBin}:` : ""}${gh.bin}:${IMAGE_BIN}:${process.env.PATH}`, HOME: home,
+        FAULT: fault ?? "",
         OPENAI_WORKER_TEST_MODE: "1", OPENAI_BASE_URL: api.baseUrl,
         FACTORY_PLAYBOOK: join(REPO_ROOT, "workflows", "pocock", "playbook.md"),
       });
@@ -118,11 +120,12 @@ exec "${gitPath}" "$@"
     }
     assert.equal(api.calls, script.length, `${p}: Skript vollständig abgearbeitet\n${r.out}`);
     requests.push(...api.requests);
-    assert.equal(r.code, failFetch ? 1 : 0, `${p}: ${r.out}`);
+    assert.equal(r.code, fault === "fetch" ? 1 : fault === "checkout" ? 42 : 0, `${p}: ${r.out}`);
+    assert.doesNotMatch(r.out, /ROHE-(FETCH|CHECKOUT)-AUSGABE/);
     return { api, toolOutputs: api.requests.length ? outputsOf(api.requests[api.requests.length - 1]) : [] };
   }
-  async function evaluate(p: Phase, exitCode = 0) {
-    await finish(cfg, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: p, mode: "new", provider: "openai", model: "gpt-test", running: false,
+  async function evaluate(p: Phase, exitCode = 0, mode = "new") {
+    await finish(cfg, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: p, mode, provider: "openai", model: "gpt-test", running: false,
       startedAt: "2026-12-06T10:00:00Z", finishedAt: "2026-12-06T10:05:00Z", exitCode } as any);
     const lines = readFileSync(join(dataDir, "metrics.jsonl"), "utf8").trim().split("\n");
     return JSON.parse(lines[lines.length - 1]);
@@ -168,8 +171,8 @@ exec "${gitPath}" "$@"
   const buildLog = readFileSync(join(jobDir, "openai.jsonl"), "utf8");
   assert.equal(JSON.parse(readFileSync(join(jobDir, "openai-result.json"), "utf8")).resultText, "Bau fertig");
   writeFileSync(join(jobDir, "openai.err"), "ALTE-BAU-DIAGNOSE\n");
-  await phase("accept", [], PR, true);
-  const early = await evaluate("accept", 1);
+  await phase("accept", [], PR, "fetch");
+  const early = await evaluate("accept", 1, "retry");
   assert.equal(early.status, "failed");
   assert.equal(early.turns, null, "keine Bau-Metrik bei fehlendem Abnahmeergebnis");
   for (const f of ["status.json", "verify.json", "verify.md", "openai-result.json"]) {
@@ -177,9 +180,25 @@ exec "${gitPath}" "$@"
   }
   assert.equal(readFileSync(join(jobDir, "openai.jsonl"), "utf8"), buildLog);
   assert.match(gh.comments(), /kein Ergebnis gemeldet.*Exit-Code 1/);
-  assert.match(gh.comments(), /Vorbereitungsschritt: git-fetch \(Exit-Code 1\)/);
+  const diagnostic = /Vorbereitungsschritt: git-fetch \(Exit-Code 1\)\. UTC: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ; Fehlerklasse: dns\./;
+  assert.match(gh.comments(), diagnostic);
+  const runsDir = join(dataDir, "runs");
+  const failedRun = join(runsDir, readdirSync(runsDir).find((f) => f.endsWith("__accept.json"))!);
+  const archived = JSON.parse(readFileSync(failedRun, "utf8"));
+  assert.equal(archived.phase, "accept");
+  assert.equal(archived.mode, "retry");
+  assert.equal(archived.runId, early.runId);
+  assert.equal(archived.result, null);
+  assert.match(archived.errTail, diagnostic);
+  assert.doesNotMatch(archived.errTail, /ROHE-FETCH-AUSGABE/);
   assert.match(gh.comments(), /Vorbereitung des Repos fehlgeschlagen/);
   assert.doesNotMatch(gh.comments(), /Bau fertig|ALTE-BAU-DIAGNOSE|ROHE-FETCH-AUSGABE/);
+
+  // Andere Stufe, nicht klassifizierbarer Fehler: der echte Exitcode bleibt erhalten.
+  await phase("accept", [], PR, "checkout");
+  assert.equal((await evaluate("accept", 42, "retry")).status, "failed");
+  assert.match(gh.comments(), /Vorbereitungsschritt: git-checkout \(Exit-Code 42\)\. UTC: .*; Fehlerklasse: unclassified\./);
+  assert.doesNotMatch(gh.comments(), /ROHE-CHECKOUT-AUSGABE/);
 
   // ---------- Abnahme: sieht die Szenarien nur lesend, prüft den gepushten Stand, meldet accepted ----------
   const accept = await phase("accept", [
@@ -192,6 +211,7 @@ exec "${gitPath}" "$@"
   for (const s of [SECRET_SCENARIO, "NUR-LESEND", `sha=${pushed}`, "VERIFY-GRUEN"]) assert.ok(accept.toolOutputs[0].includes(s), `${s}: ${accept.toolOutputs[0]}`);
   assert.ok(!accept.toolOutputs[0].includes("SCHREIBBAR"));
   assert.equal((await evaluate("accept")).status, "review");
+  assert.deepEqual(JSON.parse(readFileSync(failedRun, "utf8")), archived, "spätere Läufe löschen die archivierte Diagnose nicht");
   assert.ok(gh.labels().includes("factory:review"), gh.labels().join(","));
 
   assert.equal(JSON.parse(readFileSync(join(jobDir, "verify.json"), "utf8")).sha, pushed);
