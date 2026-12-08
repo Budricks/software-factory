@@ -1,0 +1,299 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const script = new URL('./studio-image-check.sh', import.meta.url).pathname;
+const commit = '0123456789abcdef0123456789abcdef01234567';
+const digest = `sha256:${'a'.repeat(64)}`;
+const ref = `factory30-candidate@${digest}`;
+
+const validChecks = {
+  version: 1,
+  checks: [
+    { name: 'node-version', argv: ['node', '--version'], output_contains: 'v22' },
+    { name: 'kein-schreibzugriff', argv: ['touch', '/etc/x'], exit_code: 1 },
+  ],
+};
+
+type Env = Record<string, string>;
+
+// Simuliertes docker: protokolliert jeden Aufruf, startet nie eine echte Laufzeit.
+// Container heißen ctr-1, ctr-2, …; EXIT_<n>/OUT_<n> steuern Exitcode und Ausgabe.
+const dockerMock = `[[ "$1 $2" == '--context colima-factory' ]] || exit 99; shift 2
+printf 'docker %s\\n' "$*" >> "$TRACE"
+case "$1" in
+  image)
+    [[ "$2 $3 $4" == 'inspect --format {{json .}}' ]] || exit 98
+    [[ -z "\${INSPECT_FAIL:-}" ]] || exit 1
+    jq -cn --arg id "\${IMAGE_ID:-sha256:${'b'.repeat(64)}}" --argjson rd "\${REPO_DIGESTS:-[\\"factory30-candidate@${digest}\\"]}" \\
+      --arg os "\${IMAGE_OS:-linux}" --arg arch "\${IMAGE_ARCH:-arm64}" \\
+      '{Id: $id, RepoDigests: $rd, Os: $os, Architecture: $arch, Config: {Env: ["GEHEIM=nie-ausgeben"]}}';;
+  create)
+    n=$(cat "$TRACE.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$TRACE.n"; echo "ctr-$n";;
+  start)
+    [[ "\${FAIL_START:-}" != "$2" ]] || exit 1
+    if [[ "\${TERM_AT:-}" == "$2" ]]; then kill -"\${SIGNAL:-TERM}" "$PPID"; fi;;
+  container)
+    v="EXIT_\${!##ctr-}"; s="STATE_\${!##ctr-}"; echo "\${!s:-exited} \${!v:-0}";;
+  logs)
+    v="OUT_\${!##ctr-}"; printf '%s' "\${!v:-v22.1.0}";;
+  ps) printf '%s\\n' \${LEFTOVER:-};;
+  rm|kill) ;;
+  *) exit 97;;
+esac`;
+
+function fixture(t: { after: (fn: () => void) => void }, overrides: Env = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'studio-image-check-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const mock = (name: string, code: string) => writeFileSync(join(bin, name), `#!/bin/bash\nset -eu\n${code}\n`, { mode: 0o700 });
+  mock('git', `printf 'git %s\\n' "$*" >> "$TRACE"
+case "$3 \${4:-}" in
+  'rev-parse HEAD') echo "$TEST_COMMIT";;
+  'rev-parse --show-toplevel') echo "$REPO_TOP";;
+  'status '*) printf '%s' "\${DIRTY:-}";;
+  *) exit 9;;
+esac`);
+  mock('docker', dockerMock);
+  mock('sleep', ':');
+  mock('id', `[[ "$*" == -u ]] || exit 9; echo "\${OPERATOR_UID:-501}"`);
+  const repo = join(dir, 'repo');
+  mkdirSync(join(repo, 'checks'), { recursive: true });
+  const checksFile = join(repo, 'checks', '30.json');
+  writeFileSync(checksFile, JSON.stringify(validChecks));
+  const trace = join(dir, 'trace');
+  const out = join(dir, 'ergebnis');
+  return {
+    dir, checksFile, out,
+    writeChecks: (content: unknown) => writeFileSync(checksFile, typeof content === 'string' ? content : JSON.stringify(content)),
+    run(args: string[]) {
+      writeFileSync(trace, '');
+      rmSync(`${trace}.n`, { force: true });
+      const result = spawnSync('bash', [script, ...args], { encoding: 'utf8', env: {
+        ...process.env, PATH: `${bin}:${process.env.PATH}`, TRACE: trace, TEST_COMMIT: commit, REPO_TOP: repo, ...overrides,
+      } });
+      return { ...result, trace: readFileSync(trace, 'utf8') };
+    },
+  };
+}
+
+test('Shell-Syntax ist gültig (bash -n)', () => {
+  const result = spawnSync('bash', ['-n', script], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('Referenz nur mit Tag wird vor jedem Docker-Aufruf abgelehnt', (t) => {
+  for (const bad of ['factory30-candidate:latest', 'factory30-candidate', `factory30-candidate@sha256:${'a'.repeat(63)}`, `factory30-candidate@sha256:${'A'.repeat(64)}`]) {
+    const f = fixture(t);
+    const result = f.run([bad, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, bad);
+    assert.match(result.stderr, /Digest/);
+    assert.doesNotMatch(result.trace, /docker/);
+    assert.equal(existsSync(f.out), false);
+  }
+});
+
+test('gültiger Lauf schreibt result.json mit passender sha256 und ohne Umgebungswerte', (t) => {
+  const f = fixture(t, { EXIT_2: '1', OUT_2: 'touch: /etc/x: Read-only file system' });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const raw = readFileSync(join(f.out, 'result.json'));
+  const sum = readFileSync(join(f.out, 'result.json.sha256'), 'utf8');
+  assert.equal(sum, `${createHash('sha256').update(raw).digest('hex')}  result.json\n`);
+  const json = JSON.parse(raw.toString());
+  assert.equal(json.digest, digest);
+  assert.equal(json.image, ref);
+  assert.equal(json.platform, 'linux/arm64');
+  assert.equal(json.script_commit, commit);
+  assert.match(json.timestamp, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  assert.equal(json.checks_file.path, 'checks/30.json');
+  assert.equal(json.checks_file.sha256, createHash('sha256').update(readFileSync(f.checksFile)).digest('hex'));
+  assert.equal(json.result, 'pass');
+  assert.deepEqual(json.checks, [
+    { name: 'node-version', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
+    { name: 'kein-schreibzugriff', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
+  ]);
+  assert.doesNotMatch(raw.toString(), /GEHEIM|PATH|HOME/);
+  assert.match(result.stdout, /Ergebnis: grün/);
+});
+
+test('jeder Containerlauf ist abgeschottet, ohne Socket- oder Host-Mounts', (t) => {
+  const f = fixture(t, { EXIT_2: '1' });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const creates = result.trace.split('\n').filter((line) => line.startsWith('docker create '));
+  assert.equal(creates.length, 2);
+  for (const line of creates) {
+    for (const flag of ['--network none', '--user 65532:65532', '--read-only', '--tmpfs /tmp:', '--cap-drop ALL',
+      '--security-opt no-new-privileges', '--memory 512m', '--memory-swap 512m', '--pids-limit 256', '--pull never',
+      '--platform linux/arm64', '--label com.budricks.studio-image-check=']) {
+      assert.ok(line.includes(flag), `${flag} fehlt in: ${line}`);
+    }
+    assert.doesNotMatch(line, /(^| )(-v|--volume|--mount|--volumes-from|--device|--privileged|--env-file|-e|--env|-p|--publish|--network host|--pid|--ipc host)( |=|$)/);
+    assert.doesNotMatch(line, /docker\.sock|\/var\/run|colima/);
+  }
+  assert.match(creates[0], new RegExp(`--entrypoint node ${ref} --version$`));
+  assert.match(creates[1], new RegExp(`--entrypoint touch ${ref} /etc/x$`));
+  // Rückbau: jeder eigene Container wird entfernt, nie prune.
+  assert.match(result.trace, /docker rm -f ctr-1\n/);
+  assert.match(result.trace, /docker rm -f ctr-2\n/);
+  assert.doesNotMatch(result.trace, /prune/);
+});
+
+function assertNoContainer(result: { status: number | null; trace: string }, out: string) {
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.trace, /docker (create|start|run)/);
+  assert.equal(existsSync(out), false);
+}
+
+test('Digest-Abweichung bricht vor dem Containerlauf ab', (t) => {
+  const other = `sha256:${'c'.repeat(64)}`;
+  for (const env of [
+    { REPO_DIGESTS: `["factory30-candidate@${other}"]` },
+    { REPO_DIGESTS: `["anderes-abbild@${digest}"]` },
+    { REPO_DIGESTS: '[]' },
+  ]) {
+    const f = fixture(t, env);
+    const result = f.run([ref, f.checksFile, f.out]);
+    assertNoContainer(result, f.out);
+    assert.match(result.stderr, /Digest/);
+  }
+  // Lokal gebautes Abbild ohne Registry-Digest: die Abbild-ID ist der Digest.
+  const local = fixture(t, { REPO_DIGESTS: '[]', IMAGE_ID: digest, EXIT_2: '1' });
+  assert.equal(local.run([ref, local.checksFile, local.out]).status, 0);
+});
+
+test('Plattform-Abweichung bricht vor dem Containerlauf ab', (t) => {
+  for (const env of [{ IMAGE_ARCH: 'amd64' }, { IMAGE_OS: 'windows' }]) {
+    const f = fixture(t, env);
+    const result = f.run([ref, f.checksFile, f.out]);
+    assertNoContainer(result, f.out);
+    assert.match(result.stderr, /Plattform/);
+  }
+});
+
+test('ungültige Prüfdatei bricht vor jedem Docker-Aufruf ab', (t) => {
+  const check = { name: 'ok', argv: ['true'] };
+  const invalid: unknown[] = [
+    'kein json',
+    [],
+    { version: 2, checks: [check] },
+    { version: 1, checks: [] },
+    { version: 1, checks: [check], extra: 1 },
+    { version: 1, checks: [{ argv: ['true'] }] },
+    { version: 1, checks: [{ name: '', argv: ['true'] }] },
+    { version: 1, checks: [{ name: 'a b', argv: ['true'] }] },
+    { version: 1, checks: [check, check] },
+    { version: 1, checks: [{ name: 'x' }] },
+    { version: 1, checks: [{ name: 'x', argv: [] }] },
+    { version: 1, checks: [{ name: 'x', argv: 'sh -c true' }] },
+    { version: 1, checks: [{ name: 'x', argv: ['true', 1] }] },
+    { version: 1, checks: [{ name: 'x', argv: ['--privileged'] }] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], exit_code: 256 }] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], exit_code: '0' }] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], output_contains: '' }] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], timeout_seconds: 0 }] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], timeout_seconds: 601 }] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], unbekannt: true }] },
+  ];
+  for (const content of invalid) {
+    const f = fixture(t);
+    f.writeChecks(content);
+    const result = f.run([ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, JSON.stringify(content));
+    assert.match(result.stderr, /Prüfdatei/, JSON.stringify(content));
+    assert.doesNotMatch(result.trace, /docker/, JSON.stringify(content));
+    assert.equal(existsSync(f.out), false);
+  }
+});
+
+test('Rückbau nach Abbruch entfernt nur eigene, gekennzeichnete Container und nie per prune', (t) => {
+  for (const [env, status] of [
+    [{ TERM_AT: 'ctr-2', SIGNAL: 'TERM' }, 143],
+    [{ TERM_AT: 'ctr-2', SIGNAL: 'INT' }, 130],
+    [{ FAIL_START: 'ctr-2' }, 1],
+  ] as const) {
+    const f = fixture(t, { ...env, LEFTOVER: 'ctr-9' });
+    const result = f.run([ref, f.checksFile, f.out]);
+    assert.equal(result.status, status, JSON.stringify(env));
+    const label = result.trace.match(/--label (com\.budricks\.studio-image-check=[0-9a-f]{16}) /)![1];
+    // Erster Check regulär entfernt; nach dem Abbruch: gemerkter Container plus Label-Treffer dieses Laufs.
+    assert.match(result.trace, new RegExp(`docker rm -f ctr-1\\n[\\s\\S]*docker ps -aq --filter label=${label}\\ndocker rm -f ctr-2\\ndocker rm -f ctr-9\\n$`));
+    assert.doesNotMatch(result.trace, /prune|docker rm -f (?!ctr-)/);
+    assert.equal(existsSync(f.out), false, 'kein halbes Ergebnis');
+  }
+});
+
+test('nicht erfüllter Check macht das Ergebnis rot, result.json bleibt als Beleg', (t) => {
+  const f = fixture(t, { EXIT_2: '0', OUT_1: 'v20.0.0' });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /Ergebnis: rot/);
+  const json = JSON.parse(readFileSync(join(f.out, 'result.json'), 'utf8'));
+  assert.equal(json.result, 'fail');
+  assert.deepEqual(json.checks.map((c: { result: string; exit_code: number }) => [c.result, c.exit_code]), [['fail', 0], ['fail', 0]]);
+  assert.ok(existsSync(join(f.out, 'result.json.sha256')));
+});
+
+test('lange Ausgabe wird gekürzt; Zeitüberschreitung wird beendet und ist rot', (t) => {
+  const f = fixture(t, { OUT_1: `v22${'x'.repeat(5000)}`, STATE_2: 'running' });
+  f.writeChecks({ version: 1, checks: [
+    { name: 'lang', argv: ['node', '--version'], output_contains: 'v22' },
+    { name: 'haengt', argv: ['sleep', '9999'], timeout_seconds: 1 },
+  ] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 1);
+  assert.match(result.trace, /docker kill ctr-2\n/);
+  const [lang, haengt] = JSON.parse(readFileSync(join(f.out, 'result.json'), 'utf8')).checks;
+  assert.equal(lang.result, 'pass');
+  assert.equal(lang.output.length, 4000);
+  assert.equal(lang.output_truncated, true);
+  assert.equal(haengt.result, 'fail');
+  assert.equal(haengt.exit_code, null);
+  assert.equal(haengt.timed_out, true);
+});
+
+test('argv bleibt Argumentliste: Leerzeichen und Zeilenumbrüche werden nicht zerlegt', (t) => {
+  const f = fixture(t);
+  f.writeChecks({ version: 1, checks: [{ name: 'argv', argv: ['sh', '-c', 'echo a b\necho c'] }] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.trace, new RegExp(`--entrypoint sh ${ref} -c echo a b\\necho c\\n`));
+});
+
+test('Ergebnisordner muss frisch sein; Prüfdatei und Skript müssen eingecheckt sein', (t) => {
+  const exists = fixture(t);
+  mkdirSync(exists.out);
+  writeFileSync(join(exists.out, 'alt'), 'bleibt');
+  const r1 = exists.run([ref, exists.checksFile, exists.out]);
+  assert.notEqual(r1.status, 0);
+  assert.match(r1.stderr, /frisch/);
+  assert.equal(readFileSync(join(exists.out, 'alt'), 'utf8'), 'bleibt');
+  assert.doesNotMatch(r1.trace, /docker/);
+
+  const dirty = fixture(t, { DIRTY: ' M checks/30.json\n' });
+  const r2 = dirty.run([ref, dirty.checksFile, dirty.out]);
+  assert.notEqual(r2.status, 0);
+  assert.match(r2.stderr, /Commit/);
+  assert.doesNotMatch(r2.trace, /docker/);
+
+  // UID-Trennung: Betreiber und Prüf-UID dürfen nicht übereinstimmen.
+  const same = fixture(t, { OPERATOR_UID: '65532' });
+  const r4 = same.run([ref, same.checksFile, same.out]);
+  assert.notEqual(r4.status, 0);
+  assert.match(r4.stderr, /UID/);
+  assert.doesNotMatch(r4.trace, /docker/);
+
+  const outside = fixture(t);
+  const foreign = join(outside.dir, 'fremd.json');
+  writeFileSync(foreign, JSON.stringify(validChecks));
+  const r3 = outside.run([ref, foreign, outside.out]);
+  assert.notEqual(r3.status, 0);
+  assert.match(r3.stderr, /nicht im Repo/);
+  assert.doesNotMatch(r3.trace, /docker/);
+});
