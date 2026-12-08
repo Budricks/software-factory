@@ -1,0 +1,149 @@
+// Runbook docs/studio-image-check.md und Abnahme-Hinweis (#37/#41): Beispiel-Prüfdatei und Kommentar-Bau aus dem Runbook
+// laufen gegen das echte Skript bzw. den echten Hilfsbefehl (docker, git und gh simuliert); kein Runner-Code ruft das Studio-Skript auf.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const root = new URL('..', import.meta.url).pathname;
+const runbook = readFileSync(join(root, 'docs', 'studio-image-check.md'), 'utf8');
+const script = join(root, 'scripts', 'studio-image-check.sh');
+const helper = join(root, 'image', 'bin', 'factory-image-check');
+const marker = '<!-- software-factory:image-check -->';
+const commit = '0123456789abcdef0123456789abcdef01234567';
+const digest = `sha256:${'a'.repeat(64)}`;
+const ref = `factory30-candidate@${digest}`;
+
+const blocks = (lang: string) =>
+  [...runbook.matchAll(new RegExp('^```' + lang + '\\n([\\s\\S]*?)^```$', 'gm'))].map((m) => m[1]);
+
+function exampleChecks(): { version: number; checks: Record<string, unknown>[] } {
+  const found = blocks('json').map((b) => { try { return JSON.parse(b); } catch { return null; } })
+    .filter((j) => j && j.version === 1 && Array.isArray(j.checks));
+  assert.equal(found.length, 1, 'genau eine Beispiel-Prüfdatei (```json mit version 1) im Runbook');
+  return found[0];
+}
+
+// Lässt das echte Studio-Skript mit der Beispiel-Prüfdatei laufen; docker, git und id sind simuliert.
+// Container ctr-<n> gehört zu Check n; Negativfälle (expect "fail") scheitern mit Exit 1.
+function runExample(t: { after: (fn: () => void) => void }) {
+  const dir = mkdtempSync(join(tmpdir(), 'studio-image-check-runbook-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin'), repo = join(dir, 'repo'), out = join(dir, 'ergebnis');
+  mkdirSync(bin);
+  mkdirSync(join(repo, 'checks'), { recursive: true });
+  const spec = exampleChecks();
+  const checksFile = join(repo, 'checks', '30.json');
+  writeFileSync(checksFile, JSON.stringify(spec, null, 2) + '\n');
+  const failing = spec.checks.map((c, i) => (c.expect === 'fail' && !c.builtin ? i + 1 : 0)).filter(Boolean);
+  const mock = (name: string, code: string) => writeFileSync(join(bin, name), `#!/bin/bash\nset -eu\n${code}\n`, { mode: 0o700 });
+  mock('git', `case "$3 \${4:-}" in
+  'rev-parse HEAD') echo ${commit};;
+  'rev-parse --show-toplevel') echo '${repo}';;
+  'status '*) ;;
+  *) exit 9;;
+esac`);
+  mock('docker', `[[ "$1 $2" == '--context colima-factory' ]] || exit 99; shift 2
+printf 'docker %s\\n' "$*" >> '${dir}/trace'
+case "$1" in
+  image)
+    [[ "$5" == '${ref}' ]] || { echo "No such image: $5" >&2; exit 1; }
+    echo '{"Id":"sha256:${'b'.repeat(64)}","RepoDigests":["${ref}"],"Os":"linux","Architecture":"arm64"}';;
+  create) n=$(cat '${dir}/n' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '${dir}/n'; echo "ctr-$n";;
+  container) case " ${failing.join(' ')} " in *" \${!##ctr-} "*) echo 'exited 1';; *) echo 'exited 0';; esac;;
+  logs) printf 'v22.1.0\\nRead-only file system\\n';;
+  start|rm|kill|ps) ;;
+  *) exit 97;;
+esac`);
+  mock('sleep', ':');
+  mock('id', 'echo 501');
+  writeFileSync(join(dir, 'trace'), '');
+  const result = spawnSync('bash', [script, ref, checksFile, out], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  return { ...result, dir, out, spec, trace: readFileSync(join(dir, 'trace'), 'utf8') };
+}
+
+test('Beispiel-Prüfdatei im Runbook hat Positiv- und Negativfälle und wird vom Skript akzeptiert', (t) => {
+  const r = runExample(t);
+  assert.ok(r.spec.checks.some((c) => !c.builtin && (c.expect ?? 'pass') === 'pass'), 'mindestens ein Positivfall');
+  assert.ok(r.spec.checks.some((c) => c.expect === 'fail' && !c.builtin), 'mindestens ein Negativfall im Container');
+  assert.ok(r.spec.checks.some((c) => c.builtin === 'wrong-digest'), 'eingebauter Negativfall falscher Digest');
+  assert.equal(r.status, 0, r.stderr);
+  const json = JSON.parse(readFileSync(join(r.out, 'result.json'), 'utf8'));
+  assert.equal(json.result, 'pass');
+  assert.deepEqual(json.checks.map((c: { name: string }) => c.name), r.spec.checks.map((c) => c.name));
+  assert.match(r.trace, /docker create /);
+});
+
+test('Kommentar-Bau aus dem Runbook ergibt einen Beleg, den factory-image-check als grün auswertet', (t) => {
+  const r = runExample(t);
+  assert.equal(r.status, 0, r.stderr);
+  const build = blocks('bash').filter((b) => b.includes(marker));
+  assert.equal(build.length, 1, 'genau ein Bash-Block baut den Kommentar mit der Marke');
+  assert.doesNotMatch(build[0], /\bgh\b/, 'Kommentar-Bau und Posten sind getrennte Schritte');
+  const made = spawnSync('bash', ['-euo', 'pipefail', '-c', build[0]], { cwd: r.dir, encoding: 'utf8', env: { ...process.env, OUT: r.out } });
+  assert.equal(made.status, 0, made.stderr);
+  const body = readFileSync(join(r.out, 'kommentar.md'), 'utf8');
+  assert.equal(body.split('\n')[0], marker, 'Marke auf eigener erster Zeile');
+
+  writeFileSync(join(r.dir, 'comments.json'), JSON.stringify([{ id: 1, user: { login: 'Budricks' }, body, created_at: '2026-12-08T11:00:00Z' }]));
+  writeFileSync(join(r.dir, 'gh'), `#!/bin/bash
+set -eu
+case "$*" in
+  'api repos/Budricks/software-factory/issues/30') echo '{"body":"Abbild \`${ref}\` (linux/arm64) prüfen."}';;
+  'api --paginate repos/Budricks/software-factory/issues/30/comments') cat '${r.dir}/comments.json';;
+  'api repos/Budricks/software-factory') echo '{"owner":{"login":"Budricks"},"default_branch":"main"}';;
+  'api repos/Budricks/software-factory/compare/main...${commit}') echo '{"status":"behind"}';;
+  *) echo "unerwarteter gh-Aufruf: $*" >&2; exit 97;;
+esac`, { mode: 0o700 });
+  const check = spawnSync('bash', [helper, '30', '--repo', 'Budricks/software-factory'], { encoding: 'utf8',
+    env: { ...process.env, PATH: `${r.dir}:${process.env.PATH}` } });
+  assert.equal(check.status, 0, check.stdout + check.stderr);
+  assert.match(check.stdout, /Image-Check grün/);
+});
+
+test('Runbook nennt Voraussetzungen, Befehle, Rückbau, Kommentar-Format und was nie gepostet wird', () => {
+  for (const needed of ['colima-factory', '`jq`', 'bash scripts/studio-image-check.sh', 'result.json.sha256', marker,
+    'factory-image-check', 'gh issue comment']) {
+    assert.ok(runbook.includes(needed), needed);
+  }
+  assert.match(runbook, /^## .*Rückbau/m);
+  const never = runbook.split(/^## /m).find((s) => /^Was nie gepostet wird/.test(s));
+  assert.ok(never, 'Abschnitt „Was nie gepostet wird“');
+  for (const item of [/Umgebungswerte/, /Schlüssel/, /rohe Logs/i]) assert.match(never!, item);
+  // Grenzen aus der Spec
+  assert.match(runbook, /kein Einstiegspunkt des Runners/);
+  for (const item of [/Caddy/, /Colima-Konfiguration/, /laufende(n)? Container/, /prune/]) assert.match(runbook, item);
+});
+
+test('Abnahme-Anweisungen verweisen auf factory-image-check; fehlender oder ungültiger Beleg zählt nie grün', () => {
+  const sections: [string, string][] = [
+    ['playbooks/factory.md', readFileSync(join(root, 'playbooks', 'factory.md'), 'utf8').split('## Phase „Abnahme"')[1]?.split(/^## /m)[0] ?? ''],
+    ['workflows/pocock/playbook.md', readFileSync(join(root, 'workflows', 'pocock', 'playbook.md'), 'utf8').split('## Phase „Abnahme"')[1]?.split(/^## /m)[0] ?? ''],
+    ['image/openai/accept.md', readFileSync(join(root, 'image', 'openai', 'accept.md'), 'utf8')],
+  ];
+  for (const [file, text] of sections) {
+    assert.match(text, /`factory-image-check \$ISSUE`/, file);
+    assert.match(text, /fehlt der Beleg oder ist er ungültig[^.]*nicht bestanden/i, file);
+    assert.match(text, /nie (als )?(bestanden|grün)/i, file);
+  }
+});
+
+// Runner, Job-Image, Deploy und Agenten-Anweisungen: nur Kommentare dürfen das Studio-Skript erwähnen.
+test('kein Runner-Code und keine Agenten-Anweisung ruft das Studio-Skript auf', () => {
+  const files: string[] = [];
+  const walk = (p: string) => {
+    if (statSync(p).isDirectory()) { for (const e of readdirSync(p)) if (e !== 'node_modules') walk(join(p, e)); }
+    else files.push(p);
+  };
+  for (const p of ['runner', 'image', 'deploy', 'playbooks', 'workflows', '.factory', 'setup.sh']) walk(join(root, p));
+  const rel = files.map((f) => relative(root, f));
+  for (const must of ['runner/main.ts', 'image/entrypoint.sh', 'image/bin/factory-image-check', 'deploy/software-factory.service', 'playbooks/factory.md']) {
+    assert.ok(rel.includes(must), `${must} wird durchsucht`);
+  }
+  const hits = files.flatMap((f) => readFileSync(f, 'utf8').split('\n')
+    .filter((line) => /studio-image-check\.sh/.test(line) && !/^\s*(#|\/\/)/.test(line))
+    .map((line) => `${relative(root, f)}: ${line.trim()}`));
+  assert.deepEqual(hits, []);
+});
