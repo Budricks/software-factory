@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
-  countPreviewExit, previewGaveUpText, previewPhase, previewRecordFor, previewRemovalReason, previewSlots, type PreviewState,
+  countPreviewExit, previewDisabledBySetup, previewGaveUpText, previewPhase, previewRecordFor, previewRemovalReason, previewSlots, type PreviewState,
 } from "./preview.ts";
 
 const now = Date.parse("2026-12-07T07:00:00Z");
@@ -74,4 +78,54 @@ test("Phasenmarke wird nur aus bekannten Werten gelesen", () => {
   assert.equal(previewPhase("start"), "Start");
   assert.equal(previewPhase("beliebiger Inhalt"), undefined);
   assert.equal(previewPhase(null), undefined);
+});
+
+// ---------- Ausdrücklich keine Vorschau (#46) ----------
+
+test("setup.json: nur ausdrücklich leeres oder false gesetztes preview schaltet die Vorschau ab", () => {
+  assert.equal(previewDisabledBySetup('{"preview": ""}'), true);
+  assert.equal(previewDisabledBySetup('{"install": "true", "preview": false}'), true);
+  // Fehlender Schlüssel oder fehlende Datei: npm-Standard wie bisher
+  assert.equal(previewDisabledBySetup('{"install": "pip install -r requirements.txt"}'), false);
+  assert.equal(previewDisabledBySetup(null), false);
+  assert.equal(previewDisabledBySetup('{"preview": "npm start"}'), false);
+  // Fremder Inhalt: ungültig oder unerwartet geformt zählt wie ein fehlender Schlüssel
+  assert.equal(previewDisabledBySetup("{kaputt"), false);
+  assert.equal(previewDisabledBySetup('""'), false);
+  assert.equal(previewDisabledBySetup('[{"preview": ""}]'), false);
+  assert.equal(previewDisabledBySetup('{"preview": null}'), false);
+  assert.equal(previewDisabledBySetup('{"preview": 0}'), false);
+});
+
+const PREVIEW_SH = join(import.meta.dirname, "..", "image", "preview.sh");
+function runPreviewSh(setup: string | null) {
+  const app = mkdtempSync(join(tmpdir(), "sf-preview-sh-"));
+  if (setup !== null) { mkdirSync(join(app, ".factory")); writeFileSync(join(app, ".factory", "setup.json"), setup); }
+  return spawnSync(PREVIEW_SH, [], { env: { ...process.env, PREVIEW_APP_DIR: app }, encoding: "utf8", timeout: 60_000 });
+}
+
+test("preview.sh: \"\" und false enden ohne Installation und Start, statt auf den npm-Standard zurückzufallen", () => {
+  for (const setup of ['{"install": "echo INSTALLIERT", "preview": ""}', '{"install": "echo INSTALLIERT", "preview": false}']) {
+    const r = runPreviewSh(setup);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /keine Vorschau vorgesehen/);
+    assert.doesNotMatch(r.stdout, /INSTALLIERT|npm/);
+  }
+});
+
+test("preview.sh: gesetzter Befehl startet, fehlender Schlüssel fällt wie bisher auf den npm-Standard zurück", () => {
+  const set = runPreviewSh('{"install": "true", "preview": "echo GESTARTET"}');
+  assert.equal(set.status, 0, set.stderr);
+  assert.match(set.stdout, /GESTARTET/);
+  const missing = runPreviewSh('{"install": "true"}');
+  assert.match(missing.stdout, /\[preview\] Start: npm run build/);
+  const broken = runPreviewSh("{kaputt");
+  assert.match(broken.stdout, /\[preview\] Installation: npm ci/);
+});
+
+test("„Keine Vorschau vorgesehen“ bleibt nur für dieselbe PR-Nummer und denselben SHA gemerkt", () => {
+  const stored = JSON.parse(JSON.stringify({ pr: 156, sha: "abc", counted: [], gaveUp: false, disabled: true }));
+  assert.equal(previewRecordFor(stored, pr).disabled, true);
+  assert.deepEqual(previewRecordFor(stored, { number: 156, sha: "def" }), { pr: 156, sha: "def", counted: [], gaveUp: false });
+  assert.deepEqual(previewRecordFor({ ...stored, disabled: "ja" }, pr), { pr: 156, sha: "abc", counted: [], gaveUp: false });
 });

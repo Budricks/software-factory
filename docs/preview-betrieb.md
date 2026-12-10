@@ -39,6 +39,24 @@ Eine Vorschau, deren App-Container immer wieder endet, wird nicht mehr endlos ne
 - **Phase:** `image/preview.sh` schreibt `install` bzw. `start` nach `/factory-status/phase` (auf dem Server `<dataDir>/previews/<container>/status/phase`). Der Runner liest nur diese beiden Werte; fehlt die Marke (z. B. älteres Image), entfällt die Phase im Text.
 - **Zurücksetzen:** Ein neuer PR-Head-SHA (neuer Commit) oder eine andere PR-Nummer setzt den Zähler automatisch zurück. Hat das Issue in der Review-Phase keinen offenen PR mehr oder ist es erledigt, wird der Zustand gelöscht; ein später geöffneter PR beginnt bei null. Sonst setzt nichts den Zähler zurück, auch kein Runner-Neustart.
 
+## Ausdrücklich keine Vorschau: `preview: ""` oder `false` (#46)
+
+Ein Projekt ohne Web-App (z. B. ein Python-Repo ohne `package.json`) erklärt in seiner `.factory/setup.json`:
+
+```json
+{ "preview": "" }
+```
+
+oder `{ "preview": false }`. Dann gilt:
+
+- **Geprüft wird der PR-Head:** Der Runner klont wie bisher genau den abgefragten PR-Head-SHA (der Klon bricht ab, wenn der Checkout nicht passt), liest daraus `.factory/setup.json` und startet **vor** dem App-Start keinen App-Container. Das Klon-Verzeichnis wird sofort wieder gelöscht. Es entsteht kein Absturz und damit kein Versuch im Sinne der Versuchsgrenze.
+- **Kommentar:** Der Vorschau-Kommentar im PR (Marke `<!-- software-factory:preview -->`) sagt „Für dieses Projekt ist keine Vorschau vorgesehen.“ Ein bestehender Kommentar (z. B. mit altem Link) wird aktualisiert, sonst wird einer angelegt. Wahl Kommentar statt Schweigen: So sieht man im PR, warum es keinen Link gibt.
+- **Protokoll:** einmal `preview:keine-vorschau` mit `repo`, `issue`, `pr`, `sha`. Der Inhalt der setup.json wird nie protokolliert.
+- **Gemerkt je SHA:** Das Ergebnis steht als `"disabled": true` in der Zustandsdatei (siehe unten). Weitere Abgleiche für denselben PR und SHA klonen nicht erneut, legen keinen Kommentar an und ändern ihn nicht, auch nach einem Runner-Neustart. Der Zustand belegt keinen Slot.
+- **Neuer Commit prüft erneut:** Setzt ein neuer SHA `preview` wieder auf einen Befehl oder entfernt den Schlüssel, startet die Vorschau normal.
+- **Abwärtskompatibel:** Fehlt der Schlüssel oder die Datei, ist das JSON ungültig oder `preview` ein anderer Wert, bleibt es beim npm-Standard (`npm ci`, `npm run build && npm run start`). Nur genau `""` und `false` schalten ab.
+- **Startskript:** Auch `image/preview.sh` fällt bei `""`/`false` nicht mehr auf den npm-Standard zurück, sondern endet ohne Installation und Start (Exitcode 0). Das greift nur, falls ein App-Container doch gestartet wird (z. B. älterer Runner).
+
 ### Zustandsdatei
 
 Je Issue eine JSON-Datei unter `<dataDir>/state/` (Standard `/var/lib/software-factory/state/`):
@@ -47,6 +65,8 @@ Je Issue eine JSON-Datei unter `<dataDir>/state/` (Standard `/var/lib/software-f
 <owner>__<repo>__<issue>.preview.json   (Schreibweise wie in der Konfiguration, z. B. Budricks__hausverwaltung__451.preview.json)
 {"pr":156,"sha":"<head-sha>","counted":["<container-id>","<container-id>"],"gaveUp":true,"last":{"exitCode":1,"oomKilled":false,"phase":"Start"}}
 ```
+
+Bei „keine Vorschau vorgesehen“ zusätzlich `"disabled":true` (dann ohne gezählte Versuche). Löschen der Datei lässt den Runner die setup.json beim nächsten Abgleich erneut prüfen.
 
 Sie wird nur vom Runner geschrieben (atomar über eine `.tmp`-Datei) und braucht zum Lesen keinen GitHub-Zugriff.
 

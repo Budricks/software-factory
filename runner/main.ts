@@ -5,7 +5,7 @@
 
 import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
-  rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
+  lstatSync, rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
 import { join } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
@@ -18,7 +18,7 @@ import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
 import {
-  countPreviewExit, previewGaveUpText, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
+  countPreviewExit, PREVIEW_DISABLED_TEXT, previewDisabledBySetup, previewGaveUpText, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
 } from "./preview.ts";
 
@@ -824,8 +824,11 @@ const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", 
 
 const PREVIEW_MARK = `${MARK}preview -->`;
 
-/** `status` ersetzt den Hinweis „nicht verfügbar“ (z. B. beim Aufgeben); er legt keinen neuen Kommentar an. */
-async function syncPreviewNotice(repo: string, pr: number, link?: string, status?: string) {
+/**
+ * `status` ersetzt den Hinweis „nicht verfügbar“ (z. B. beim Aufgeben); er legt nur mit `create` einen neuen Kommentar an
+ * („keine Vorschau vorgesehen“, einmal je SHA).
+ */
+async function syncPreviewNotice(repo: string, pr: number, link?: string, status?: string, create = false) {
   const body = `${PREVIEW_MARK}\n### 🔍 Vorschau zum Durchklicken\n\n` + (link
     ? `${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die App kann noch bauen oder starten. Der Port kann sich ändern; verwende den aktuellen Link in diesem Kommentar._`
     : status ?? `_Die Vorschau ist derzeit nicht verfügbar. Die vorherige Adresse ist nicht mehr gültig._`);
@@ -833,7 +836,7 @@ async function syncPreviewNotice(repo: string, pr: number, link?: string, status
   const pages = JSON.parse(await gh(["api", `repos/${repo}/issues/${pr}/comments?per_page=100`, "--paginate", "--slurp"])) as
     { id: number; user: { login: string } | null; body: string }[][];
   const notices = pages.flat().filter((c) => FACTORY_LOGIN && c.user?.login === FACTORY_LOGIN && c.body.startsWith(PREVIEW_MARK));
-  if (notices.length === 0 && link) {
+  if (notices.length === 0 && (link || create)) {
     await gh(["pr", "comment", String(pr), "-R", repo, "--body-file", "-"], body);
   }
   for (const notice of notices) {
@@ -899,15 +902,26 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
   const all = await listPreviews();
   previews = all.filter((p) => p.repo === repo);
   const usedSlots = new Set(previewSlots(all));
+  const newlyDisabled = new Set<number>();
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
-    if (records.get(issueNr)?.gaveUp) continue; // Kein weiterer Versuch bis zum nächsten Commit, belegt keinen Slot.
+    const record = records.get(issueNr)!;
+    // Kein weiterer Versuch bzw. keine Vorschau vorgesehen bis zum nächsten Commit: kein Klon, belegt keinen Slot.
+    if (record.gaveUp || record.disabled) continue;
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
-    try { await startPreview(cfg, repo, issueNr, pr, slot); }
-    catch (e) { log("preview:error", { repo, issue: issueNr, pr: pr.number, error: String(e) }); }
+    try {
+      if (await startPreview(cfg, repo, issueNr, pr, slot) === "disabled") {
+        usedSlots.delete(slot);
+        const disabled = { ...record, disabled: true };
+        writePreviewState(cfg, repo, issueNr, disabled);
+        records.set(issueNr, disabled);
+        newlyDisabled.add(issueNr);
+        log("preview:keine-vorschau", { repo, issue: issueNr, pr: pr.number, sha: pr.sha });
+      }
+    } catch (e) { log("preview:error", { repo, issue: issueNr, pr: pr.number, error: String(e) }); }
   }
   const current = await listPreviews();
   const slots = previewSlots(current);
@@ -927,13 +941,15 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
     const p = current.find((p) => p.repo === repo && p.issue === issueNr && p.sha === pr.sha && p.status === "running");
     // Bei unbestätigten Routen keinen Link veröffentlichen, aber alte Links zurückziehen.
     const record = records.get(issueNr);
-    await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined,
-      record?.gaveUp ? previewGaveUpText(record) : undefined)
+    const status = record?.disabled ? PREVIEW_DISABLED_TEXT : record?.gaveUp ? previewGaveUpText(record) : undefined;
+    await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined, status, newlyDisabled.has(issueNr))
       .catch((e) => log("preview:notice-error", { repo, pr: pr.number, error: String(e) }));
   }
 }
 
-async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { number: number; sha: string }, slot: number) {
+/** Klont den PR-Head und startet die App; „disabled“, wenn dessen setup.json keine Vorschau vorsieht. */
+async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { number: number; sha: string }, slot: number):
+  Promise<"started" | "disabled"> {
   const name = `sf-preview-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issueNr}`;
   const image = await imageFor(cfg, repo);
 
@@ -956,7 +972,14 @@ async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { nu
       exit 1
     fi`], { GH_TOKEN: ghToken });
 
-  // 2. … und die App ohne jegliche Zugangsdaten starten
+  // 2. Sieht die setup.json genau dieses PR-Heads keine Vorschau vor, startet kein App-Container (vor dem Start, nicht erst
+  // durch einen Absturz). Fremder Inhalt: Kein Link-Verzeichnis, keine Links, begrenzt gelesen, nie protokolliert.
+  if (previewDisabledBySetup(readSetupJson(join(src, "app")))) {
+    rmSync(src, { recursive: true, force: true });
+    return "disabled";
+  }
+
+  // 3. … und die App ohne jegliche Zugangsdaten starten
   await docker(["run", "-d", "--name", name,
     "--label", "sf.preview=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issueNr}`,
     "--label", `sf.sha=${pr.sha}`, "--label", `sf.slot=${slot}`,
@@ -964,6 +987,13 @@ async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { nu
     "--memory", cfg.preview?.memory ?? "1500m", "--pids-limit", "2048",
     "-v", `${src}/app:/app`, "-v", `${src}/status:/factory-status`, "--entrypoint", "/factory/preview.sh", image]);
   log("preview:started", { repo, issue: issueNr, pr: pr.number, url: previewLink(cfg, slot) });
+  return "started";
+}
+
+/** `.factory/setup.json` eines Klons; ein Symlink als `.factory` zählt wie eine fehlende Datei. */
+function readSetupJson(app: string): string | null {
+  try { if (!lstatSync(join(app, ".factory")).isDirectory()) return null; } catch { return null; }
+  return readJobFile(join(app, ".factory", "setup.json"), 64_000);
 }
 
 // ---------- Verbesserungs-Lauf ----------

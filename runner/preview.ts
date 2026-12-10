@@ -27,9 +27,10 @@ export type PreviewExit = { id: string; exitCode: number; oomKilled: boolean; ph
 /**
  * Dauerhafter Vorschau-Zustand eines Issues (Datei unter dataDir/state). Gilt nur für genau diese PR-Nummer und
  * diesen Head-SHA; `counted` hält die IDs der bereits gezählten Container, damit jeder genau einmal zählt.
+ * `disabled`: Die setup.json dieses SHA sieht keine Vorschau vor (kein erneutes Klonen bis zum nächsten Commit).
  */
 export type PreviewRecord = {
-  pr: number; sha: string; counted: string[]; gaveUp: boolean;
+  pr: number; sha: string; counted: string[]; gaveUp: boolean; disabled?: boolean;
   last?: { exitCode: number; oomKilled: boolean; phase?: PreviewPhase };
 };
 
@@ -37,7 +38,8 @@ export type PreviewRecord = {
 export function previewRecordFor(stored: unknown, pr: { number: number; sha: string }): PreviewRecord {
   const s = stored as Partial<PreviewRecord> | null | undefined;
   if (s && typeof s === "object" && s.pr === pr.number && s.sha === pr.sha && Array.isArray(s.counted) &&
-    s.counted.every((id) => typeof id === "string") && typeof s.gaveUp === "boolean") {
+    s.counted.every((id) => typeof id === "string") && typeof s.gaveUp === "boolean" &&
+    (s.disabled === undefined || typeof s.disabled === "boolean")) {
     return s as PreviewRecord;
   }
   return { pr: pr.number, sha: pr.sha, counted: [], gaveUp: false };
@@ -58,6 +60,22 @@ export function previewGaveUpText(r: PreviewRecord): string {
   if (r.last?.phase) parts.push(`Phase: ${r.last.phase}`);
   parts.push(`nach ${r.counted.length} Versuchen`);
   return `Vorschau konnte nicht starten (${parts.join(", ")}). Kein weiterer Versuch bis zum nächsten Commit.`;
+}
+
+/**
+ * `.factory/setup.json` des PR-Heads (fremder Inhalt): Nur ein ausdrücklich leerer oder auf `false` gesetzter
+ * Schlüssel `preview` heißt „keine Vorschau vorgesehen“. Fehlt die Datei oder der Schlüssel, ist das JSON ungültig
+ * oder anders geformt, bleibt es beim npm-Standard.
+ */
+export const PREVIEW_DISABLED_TEXT = "Für dieses Projekt ist keine Vorschau vorgesehen.";
+
+export function previewDisabledBySetup(raw: string | null): boolean {
+  if (raw === null) return false;
+  let setup: unknown;
+  try { setup = JSON.parse(raw); } catch { return false; }
+  if (!setup || typeof setup !== "object" || Array.isArray(setup) || !Object.hasOwn(setup, "preview")) return false;
+  const value = (setup as { preview: unknown }).preview;
+  return value === "" || value === false;
 }
 
 /** Phasenmarke von image/preview.sh: nur bekannte Werte, alles andere gilt als unbestimmt. */

@@ -406,6 +406,116 @@ test("Abgestürzte Vorschau wird nach zwei Versuchen je SHA aufgegeben, gemeldet
   assert.equal(existsSync(stateFile), false);
 });
 
+test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container, Hinweis einmal, gemerkt je SHA", async (t) => {
+  t.after(() => { respond = null; });
+  calls.length = 0;
+  const config = cfg({ preview: { host: "studio.test", password: "dummy", max: 1 } });
+  const review = { ...issue([]), labels: [{ name: "factory:review" }] };
+  const marker = "<!-- software-factory:preview -->";
+  const comments: { id: number; user: { login: string }; body: string }[] = [];
+  type Fake = { id: string; sha: string; status: string };
+  const containers = new Map<string, Fake>();
+  const name = "sf-preview-a-b-7";
+  let head = "abc";
+  // Inhalt der setup.json im geklonten PR-Head; null = Datei fehlt. Der Fremdinhalt darf nirgends im Protokoll landen.
+  let setup: string | null = '{"install": "FREMDER-INHALT", "preview": ""}';
+  let created = 0;
+  const routes: number[][] = [];
+  respond = (cmd) => {
+    if (cmd[0] === "gh") {
+      if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify([{ number: 156, headRefOid: head }]) };
+      if (cmd[1] === "pr" && cmd[2] === "comment") { comments.push({ id: 20 + comments.length, user: { login: "alex" }, body: "" }); return { out: "" }; }
+      if (cmd[2] === "repos/a/b/issues/156/comments?per_page=100") return { out: JSON.stringify([comments]) };
+      if (cmd.includes("PATCH")) return { out: "" };
+      if (cmd[1] === "auth") return { out: "synthetisch" };
+      return { out: "", code: 1 };
+    }
+    if (cmd[1] === "ps") return { out: [...containers.keys()].join("\n") };
+    if (cmd[1] === "inspect") {
+      const p = containers.get(cmd.at(-1)!)!;
+      return { out: [JSON.stringify(p.id), JSON.stringify({ "sf.repo": "a/b", "sf.issue": "7", "sf.sha": p.sha, "sf.slot": "1" }),
+        JSON.stringify({ Running: p.status === "running", Status: p.status, FinishedAt: "", ExitCode: 0, OOMKilled: false })].join("\t") };
+    }
+    if (cmd[1] === "rm") containers.delete(cmd.at(-1)!);
+    if (cmd[1] === "run" && cmd.includes("--rm")) { // Klon des PR-Heads in das gemountete Verzeichnis
+      const src = cmd.find((a) => a.endsWith(":/src"))!.slice(0, -":/src".length);
+      if (setup !== null) {
+        mkdirSync(join(src, "app", ".factory"), { recursive: true });
+        writeFileSync(join(src, "app", ".factory", "setup.json"), setup);
+      }
+    }
+    if (cmd[1] === "run" && cmd.includes("--name")) {
+      const sha = cmd.find((a) => a.startsWith("sf.sha="))!.slice(7);
+      containers.set(name, { id: `c${++created}`, sha, status: "running" });
+    }
+    return { out: "" };
+  };
+  const logs: string[] = [];
+  const poll = async () => {
+    const orig = console.log;
+    console.log = (s: string) => logs.push(String(s));
+    try { await syncPreviews(config, "a/b", [review], async (_cfg, slots) => { routes.push(slots); }); }
+    finally { console.log = orig; }
+  };
+  const clones = () => calls.filter(({ cmd }) => cmd[1] === "run" && cmd.includes("--rm") && cmd.some((a) => a.endsWith(":/src")));
+  const runs = () => calls.filter(({ cmd }) => cmd[1] === "run" && cmd.includes("--name")).length;
+  const patches = () => calls.filter(({ cmd }) => cmd.includes("PATCH"));
+  const lastBody = () => JSON.parse(patches().at(-1)!.stdin).body;
+  const stateFile = join(config.dataDir, "state", "a__b__7.preview.json");
+  const cloneDir = join(config.dataDir, "previews", name);
+  const notice = `${marker}\n### 🔍 Vorschau zum Durchklicken\n\nFür dieses Projekt ist keine Vorschau vorgesehen.`;
+
+  await poll();
+  assert.equal(clones().length, 1);
+  assert.ok(clones()[0].cmd.includes("PR_SHA=abc"), "Geprüft wird genau der abgefragte PR-Head");
+  assert.equal(runs(), 0, "Kein App-Container");
+  assert.equal(comments.length, 1, "Hinweis wird angelegt, wenn es noch keinen gibt");
+  assert.equal(calls.find(({ cmd }) => cmd[1] === "pr" && cmd[2] === "comment")!.stdin, notice);
+  assert.equal(existsSync(cloneDir), false, "Klon-Verzeichnis wird aufgeräumt");
+  assert.deepEqual(routes.at(-1) ?? [], [], "Belegt keinen Slot");
+  assert.equal(JSON.parse(readFileSync(stateFile, "utf8")).disabled, true);
+  comments[0].body = notice;
+
+  // Wiederholte Abgleiche, auch nach Neustart (Zustand nur aus der Datei): kein Klon, kein Kommentar, kein PATCH.
+  await poll();
+  await poll();
+  assert.equal(clones().length, 1);
+  assert.equal(runs(), 0);
+  assert.equal(comments.length, 1);
+  assert.equal(patches().length, 0);
+
+  head = "def"; // Neuer SHA prüft erneut; false wirkt wie ""
+  setup = '{"preview": false}';
+  await poll();
+  await poll();
+  assert.equal(clones().length, 2);
+  assert.equal(runs(), 0);
+  assert.equal(comments.length, 1);
+
+  head = "ghi"; // Neuer SHA ohne Schlüssel: Start wie bisher mit npm-Standard
+  setup = '{"install": "npm ci"}';
+  await poll();
+  assert.equal(runs(), 1);
+  assert.match(lastBody(), /studio\.test:4001/);
+  comments[0].body = lastBody();
+
+  head = "jkl"; // Bestehender Link-Kommentar wird auf den Hinweis aktualisiert, laufende alte Vorschau entfernt
+  setup = '{"preview": ""}';
+  await poll();
+  assert.equal(runs(), 1);
+  assert.equal(containers.size, 0);
+  assert.equal(comments.length, 1);
+  assert.equal(lastBody(), notice);
+
+  head = "mno"; // Neuer SHA ohne setup.json: Start wie bisher
+  setup = null;
+  await poll();
+  assert.equal(runs(), 2);
+
+  assert.equal(logs.filter((l) => l.includes("FREMDER-INHALT")).length, 0, "Kein Rohinhalt der setup.json im Protokoll");
+  assert.equal(logs.map((l) => JSON.parse(l)).filter((l) => l.event === "preview:keine-vorschau").length, 3);
+});
+
 test("Ohne preview-Abschnitt tut syncPreviews nichts und legt keinen Vorschau-Zustand an", async () => {
   calls.length = 0;
   const config = cfg();
