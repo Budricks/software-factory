@@ -187,7 +187,9 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
   calls.length = 0;
   const config = cfg({ preview: { host: "studio.test", password: "dummy", max: 3 } });
   const review = { ...issue([]), labels: [{ name: "factory:review" }] };
-  const old = { slot: 1, repo: "a/b", running: true, finishedAt: "" };
+  const old = { id: "c0", sha: "abc", slot: 1, repo: "a/b", running: true, finishedAt: "" };
+  let head = "abc";
+  let created = 0;
   const containers = new Map([["sf-preview-a-b-7", old]]);
   const marker = "<!-- software-factory:preview -->";
   const comments = [
@@ -204,7 +206,7 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
   let expectedStartSlot = 3;
   respond = (cmd) => {
     if (cmd[0] === "gh") {
-      if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify([{ number: 156, headRefOid: "abc" }]) };
+      if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify([{ number: 156, headRefOid: head }]) };
       if (cmd[1] === "pr" && cmd[2] === "comment") assert.fail("Der alte Kommentar soll aktualisiert werden");
       if (cmd[2] === "repos/a/b/issues/156/comments?per_page=100") return { out: JSON.stringify([[comments[0]], [comments[1]]]) };
       if (cmd[2] === "repos/a/b/issues/comments/11" && cmd.includes("PATCH")) {
@@ -216,7 +218,7 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
     if (cmd[1] === "ps") return { out: [...containers.keys()].join("\n") };
     if (cmd[1] === "inspect") {
       const p = containers.get(cmd.at(-1)!)!;
-      return { out: `${JSON.stringify({ "sf.repo": p.repo, "sf.issue": "7", "sf.sha": "abc", "sf.slot": p.slot })}\t${JSON.stringify({
+      return { out: `${JSON.stringify(p.id)}\t${JSON.stringify({ "sf.repo": p.repo, "sf.issue": "7", "sf.sha": p.sha, "sf.slot": p.slot })}\t${JSON.stringify({
         Running: p.running, Status: p.running ? "running" : "exited", FinishedAt: p.finishedAt,
         ExitCode: p.running ? 0 : 137, OOMKilled: false,
       })}` };
@@ -227,7 +229,8 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
     }
     if (cmd[1] === "run" && cmd.includes("--name")) {
       assert.ok(cmd.includes(`127.0.0.1:${5000 + expectedStartSlot}:3000`));
-      containers.set("sf-preview-a-b-7", { ...old, running: true, slot: expectedStartSlot });
+      const sha = cmd.find((a) => a.startsWith("sf.sha="))!.slice(7);
+      containers.set("sf-preview-a-b-7", { ...old, id: `c${++created}`, sha, running: true, slot: expectedStartSlot });
     }
     return { out: "" };
   };
@@ -264,7 +267,9 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
   assert.equal(calls.filter(({ cmd }) => cmd.includes("--name")).length, runCount);
   assert.equal(comments[0].body, `${marker}\nUnverändert lassen`);
 
-  // Zwischen zwei Polls endet die Vorschau, Slot 3 wird fremd belegt und Slot 1 wird frei.
+  // Zwischen zwei Polls endet die Vorschau, Slot 3 wird fremd belegt und Slot 1 wird frei. Ein neuer Commit erlaubt
+  // den Neustart; für denselben SHA wäre es der dritte Versuch (#45).
+  head = "def";
   const previous = containers.get("sf-preview-a-b-7")!;
   previous.running = false;
   previous.finishedAt = new Date(Date.now() - 31 * 60_000).toISOString();
@@ -301,6 +306,112 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
   applyPatch();
   assert.match(comments[1].body, /nicht verfügbar/);
   assert.doesNotMatch(comments[1].body, /studio\.test:4001/);
+});
+
+test("Abgestürzte Vorschau wird nach zwei Versuchen je SHA aufgegeben, gemeldet und erst bei neuem SHA neu gestartet", async (t) => {
+  t.after(() => { respond = null; });
+  calls.length = 0;
+  const config = cfg({ preview: { host: "studio.test", password: "dummy", max: 1 } });
+  const review = { ...issue([]), labels: [{ name: "factory:review" }] };
+  const marker = "<!-- software-factory:preview -->";
+  const comments: { id: number; user: { login: string }; body: string }[] = [];
+  type Fake = { id: string; sha: string; slot: number; status: string; finishedAt: string; exitCode: number; oomKilled: boolean };
+  const containers = new Map<string, Fake>();
+  const name = "sf-preview-a-b-7";
+  let head = "abc";
+  let prs = () => [{ number: 156, headRefOid: head }];
+  let created = 0;
+  const routes: number[][] = [];
+  respond = (cmd) => {
+    if (cmd[0] === "gh") {
+      if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify(prs()) };
+      if (cmd[1] === "pr" && cmd[2] === "comment") { comments.push({ id: 20 + comments.length, user: { login: "alex" }, body: "" }); return { out: "" }; }
+      if (cmd[2] === "repos/a/b/issues/156/comments?per_page=100") return { out: JSON.stringify([comments]) };
+      if (cmd.includes("PATCH")) return { out: "" };
+      if (cmd[1] === "auth") return { out: "synthetisch" };
+      return { out: "", code: 1 };
+    }
+    if (cmd[1] === "ps") return { out: [...containers.keys()].join("\n") };
+    if (cmd[1] === "inspect") {
+      const p = containers.get(cmd.at(-1)!)!;
+      return { out: [JSON.stringify(p.id), JSON.stringify({ "sf.repo": "a/b", "sf.issue": "7", "sf.sha": p.sha, "sf.slot": String(p.slot) }),
+        JSON.stringify({ Running: p.status === "running", Status: p.status, FinishedAt: p.finishedAt, ExitCode: p.exitCode, OOMKilled: p.oomKilled })].join("\t") };
+    }
+    if (cmd[1] === "rm") containers.delete(cmd.at(-1)!);
+    if (cmd[1] === "run" && cmd.includes("--name")) {
+      const sha = cmd.find((a) => a.startsWith("sf.sha="))!.slice(7);
+      containers.set(name, { id: `c${++created}`, sha, slot: 1, status: "running", finishedAt: "", exitCode: 0, oomKilled: false });
+    }
+    return { out: "" };
+  };
+  const logs: string[] = [];
+  const poll = async (issues = [review]) => {
+    const orig = console.log;
+    console.log = (s: string) => logs.push(String(s));
+    try { await syncPreviews(config, "a/b", issues, async (_cfg, slots) => { routes.push(slots); }); }
+    finally { console.log = orig; }
+  };
+  const runs = () => calls.filter(({ cmd }) => cmd[1] === "run" && cmd.includes("--name")).length;
+  const patches = () => calls.filter(({ cmd }) => cmd.includes("PATCH"));
+  const applyPatch = () => { comments[0].body = JSON.parse(patches().at(-1)!.stdin).body; };
+  const crash = (exitCode: number, oomKilled = false, ago = 0) =>
+    Object.assign(containers.get(name)!, { status: "exited", exitCode, oomKilled, finishedAt: new Date(Date.now() - ago).toISOString() });
+  const gaveUp = () => logs.map((l) => JSON.parse(l)).filter((l) => l.event === "preview:aufgegeben");
+  const stateFile = join(config.dataDir, "state", "a__b__7.preview.json");
+
+  await poll();
+  assert.equal(runs(), 1);
+  comments[0].body = `${marker}\nhttp://studio.test:4001`;
+  crash(1);
+  await poll(); // Versuch 1: Pause wie bisher, kein Neustart
+  assert.equal(runs(), 1);
+  crash(1, false, 31 * 60_000);
+  await poll(); // Nach der Pause: Versuch 2
+  assert.equal(runs(), 2);
+  // Das Startskript hinterlässt nur eine Phasenmarke, keine Ausgaben.
+  writeFileSync(join(config.dataDir, "previews", name, "status", "phase"), "install\n");
+  crash(137, true);
+  await poll();
+  await poll();
+  assert.equal(runs(), 2, "Kein dritter Start für denselben SHA");
+  assert.equal(gaveUp().length, 1);
+  assert.deepEqual(Object.keys(gaveUp()[0]).sort(), ["event", "exitCode", "issue", "oomKilled", "repo", "sha", "t", "versuche"]);
+  assert.deepEqual({ ...gaveUp()[0], t: undefined }, { t: undefined, event: "preview:aufgegeben", repo: "a/b", issue: 7, sha: "abc",
+    versuche: 2, exitCode: 137, oomKilled: true });
+  assert.equal(comments.length, 1, "Bestehender Kommentar, kein neuer");
+  applyPatch();
+  assert.equal(comments[0].body, `${marker}\n### 🔍 Vorschau zum Durchklicken\n\n` +
+    "Vorschau konnte nicht starten (Exitcode 137, Speichergrenze erreicht, Phase: Installation, nach 2 Versuchen). " +
+    "Kein weiterer Versuch bis zum nächsten Commit.");
+  const patchCount = patches().length;
+
+  // Läufer-Neustart: Der Zustand kommt nur aus der Datei; auch nach Ablauf der Pause kein neuer Start.
+  assert.equal(JSON.parse(readFileSync(stateFile, "utf8")).gaveUp, true);
+  crash(137, true, 31 * 60_000);
+  await poll();
+  await poll();
+  assert.equal(runs(), 2);
+  assert.equal(gaveUp().length, 1);
+  assert.equal(patches().length, patchCount, "Kein erneutes PATCH bei gleichem Text");
+  assert.equal(containers.size, 0, "Der Beleg wird nach der Pause wie bisher entfernt");
+  assert.deepEqual(routes.at(-1) ?? [], [], "Aufgegebene Vorschau belegt keinen Slot");
+
+  head = "def"; // Neuer Commit: Zähler zurück, Start erfolgt
+  await poll();
+  assert.equal(runs(), 3);
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, "utf8")), { pr: 156, sha: "def", counted: [], gaveUp: false });
+
+  prs = () => []; // Kein offener PR mehr: Zustand darf entfallen
+  await poll();
+  assert.equal(existsSync(stateFile), false);
+});
+
+test("Ohne preview-Abschnitt tut syncPreviews nichts und legt keinen Vorschau-Zustand an", async () => {
+  calls.length = 0;
+  const config = cfg();
+  await syncPreviews(config, "a/b", [{ ...issue([]), labels: [{ name: "factory:review" }] }] as any);
+  assert.equal(calls.length, 0);
+  assert.equal(existsSync(join(config.dataDir, "state")), false);
 });
 
 async function finishRun(phase: "check" | "build" | "accept", files: Record<string, string>, exitCode = 0, reason?: string,

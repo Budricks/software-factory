@@ -29,3 +29,31 @@ Für den Host-Test den vorhandenen Factory-Pfad verwenden. Keine laufenden fremd
 1. Am Zielcontainer `git -C /app rev-parse HEAD` (per `docker exec`) mit dem oben genannten PR-Head **und** dem Container-Label abgleichen. `preview:started` bedeutet lediglich, dass Docker den Container angenommen hat; zusätzlich den laufenden App-Prozess und die tatsächlich bediente synthetische Demo nachweisen.
 2. Den Port aus der aktuellen Slotnummer (`4000 + Slot`) ermitteln und mit dem aktualisierten PR-Kommentar vergleichen. Der Runner zieht den Link beim nächsten erfolgreichen Kommentarabgleich zurück, wenn kein passender Container läuft oder der Proxy-Abgleich fehlschlägt. Erst nach erfolgreichem Proxy-Abgleich veröffentlicht er wieder einen Link. Gespeicherte Direktlinks können auf einen neu belegten Slot zeigen. Ohne Zugangsdaten muss der Proxy `401` mit Basic-Auth-Challenge liefern; der direkte App-Port (`5000 + Slot`) darf vom vorgesehenen Client aus nicht erreichbar sein. Mit dem vorhandenen Zugang über den vorgesehenen privaten/HTTPS-Weg prüfen, dass die erwartete Demo bedient wird (ggf. zusätzlich App-Login). Nur Status, Demo-Nachweis ohne Zugangswerte, tatsächliche Adresse und Startzeit dokumentieren. Ein `502`, eine Anmeldeseite allein oder ein fehlender Listener genügt nicht.
 3. Demo-Startpfad und synthetische Daten bestätigen; keine echten Adapter-, Versand- oder Cronaktionen zum Test auslösen. Keine vollständige A2–A7-Suite wiederholen.
+
+## Versuchsgrenze für abstürzende Vorschauen (#45)
+
+Eine Vorschau, deren App-Container immer wieder endet, wird nicht mehr endlos neu gestartet.
+
+- **Grenze:** Je Repo, Issue und PR-Head-SHA höchstens **2** Startversuche, die mit einem beendeten Container (`exited`, beliebiger Exitcode) enden. Jeder beendete Container zählt genau einmal (gemerkt über seine Container-ID), auch wenn er über mehrere Abgleiche oder einen Runner-Neustart sichtbar bleibt. Zwischen Versuch 1 und 2 gilt die bestehende 30-Minuten-Pause. Danach startet der Runner für diesen SHA keinen App-Container mehr; der beendete Container wird wie bisher nach der Pause entfernt. Eine aufgegebene Vorschau belegt keinen Slot.
+- **Meldung:** Beim Aufgeben genau ein Protokolleintrag `preview:aufgegeben` mit `repo`, `issue`, `sha`, `versuche`, `exitCode` und `oomKilled`. Der bestehende Vorschau-Kommentar im PR (Marke `<!-- software-factory:preview -->`) wird auf „Vorschau konnte nicht starten (Exitcode …, nach N Versuchen). Kein weiterer Versuch bis zum nächsten Commit.“ geändert; es entsteht kein neuer Kommentar. Der Text enthält nur Exitcode, gegebenenfalls „Speichergrenze erreicht“ (OOM) und die Phase, keine Logs oder Umgebungswerte.
+- **Phase:** `image/preview.sh` schreibt `install` bzw. `start` nach `/factory-status/phase` (auf dem Server `<dataDir>/previews/<container>/status/phase`). Der Runner liest nur diese beiden Werte; fehlt die Marke (z. B. älteres Image), entfällt die Phase im Text.
+- **Zurücksetzen:** Ein neuer PR-Head-SHA (neuer Commit) oder eine andere PR-Nummer setzt den Zähler automatisch zurück. Hat das Issue in der Review-Phase keinen offenen PR mehr oder ist es erledigt, wird der Zustand gelöscht; ein später geöffneter PR beginnt bei null. Sonst setzt nichts den Zähler zurück, auch kein Runner-Neustart.
+
+### Zustandsdatei
+
+Je Issue eine JSON-Datei unter `<dataDir>/state/` (Standard `/var/lib/software-factory/state/`):
+
+```text
+<owner>__<repo>__<issue>.preview.json   (Schreibweise wie in der Konfiguration, z. B. Budricks__hausverwaltung__451.preview.json)
+{"pr":156,"sha":"<head-sha>","counted":["<container-id>","<container-id>"],"gaveUp":true,"last":{"exitCode":1,"oomKilled":false,"phase":"Start"}}
+```
+
+Sie wird nur vom Runner geschrieben (atomar über eine `.tmp`-Datei) und braucht zum Lesen keinen GitHub-Zugriff.
+
+**Von Hand neu versuchen, ohne neuen Commit:** die Datei löschen, z. B.
+
+```bash
+sudo rm /var/lib/software-factory/state/Budricks__hausverwaltung__451.preview.json
+```
+
+Beim nächsten Abgleich zählt der Runner wieder von null. Ist der beendete Container noch vorhanden (innerhalb der 30-Minuten-Pause), wird er dabei erneut als Versuch 1 gezählt. Den Runner dafür nicht anhalten; Konfiguration und laufende Container bleiben unberührt.

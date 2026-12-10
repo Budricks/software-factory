@@ -17,7 +17,10 @@ import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, 
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
-import { previewRemovalReason, previewSlots, type PreviewState } from "./preview.ts";
+import {
+  countPreviewExit, previewGaveUpText, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
+  type PreviewRecord, type PreviewState,
+} from "./preview.ts";
 
 export { readJobFile };
 
@@ -202,6 +205,19 @@ function setAccessProgress(cfg: Config, repo: string, n: number, progress: Acces
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
   const file = issueAccessFile(cfg, repo, n);
   writeFileSync(`${file}.tmp`, JSON.stringify(progress), { mode: 0o600 });
+  renameSync(`${file}.tmp`, file);
+}
+
+// Vorschau-Versuche je Issue (runner/preview.ts): PR-Nummer, Head-SHA, gezählte Container, aufgegeben.
+// Eigene Datei, damit setState/finish() sie nicht zurücksetzen; nur ein neuer Stand oder kein offener PR tut das.
+const previewStateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.preview.json`);
+function readPreviewState(cfg: Config, repo: string, n: number): unknown {
+  try { return JSON.parse(readFileSync(previewStateFile(cfg, repo, n), "utf8")); } catch { return undefined; }
+}
+function writePreviewState(cfg: Config, repo: string, n: number, record: PreviewRecord) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  const file = previewStateFile(cfg, repo, n);
+  writeFileSync(`${file}.tmp`, JSON.stringify(record));
   renameSync(`${file}.tmp`, file);
 }
 
@@ -759,15 +775,16 @@ let caddyHash: string | null = null;
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 let caddySlots: string | undefined;
 
-type Preview = PreviewState & { name: string; repo: string; issue: number; exitCode: number; oomKilled: boolean };
+type Preview = PreviewState & { id: string; name: string; repo: string; issue: number; exitCode: number; oomKilled: boolean };
 
 async function listPreviews(): Promise<Preview[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=sf.preview=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Preview[] = [];
   for (const name of names) {
     // Nur Vorschau-Metadaten abfragen, nicht Umgebungsvariablen oder Mount-Inhalte.
-    const [labels, state] = (await docker(["inspect", "--format", "{{json .Config.Labels}}\t{{json .State}}", name])).trim().split("\t").map((s) => JSON.parse(s));
-    result.push({ name, repo: labels["sf.repo"], issue: Number(labels["sf.issue"]), sha: labels["sf.sha"],
+    const [id, labels, state] = (await docker(["inspect", "--format", "{{json .Id}}\t{{json .Config.Labels}}\t{{json .State}}", name]))
+      .trim().split("\t").map((s) => JSON.parse(s));
+    result.push({ id, name, repo: labels["sf.repo"], issue: Number(labels["sf.issue"]), sha: labels["sf.sha"],
       slot: Number(labels["sf.slot"]), running: state.Running, status: state.Status, finishedAt: state.FinishedAt,
       exitCode: state.ExitCode, oomKilled: state.OOMKilled });
   }
@@ -807,10 +824,11 @@ const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", 
 
 const PREVIEW_MARK = `${MARK}preview -->`;
 
-async function syncPreviewNotice(repo: string, pr: number, link?: string) {
+/** `status` ersetzt den Hinweis „nicht verfügbar“ (z. B. beim Aufgeben); er legt keinen neuen Kommentar an. */
+async function syncPreviewNotice(repo: string, pr: number, link?: string, status?: string) {
   const body = `${PREVIEW_MARK}\n### 🔍 Vorschau zum Durchklicken\n\n` + (link
     ? `${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die App kann noch bauen oder starten. Der Port kann sich ändern; verwende den aktuellen Link in diesem Kommentar._`
-    : `_Die Vorschau ist derzeit nicht verfügbar. Die vorherige Adresse ist nicht mehr gültig._`);
+    : status ?? `_Die Vorschau ist derzeit nicht verfügbar. Die vorherige Adresse ist nicht mehr gültig._`);
   // Der Kommentar auf GitHub ist maßgeblich, auch nach einem Runner-Neustart. Nur eigene Marker bearbeiten.
   const pages = JSON.parse(await gh(["api", `repos/${repo}/issues/${pr}/comments?per_page=100`, "--paginate", "--slurp"])) as
     { id: number; user: { login: string } | null; body: string }[][];
@@ -838,6 +856,26 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
   for (const issue of issues.filter((i) => stageOf(i) === "review")) {
     const [pr] = await previewPRs(repo, issue.number, "open");
     if (pr) wanted.set(issue.number, { number: pr.number, sha: pr.headRefOid });
+    else rmSync(previewStateFile(cfg, repo, issue.number), { force: true }); // Ein neuer PR beginnt bei null.
+  }
+
+  // Versuche zählen, bevor beendete Container entfernt werden. Der Zustand gilt je PR-Nummer und Head-SHA.
+  const records = new Map<number, PreviewRecord>();
+  for (const [issueNr, pr] of wanted) {
+    const stored = readPreviewState(cfg, repo, issueNr);
+    let record = previewRecordFor(stored, pr);
+    for (const p of previews.filter((p) => p.issue === issueNr && p.sha === pr.sha && p.status === "exited")) {
+      const phase = previewPhase(readJobFile(join(previewDir(cfg, p.name), "status", "phase"), 64));
+      const step = countPreviewExit(record, { id: p.id, exitCode: p.exitCode, oomKilled: p.oomKilled, ...(phase ? { phase } : {}) });
+      record = step.record;
+      if (step.gaveUpNow) {
+        writePreviewState(cfg, repo, issueNr, record); // erst festhalten, dann melden: nie doppelt
+        log("preview:aufgegeben", { repo, issue: issueNr, sha: pr.sha, versuche: record.counted.length,
+          exitCode: p.exitCode, oomKilled: p.oomKilled });
+      }
+    }
+    if (JSON.stringify(record) !== JSON.stringify(stored)) writePreviewState(cfg, repo, issueNr, record);
+    records.set(issueNr, record);
   }
 
   // Nur Container dieses Repos aufräumen. Beendete Container dürfen vorübergehend als Diagnosebeleg bleiben.
@@ -864,6 +902,7 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
+    if (records.get(issueNr)?.gaveUp) continue; // Kein weiterer Versuch bis zum nächsten Commit, belegt keinen Slot.
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
@@ -887,7 +926,9 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
   for (const [issueNr, pr] of wanted) {
     const p = current.find((p) => p.repo === repo && p.issue === issueNr && p.sha === pr.sha && p.status === "running");
     // Bei unbestätigten Routen keinen Link veröffentlichen, aber alte Links zurückziehen.
-    await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined)
+    const record = records.get(issueNr);
+    await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined,
+      record?.gaveUp ? previewGaveUpText(record) : undefined)
       .catch((e) => log("preview:notice-error", { repo, pr: pr.number, error: String(e) }));
   }
 }
@@ -901,6 +942,9 @@ async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { nu
   rmSync(src, { recursive: true, force: true });
   mkdirSync(src, { recursive: true });
   chownSync(src, CONTAINER_UID, CONTAINER_UID);
+  // Getrennt vom Quellcode: Hier legt image/preview.sh nur seine Phasenmarke ab (install/start), keine Ausgaben.
+  mkdirSync(join(src, "status"));
+  chownSync(join(src, "status"), CONTAINER_UID, CONTAINER_UID);
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", `PR_SHA=${pr.sha}`, "-e", "GH_TOKEN",
     "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
@@ -918,7 +962,7 @@ async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { nu
     "--label", `sf.sha=${pr.sha}`, "--label", `sf.slot=${slot}`,
     "-p", `127.0.0.1:${INTERNAL_PORT(slot)}:3000`,
     "--memory", cfg.preview?.memory ?? "1500m", "--pids-limit", "2048",
-    "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
+    "-v", `${src}/app:/app`, "-v", `${src}/status:/factory-status`, "--entrypoint", "/factory/preview.sh", image]);
   log("preview:started", { repo, issue: issueNr, pr: pr.number, url: previewLink(cfg, slot) });
 }
 
@@ -1080,6 +1124,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
       rmSync(selectionFile(cfg, repo, issue.number), { force: true });
       rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
+      rmSync(previewStateFile(cfg, repo, issue.number), { force: true });
       log("job:done", { repo, issue: issue.number });
     }
   }

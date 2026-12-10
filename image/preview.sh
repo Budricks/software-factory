@@ -11,7 +11,12 @@ INSTALL="${INSTALL:-npm ci}"
 PREVIEW="${PREVIEW:-npm run build && npm run start -- -p \$PORT -H 0.0.0.0}"
 export PORT=3000
 
+# Phasenmarke für den Runner (nur „install“ oder „start“, keine Ausgaben). Fehlt das Verzeichnis, entfällt sie.
+phase() { if [ -d /factory-status ] && [ -w /factory-status ]; then echo "$1" > /factory-status/phase || true; fi; }
+
 echo "[preview] Installation: $INSTALL"
+phase install
 bash -lc "$INSTALL"
 echo "[preview] Start: $PREVIEW"
+phase start
 exec bash -lc "$PREVIEW"
