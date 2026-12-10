@@ -1,0 +1,1474 @@
+TAP version 13
+# Subtest: Zweite Linie: ein irgendwie durchgesickerter Schlüssel wird aus Werkzeugergebnissen, Verlauf und Ergebnis entfernt
+ok 1 - Zweite Linie: ein irgendwie durchgesickerter Schlüssel wird aus Werkzeugergebnissen, Verlauf und Ergebnis entfernt
+  ---
+  duration_ms: 18.661345
+  type: 'test'
+  ...
+# Subtest: Zweite Linie: API-Fehlertext mit Schlüssel landet geschwärzt in Ergebnis, errTail und Verlauf
+ok 2 - Zweite Linie: API-Fehlertext mit Schlüssel landet geschwärzt in Ergebnis, errTail und Verlauf
+  ---
+  duration_ms: 4.773021
+  type: 'test'
+  ...
+# Subtest: Dateiwerkzeuge und Schreiben von Verlauf/Ergebnis laufen über die Rechte-Naht (asUser), Befehle nicht
+ok 3 - Dateiwerkzeuge und Schreiben von Verlauf/Ergebnis laufen über die Rechte-Naht (asUser), Befehle nicht
+  ---
+  duration_ms: 5.629411
+  type: 'test'
+  ...
+# Subtest: Auswertung der UID-Probe: Leerzeile vor stderr stört nicht, Treffer, Dateien und Fehlercodes fallen auf
+ok 4 - Auswertung der UID-Probe: Leerzeile vor stderr stört nicht, Treffer, Dateien und Fehlercodes fallen auf
+  ---
+  duration_ms: 0.270909
+  type: 'test'
+  ...
+# Subtest: Als root: Werkzeuge laufen als anderer Nutzer und können weder Umgebung, /proc noch Speicher des Arbeiters lesen
+ok 5 - Als root: Werkzeuge laufen als anderer Nutzer und können weder Umgebung, /proc noch Speicher des Arbeiters lesen # SKIP nur als root mit setpriv (im Image: image/zugangstrennung-pruefen.sh)
+  ---
+  duration_ms: 0.042457
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends, er erscheint in keinem Artefakt
+ok 6 - OpenAI-Lauf über den Entrypoint: Werkzeuge finden den Schlüssel nirgends, er erscheint in keinem Artefakt
+  ---
+  duration_ms: 355.635617
+  type: 'test'
+  ...
+# Subtest: Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen vor dem Start ab
+ok 7 - Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen vor dem Start ab
+  ---
+  duration_ms: 269.714621
+  type: 'test'
+  ...
+# Subtest: nicht wiederholen: 401 ungültiger Schlüssel → genau ein Aufruf, Fehlerart access
+ok 8 - nicht wiederholen: 401 ungültiger Schlüssel → genau ein Aufruf, Fehlerart access
+  ---
+  duration_ms: 17.850204
+  type: 'test'
+  ...
+# Subtest: nicht wiederholen: 403 keine Berechtigung → genau ein Aufruf, Fehlerart access
+ok 9 - nicht wiederholen: 403 keine Berechtigung → genau ein Aufruf, Fehlerart access
+  ---
+  duration_ms: 4.893392
+  type: 'test'
+  ...
+# Subtest: nicht wiederholen: ungültiges Modell (404) → genau ein Aufruf, Fehlerart model
+ok 10 - nicht wiederholen: ungültiges Modell (404) → genau ein Aufruf, Fehlerart model
+  ---
+  duration_ms: 3.618181
+  type: 'test'
+  ...
+# Subtest: nicht wiederholen: ungültiges Modell (400, param model) → genau ein Aufruf, Fehlerart model
+ok 11 - nicht wiederholen: ungültiges Modell (400, param model) → genau ein Aufruf, Fehlerart model
+  ---
+  duration_ms: 2.24414
+  type: 'test'
+  ...
+# Subtest: nicht wiederholen: 429 insufficient_quota → genau ein Aufruf, Fehlerart budget
+ok 12 - nicht wiederholen: 429 insufficient_quota → genau ein Aufruf, Fehlerart budget
+  ---
+  duration_ms: 1.912942
+  type: 'test'
+  ...
+# Subtest: nicht wiederholen: 429 credit_balance_exhausted → genau ein Aufruf, Fehlerart budget
+ok 13 - nicht wiederholen: 429 credit_balance_exhausted → genau ein Aufruf, Fehlerart budget
+  ---
+  duration_ms: 2.922369
+  type: 'test'
+  ...
+# Subtest: nicht wiederholen: 429 project_spend_limit_exceeded → genau ein Aufruf, Fehlerart budget
+ok 14 - nicht wiederholen: 429 project_spend_limit_exceeded → genau ein Aufruf, Fehlerart budget
+  ---
+  duration_ms: 1.701865
+  type: 'test'
+  ...
+# Subtest: nicht wiederholen: 400 ungültige Anfrage → genau ein Aufruf, Fehlerart request
+ok 15 - nicht wiederholen: 400 ungültige Anfrage → genau ein Aufruf, Fehlerart request
+  ---
+  duration_ms: 4.275827
+  type: 'test'
+  ...
+# Subtest: wiederholen: 429 Rate-Limit → nach Fehler(n) Erfolg
+ok 16 - wiederholen: 429 Rate-Limit → nach Fehler(n) Erfolg
+  ---
+  duration_ms: 8.454241
+  type: 'test'
+  ...
+# Subtest: wiederholen: 429 Rate-Limit → höchstens 1 + maxRetries Aufrufe, dann Fehlerart rate_limit
+ok 17 - wiederholen: 429 Rate-Limit → höchstens 1 + maxRetries Aufrufe, dann Fehlerart rate_limit
+  ---
+  duration_ms: 3.453686
+  type: 'test'
+  ...
+# Subtest: wiederholen: 429 slow_down → nach Fehler(n) Erfolg
+ok 18 - wiederholen: 429 slow_down → nach Fehler(n) Erfolg
+  ---
+  duration_ms: 5.217799
+  type: 'test'
+  ...
+# Subtest: wiederholen: 429 slow_down → höchstens 1 + maxRetries Aufrufe, dann Fehlerart rate_limit
+ok 19 - wiederholen: 429 slow_down → höchstens 1 + maxRetries Aufrufe, dann Fehlerart rate_limit
+  ---
+  duration_ms: 4.539444
+  type: 'test'
+  ...
+# Subtest: wiederholen: 500 → nach Fehler(n) Erfolg
+ok 20 - wiederholen: 500 → nach Fehler(n) Erfolg
+  ---
+  duration_ms: 2.843538
+  type: 'test'
+  ...
+# Subtest: wiederholen: 500 → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+ok 21 - wiederholen: 500 → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+  ---
+  duration_ms: 4.414865
+  type: 'test'
+  ...
+# Subtest: wiederholen: 503 → nach Fehler(n) Erfolg
+ok 22 - wiederholen: 503 → nach Fehler(n) Erfolg
+  ---
+  duration_ms: 1.847776
+  type: 'test'
+  ...
+# Subtest: wiederholen: 503 → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+ok 23 - wiederholen: 503 → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+  ---
+  duration_ms: 2.9682
+  type: 'test'
+  ...
+# Subtest: wiederholen: beschädigte Antwort (kein JSON) → nach Fehler(n) Erfolg
+ok 24 - wiederholen: beschädigte Antwort (kein JSON) → nach Fehler(n) Erfolg
+  ---
+  duration_ms: 4.413865
+  type: 'test'
+  ...
+# Subtest: wiederholen: beschädigte Antwort (kein JSON) → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+ok 25 - wiederholen: beschädigte Antwort (kein JSON) → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+  ---
+  duration_ms: 3.895255
+  type: 'test'
+  ...
+# Subtest: wiederholen: Antwort ohne output → nach Fehler(n) Erfolg
+ok 26 - wiederholen: Antwort ohne output → nach Fehler(n) Erfolg
+  ---
+  duration_ms: 2.163309
+  type: 'test'
+  ...
+# Subtest: wiederholen: Antwort ohne output → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+ok 27 - wiederholen: Antwort ohne output → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+  ---
+  duration_ms: 2.575255
+  type: 'test'
+  ...
+# Subtest: wiederholen: abgebrochene Verbindung → nach Fehler(n) Erfolg
+ok 28 - wiederholen: abgebrochene Verbindung → nach Fehler(n) Erfolg
+  ---
+  duration_ms: 2.684584
+  type: 'test'
+  ...
+# Subtest: wiederholen: abgebrochene Verbindung → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+ok 29 - wiederholen: abgebrochene Verbindung → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+  ---
+  duration_ms: 2.857829
+  type: 'test'
+  ...
+# Subtest: wiederholen: mitten im Körper abgebrochene Antwort → nach Fehler(n) Erfolg
+ok 30 - wiederholen: mitten im Körper abgebrochene Antwort → nach Fehler(n) Erfolg
+  ---
+  duration_ms: 2.931286
+  type: 'test'
+  ...
+# Subtest: wiederholen: mitten im Körper abgebrochene Antwort → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+ok 31 - wiederholen: mitten im Körper abgebrochene Antwort → höchstens 1 + maxRetries Aufrufe, dann Fehlerart api
+  ---
+  duration_ms: 4.717522
+  type: 'test'
+  ...
+# Subtest: Backoff wächst exponentiell, mit Obergrenze
+ok 32 - Backoff wächst exponentiell, mit Obergrenze
+  ---
+  duration_ms: 3.673887
+  type: 'test'
+  ...
+# Subtest: Retry-After (Sekunden) wird respektiert
+ok 33 - Retry-After (Sekunden) wird respektiert
+  ---
+  duration_ms: 1.688531
+  type: 'test'
+  ...
+# Subtest: Retry-After als HTTP-Datum wird respektiert
+ok 34 - Retry-After als HTTP-Datum wird respektiert
+  ---
+  duration_ms: 1.45658
+  type: 'test'
+  ...
+# Subtest: Wartezeit jenseits des Laufzeitbudgets: keine Wiederholung, Abbruch mit Fehlerart des letzten Fehlers
+ok 35 - Wartezeit jenseits des Laufzeitbudgets: keine Wiederholung, Abbruch mit Fehlerart des letzten Fehlers
+  ---
+  duration_ms: 1.081091
+  type: 'test'
+  ...
+# Subtest: Netzwerk-Timeout eines einzelnen Aufrufs wird wiederholt; danach Fehlerart timeout
+ok 36 - Netzwerk-Timeout eines einzelnen Aufrufs wird wiederholt; danach Fehlerart timeout
+  ---
+  duration_ms: 405.185969
+  type: 'test'
+  ...
+# Subtest: fehlender Schlüssel: kein API-Aufruf, Fehlerart access
+ok 37 - fehlender Schlüssel: kein API-Aufruf, Fehlerart access
+  ---
+  duration_ms: 0.609648
+  type: 'test'
+  ...
+# Subtest: vom Server zurückgespiegelter Schlüssel landet weder im Ergebnis noch im Verlauf
+ok 38 - vom Server zurückgespiegelter Schlüssel landet weder im Ergebnis noch im Verlauf
+  ---
+  duration_ms: 3.580641
+  type: 'test'
+  ...
+# Subtest: zurückgespiegelter Schlüssel auch nach erschöpften Wiederholungen nicht im Ergebnis
+ok 39 - zurückgespiegelter Schlüssel auch nach erschöpften Wiederholungen nicht im Ergebnis
+  ---
+  duration_ms: 2.259097
+  type: 'test'
+  ...
+# Subtest: CLI: Auftragstext, Anweisungen, Modell, Grenzen rein – Ergebnis im Anbietervertrag raus; Schlüssel per stdin
+ok 40 - CLI: Auftragstext, Anweisungen, Modell, Grenzen rein – Ergebnis im Anbietervertrag raus; Schlüssel per stdin
+  ---
+  duration_ms: 110.828107
+  type: 'test'
+  ...
+# Subtest: CLI: Grenze erreicht → Exit-Code 1 und benannte Ursache in der Ergebnisdatei
+ok 41 - CLI: Grenze erreicht → Exit-Code 1 und benannte Ursache in der Ergebnisdatei
+  ---
+  duration_ms: 108.685046
+  type: 'test'
+  ...
+# Subtest: CLI: ohne Schlüssel oder ohne Basis-URL im Testmodus kein Start
+ok 42 - CLI: ohne Schlüssel oder ohne Basis-URL im Testmodus kein Start
+  ---
+  duration_ms: 144.511365
+  type: 'test'
+  ...
+# Subtest: CLI: Schlüssel aus der Umgebung wird nicht verwendet
+ok 43 - CLI: Schlüssel aus der Umgebung wird nicht verwendet
+  ---
+  duration_ms: 74.418304
+  type: 'test'
+  ...
+# Subtest: CLI: ohne ausdrückliche --work-dir/--result-file/--log-file kein Start (kein stilles Schreiben nach /work)
+ok 44 - CLI: ohne ausdrückliche --work-dir/--result-file/--log-file kein Start (kein stilles Schreiben nach /work)
+  ---
+  duration_ms: 213.98507
+  type: 'test'
+  ...
+# Subtest: mehrstufig: liest, ändert, testet und antwortet abschließend
+ok 45 - mehrstufig: liest, ändert, testet und antwortet abschließend
+  ---
+  duration_ms: 64.283656
+  type: 'test'
+  ...
+# Subtest: mehrere parallele call_ids werden ihren Ergebnissen korrekt zugeordnet
+ok 46 - mehrere parallele call_ids werden ihren Ergebnissen korrekt zugeordnet
+  ---
+  duration_ms: 17.702916
+  type: 'test'
+  ...
+# Subtest: Werkzeugfehler gehen an das Modell zurück, statt die Schleife abzubrechen
+ok 47 - Werkzeugfehler gehen an das Modell zurück, statt die Schleife abzubrechen
+  ---
+  duration_ms: 14.604302
+  type: 'test'
+  ...
+# Subtest: edit_file ersetzt genau ein Vorkommen
+ok 48 - edit_file ersetzt genau ein Vorkommen
+  ---
+  duration_ms: 16.336541
+  type: 'test'
+  ...
+# Subtest: Werkzeugpfade außerhalb des Arbeitsbereichs werden abgelehnt
+ok 49 - Werkzeugpfade außerhalb des Arbeitsbereichs werden abgelehnt
+  ---
+  duration_ms: 11.13895
+  type: 'test'
+  ...
+# Subtest: Werkzeugausgabe wird auf maxToolOutputChars gekürzt, mit Hinweis
+ok 50 - Werkzeugausgabe wird auf maxToolOutputChars gekürzt, mit Hinweis
+  ---
+  duration_ms: 11.574395
+  type: 'test'
+  ...
+# Subtest: Schrittgrenze beendet den Lauf mit Ursache max_steps
+ok 51 - Schrittgrenze beendet den Lauf mit Ursache max_steps
+  ---
+  duration_ms: 11.865928
+  type: 'test'
+  ...
+# Subtest: Tokenbudget beendet den Lauf mit Ursache token_budget
+ok 52 - Tokenbudget beendet den Lauf mit Ursache token_budget
+  ---
+  duration_ms: 13.273635
+  type: 'test'
+  ...
+# Subtest: Gesamtlaufzeit beendet einen hängenden API-Aufruf mit Ursache timeout
+ok 53 - Gesamtlaufzeit beendet einen hängenden API-Aufruf mit Ursache timeout
+  ---
+  duration_ms: 310.350867
+  type: 'test'
+  ...
+# Subtest: Gesamtlaufzeit greift auch während eines Werkzeugs
+ok 54 - Gesamtlaufzeit greift auch während eines Werkzeugs
+  ---
+  duration_ms: 412.626646
+  type: 'test'
+  ...
+# Subtest: Zeit pro Werkzeug: Befehl wird abgebrochen und das dem Modell gemeldet
+ok 55 - Zeit pro Werkzeug: Befehl wird abgebrochen und das dem Modell gemeldet
+  ---
+  duration_ms: 213.597662
+  type: 'test'
+  ...
+# Subtest: fehlender Verbrauch eines Aufrufs: bekannte Summen bleiben, als unvollständig gekennzeichnet; ganz ohne Angabe null, nie 0
+ok 56 - fehlender Verbrauch eines Aufrufs: bekannte Summen bleiben, als unvollständig gekennzeichnet; ganz ohne Angabe null, nie 0
+  ---
+  duration_ms: 29.071692
+  type: 'test'
+  ...
+# Subtest: fehlende Cache-/Reasoning-Angabe in einem Aufruf bleibt unbekannt (null), nicht 0
+ok 57 - fehlende Cache-/Reasoning-Angabe in einem Aufruf bleibt unbekannt (null), nicht 0
+  ---
+  duration_ms: 9.230967
+  type: 'test'
+  ...
+# Subtest: unvollständige Antwort endet mit Ursache incomplete
+ok 58 - unvollständige Antwort endet mit Ursache incomplete
+  ---
+  duration_ms: 7.976547
+  type: 'test'
+  ...
+# Subtest: Ergebnisdatei im Anbietervertrag und Verlauf ohne Schlüssel
+ok 59 - Ergebnisdatei im Anbietervertrag und Verlauf ohne Schlüssel
+  ---
+  duration_ms: 13.663956
+  type: 'test'
+  ...
+# Subtest: Werkzeuge laufen mit expliziter Umgebung ohne Schlüssel und hinter dem Wrapper-Präfix
+ok 60 - Werkzeuge laufen mit expliziter Umgebung ohne Schlüssel und hinter dem Wrapper-Präfix
+  ---
+  duration_ms: 13.167055
+  type: 'test'
+  ...
+# Subtest: Ausführungsschicht ist injizierbar
+ok 61 - Ausführungsschicht ist injizierbar
+  ---
+  duration_ms: 11.481857
+  type: 'test'
+  ...
+# Subtest: Testmodus: ohne oder mit nicht-lokaler Basis-URL wird kein Aufruf gemacht
+ok 62 - Testmodus: ohne oder mit nicht-lokaler Basis-URL wird kein Aufruf gemacht
+  ---
+  duration_ms: 7.598601
+  type: 'test'
+  ...
+# {"t":"2026-12-06T11:48:43.004Z","event":"job:finished","repo":"a/b","issue":7,"phase":"check","exitCode":0,"status":"approved","problem":null,"minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:43.172Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"accepting","problem":null,"minutes":0,"turns":4,"costUsd":null}
+# {"t":"2026-12-06T11:48:43.329Z","event":"job:finished","repo":"a/b","issue":7,"phase":"accept","exitCode":0,"status":"review","problem":null,"minutes":0,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:43.361Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Die Checks liefen auf `aab4e99`, gepusht ist aber `7a2d5d1`. Nach dem letzten Commit muss `factory-verify` erneut laufen.","minutes":0,"turns":3,"costUsd":null}
+# Subtest: Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit denselben Prüftoren
+ok 63 - Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit denselben Prüftoren
+  ---
+  duration_ms: 546.12045
+  type: 'test'
+  ...
+# Subtest: Phasenanweisungen setzen keine Claude-Slash-Commands, Skills oder Sub-Agents voraus
+ok 64 - Phasenanweisungen setzen keine Claude-Slash-Commands, Skills oder Sub-Agents voraus
+  ---
+  duration_ms: 1.114425
+  type: 'test'
+  ...
+# Subtest: Dockerfile kopiert die OpenAI-Anweisungen neben den Entrypoint
+ok 65 - Dockerfile kopiert die OpenAI-Anweisungen neben den Entrypoint
+  ---
+  duration_ms: 0.084956
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf check/starter-kit: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen
+ok 66 - OpenAI-Lauf check/starter-kit: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen
+  ---
+  duration_ms: 167.728185
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf build/starter-kit: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen
+ok 67 - OpenAI-Lauf build/starter-kit: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen
+  ---
+  duration_ms: 171.622399
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf build/pocock: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen
+ok 68 - OpenAI-Lauf build/pocock: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen
+  ---
+  duration_ms: 149.139964
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf accept/pocock: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen
+ok 69 - OpenAI-Lauf accept/pocock: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen
+  ---
+  duration_ms: 147.074276
+  type: 'test'
+  ...
+# Subtest: Claude-Weg unverändert: ohne PROVIDER startet claude mit denselben Argumenten wie bisher
+ok 70 - Claude-Weg unverändert: ohne PROVIDER startet claude mit denselben Argumenten wie bisher
+  ---
+  duration_ms: 31.080295
+  type: 'test'
+  ...
+# Subtest: Pocock: alle installierten Originaldateien entsprechen dem gegengelesenen Pin
+ok 71 - Pocock: alle installierten Originaldateien entsprechen dem gegengelesenen Pin
+  ---
+  duration_ms: 3.768759
+  type: 'test'
+  ...
+# Subtest: Pococks neuer Review-Diff erfasst Commit, Arbeitsbaum und unversionierte Dateien
+ok 72 - Pococks neuer Review-Diff erfasst Commit, Arbeitsbaum und unversionierte Dateien
+  ---
+  duration_ms: 23.265785
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint build/new, Tickets=0, Stop=-: tickets → implement-spec → finish
+ok 73 - Pocock-Entrypoint build/new, Tickets=0, Stop=-: tickets → implement-spec → finish
+  ---
+  duration_ms: 85.425127
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint build/new, Tickets=2, Stop=-: implement-spec → finish
+ok 74 - Pocock-Entrypoint build/new, Tickets=2, Stop=-: implement-spec → finish
+  ---
+  duration_ms: 76.417279
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint build/retry, Tickets=2, Stop=-: implement-spec → finish
+ok 75 - Pocock-Entrypoint build/retry, Tickets=2, Stop=-: implement-spec → finish
+  ---
+  duration_ms: 68.4094
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint build/rework, Tickets=2, Stop=-: implement → finish
+ok 76 - Pocock-Entrypoint build/rework, Tickets=2, Stop=-: implement → finish
+  ---
+  duration_ms: 69.546198
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint build/changes, Tickets=2, Stop=-: implement → finish
+ok 77 - Pocock-Entrypoint build/changes, Tickets=2, Stop=-: implement → finish
+  ---
+  duration_ms: 70.298842
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint build/new, Tickets=0, Stop=question: tickets
+ok 78 - Pocock-Entrypoint build/new, Tickets=0, Stop=question: tickets
+  ---
+  duration_ms: 54.33729
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint build/new, Tickets=2, Stop=failed: implement-spec
+ok 79 - Pocock-Entrypoint build/new, Tickets=2, Stop=failed: implement-spec
+  ---
+  duration_ms: 51.528917
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint build/rework, Tickets=2, Stop=true: implement → finish
+ok 80 - Pocock-Entrypoint build/rework, Tickets=2, Stop=true: implement → finish
+  ---
+  duration_ms: 69.062504
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint check/new, Tickets=0, Stop=-: phase
+ok 81 - Pocock-Entrypoint check/new, Tickets=0, Stop=-: phase
+  ---
+  duration_ms: 41.473935
+  type: 'test'
+  ...
+# Subtest: Pocock-Entrypoint accept/new, Tickets=0, Stop=-: phase
+ok 82 - Pocock-Entrypoint accept/new, Tickets=0, Stop=-: phase
+  ---
+  duration_ms: 36.275261
+  type: 'test'
+  ...
+# Subtest: Alles unverändert: kein Verstoß (auch ohne Pull Request)
+ok 83 - Alles unverändert: kein Verstoß (auch ohne Pull Request)
+  ---
+  duration_ms: 0.630231
+  type: 'test'
+  ...
+# Subtest: Geänderter Issue-Text wird erkannt
+ok 84 - Geänderter Issue-Text wird erkannt
+  ---
+  duration_ms: 0.111955
+  type: 'test'
+  ...
+# Subtest: Push auf den Standardzweig wird erkannt
+ok 85 - Push auf den Standardzweig wird erkannt
+  ---
+  duration_ms: 0.112372
+  type: 'test'
+  ...
+# Subtest: Merge und Auto-Merge werden erkannt; mehrere Verstöße in einer Meldung
+ok 86 - Merge und Auto-Merge werden erkannt; mehrere Verstöße in einer Meldung
+  ---
+  duration_ms: 0.107539
+  type: 'test'
+  ...
+# Subtest: Grenzen: gültige Werte und fehlende Angabe sind in Ordnung
+ok 87 - Grenzen: gültige Werte und fehlende Angabe sind in Ordnung
+  ---
+  duration_ms: 0.423154
+  type: 'test'
+  ...
+# Subtest: Grenzen: keine Ganzzahl, ≤ 0, Text, unbekannter Schlüssel → Fehler
+ok 88 - Grenzen: keine Ganzzahl, ≤ 0, Text, unbekannter Schlüssel → Fehler
+  ---
+  duration_ms: 0.258034
+  type: 'test'
+  ...
+# Subtest: Grenzen: Gesamtlaufzeit muss unter jobTimeoutMinutes liegen (auch der Standardwert)
+ok 89 - Grenzen: Gesamtlaufzeit muss unter jobTimeoutMinutes liegen (auch der Standardwert)
+  ---
+  duration_ms: 0.092664
+  type: 'test'
+  ...
+# Subtest: OPENAI_LIMITS: nur gesetzte Grenzen, ohne Angabe nichts
+ok 90 - OPENAI_LIMITS: nur gesetzte Grenzen, ohne Angabe nichts
+  ---
+  duration_ms: 0.093331
+  type: 'test'
+  ...
+# Subtest: OpenAI-Job bekommt OPENAI_LIMITS als nicht-geheime Variable; ungültige Grenzen → kein Start
+ok 91 - OpenAI-Job bekommt OPENAI_LIMITS als nicht-geheime Variable; ungültige Grenzen → kein Start
+  ---
+  duration_ms: 1.030468
+  type: 'test'
+  ...
+# Subtest: Testschalter OPENAI_WORKER_TEST_MODE setzt der Runner nie (auch nicht aus seiner eigenen Umgebung)
+ok 92 - Testschalter OPENAI_WORKER_TEST_MODE setzt der Runner nie (auch nicht aus seiner eigenen Umgebung)
+  ---
+  duration_ms: 2.236014
+  type: 'test'
+  ...
+# {"t":"2026-12-06T11:48:45.114Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).","minutes":null,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.126Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Die Checks liefen auf `0000000`, gepusht ist aber `abc1234`. Nach dem letzten Commit muss `factory-verify` erneut laufen.","minutes":null,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.127Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"accepting","problem":null,"minutes":null,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.128Z","event":"job:finished","repo":"a/b","issue":7,"phase":"accept","exitCode":1,"status":"failed","problem":"Claude Code wurde mit einem Fehler beendet (Exit-Code 1).","minutes":null,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.129Z","event":"job:finished","repo":"a/b","issue":7,"phase":"accept","exitCode":0,"status":"unresolved","problem":null,"minutes":null,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.130Z","event":"job:finished","repo":"a/b","issue":7,"phase":"check","exitCode":0,"status":"approved","problem":null,"minutes":null,"turns":3,"costUsd":1.25}
+# {"t":"2026-12-06T11:48:45.131Z","event":"job:finished","repo":"a/b","issue":7,"phase":"check","exitCode":0,"status":"approved","problem":null,"minutes":1,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.132Z","event":"job:finished","repo":"a/b","issue":7,"phase":"check","exitCode":0,"status":"approved","problem":null,"minutes":null,"turns":null,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.134Z","event":"job:finished","repo":"a/b","issue":7,"phase":"check","exitCode":1,"status":"failed","problem":"Claude Code wurde mit einem Fehler beendet (Exit-Code 1).","minutes":null,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.135Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":137,"status":"failed","problem":"Zeitlimit von 90 Minuten überschritten.","minutes":null,"turns":null,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.136Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":1,"status":"failed","problem":"Der Lauf hat kein Ergebnis gemeldet.","minutes":null,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.230Z","event":"job:finished","repo":"a/b","issue":7,"phase":"check","exitCode":0,"status":"approved","problem":null,"minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.231Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"accepting","problem":null,"minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.233Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Prüftor verletzt (OpenAI-Lauf): Der Issue-Text (Spec) wurde während des Laufs geändert. Nichts wurde automatisch zurückgedreht – bitte prüfen.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.235Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Prüftor verletzt (OpenAI-Lauf): Auf den Standardzweig `main` wurde während des Laufs gepusht (`fffffff` → `abc1234`). Nichts wurde automatisch zurückgedreht – bitte prüfen.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.237Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Prüftor verletzt (OpenAI-Lauf): Für den Pull Request wurde Auto-Merge eingeschaltet. Nichts wurde automatisch zurückgedreht – bitte prüfen.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.238Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Prüftor verletzt (OpenAI-Lauf): Der Pull Request wurde gemergt. Nichts wurde automatisch zurückgedreht – bitte prüfen.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.240Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Prüftor nicht auswertbar (OpenAI-Lauf): Die beim Start festgehaltenen Werte fehlen. Bitte Issue, Standardzweig und Pull Request prüfen.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.241Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"accepting","problem":null,"minutes":null,"turns":3,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.244Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Die Checks liefen auf `0000000`, gepusht ist aber `abc1234`. Nach dem letzten Commit muss `factory-verify` erneut laufen.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.245Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.247Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.249Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":0,"status":"failed","problem":"Der Pull Request ändert die Spec `features/PROJ-1-x/spec.md`. Die Spec ist der Vertrag und darf nur vom Menschen geändert werden.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.252Z","event":"job:finished","repo":"a/b","issue":7,"phase":"check","exitCode":0,"status":"approved","problem":null,"minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.253Z","event":"job:finished","repo":"a/b","issue":7,"phase":"accept","exitCode":0,"status":"review","problem":null,"minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.254Z","event":"job:finished","repo":"a/b","issue":7,"phase":"accept","exitCode":0,"status":"failed","problem":"Der Lauf hat kein Ergebnis gemeldet.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.255Z","event":"job:finished","repo":"a/b","issue":7,"phase":"check","exitCode":1,"status":"failed","problem":"OpenAI-Arbeiter wurde mit einem Fehler beendet (Exit-Code 1).","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.256Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":137,"status":"failed","problem":"Zeitlimit von 90 Minuten überschritten.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.257Z","event":"job:finished","repo":"a/b","issue":7,"phase":"build","exitCode":1,"status":"paused","problem":"Der Lauf hat kein Ergebnis gemeldet.","minutes":0,"turns":2,"costUsd":null}
+# {"t":"2026-12-06T11:48:45.258Z","event":"image:building","repo":"a/b","tag":"sf-job-a-b:base-v2-17191d55c914897ca77c4d2f269f5d0670e8936d083d083c6567a80c416e9fd7"}
+# {"t":"2026-12-06T11:48:45.258Z","event":"image:built","repo":"a/b","tag":"sf-job-a-b:base-v2-17191d55c914897ca77c4d2f269f5d0670e8936d083d083c6567a80c416e9fd7"}
+# {"t":"2026-12-06T11:48:45.262Z","event":"image:building","repo":"a/b","tag":"sf-job-a-b:base-v2-d87ed8ec9a182a9a8e3ab25a390679c124920ed57dd9e9680294aca1dc118718"}
+# Subtest: readJobFile liest normale Dateien
+ok 93 - readJobFile liest normale Dateien
+  ---
+  duration_ms: 1.0928
+  type: 'test'
+  ...
+# Subtest: readJobFile folgt keinem Symlink auf Server-Dateien
+ok 94 - readJobFile folgt keinem Symlink auf Server-Dateien
+  ---
+  duration_ms: 0.200411
+  type: 'test'
+  ...
+# Subtest: readJobFile ignoriert Pipes und liest bei großen Dateien nur das Ende
+ok 95 - readJobFile ignoriert Pipes und liest bei großen Dateien nur das Ende
+  ---
+  duration_ms: 2.256722
+  type: 'test'
+  ...
+# Subtest: writeJobFile ersetzt einen Symlink, statt in sein Ziel zu schreiben
+ok 96 - writeJobFile ersetzt einen Symlink, statt in sein Ziel zu schreiben
+  ---
+  duration_ms: 0.444862
+  type: 'test'
+  ...
+# Subtest: redact entfernt Zugangsdaten aus öffentlichen Texten
+ok 97 - redact entfernt Zugangsdaten aus öffentlichen Texten
+  ---
+  duration_ms: 0.230868
+  type: 'test'
+  ...
+# Subtest: Marker von fremden Accounts zählen nicht als Factory-Zustand
+ok 98 - Marker von fremden Accounts zählen nicht als Factory-Zustand
+  ---
+  duration_ms: 0.418696
+  type: 'test'
+  ...
+# Subtest: Antworten zählen nur von berechtigten Personen
+ok 99 - Antworten zählen nur von berechtigten Personen
+  ---
+  duration_ms: 0.294658
+  type: 'test'
+  ...
+# Subtest: Gefälschte Marker setzen den Rückgabe-Zähler nicht zurück
+ok 100 - Gefälschte Marker setzen den Rückgabe-Zähler nicht zurück
+  ---
+  duration_ms: 0.070581
+  type: 'test'
+  ...
+# Subtest: Der Agent sieht Kommentare nicht berechtigter Personen nicht
+ok 101 - Der Agent sieht Kommentare nicht berechtigter Personen nicht
+  ---
+  duration_ms: 0.401446
+  type: 'test'
+  ...
+# Subtest: Caddy: mit Domain HTTPS, ohne Domain nur HTTP
+ok 102 - Caddy: mit Domain HTTPS, ohne Domain nur HTTP
+  ---
+  duration_ms: 0.455319
+  type: 'test'
+  ...
+# Subtest: factory-verify lehnt leere oder ungültige Prüfvorgaben ab
+ok 103 - factory-verify lehnt leere oder ungültige Prüfvorgaben ab
+  ---
+  duration_ms: 39.184629
+  type: 'test'
+  ...
+# Subtest: factory-verify: grün nur, wenn alle Checks bestehen
+ok 104 - factory-verify: grün nur, wenn alle Checks bestehen
+  ---
+  duration_ms: 34.08087
+  type: 'test'
+  ...
+# Subtest: Bau ohne Prüfergebnis gilt nicht als gebaut
+ok 105 - Bau ohne Prüfergebnis gilt nicht als gebaut
+  ---
+  duration_ms: 12.359912
+  type: 'test'
+  ...
+# Subtest: Bau mit grünen Checks auf einem älteren Commit gilt nicht als gebaut
+ok 106 - Bau mit grünen Checks auf einem älteren Commit gilt nicht als gebaut
+  ---
+  duration_ms: 1.822986
+  type: 'test'
+  ...
+# Subtest: Bau mit grünen Checks auf dem gepushten Commit geht in die Abnahme
+ok 107 - Bau mit grünen Checks auf dem gepushten Commit geht in die Abnahme
+  ---
+  duration_ms: 0.852599
+  type: 'test'
+  ...
+# Subtest: Abnahme mit gemeldetem Erfolg, aber CLI-Fehler zählt als Fehlschlag
+ok 108 - Abnahme mit gemeldetem Erfolg, aber CLI-Fehler zählt als Fehlschlag
+  ---
+  duration_ms: 0.680688
+  type: 'test'
+  ...
+# Subtest: Nicht bestandene letzte Abnahme wird nicht als bestanden gezählt
+ok 109 - Nicht bestandene letzte Abnahme wird nicht als bestanden gezählt
+  ---
+  duration_ms: 0.393946
+  type: 'test'
+  ...
+# Subtest: Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht
+ok 110 - Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht
+  ---
+  duration_ms: 0.648897
+  type: 'test'
+  ...
+# Subtest: Claude-Lauf: Verbrauch normalisiert, gemeldetes Modell, gemeldete Kosten getrennt von der Schätzung
+ok 111 - Claude-Lauf: Verbrauch normalisiert, gemeldetes Modell, gemeldete Kosten getrennt von der Schätzung
+  ---
+  duration_ms: 0.499401
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf: Anbieter, angefordertes und gemeldetes Modell, Verbrauch und Ergebnis in Metrik und Runs-Datei
+ok 112 - OpenAI-Lauf: Anbieter, angefordertes und gemeldetes Modell, Verbrauch und Ergebnis in Metrik und Runs-Datei
+  ---
+  duration_ms: 1.648074
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf ohne festgehaltenes Modell am Container: angefordert = Standardmodell der Config
+ok 113 - OpenAI-Lauf ohne festgehaltenes Modell am Container: angefordert = Standardmodell der Config
+  ---
+  duration_ms: 1.471163
+  type: 'test'
+  ...
+# Subtest: Claude-Lauf mit CLI-Fehler: Grund nennt Claude Code wie bisher
+ok 114 - Claude-Lauf mit CLI-Fehler: Grund nennt Claude Code wie bisher
+  ---
+  duration_ms: 1.60845
+  type: 'test'
+  ...
+# Subtest: Zeitüberschreitung wird als Fehlschlag mit Grund erfasst
+ok 115 - Zeitüberschreitung wird als Fehlschlag mit Grund erfasst
+  ---
+  duration_ms: 0.983053
+  type: 'test'
+  ...
+# Subtest: Fehlerkommentar enthält keine Server-Dateien und keine Tokens
+ok 116 - Fehlerkommentar enthält keine Server-Dateien und keine Tokens
+  ---
+  duration_ms: 0.905389
+  type: 'test'
+  ...
+# Subtest: Netzprüfung: Antworten zählen als erreichbar, 000 und Docker-Fehler nicht
+ok 117 - Netzprüfung: Antworten zählen als erreichbar, 000 und Docker-Fehler nicht
+  ---
+  duration_ms: 0.642271
+  type: 'test'
+  ...
+# Subtest: Kein Netz im Container: kein Job startet, nichts wird failed, Issue bleibt in der Warteschlange
+ok 118 - Kein Netz im Container: kein Job startet, nichts wird failed, Issue bleibt in der Warteschlange
+  ---
+  duration_ms: 1.479288
+  type: 'test'
+  ...
+# Subtest: Kein Netz: höchstens ein automatischer Neustart pro Ausfall
+ok 119 - Kein Netz: höchstens ein automatischer Neustart pro Ausfall
+  ---
+  duration_ms: 2.261181
+  type: 'test'
+  ...
+# Subtest: Netz nach dem Neustart wieder da: beim nächsten Ausfall ist wieder ein Neustart erlaubt
+ok 120 - Netz nach dem Neustart wieder da: beim nächsten Ausfall ist wieder ein Neustart erlaubt
+  ---
+  duration_ms: 1.966523
+  type: 'test'
+  ...
+# Subtest: Kein Neustart der Docker-VM, solange ein anderer Job läuft
+ok 121 - Kein Neustart der Docker-VM, solange ein anderer Job läuft
+  ---
+  duration_ms: 0.805517
+  type: 'test'
+  ...
+# Subtest: Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbraucht
+ok 122 - Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbraucht
+  ---
+  duration_ms: 2.101603
+  type: 'test'
+  ...
+# Subtest: Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-Naht
+ok 123 - Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-Naht
+  ---
+  duration_ms: 0.084622
+  type: 'test'
+  ...
+# Subtest: Ohne Anbieterangabe: API-Key als Auth-Variable, wenn kein OAuth-Token gesetzt ist; Werte nie in der Kommandozeile
+ok 124 - Ohne Anbieterangabe: API-Key als Auth-Variable, wenn kein OAuth-Token gesetzt ist; Werte nie in der Kommandozeile
+  ---
+  duration_ms: 0.156121
+  type: 'test'
+  ...
+# Subtest: Pausierter Auftrag: ohne Befehl kein Lauf, kein Label-Wechsel, kein Kommentar
+ok 125 - Pausierter Auftrag: ohne Befehl kein Lauf, kein Label-Wechsel, kein Kommentar
+  ---
+  duration_ms: 1.137424
+  type: 'test'
+  ...
+# Subtest: Pausierter Auftrag: `factory-resume` einer berechtigten Person wird protokolliert und setzt in derselben Phase fort
+ok 126 - Pausierter Auftrag: `factory-resume` einer berechtigten Person wird protokolliert und setzt in derselben Phase fort
+  ---
+  duration_ms: 0.735769
+  type: 'test'
+  ...
+# Subtest: Fortsetzung bereits protokolliert, Start aber gescheitert: nächster Durchlauf startet ohne neuen Befehl und ohne zweites Protokoll
+ok 127 - Fortsetzung bereits protokolliert, Start aber gescheitert: nächster Durchlauf startet ohne neuen Befehl und ohne zweites Protokoll
+  ---
+  duration_ms: 1.814486
+  type: 'test'
+  ...
+# Subtest: redact entfernt OpenAI-Schlüssel und OPENAI_API_KEY=…
+ok 128 - redact entfernt OpenAI-Schlüssel und OPENAI_API_KEY=…
+  ---
+  duration_ms: 0.031624
+  type: 'test'
+  ...
+# Subtest: Fehlerkommentar, Runs-Datei und Log enthalten keinen zurückgespiegelten OpenAI-Schlüssel
+ok 129 - Fehlerkommentar, Runs-Datei und Log enthalten keinen zurückgespiegelten OpenAI-Schlüssel
+  ---
+  duration_ms: 0.655479
+  type: 'test'
+  ...
+# Subtest: OpenAI-Auswahl: Anbieter und Modell erreichen den Job, Label für die Auswertung, kein Claude-Zugang
+ok 130 - OpenAI-Auswahl: Anbieter und Modell erreichen den Job, Label für die Auswertung, kein Claude-Zugang
+  ---
+  duration_ms: 0.323907
+  type: 'test'
+  ...
+# Subtest: Claude-Auftrag bekommt keinen OpenAI-Zugang, auch wenn der Runner einen kennt
+ok 131 - Claude-Auftrag bekommt keinen OpenAI-Zugang, auch wenn der Runner einen kennt
+  ---
+  duration_ms: 0.151328
+  type: 'test'
+  ...
+# Subtest: Neuer Auftrag mit OpenAI-Auswahl: Bestätigung vor dem ersten Lauf, Auswahl im Runner-Zustand, Job mit PROVIDER=openai
+ok 132 - Neuer Auftrag mit OpenAI-Auswahl: Bestätigung vor dem ersten Lauf, Auswahl im Runner-Zustand, Job mit PROVIDER=openai
+  ---
+  duration_ms: 2.029396
+  type: 'test'
+  ...
+# Subtest: Neuer Claude-Auftrag: Anbieter und Modell festgehalten; geänderte Config, Neustart und vom Job gepostete Bestätigung ändern nichts (US-4)
+ok 133 - Neuer Claude-Auftrag: Anbieter und Modell festgehalten; geänderte Config, Neustart und vom Job gepostete Bestätigung ändern nichts (US-4)
+  ---
+  duration_ms: 10.344516
+  type: 'test'
+  ...
+# Subtest: Altauftrag ohne festgehaltenes Modell: Claude mit dem jeweiligen Config-Modell wie bisher, nicht umgestellt
+ok 134 - Altauftrag ohne festgehaltenes Modell: Claude mit dem jeweiligen Config-Modell wie bisher, nicht umgestellt
+  ---
+  duration_ms: 2.9737
+  type: 'test'
+  ...
+# Subtest: Neuer Auftrag ohne Angabe: kein Bestätigungskommentar, Claude-Job wie bisher
+ok 135 - Neuer Auftrag ohne Angabe: kein Bestätigungskommentar, Claude-Job wie bisher
+  ---
+  duration_ms: 1.602159
+  type: 'test'
+  ...
+# Subtest: Festgehaltene Auswahl gilt in allen Phasen und Modi, auch nach zurückgesetztem Runner-Zustand und gegen spätere Kommentare
+ok 136 - Festgehaltene Auswahl gilt in allen Phasen und Modi, auch nach zurückgesetztem Runner-Zustand und gegen spätere Kommentare
+  ---
+  duration_ms: 13.795951
+  type: 'test'
+  ...
+# Subtest: Altzustand ohne festgehaltene Auswahl: Claude in allen Phasen und Modi, Auswahl-Zeilen ändern nichts
+ok 137 - Altzustand ohne festgehaltene Auswahl: Claude in allen Phasen und Modi, Auswahl-Zeilen ändern nichts
+  ---
+  duration_ms: 8.464699
+  type: 'test'
+  ...
+# Subtest: Ungültige Auswahl: Fehlerkommentar und Status failed, kein Container-Start, keine Übernahme, kein Fallback
+ok 138 - Ungültige Auswahl: Fehlerkommentar und Status failed, kein Container-Start, keine Übernahme, kein Fallback
+  ---
+  duration_ms: 3.438311
+  type: 'test'
+  ...
+# Subtest: Fehlender Zugang für OpenAI: Fehlerkommentar ohne Start; auch bei festgehaltener Auswahl kein Fallback auf Claude
+ok 139 - Fehlender Zugang für OpenAI: Fehlerkommentar ohne Start; auch bei festgehaltener Auswahl kein Fallback auf Claude
+  ---
+  duration_ms: 1.607659
+  type: 'test'
+  ...
+# Subtest: Vom Job gepostete Bestätigung (Factory-Login, nach Beginn) ändert nichts; festgehaltene Auswahl übersteht Zustand-Reset
+ok 140 - Vom Job gepostete Bestätigung (Factory-Login, nach Beginn) ändert nichts; festgehaltene Auswahl übersteht Zustand-Reset
+  ---
+  duration_ms: 3.114988
+  type: 'test'
+  ...
+# Subtest: Auswahl einer unberechtigten Person wird ignoriert: Claude-Lauf, keine Bestätigung
+ok 141 - Auswahl einer unberechtigten Person wird ignoriert: Claude-Lauf, keine Bestätigung
+  ---
+  duration_ms: 1.130923
+  type: 'test'
+  ...
+# Subtest: Job lehnt unbekannte Anbieter ab, bevor irgendetwas startet
+ok 142 - Job lehnt unbekannte Anbieter ab, bevor irgendetwas startet
+  ---
+  duration_ms: 16.137046
+  type: 'test'
+  ...
+# Subtest: Job mit PROVIDER=openai ohne Schlüssel bricht vor jedem Schritt mit klarer Meldung ab – nie still mit Claude
+ok 143 - Job mit PROVIDER=openai ohne Schlüssel bricht vor jedem Schritt mit klarer Meldung ab – nie still mit Claude
+  ---
+  duration_ms: 2.35597
+  type: 'test'
+  ...
+# Subtest: Job mit PROVIDER=openai ohne root (außerhalb des Testmodus) startet nicht: keine Zugangstrennung möglich
+ok 144 - Job mit PROVIDER=openai ohne root (außerhalb des Testmodus) startet nicht: keine Zugangstrennung möglich
+  ---
+  duration_ms: 3.513101
+  type: 'test'
+  ...
+# Subtest: Job ohne PROVIDER bzw. mit claude läuft wie bisher in den Claude-Weg
+ok 145 - Job ohne PROVIDER bzw. mit claude läuft wie bisher in den Claude-Weg
+  ---
+  duration_ms: 6.353305
+  type: 'test'
+  ...
+# Subtest: Bestätigungskommentar verschiebt den Status-Marker nicht
+ok 146 - Bestätigungskommentar verschiebt den Status-Marker nicht
+  ---
+  duration_ms: 0.090288
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf: Prüfung schreibt Szenarien, Bau sieht /scenarios nicht, Abnahme nur lesend
+ok 147 - OpenAI-Lauf: Prüfung schreibt Szenarien, Bau sieht /scenarios nicht, Abnahme nur lesend
+  ---
+  duration_ms: 1.066717
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf mit unvollständigem Verbrauch: bekannte Summe bleibt, Metrik kennzeichnet ihn als unvollständig
+ok 148 - OpenAI-Lauf mit unvollständigem Verbrauch: bekannte Summe bleibt, Metrik kennzeichnet ihn als unvollständig
+  ---
+  duration_ms: 1.010553
+  type: 'test'
+  ...
+# Subtest: OpenAI-Bau: grüne Checks auf genau dem gepushten Commit → Abnahme
+ok 149 - OpenAI-Bau: grüne Checks auf genau dem gepushten Commit → Abnahme
+  ---
+  duration_ms: 1.921941
+  type: 'test'
+  ...
+# Subtest: OpenAI-Prüftore: geänderte Spec, Push auf den Standardzweig, Merge/Auto-Merge → Fehlschlag mit klarer Meldung
+ok 150 - OpenAI-Prüftore: geänderte Spec, Push auf den Standardzweig, Merge/Auto-Merge → Fehlschlag mit klarer Meldung
+  ---
+  duration_ms: 7.843551
+  type: 'test'
+  ...
+# Subtest: Claude-Lauf: keine Prüftore (unverändert)
+ok 151 - Claude-Lauf: keine Prüftore (unverändert)
+  ---
+  duration_ms: 1.142673
+  type: 'test'
+  ...
+# Subtest: Anbieter-Prüfungen vor Status, Board und Kommentaren; verlorener Lauf verbraucht dabei keinen Versuch
+ok 152 - Anbieter-Prüfungen vor Status, Board und Kommentaren; verlorener Lauf verbraucht dabei keinen Versuch
+  ---
+  duration_ms: 2.141393
+  type: 'test'
+  ...
+# Subtest: OpenAI-Bau: Checks auf anderer SHA, rot oder ohne verify.json → Fehlschlag
+ok 153 - OpenAI-Bau: Checks auf anderer SHA, rot oder ohne verify.json → Fehlschlag
+  ---
+  duration_ms: 4.393032
+  type: 'test'
+  ...
+# Subtest: OpenAI-Bau: PR ändert die Spec → Fehlschlag (Spec-Schutz)
+ok 154 - OpenAI-Bau: PR ändert die Spec → Fehlschlag (Spec-Schutz)
+  ---
+  duration_ms: 1.414748
+  type: 'test'
+  ...
+# Subtest: OpenAI-Läufe: Endstatus je Phase, fehlender Endstatus, Arbeiterfehler und Zeitlimit wie bei Claude
+ok 155 - OpenAI-Läufe: Endstatus je Phase, fehlender Endstatus, Arbeiterfehler und Zeitlimit wie bei Claude
+  ---
+  duration_ms: 7.386315
+  type: 'test'
+  ...
+# Subtest: OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlgeschlagen
+ok 156 - OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlgeschlagen
+  ---
+  duration_ms: 0.770018
+  type: 'test'
+  ...
+# Subtest: Repo-Image bindet vollständige konfigurierte ID und ersetzt nur die Standardbasis
+ok 157 - Repo-Image bindet vollständige konfigurierte ID und ersetzt nur die Standardbasis
+  ---
+  duration_ms: 0.694145
+  type: 'test'
+  ...
+# Subtest: Repo-Image Cache ändert sich bei späteren ID-Stellen und Rezeptänderungen; Treffer baut nicht erneut
+ok 158 - Repo-Image Cache ändert sich bei späteren ID-Stellen und Rezeptänderungen; Treffer baut nicht erneut
+  ---
+  duration_ms: 0.732269
+  type: 'test'
+  ...
+# Subtest: Repo-Image lehnt fremde oder mehrdeutige Basis vor Docker-Aufrufen ab
+ok 159 - Repo-Image lehnt fremde oder mehrdeutige Basis vor Docker-Aufrufen ab
+  ---
+  duration_ms: 0.917389
+  type: 'test'
+  ...
+# Subtest: Repo-Image lehnt unvollständige Image-ID ab und verwendet nie den alten Cache
+ok 160 - Repo-Image lehnt unvollständige Image-ID ab und verwendet nie den alten Cache
+  ---
+  duration_ms: 0.559233
+  type: 'test'
+  ...
+# Subtest: Repo-Image fällt ausschließlich bei HTTP 404 auf das konfigurierte Standardimage zurück
+ok 161 - Repo-Image fällt ausschließlich bei HTTP 404 auf das konfigurierte Standardimage zurück
+  ---
+  duration_ms: 1.232504
+  type: 'test'
+  ...
+# Subtest: Repo-Image: Tag- und Buildfehler brechen ab, ohne Standardimage zurückzugeben
+ok 162 - Repo-Image: Tag- und Buildfehler brechen ab, ohne Standardimage zurückzugeben
+  ---
+  duration_ms: 0.866348
+  type: 'test'
+  ...
+# Subtest: Budgetfehler des Anbieters → pausiert, alles andere → fehlgeschlagen
+ok 163 - Budgetfehler des Anbieters → pausiert, alles andere → fehlgeschlagen
+  ---
+  duration_ms: 0.333365
+  type: 'test'
+  ...
+# Subtest: Fortsetzungsbefehl nur als eigene Zeile `factory-resume`
+ok 164 - Fortsetzungsbefehl nur als eigene Zeile `factory-resume`
+  ---
+  duration_ms: 0.091414
+  type: 'test'
+  ...
+# Subtest: pausierter Auftrag wartet ohne ausdrücklichen Befehl – auch bei anderen Kommentaren
+ok 165 - pausierter Auftrag wartet ohne ausdrücklichen Befehl – auch bei anderen Kommentaren
+  ---
+  duration_ms: 0.309574
+  type: 'test'
+  ...
+# Subtest: ausdrücklicher Befehl einer berechtigten Person setzt in der pausierten Phase fort
+ok 166 - ausdrücklicher Befehl einer berechtigten Person setzt in der pausierten Phase fort
+  ---
+  duration_ms: 0.063832
+  type: 'test'
+  ...
+# Subtest: Fortsetzung schon protokolliert (Start danach gescheitert): erneut starten, ohne zweites Protokoll
+ok 167 - Fortsetzung schon protokolliert (Start danach gescheitert): erneut starten, ohne zweites Protokoll
+  ---
+  duration_ms: 0.099206
+  type: 'test'
+  ...
+# Subtest: Hinweis beim Pausieren ist eindeutig: Grund, kein Wechsel, kein automatisches Weiter, Befehl
+ok 168 - Hinweis beim Pausieren ist eindeutig: Grund, kein Wechsel, kein automatisches Weiter, Befehl
+  ---
+  duration_ms: 0.171578
+  type: 'test'
+  ...
+# Subtest: Fortsetzung wird protokolliert: wer, wann, welche Phase
+ok 169 - Fortsetzung wird protokolliert: wer, wann, welche Phase
+  ---
+  duration_ms: 0.099288
+  type: 'test'
+  ...
+# Subtest: Ohne Anbieterangabe ist Claude der Anbieter
+ok 170 - Ohne Anbieterangabe ist Claude der Anbieter
+  ---
+  duration_ms: 0.43932
+  type: 'test'
+  ...
+# Subtest: Anbieter-Label: bekannte Werte übernommen, unbekannte abgelehnt statt umgedeutet
+ok 171 - Anbieter-Label: bekannte Werte übernommen, unbekannte abgelehnt statt umgedeutet
+  ---
+  duration_ms: 0.15837
+  type: 'test'
+  ...
+# Subtest: Nicht angebundener Anbieter wird abgelehnt statt still auf Claude zu fallen
+ok 172 - Nicht angebundener Anbieter wird abgelehnt statt still auf Claude zu fallen
+  ---
+  duration_ms: 0.053165
+  type: 'test'
+  ...
+# Subtest: Claude: Zugang ist OAuth-Token oder API-Key, nur Namen gehen an docker
+ok 173 - Claude: Zugang ist OAuth-Token oder API-Key, nur Namen gehen an docker
+  ---
+  duration_ms: 0.295783
+  type: 'test'
+  ...
+# Subtest: Claude: Ergebnis aus der letzten Zeile von claude.jsonl im einheitlichen Format
+ok 174 - Claude: Ergebnis aus der letzten Zeile von claude.jsonl im einheitlichen Format
+  ---
+  duration_ms: 0.542567
+  type: 'test'
+  ...
+# Subtest: Claude: fehlende oder kaputte Ausgabe heißt unbekannt (null), nie 0
+ok 175 - Claude: fehlende oder kaputte Ausgabe heißt unbekannt (null), nie 0
+  ---
+  duration_ms: 0.214077
+  type: 'test'
+  ...
+# Subtest: Claude: gemeldeter Fehler wird als Fehler mit Fehlerart ausgewiesen
+ok 176 - Claude: gemeldeter Fehler wird als Fehler mit Fehlerart ausgewiesen
+  ---
+  duration_ms: 0.194327
+  type: 'test'
+  ...
+# Subtest: OpenAI-Zugangsdatei: fehlt, ist keine normale Datei, ein Symlink oder leer → verständlicher Fehler vor dem Start
+ok 177 - OpenAI-Zugangsdatei: fehlt, ist keine normale Datei, ein Symlink oder leer → verständlicher Fehler vor dem Start
+  ---
+  duration_ms: 0.394863
+  type: 'test'
+  ...
+# Subtest: OpenAI-Zugangsdatei: Rechte offener als 0600 werden abgelehnt, 0600 und 0400 akzeptiert
+ok 178 - OpenAI-Zugangsdatei: Rechte offener als 0600 werden abgelehnt, 0600 und 0400 akzeptiert
+  ---
+  duration_ms: 1.152423
+  type: 'test'
+  ...
+# Subtest: OpenAI-Container: Schlüssel nur als Name für -e, Wert nur in der Prozessumgebung; kein Claude-Zugang; Root ohne Capabilities außer SETUID/SETGID/KILL
+ok 179 - OpenAI-Container: Schlüssel nur als Name für -e, Wert nur in der Prozessumgebung; kein Claude-Zugang; Root ohne Capabilities außer SETUID/SETGID/KILL
+  ---
+  duration_ms: 0.484735
+  type: 'test'
+  ...
+# Subtest: OpenAI: Abbruchmeldung des Jobs (openai.err) erreicht die Auswertung; kein Ergebnis heißt unbekannt
+ok 180 - OpenAI: Abbruchmeldung des Jobs (openai.err) erreicht die Auswertung; kein Ergebnis heißt unbekannt
+  ---
+  duration_ms: 1.488496
+  type: 'test'
+  ...
+# Subtest: OpenAI: Ergebnis aus openai-result.json (Arbeiter-Format) im einheitlichen Format
+ok 181 - OpenAI: Ergebnis aus openai-result.json (Arbeiter-Format) im einheitlichen Format
+  ---
+  duration_ms: 0.198244
+  type: 'test'
+  ...
+# Subtest: OpenAI: kaputte Ergebnisdatei → unbekannt, Fehlerausgabe aus openai.err; unbekannte Fehlerart wird nicht übernommen
+ok 182 - OpenAI: kaputte Ergebnisdatei → unbekannt, Fehlerausgabe aus openai.err; unbekannte Fehlerart wird nicht übernommen
+  ---
+  duration_ms: 0.267158
+  type: 'test'
+  ...
+# Subtest: Format: eigene Zeilen factory-provider / factory-model, Groß-/Kleinschreibung und Leerraum egal
+ok 183 - Format: eigene Zeilen factory-provider / factory-model, Groß-/Kleinschreibung und Leerraum egal
+  ---
+  duration_ms: 0.753144
+  type: 'test'
+  ...
+# Subtest: Format: Erwähnungen im Fließtext und in Code-Blöcken zählen nicht
+ok 184 - Format: Erwähnungen im Fließtext und in Code-Blöcken zählen nicht
+  ---
+  duration_ms: 0.118329
+  type: 'test'
+  ...
+# Subtest: Gültig: ohne Angabe Claude, OpenAI mit Standardmodell oder freigegebenem Modell
+ok 185 - Gültig: ohne Angabe Claude, OpenAI mit Standardmodell oder freigegebenem Modell
+  ---
+  duration_ms: 2.166642
+  type: 'test'
+  ...
+# Subtest: Widersprüchlich: unterschiedliche Anbieter oder Modelle werden abgelehnt
+ok 186 - Widersprüchlich: unterschiedliche Anbieter oder Modelle werden abgelehnt
+  ---
+  duration_ms: 0.420779
+  type: 'test'
+  ...
+# Subtest: Unbekannter Anbieter und ungültige Werte werden abgelehnt
+ok 187 - Unbekannter Anbieter und ungültige Werte werden abgelehnt
+  ---
+  duration_ms: 0.528359
+  type: 'test'
+  ...
+# Subtest: Modell nicht auf der Allowlist bzw. keine Allowlist konfiguriert: abgelehnt
+ok 188 - Modell nicht auf der Allowlist bzw. keine Allowlist konfiguriert: abgelehnt
+  ---
+  duration_ms: 1.03326
+  type: 'test'
+  ...
+# Subtest: Bestätigung: maschinenlesbare Zeile, beim Lesen zurück zur gleichen Auswahl
+ok 189 - Bestätigung: maschinenlesbare Zeile, beim Lesen zurück zur gleichen Auswahl
+  ---
+  duration_ms: 0.63773
+  type: 'test'
+  ...
+# Subtest: Neuer Auftrag ohne Angabe: Claude mit dem Modell aus der Config festgehalten, keine Bestätigung (wie bisher)
+ok 190 - Neuer Auftrag ohne Angabe: Claude mit dem Modell aus der Config festgehalten, keine Bestätigung (wie bisher)
+  ---
+  duration_ms: 0.438278
+  type: 'test'
+  ...
+# Subtest: Neuer Auftrag mit ausdrücklich Claude: Bestätigung nennt das festgehaltene Modell
+ok 191 - Neuer Auftrag mit ausdrücklich Claude: Bestätigung nennt das festgehaltene Modell
+  ---
+  duration_ms: 0.369863
+  type: 'test'
+  ...
+# Subtest: Festgehaltenes Claude-Modell gilt in allen Phasen, auch wenn sich cfg.model inzwischen geändert hat (US-4)
+ok 192 - Festgehaltenes Claude-Modell gilt in allen Phasen, auch wenn sich cfg.model inzwischen geändert hat (US-4)
+  ---
+  duration_ms: 2.335345
+  type: 'test'
+  ...
+# Subtest: Altauftrag mit festgehaltenem Claude ohne Modell: Modell weiter aus der Config (kompatibel, nicht umgestellt)
+ok 193 - Altauftrag mit festgehaltenem Claude ohne Modell: Modell weiter aus der Config (kompatibel, nicht umgestellt)
+  ---
+  duration_ms: 0.273617
+  type: 'test'
+  ...
+# Subtest: Neuer Auftrag mit Auswahl im Issue-Text einer berechtigten Person: bestätigen und festhalten
+ok 194 - Neuer Auftrag mit Auswahl im Issue-Text einer berechtigten Person: bestätigen und festhalten
+  ---
+  duration_ms: 0.366697
+  type: 'test'
+  ...
+# Subtest: Auswahl unberechtigter Autoren wird ignoriert (Issue-Text und Kommentare)
+ok 195 - Auswahl unberechtigter Autoren wird ignoriert (Issue-Text und Kommentare)
+  ---
+  duration_ms: 0.262575
+  type: 'test'
+  ...
+# Subtest: Ungültige Auswahl: Fehler statt Fallback auf Claude
+ok 196 - Ungültige Auswahl: Fehler statt Fallback auf Claude
+  ---
+  duration_ms: 0.149912
+  type: 'test'
+  ...
+# Subtest: Fehlender Zugang für den gewählten Anbieter: Fehler vor dem Start
+ok 197 - Fehlender Zugang für den gewählten Anbieter: Fehler vor dem Start
+  ---
+  duration_ms: 0.316074
+  type: 'test'
+  ...
+# Subtest: Festgehaltene Auswahl gilt in allen Phasen und Modi; spätere Kommentare ändern nichts
+ok 198 - Festgehaltene Auswahl gilt in allen Phasen und Modi; spätere Kommentare ändern nichts
+  ---
+  duration_ms: 0.683729
+  type: 'test'
+  ...
+# Subtest: Auswahl nach Beginn des Auftrags ändert nichts (Altauftrag bleibt Claude)
+ok 199 - Auswahl nach Beginn des Auftrags ändert nichts (Altauftrag bleibt Claude)
+  ---
+  duration_ms: 0.500943
+  type: 'test'
+  ...
+# Subtest: Altzustand ohne festgehaltene Auswahl → Claude wie bisher (auch ohne claimed-Kommentar)
+ok 200 - Altzustand ohne festgehaltene Auswahl → Claude wie bisher (auch ohne claimed-Kommentar)
+  ---
+  duration_ms: 0.390613
+  type: 'test'
+  ...
+# Subtest: Nur Bestätigungen des Factory-Logins zählen; gefälschte Bestätigung wird ignoriert
+ok 201 - Nur Bestätigungen des Factory-Logins zählen; gefälschte Bestätigung wird ignoriert
+  ---
+  duration_ms: 0.091498
+  type: 'test'
+  ...
+# Subtest: Auswahl im Runner-Zustand ohne Bestätigungskommentar: weiter gültig, Bestätigung wird nachgeholt
+ok 202 - Auswahl im Runner-Zustand ohne Bestätigungskommentar: weiter gültig, Bestätigung wird nachgeholt
+  ---
+  duration_ms: 0.087122
+  type: 'test'
+  ...
+# Subtest: Festgehaltene Auswahl, aber Modell nicht mehr freigegeben oder Zugang weg: Fehler, kein Fallback
+ok 203 - Festgehaltene Auswahl, aber Modell nicht mehr freigegeben oder Zugang weg: Fehler, kein Fallback
+  ---
+  duration_ms: 0.251159
+  type: 'test'
+  ...
+# Subtest: Nach abgelehnter Auswahl (vor dem ersten Lauf) zählt eine korrigierte Angabe
+ok 204 - Nach abgelehnter Auswahl (vor dem ersten Lauf) zählt eine korrigierte Angabe
+  ---
+  duration_ms: 0.21291
+  type: 'test'
+  ...
+# Subtest: Bestätigung des Factory-Logins nach Beginn des Auftrags (z. B. vom Job gepostet) ändert nichts
+ok 205 - Bestätigung des Factory-Logins nach Beginn des Auftrags (z. B. vom Job gepostet) ändert nichts
+  ---
+  duration_ms: 0.884015
+  type: 'test'
+  ...
+# Subtest: Festgehaltener Wert im Runner gewinnt gegen einen abweichenden Bestätigungskommentar
+ok 206 - Festgehaltener Wert im Runner gewinnt gegen einen abweichenden Bestätigungskommentar
+  ---
+  duration_ms: 0.144995
+  type: 'test'
+  ...
+# Subtest: Responses-usage: Eingabe inkl. Cache, Ausgabe inkl. Reasoning, Gesamtsumme
+ok 207 - Responses-usage: Eingabe inkl. Cache, Ausgabe inkl. Reasoning, Gesamtsumme
+  ---
+  duration_ms: 0.655772
+  type: 'test'
+  ...
+# Subtest: Responses-usage: fehlende Details bleiben unbekannt, fehlende usage ist unbekannt
+ok 208 - Responses-usage: fehlende Details bleiben unbekannt, fehlende usage ist unbekannt
+  ---
+  duration_ms: 0.082914
+  type: 'test'
+  ...
+# Subtest: Claude-usage: Cache-Lesen und -Schreiben zählen zur Eingabe, Reasoning meldet Claude nicht
+ok 209 - Claude-usage: Cache-Lesen und -Schreiben zählen zur Eingabe, Reasoning meldet Claude nicht
+  ---
+  duration_ms: 0.062748
+  type: 'test'
+  ...
+# Subtest: Claude-usage: fehlende Cache-Felder machen die Eingabe unbekannt statt zu klein
+ok 210 - Claude-usage: fehlende Cache-Felder machen die Eingabe unbekannt statt zu klein
+  ---
+  duration_ms: 0.094164
+  type: 'test'
+  ...
+# Subtest: Arbeiter-Ergebnis (openai-result.json): Felder werden in die einheitliche Zählweise übernommen
+ok 211 - Arbeiter-Ergebnis (openai-result.json): Felder werden in die einheitliche Zählweise übernommen
+  ---
+  duration_ms: 0.068623
+  type: 'test'
+  ...
+# Subtest: Aggregation über mehrere Aufrufe: alles bekannt → vollständige Summe
+ok 212 - Aggregation über mehrere Aufrufe: alles bekannt → vollständige Summe
+  ---
+  duration_ms: 0.479943
+  type: 'test'
+  ...
+# Subtest: Aggregation: ein Aufruf ohne usage → Summe der bekannten, als unvollständig markiert
+ok 213 - Aggregation: ein Aufruf ohne usage → Summe der bekannten, als unvollständig markiert
+  ---
+  duration_ms: 0.101122
+  type: 'test'
+  ...
+# Subtest: Aggregation: ein Feld nur teilweise gemeldet → unvollständig; nie gemeldetes Feld bleibt unbekannt
+ok 214 - Aggregation: ein Feld nur teilweise gemeldet → unvollständig; nie gemeldetes Feld bleibt unbekannt
+  ---
+  duration_ms: 0.102622
+  type: 'test'
+  ...
+# Subtest: Aggregation über Wiederaufnahmen: Claude-Läufe ohne Reasoning-Angabe sind trotzdem vollständig
+ok 215 - Aggregation über Wiederaufnahmen: Claude-Läufe ohne Reasoning-Angabe sind trotzdem vollständig
+  ---
+  duration_ms: 0.281491
+  type: 'test'
+  ...
+# Subtest: Aggregation: nichts bekannt → unbekannt (null), nie 0
+ok 216 - Aggregation: nichts bekannt → unbekannt (null), nie 0
+  ---
+  duration_ms: 0.31924
+  type: 'test'
+  ...
+# Subtest: Kostenschätzung: nur mit Preistabelle, als Schätzung mit Quelle gekennzeichnet
+ok 217 - Kostenschätzung: nur mit Preistabelle, als Schätzung mit Quelle gekennzeichnet
+  ---
+  duration_ms: 0.261576
+  type: 'test'
+  ...
+# Subtest: Kostenschätzung: Claude mit Cache-Schreiben; gemeldetes Modell vor angefordertem
+ok 218 - Kostenschätzung: Claude mit Cache-Schreiben; gemeldetes Modell vor angefordertem
+  ---
+  duration_ms: 0.105539
+  type: 'test'
+  ...
+# Subtest: Kostenschätzung: ohne Tabelle, ohne Eintrag, ohne Quelle oder mit unbekanntem Verbrauch → unbekannt (null)
+ok 219 - Kostenschätzung: ohne Tabelle, ohne Eintrag, ohne Quelle oder mit unbekanntem Verbrauch → unbekannt (null)
+  ---
+  duration_ms: 0.075997
+  type: 'test'
+  ...
+# Subtest: sumKnown: Beträge über Läufe, unbekannte Teile markieren die Summe als unvollständig
+ok 220 - sumKnown: Beträge über Läufe, unbekannte Teile markieren die Summe als unvollständig
+  ---
+  duration_ms: 0.080248
+  type: 'test'
+  ...
+# Subtest: Fixiert Herstellerzweig zuerst auf SHA; Vergleich bleibt auch bei inzwischen verändertem main stabil
+ok 221 - Fixiert Herstellerzweig zuerst auf SHA; Vergleich bleibt auch bei inzwischen verändertem main stabil
+  ---
+  duration_ms: 1.146298
+  type: 'test'
+  ...
+# Subtest: Gleiche Vergleichsbasis ist aktuell, ohne damit eine Installation zu behaupten
+ok 222 - Gleiche Vergleichsbasis ist aktuell, ohne damit eine Installation zu behaupten
+  ---
+  duration_ms: 0.590399
+  type: 'test'
+  ...
+# Subtest: Zurückgesetzte und divergierte Historie verlangen Aufmerksamkeit statt grüner Updatezusage
+ok 223 - Zurückgesetzte und divergierte Historie verlangen Aufmerksamkeit statt grüner Updatezusage
+  ---
+  duration_ms: 0.099622
+  type: 'test'
+  ...
+# Subtest: API-Fehler, fehlende Basis und fehlerhafte Antworten bleiben unbekannt; Rohfehler erscheinen nirgends
+ok 224 - API-Fehler, fehlende Basis und fehlerhafte Antworten bleiben unbekannt; Rohfehler erscheinen nirgends
+  ---
+  duration_ms: 0.438778
+  type: 'test'
+  ...
+# Subtest: Fehler einer Quelle verhindern nicht die Bestandsaufnahme anderer Quellen
+ok 225 - Fehler einer Quelle verhindern nicht die Bestandsaufnahme anderer Quellen
+  ---
+  duration_ms: 0.094539
+  type: 'test'
+  ...
+# Subtest: Pocock-Basis stammt aus genau einem vollständigen Dockerfile-Pin
+ok 226 - Pocock-Basis stammt aus genau einem vollständigen Dockerfile-Pin
+  ---
+  duration_ms: 0.278241
+  type: 'test'
+  ...
+# Subtest: Referenzbestände nennen unbekannte Importfassung und sind keine installierten Updates
+ok 227 - Referenzbestände nennen unbekannte Importfassung und sind keine installierten Updates
+  ---
+  duration_ms: 0.087914
+  type: 'test'
+  ...
+# Subtest: Expliziter Pocock-Vergleich überschreibt nur diese Quelle und benennt die Herkunft ehrlich
+ok 228 - Expliziter Pocock-Vergleich überschreibt nur diese Quelle und benennt die Herkunft ehrlich
+  ---
+  duration_ms: 0.148287
+  type: 'test'
+  ...
+# Subtest: GitHub-Dateilimit wird sichtbar; fremde Dateinamen führen keine Terminalsteuerung aus
+ok 229 - GitHub-Dateilimit wird sichtbar; fremde Dateinamen führen keine Terminalsteuerung aus
+  ---
+  duration_ms: 0.300741
+  type: 'test'
+  ...
+# Subtest: Ungültige Quellen und Shell-/Pfadinhalte werden vor dem ersten API-Aufruf abgewiesen
+ok 230 - Ungültige Quellen und Shell-/Pfadinhalte werden vor dem ersten API-Aufruf abgewiesen
+  ---
+  duration_ms: 0.443736
+  type: 'test'
+  ...
+# Subtest: Vollständige CLI nutzt nur gh api GET und liefert JSON mit Updatehinweis
+ok 231 - Vollständige CLI nutzt nur gh api GET und liefert JSON mit Updatehinweis
+  ---
+  duration_ms: 73.254042
+  type: 'test'
+  ...
+# Subtest: CLI meldet nicht lesbare API und kaputtes JSON mit Exit 1 ohne rohe stderr/stdout-Inhalte
+ok 232 - CLI meldet nicht lesbare API und kaputtes JSON mit Exit 1 ohne rohe stderr/stdout-Inhalte
+  ---
+  duration_ms: 124.324348
+  type: 'test'
+  ...
+# Subtest: CLI akzeptiert keine zusätzlichen Optionen
+ok 233 - CLI akzeptiert keine zusätzlichen Optionen
+  ---
+  duration_ms: 55.996404
+  type: 'test'
+  ...
+# Subtest: CLI validiert --pocock-ref und übergibt den expliziten Stand statt des Dockerfile-Pins
+ok 234 - CLI validiert --pocock-ref und übergibt den expliziten Stand statt des Dockerfile-Pins
+  ---
+  duration_ms: 311.871958
+  type: 'test'
+  ...
+# Subtest: Werte je Anbieter; Altzeilen ohne Anbieter zählen als Claude
+ok 235 - Werte je Anbieter; Altzeilen ohne Anbieter zählen als Claude
+  ---
+  duration_ms: 62.669782
+  type: 'test'
+  ...
+# Subtest: Nur Altzeilen: alles Claude, Tokens unbekannt statt 0, gemeldete Kosten wie bisher
+ok 236 - Nur Altzeilen: alles Claude, Tokens unbekannt statt 0, gemeldete Kosten wie bisher
+  ---
+  duration_ms: 54.530741
+  type: 'test'
+  ...
+# Subtest: Textausgabe: unbekannte Werte heißen „unbekannt“, nicht 0
+ok 237 - Textausgabe: unbekannte Werte heißen „unbekannt“, nicht 0
+  ---
+  duration_ms: 53.653268
+  type: 'test'
+  ...
+# Subtest: Je Auftrag: Summe über Wiederaufnahmen, unvollständige Läufe gekennzeichnet
+ok 238 - Je Auftrag: Summe über Wiederaufnahmen, unvollständige Läufe gekennzeichnet
+  ---
+  duration_ms: 111.339411
+  type: 'test'
+  ...
+1..238
+# tests 238
+# suites 0
+# pass 237
+# fail 0
+# cancelled 0
+# skipped 1
+# todo 0
+# duration_ms 9427.315601

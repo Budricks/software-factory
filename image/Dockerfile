@@ -39,7 +39,7 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH=/home/pwuser/.local/bin:$PATH
 # Matt Pococks Skills (github.com/mattpocock/skills, MIT-Lizenz), fester Stand für reproduzierbare Läufe.
 # Aktualisieren: Commit-Hash ändern und das Image neu bauen (factory-rollout).
-ARG MATT_SKILLS_REF=d65391149dbb5fe76478e76fa8d5122b2aa5a70e
+ARG MATT_SKILLS_REF=f72828b1963140a33111a18bb3c4c64ebac305bc
 RUN git clone -q https://github.com/mattpocock/skills /tmp/mps \
  && git -C /tmp/mps checkout -q "$MATT_SKILLS_REF" \
  && mkdir -p /home/pwuser/.claude/skills \

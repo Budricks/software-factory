@@ -1,0 +1,27 @@
+{
+  "observedAt": "2026-12-06T11:52:08.372398+00:00",
+  "head": "4c3765b0ccf15bd5cba7bba4639b8ddf93852920",
+  "image": "sha256:c71e486848094ae84a4c5584003d568bf3b757f757b4841e35bf9e2df6ae6052",
+  "workflow": "pocock",
+  "repos": [
+    "Budricks/entscheidungs-eingang",
+    "Budricks/hausverwaltung",
+    "Budricks/software-factory",
+    "Budricks/swanity-stays"
+  ],
+  "configMode": "0o600",
+  "configOwner": 501,
+  "configSha256": "3264fab95285a3471e5a72b31c00ed61085289d14ac4170e32b37be35286555c",
+  "configWithoutImageSha256": "062748752b50bd2d6958f57ff9ee8dd2bc49089ea6fd90ef581e6e7ee30ec508",
+  "releaseImage": "sha256:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2",
+  "hvImage": "sha256:5d9584d30178687ab8041e85958d1c5df5e68e7e869cf90785f79a594432e8de",
+  "releaseConfigEqualsOld": true,
+  "releaseLayersEqualTestPlusEmptyLayer": true,
+  "startupFiles": {
+    "/usr/local/software-factory/start-runner.sh": "822a84b11b705f3dbc6723dfa01e1b36f74086073b45fc0f27ea30e0b841e86e",
+    "/Library/LaunchDaemons/de.rt-holding.software-factory.plist": "3bf4ec853966c0e26822925dea851b0abe1cfedf555fe66238616a1d88bc67d9"
+  },
+  "containers": [
+    "sf-budricks-entscheidungs-eingang-155 c71e48684809 Up 14 minutes"
+  ]
+}

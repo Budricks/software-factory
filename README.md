@@ -85,6 +85,8 @@ und wird erst nach geprüfter Freigabe aktiviert. Auswahl, Schlüsseldatei, Gren
 
 ## Messen und verbessern
 
+**Fremde Bausteine aktuell halten:** `node scripts/check-upstreams.ts` vergleicht die vier Hersteller-Repos nur lesend mit den festgehaltenen Basen; es installiert nichts. Pocock-Test, Herkunft, Wochencheck und Freigabeweg: [Factory-Bausteine aktualisieren](docs/upstream-update.md).
+
 Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten. Auswertung auf dem Server:
 
 ```bash

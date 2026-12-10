@@ -1,0 +1,71 @@
+{
+  "checkedAt": "2026-12-06T11:19:04.638Z",
+  "installationEvidence": false,
+  "notice": "Vergleichsstände/Kandidaten und Beobachtungsbasen, kein Installationsnachweis. Keine Änderungen ausgeführt.",
+  "results": [
+    {
+      "id": "factory",
+      "repository": "AlexPEClub/software-factory",
+      "kind": "fork-base",
+      "status": "current",
+      "baseline": "65d11b6ec0340c46f2ce0927f6cb6d004481676c",
+      "upstream": "65d11b6ec0340c46f2ce0927f6cb6d004481676c",
+      "basisMeaning": "Dokumentierte gemeinsame Basis des Factory-Forks; kein Nachweis des laufenden Runners.",
+      "ahead": 0,
+      "behind": 0,
+      "baselineSource": "manifest",
+      "compareUrl": "https://github.com/AlexPEClub/software-factory/compare/65d11b6ec0340c46f2ce0927f6cb6d004481676c...65d11b6ec0340c46f2ce0927f6cb6d004481676c",
+      "changedFiles": [],
+      "filesPossiblyIncomplete": false,
+      "message": "Keine neuen Commits gegenüber dieser Vergleichsbasis."
+    },
+    {
+      "id": "pocock",
+      "repository": "mattpocock/skills",
+      "kind": "build-pin",
+      "status": "current",
+      "baseline": "f72828b1963140a33111a18bb3c4c64ebac305bc",
+      "upstream": "f72828b1963140a33111a18bb3c4c64ebac305bc",
+      "basisMeaning": "Build-Pin dieses Arbeitsstands (gegebenenfalls Testkandidat); kein Nachweis des laufenden Images.",
+      "ahead": 0,
+      "behind": 0,
+      "baselineSource": "dockerfile",
+      "compareUrl": "https://github.com/mattpocock/skills/compare/f72828b1963140a33111a18bb3c4c64ebac305bc...f72828b1963140a33111a18bb3c4c64ebac305bc",
+      "changedFiles": [],
+      "filesPossiblyIncomplete": false,
+      "message": "Keine neuen Commits gegenüber dieser Vergleichsbasis."
+    },
+    {
+      "id": "starter-kit",
+      "repository": "AlexPEClub/ai-coding-starter-kit",
+      "kind": "reference-only",
+      "status": "current",
+      "baseline": "21a97bb597aab7f0376fe82eb7db9e7e17d455c3",
+      "upstream": "21a97bb597aab7f0376fe82eb7db9e7e17d455c3",
+      "basisMeaning": "Reine Beobachtungsbasis; ursprünglicher Import-Commit und inhaltliche Gleichheit des eingebetteten Bestands sind unbekannt.",
+      "ahead": 0,
+      "behind": 0,
+      "baselineSource": "manifest",
+      "compareUrl": "https://github.com/AlexPEClub/ai-coding-starter-kit/compare/21a97bb597aab7f0376fe82eb7db9e7e17d455c3...21a97bb597aab7f0376fe82eb7db9e7e17d455c3",
+      "changedFiles": [],
+      "filesPossiblyIncomplete": false,
+      "message": "Keine neuen Commits gegenüber dieser Vergleichsbasis."
+    },
+    {
+      "id": "template",
+      "repository": "AlexPEClub/factory-template",
+      "kind": "template-only",
+      "status": "current",
+      "baseline": "e44c850e3130636d0d3574d1aa407a7d9a2c76ff",
+      "upstream": "e44c850e3130636d0d3574d1aa407a7d9a2c76ff",
+      "basisMeaning": "Beobachtungsbasis der Vorlage für neue Projekte; bestehende Projekte werden dadurch nicht aktualisiert.",
+      "ahead": 0,
+      "behind": 0,
+      "baselineSource": "manifest",
+      "compareUrl": "https://github.com/AlexPEClub/factory-template/compare/e44c850e3130636d0d3574d1aa407a7d9a2c76ff...e44c850e3130636d0d3574d1aa407a7d9a2c76ff",
+      "changedFiles": [],
+      "filesPossiblyIncomplete": false,
+      "message": "Keine neuen Commits gegenüber dieser Vergleichsbasis."
+    }
+  ]
+}

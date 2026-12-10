@@ -1,0 +1,94 @@
+TAP version 13
+# Subtest: Unbekannter Stand hat Vorrang vor positivem Rückstand
+ok 1 - Unbekannter Stand hat Vorrang vor positivem Rückstand
+  ---
+  duration_ms: 0.863292
+  type: 'test'
+  ...
+# Subtest: Alle Ergebnisfälle lassen die Eingabe und den Namen unverändert
+ok 2 - Alle Ergebnisfälle lassen die Eingabe und den Namen unverändert
+  ---
+  duration_ms: 0.17525
+  type: 'test'
+  ...
+# Subtest: Nicht erreichbarer Baustein bleibt auch bei null Rückstand unbekannt
+not ok 3 - Nicht erreichbarer Baustein bleibt auch bei null Rückstand unbekannt
+  ---
+  duration_ms: 1.151208
+  type: 'test'
+  location: '/private/tmp/factory-codex-pilot-20261206/probe/version.test.mjs:22:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly deep-equal:
+    + actual - expected
+    
+      {
+    +   status: 'current',
+    +   text: 'Pocock: aktuell'
+    -   status: 'unknown',
+    -   text: 'Pocock: Stand unbekannt'
+      }
+    
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  expected:
+    status: 'unknown'
+    text: 'Pocock: Stand unbekannt'
+  actual:
+    status: 'current'
+    text: 'Pocock: aktuell'
+  operator: 'deepStrictEqual'
+  stack: |-
+    TestContext.<anonymous> (file:///private/tmp/factory-codex-pilot-20261206/probe/version.test.mjs:23:10)
+    Test.runInAsyncScope (node:async_hooks:214:14)
+    Test.run (node:internal/test_runner/test:1047:25)
+    Test.processPendingSubtests (node:internal/test_runner/test:744:18)
+    Test.postRun (node:internal/test_runner/test:1173:19)
+    Test.run (node:internal/test_runner/test:1101:12)
+    async Test.processPendingSubtests (node:internal/test_runner/test:744:7)
+  ...
+# Subtest: Erreichbarer Baustein ohne Rückstand ist aktuell
+ok 4 - Erreichbarer Baustein ohne Rückstand ist aktuell
+  ---
+  duration_ms: 0.116917
+  type: 'test'
+  ...
+# Subtest: Erreichbarer Baustein mit Rückstand nennt die neuen Commits
+ok 5 - Erreichbarer Baustein mit Rückstand nennt die neuen Commits
+  ---
+  duration_ms: 0.10625
+  type: 'test'
+  ...
+# Subtest: Ungültige Eingabestrukturen werfen ausdrücklich TypeError
+ok 6 - Ungültige Eingabestrukturen werfen ausdrücklich TypeError
+  ---
+  duration_ms: 0.199083
+  type: 'test'
+  ...
+# Subtest: Name muss ein nichtleerer String sein, ohne Typumwandlung
+ok 7 - Name muss ein nichtleerer String sein, ohne Typumwandlung
+  ---
+  duration_ms: 0.302958
+  type: 'test'
+  ...
+# Subtest: Rückstand muss eine nichtnegative ganze Zahl sein, auch bei unbekanntem Stand
+ok 8 - Rückstand muss eine nichtnegative ganze Zahl sein, auch bei unbekanntem Stand
+  ---
+  duration_ms: 0.096083
+  type: 'test'
+  ...
+# Subtest: Erreichbarkeit muss Boolean sein und akzeptiert keine truthy/falsy-Ersatzwerte
+ok 9 - Erreichbarkeit muss Boolean sein und akzeptiert keine truthy/falsy-Ersatzwerte
+  ---
+  duration_ms: 0.292
+  type: 'test'
+  ...
+1..9
+# tests 9
+# suites 0
+# pass 8
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 54.8655

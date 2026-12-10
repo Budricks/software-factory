@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, symlinkS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
+  imageFor, buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, syncPreviews, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -154,7 +154,7 @@ type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
 let headSha = "abc1234";
 /** Optionale Antwort pro Aufruf (Vorrang vor den Standardantworten), z. B. für Docker-Netzprüfung und Issue-Listen */
-let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
+let respond: ((cmd: string[]) => { out: string; code?: number; err?: string } | undefined) | null = null;
 const ghField = (cmd: string[], key: string) => cmd.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
 const isOpenIssues = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryOpenIssues"));
 const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCursor: string | null = null) => ({
@@ -169,14 +169,16 @@ const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCurs
     calls.push(call);
     let out = "";
     let code = 0;
+    let err = "";
+    if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).endsWith("/contents/.factory/Dockerfile")) { code = 1; err = "HTTP 404"; }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
     if (cmd[0] === "gh" && cmd[1] === "api" && cmd[4] === ".default_branch") out = "main\n";
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
     const r = respond?.(cmd);
-    if (r) { out = r.out; code = r.code ?? 0; }
+    if (r) { out = r.out; code = r.code ?? 0; err = r.err ?? ""; }
     return {
-      stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
+      stdout: new Blob([out]).stream(), stderr: new Blob([err]).stream(), kill() {},
       exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return code; })(),
     };
   },
@@ -213,6 +215,8 @@ test("Preview-Hinweis verliert freigegebenen Port und folgt dem neuen Slot im se
         return { out: "", code: failPatch ? 1 : 0 };
       }
       if (cmd[1] === "auth") return { out: "synthetisch" };
+      // Repo-Dockerfile-Abfrage von imageFor: Standard-404 des Mocks (kein Repo-Image) statt Fehler ohne Grund
+      if (String(cmd[2]).endsWith("/contents/.factory/Dockerfile")) return undefined;
       return { out: "", code: 1 };
     }
     if (cmd[1] === "ps") return { out: [...containers.keys()].join("\n") };
@@ -1058,7 +1062,7 @@ test("Claude-Auftrag bekommt keinen OpenAI-Zugang, auch wenn der Runner einen ke
 
 /** Ein Durchlauf mit genau einem Issue (Netzprüfung bestanden). */
 async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; selection?: object; env?: Record<string, string>;
-  respond?: (cmd: string[]) => { out: string; code?: number } | undefined } = {}) {
+  respond?: (cmd: string[]) => { out: string; code?: number; err?: string } | undefined } = {}) {
   const config = cfg({ repos: ["a/b"], ...o.config });
   mkdirSync(join(config.dataDir, "state"), { recursive: true });
   if (o.state) writeFileSync(join(config.dataDir, "state", "a__b__7.json"), JSON.stringify(o.state));
@@ -1425,6 +1429,104 @@ test("OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlg
   const labels = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit")?.cmd.join(" ") ?? "";
   assert.ok(labels.includes("factory:paused"), labels);
   assert.ok(r.failedComment.includes("pausiert"));
+});
+
+// ---------- Repo-Image: konfigurierte Basis statt beweglichem latest ----------
+const baseImageId = `sha256:${"a".repeat(64)}`;
+function imageResponse(recipe: string) {
+  return JSON.stringify({ sha: "b".repeat(40), encoding: "base64", content: Buffer.from(recipe).toString("base64") });
+}
+function fakeImages(recipe: string, id = baseImageId, cached = false) {
+  calls.length = 0;
+  respond = (cmd) => {
+    if (cmd[0] === "gh") return { out: imageResponse(recipe) };
+    if (cmd.includes("{{.Id}}")) return { out: id };
+    if (cmd[1] === "image" && cmd[2] === "inspect") return { out: "", code: cached ? 0 : 1 };
+    return { out: "" };
+  };
+}
+
+test("Repo-Image bindet vollständige konfigurierte ID und ersetzt nur die Standardbasis", async () => {
+  const config = cfg({ image: "candidate:approved" });
+  const recipe = "# Kommentar\nFROM software-factory-job:latest\nRUN echo software-factory-job:latest\n";
+  fakeImages(recipe);
+  try {
+    const tag = await imageFor(config, "a/b");
+    const baseTag = `sf-job-base:${"a".repeat(64)}`;
+    assert.deepEqual(calls.find((c) => c.cmd.includes("{{.Id}}"))?.cmd,
+      ["docker", "image", "inspect", "candidate:approved", "--format", "{{.Id}}"]);
+    assert.deepEqual(calls.find((c) => c.cmd[1] === "tag")?.cmd, ["docker", "tag", baseImageId, baseTag]);
+    assert.equal(readFileSync(join(config.dataDir, "images/a__b/Dockerfile"), "utf8"),
+      `# Kommentar\nFROM ${baseTag}\nRUN echo software-factory-job:latest\n`);
+    assert.match(tag, /:base-v2-[a-f0-9]{64}$/);
+    assert.deepEqual(calls.find((c) => c.cmd[1] === "build")?.cmd,
+      ["docker", "build", "--pull=false", "-q", "-t", tag, join(config.dataDir, "images/a__b")]);
+  } finally { respond = null; }
+});
+
+test("Repo-Image Cache ändert sich bei späteren ID-Stellen und Rezeptänderungen; Treffer baut nicht erneut", async () => {
+  const config = cfg();
+  const recipe = "FROM software-factory-job:latest\nRUN true\n";
+  const tags: string[] = [];
+  try {
+    for (const [body, id] of [[recipe, baseImageId], [recipe, `sha256:${"a".repeat(63)}b`], [recipe + "RUN false\n", baseImageId]]) {
+      fakeImages(body, id, true);
+      tags.push(await imageFor(config, "a/b"));
+      assert.ok(!calls.some((c) => ["build", "tag"].includes(c.cmd[1])));
+    }
+    assert.equal(new Set(tags).size, 3);
+  } finally { respond = null; }
+});
+
+test("Repo-Image lehnt fremde oder mehrdeutige Basis vor Docker-Aufrufen ab", async () => {
+  try {
+    for (const recipe of ["", "FROM ubuntu\n", "ARG BASE\nFROM software-factory-job:latest\n",
+      "FROM software-factory-job:latest\nFROM ubuntu\n", "FROM software-factory-job:latest AS build\n",
+      "# syntax=custom/parser\nFROM software-factory-job:latest\n", "FROM software-factory-job:latest \\\nRUN true\n"]) {
+      fakeImages(recipe);
+      await assert.rejects(imageFor(cfg(), "a/b"), /genau eine einfache FROM/);
+      assert.ok(!calls.some((c) => c.cmd[0] === "docker"));
+    }
+  } finally { respond = null; }
+});
+
+test("Repo-Image lehnt unvollständige Image-ID ab und verwendet nie den alten Cache", async () => {
+  try {
+    for (const id of ["", "sha256:abc123", "a".repeat(64)]) {
+      fakeImages("FROM software-factory-job:latest\n", id, true);
+      await assert.rejects(imageFor(cfg(), "a/b"), /vollständige Image-ID/);
+      assert.ok(!calls.some((c) => ["build", "tag"].includes(c.cmd[1])));
+    }
+  } finally { respond = null; }
+});
+
+test("Repo-Image fällt ausschließlich bei HTTP 404 auf das konfigurierte Standardimage zurück", async () => {
+  try {
+    for (const err of ["HTTP 403", "HTTP 500", "Zeitlimit"]) {
+      calls.length = 0;
+      respond = () => ({ out: "", code: 1, err });
+      await assert.rejects(imageFor(cfg(), "a/b"), /konnte nicht geprüft/);
+      assert.equal(calls.length, 1);
+    }
+    respond = () => ({ out: "", code: 1, err: "HTTP 404" });
+    assert.equal(await imageFor(cfg({ image: "candidate:1" }), "a/b"), "candidate:1");
+    for (const out of ["invalid JSON", "{}", '{"encoding":"utf8","content":"FROM ubuntu"}']) {
+      respond = () => ({ out });
+      await assert.rejects(imageFor(cfg(), "a/b"));
+    }
+  } finally { respond = null; }
+});
+
+test("Repo-Image: Tag- und Buildfehler brechen ab, ohne Standardimage zurückzugeben", async () => {
+  try {
+    for (const operation of ["tag", "build"]) {
+      fakeImages("FROM software-factory-job:latest\n");
+      const normal = respond!;
+      respond = (cmd) => cmd[0] === "docker" && cmd[1] === operation ? { out: "", code: 1, err: "Fehler" } : normal(cmd);
+      await assert.rejects(imageFor(cfg(), "a/b"), /Fehler/);
+      if (operation === "tag") assert.ok(!calls.some((c) => c.cmd[1] === "build"));
+    }
+  } finally { respond = null; }
 });
 
 // ---------- Faire Vergabe über alle Repos (Docker und GitHub simuliert) ----------

@@ -9,5 +9,7 @@ Du läufst unbeaufsichtigt in der Software Factory. Spec = das Issue oben, Ticke
 - Halte dich an `docs/stack.md` und die Stack-Regeln unter `/factory/workflows/starter-kit/stacks/`.
 - **Nie mergen in den Standard-Branch.** Kein `gh pr merge`, kein Auto-Merge. Merges zwischen Ticket-Branches und dem Integrations-Branch sind erlaubt.
 - Den Entwurfs-PR **noch nicht** als bereit markieren. Das macht der Abschluss-Schritt nach den Pflicht-Checks.
+- Code-Review: fester Vergleichspunkt ist Commit `$FACTORY_REVIEW_BASE` (beim Start aufgelöster Stand von `origin/$FACTORY_DEFAULT_BRANCH`), Spec ist das Issue oben. Übergib beides ausdrücklich an `/code-review` und dessen Unteragenten; keine Rückfrage zum Vergleichspunkt.
+- Überarbeite den PR-Text und veröffentliche die Reviewberichte wie im Skill, erhalte dabei `Closes`-Referenzen und vorhandene Spec-/Prüfnachweise. Reviewkorrekturen werden separat committet; der abschließende Push und `factory-verify` beziehen sich auf den endgültigen Stand.
 - Schließe Tickets nicht von Hand. Sie schließen sich beim Merge des PRs.
 - Nie im Chat fragen. Bei echter Unklarheit `factory-report question "…" --question "…"` und beenden. Technisch festgefahren: `factory-report failed "…"`.

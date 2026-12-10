@@ -1,0 +1,64 @@
+TAP version 13
+# Subtest: Unbekannter Stand hat Vorrang vor positivem Rückstand
+ok 1 - Unbekannter Stand hat Vorrang vor positivem Rückstand
+  ---
+  duration_ms: 0.791375
+  type: 'test'
+  ...
+# Subtest: Alle Ergebnisfälle lassen die Eingabe und den Namen unverändert
+ok 2 - Alle Ergebnisfälle lassen die Eingabe und den Namen unverändert
+  ---
+  duration_ms: 0.162833
+  type: 'test'
+  ...
+# Subtest: Nicht erreichbarer Baustein bleibt auch bei null Rückstand unbekannt
+ok 3 - Nicht erreichbarer Baustein bleibt auch bei null Rückstand unbekannt
+  ---
+  duration_ms: 0.50025
+  type: 'test'
+  ...
+# Subtest: Erreichbarer Baustein ohne Rückstand ist aktuell
+ok 4 - Erreichbarer Baustein ohne Rückstand ist aktuell
+  ---
+  duration_ms: 0.119
+  type: 'test'
+  ...
+# Subtest: Erreichbarer Baustein mit Rückstand nennt die neuen Commits
+ok 5 - Erreichbarer Baustein mit Rückstand nennt die neuen Commits
+  ---
+  duration_ms: 0.063291
+  type: 'test'
+  ...
+# Subtest: Ungültige Eingabestrukturen werfen ausdrücklich TypeError
+ok 6 - Ungültige Eingabestrukturen werfen ausdrücklich TypeError
+  ---
+  duration_ms: 0.198375
+  type: 'test'
+  ...
+# Subtest: Name muss ein nichtleerer String sein, ohne Typumwandlung
+ok 7 - Name muss ein nichtleerer String sein, ohne Typumwandlung
+  ---
+  duration_ms: 0.209666
+  type: 'test'
+  ...
+# Subtest: Rückstand muss eine nichtnegative ganze Zahl sein, auch bei unbekanntem Stand
+ok 8 - Rückstand muss eine nichtnegative ganze Zahl sein, auch bei unbekanntem Stand
+  ---
+  duration_ms: 0.100709
+  type: 'test'
+  ...
+# Subtest: Erreichbarkeit muss Boolean sein und akzeptiert keine truthy/falsy-Ersatzwerte
+ok 9 - Erreichbarkeit muss Boolean sein und akzeptiert keine truthy/falsy-Ersatzwerte
+  ---
+  duration_ms: 0.264875
+  type: 'test'
+  ...
+1..9
+# tests 9
+# suites 0
+# pass 9
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 45.046042

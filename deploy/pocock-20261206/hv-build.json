@@ -1,0 +1,6 @@
+{
+  "baseImage": "sha256:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2",
+  "baseTag": "sf-job-base:03f0706ab5a3ad4f8c4fba45d6f779e5a7951ce6fe46d309d6006acfd6d3dda2",
+  "recipeSha256": "d52b4b8602e35af404c816172b40b0e1265d69877f06c37d12bd262154d82913",
+  "tag": "sf-job-budricks-hausverwaltung:base-v2-d52b4b8602e35af404c816172b40b0e1265d69877f06c37d12bd262154d82913"
+}
