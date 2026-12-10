@@ -20,7 +20,8 @@ PREVIEW="${PREVIEW:-npm run build && npm run start -- -p \$PORT -H 0.0.0.0}"
 export PORT=3000
 
 # Phasenmarke für den Runner (nur „install“ oder „start“, keine Ausgaben). Fehlt das Verzeichnis, entfällt sie.
-phase() { if [ -d /factory-status ] && [ -w /factory-status ]; then echo "$1" > /factory-status/phase || true; fi; }
+STATUS_DIR="${PREVIEW_STATUS_DIR:-/factory-status}" # PREVIEW_STATUS_DIR nur für Tests
+phase() { if [ -d "$STATUS_DIR" ] && [ -w "$STATUS_DIR" ]; then echo "$1" > "$STATUS_DIR/phase" || true; fi; }
 
 echo "[preview] Installation: $INSTALL"
 phase install

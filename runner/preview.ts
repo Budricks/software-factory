@@ -28,9 +28,10 @@ export type PreviewExit = { id: string; exitCode: number; oomKilled: boolean; ph
  * Dauerhafter Vorschau-Zustand eines Issues (Datei unter dataDir/state). Gilt nur für genau diese PR-Nummer und
  * diesen Head-SHA; `counted` hält die IDs der bereits gezählten Container, damit jeder genau einmal zählt.
  * `disabled`: Die setup.json dieses SHA sieht keine Vorschau vor (kein erneutes Klonen bis zum nächsten Commit).
+ * `notified`: Die Meldung zu `gaveUp` bzw. `disabled` steht erfolgreich im PR-Kommentar; erst dann wird keiner mehr angelegt.
  */
 export type PreviewRecord = {
-  pr: number; sha: string; counted: string[]; gaveUp: boolean; disabled?: boolean;
+  pr: number; sha: string; counted: string[]; gaveUp: boolean; disabled?: boolean; notified?: boolean;
   last?: { exitCode: number; oomKilled: boolean; phase?: PreviewPhase };
 };
 
@@ -39,7 +40,7 @@ export function previewRecordFor(stored: unknown, pr: { number: number; sha: str
   const s = stored as Partial<PreviewRecord> | null | undefined;
   if (s && typeof s === "object" && s.pr === pr.number && s.sha === pr.sha && Array.isArray(s.counted) &&
     s.counted.every((id) => typeof id === "string") && typeof s.gaveUp === "boolean" &&
-    (s.disabled === undefined || typeof s.disabled === "boolean")) {
+    (s.disabled === undefined || typeof s.disabled === "boolean") && (s.notified === undefined || typeof s.notified === "boolean")) {
     return s as PreviewRecord;
   }
   return { pr: pr.number, sha: pr.sha, counted: [], gaveUp: false };
@@ -62,13 +63,21 @@ export function previewGaveUpText(r: PreviewRecord): string {
   return `Vorschau konnte nicht starten (${parts.join(", ")}). Kein weiterer Versuch bis zum nächsten Commit.`;
 }
 
+export const PREVIEW_DISABLED_TEXT = "Für dieses Projekt ist keine Vorschau vorgesehen.";
+
+/**
+ * Hinweistext, wenn für diesen SHA kein Container mehr startet (keine Vorschau vorgesehen oder aufgegeben);
+ * sonst `undefined`.
+ */
+export function previewBlockedText(r: PreviewRecord): string | undefined {
+  return r.disabled ? PREVIEW_DISABLED_TEXT : r.gaveUp ? previewGaveUpText(r) : undefined;
+}
+
 /**
  * `.factory/setup.json` des PR-Heads (fremder Inhalt): Nur ein ausdrücklich leerer oder auf `false` gesetzter
  * Schlüssel `preview` heißt „keine Vorschau vorgesehen“. Fehlt die Datei oder der Schlüssel, ist das JSON ungültig
  * oder anders geformt, bleibt es beim npm-Standard.
  */
-export const PREVIEW_DISABLED_TEXT = "Für dieses Projekt ist keine Vorschau vorgesehen.";
-
 export function previewDisabledBySetup(raw: string | null): boolean {
   if (raw === null) return false;
   let setup: unknown;

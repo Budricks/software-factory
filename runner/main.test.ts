@@ -516,6 +516,135 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
   assert.equal(logs.map((l) => JSON.parse(l)).filter((l) => l.event === "preview:keine-vorschau").length, 3);
 });
 
+test("Aufgeben ohne Vorschau-Kommentar: Meldung wird einmal angelegt und nach gh-Fehler beim nächsten Abgleich nachgeholt", async (t) => {
+  t.after(() => { respond = null; });
+  calls.length = 0;
+  const config = cfg({ preview: { host: "studio.test", password: "dummy", max: 1 } });
+  const review = { ...issue([]), labels: [{ name: "factory:review" }] };
+  const marker = "<!-- software-factory:preview -->";
+  const comments: { id: number; user: { login: string }; body: string }[] = [];
+  type Fake = { id: string; status: string; finishedAt: string };
+  const containers = new Map<string, Fake>();
+  const name = "sf-preview-a-b-7";
+  let created = 0;
+  let commentFails = 1; // Der erste Versuch, den Kommentar anzulegen, scheitert an gh
+  respond = (cmd) => {
+    if (cmd[0] === "gh") {
+      if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify([{ number: 156, headRefOid: "abc" }]) };
+      if (cmd[1] === "pr" && cmd[2] === "comment") {
+        if (commentFails-- > 0) return { out: "", code: 1 };
+        comments.push({ id: 20 + comments.length, user: { login: "alex" }, body: "" });
+        return { out: "" };
+      }
+      if (cmd[2] === "repos/a/b/issues/156/comments?per_page=100") return { out: JSON.stringify([comments]) };
+      if (cmd.includes("PATCH")) return { out: "" };
+      if (cmd[1] === "auth") return { out: "synthetisch" };
+      return { out: "", code: 1 };
+    }
+    if (cmd[1] === "ps") return { out: [...containers.keys()].join("\n") };
+    if (cmd[1] === "inspect") {
+      const p = containers.get(cmd.at(-1)!)!;
+      return { out: [JSON.stringify(p.id), JSON.stringify({ "sf.repo": "a/b", "sf.issue": "7", "sf.sha": "abc", "sf.slot": "1" }),
+        JSON.stringify({ Running: p.status === "running", Status: p.status, FinishedAt: p.finishedAt, ExitCode: 1, OOMKilled: false })].join("\t") };
+    }
+    if (cmd[1] === "rm") containers.delete(cmd.at(-1)!);
+    // Der Container läuft nie richtig an („created“), daher gibt es vor dem Aufgeben keinen Link-Kommentar.
+    if (cmd[1] === "run" && cmd.includes("--name")) containers.set(name, { id: `c${++created}`, status: "created", finishedAt: "" });
+    return { out: "" };
+  };
+  const logs: string[] = [];
+  const poll = async () => {
+    const orig = console.log;
+    console.log = (s: string) => logs.push(String(s));
+    try { await syncPreviews(config, "a/b", [review], async () => {}); }
+    finally { console.log = orig; }
+  };
+  const runs = () => calls.filter(({ cmd }) => cmd[1] === "run" && cmd.includes("--name")).length;
+  const creations = () => calls.filter(({ cmd }) => cmd[1] === "pr" && cmd[2] === "comment");
+  const patches = () => calls.filter(({ cmd }) => cmd.includes("PATCH"));
+  const events = (e: string) => logs.map((l) => JSON.parse(l)).filter((l) => l.event === e);
+  const crash = () => Object.assign(containers.get(name)!, { status: "exited", finishedAt: new Date(Date.now() - 31 * 60_000).toISOString() });
+
+  await poll(); // Versuch 1
+  crash();
+  await poll(); // Versuch 2
+  assert.equal(runs(), 2);
+  assert.equal(creations().length, 0);
+  crash();
+  await poll(); // Aufgegeben; Anlegen der Meldung scheitert
+  assert.equal(events("preview:aufgegeben").length, 1);
+  assert.equal(events("preview:notice-error").length, 1);
+  assert.equal(comments.length, 0);
+
+  await poll(); // Nachgeholt
+  assert.equal(comments.length, 1);
+  assert.equal(creations().at(-1)!.stdin, `${marker}\n### 🔍 Vorschau zum Durchklicken\n\n` +
+    "Vorschau konnte nicht starten (Exitcode 1, nach 2 Versuchen). Kein weiterer Versuch bis zum nächsten Commit.");
+  comments[0].body = creations().at(-1)!.stdin;
+
+  await poll();
+  await poll();
+  assert.equal(comments.length, 1, "Kein zweiter Kommentar");
+  assert.equal(creations().length, 2, "Ein gescheiterter und ein erfolgreicher Versuch");
+  assert.equal(patches().length, 0, "Kein PATCH bei gleichem Text");
+  assert.equal(runs(), 2);
+  assert.equal(events("preview:aufgegeben").length, 1);
+
+  // Wurde die Meldung von Hand gelöscht, legt der Läufer sie für denselben SHA nicht erneut an.
+  comments.length = 0;
+  await poll();
+  assert.equal(creations().length, 2);
+});
+
+test("„Keine Vorschau vorgesehen“: scheitert der Kommentar, wird er ohne neuen Klon nachgeholt", async (t) => {
+  t.after(() => { respond = null; });
+  calls.length = 0;
+  const config = cfg({ preview: { host: "studio.test", password: "dummy", max: 1 } });
+  const review = { ...issue([]), labels: [{ name: "factory:review" }] };
+  const comments: { id: number; user: { login: string }; body: string }[] = [];
+  let commentFails = 1;
+  respond = (cmd) => {
+    if (cmd[0] === "gh") {
+      if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify([{ number: 156, headRefOid: "abc" }]) };
+      if (cmd[1] === "pr" && cmd[2] === "comment") {
+        if (commentFails-- > 0) return { out: "", code: 1 };
+        comments.push({ id: 20 + comments.length, user: { login: "alex" }, body: "" });
+        return { out: "" };
+      }
+      if (cmd[2] === "repos/a/b/issues/156/comments?per_page=100") return { out: JSON.stringify([comments]) };
+      if (cmd[1] === "auth") return { out: "synthetisch" };
+      return { out: "", code: 1 };
+    }
+    if (cmd[1] === "run" && cmd.includes("--rm")) {
+      const src = cmd.find((a) => a.endsWith(":/src"))!.slice(0, -":/src".length);
+      mkdirSync(join(src, "app", ".factory"), { recursive: true });
+      writeFileSync(join(src, "app", ".factory", "setup.json"), '{"preview": false}');
+    }
+    return { out: "" };
+  };
+  const poll = async () => {
+    const orig = console.log;
+    console.log = () => {};
+    try { await syncPreviews(config, "a/b", [review], async () => {}); }
+    finally { console.log = orig; }
+  };
+  const clones = () => calls.filter(({ cmd }) => cmd[1] === "run" && cmd.includes("--rm") && cmd.some((a) => a.endsWith(":/src")));
+  const creations = () => calls.filter(({ cmd }) => cmd[1] === "pr" && cmd[2] === "comment");
+
+  await poll();
+  assert.equal(creations().length, 1);
+  assert.equal(comments.length, 0);
+  await poll();
+  assert.equal(comments.length, 1);
+  assert.match(creations().at(-1)!.stdin, /Für dieses Projekt ist keine Vorschau vorgesehen\./);
+  comments[0].body = creations().at(-1)!.stdin;
+  await poll();
+  assert.equal(comments.length, 1);
+  assert.equal(creations().length, 2);
+  assert.equal(clones().length, 1, "Kein erneuter Klon für denselben SHA");
+  assert.equal(calls.filter(({ cmd }) => cmd[1] === "run" && cmd.includes("--name")).length, 0);
+});
+
 test("Ohne preview-Abschnitt tut syncPreviews nichts und legt keinen Vorschau-Zustand an", async () => {
   calls.length = 0;
   const config = cfg();

@@ -18,7 +18,7 @@ import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
 import {
-  countPreviewExit, PREVIEW_DISABLED_TEXT, previewDisabledBySetup, previewGaveUpText, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
+  countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
 } from "./preview.ts";
 
@@ -825,8 +825,8 @@ const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", 
 const PREVIEW_MARK = `${MARK}preview -->`;
 
 /**
- * `status` ersetzt den Hinweis „nicht verfügbar“ (z. B. beim Aufgeben); er legt nur mit `create` einen neuen Kommentar an
- * („keine Vorschau vorgesehen“, einmal je SHA).
+ * `status` ersetzt den Hinweis „nicht verfügbar“ (aufgegeben oder keine Vorschau vorgesehen). Ohne bestehenden Kommentar
+ * legt nur ein Link oder `create` (Meldung noch nicht erfolgreich abgesetzt) einen neuen an.
  */
 async function syncPreviewNotice(repo: string, pr: number, link?: string, status?: string, create = false) {
   const body = `${PREVIEW_MARK}\n### 🔍 Vorschau zum Durchklicken\n\n` + (link
@@ -902,13 +902,12 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
   const all = await listPreviews();
   previews = all.filter((p) => p.repo === repo);
   const usedSlots = new Set(previewSlots(all));
-  const newlyDisabled = new Set<number>();
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
     const record = records.get(issueNr)!;
     // Kein weiterer Versuch bzw. keine Vorschau vorgesehen bis zum nächsten Commit: kein Klon, belegt keinen Slot.
-    if (record.gaveUp || record.disabled) continue;
+    if (previewBlockedText(record)) continue;
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
@@ -918,7 +917,6 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
         const disabled = { ...record, disabled: true };
         writePreviewState(cfg, repo, issueNr, disabled);
         records.set(issueNr, disabled);
-        newlyDisabled.add(issueNr);
         log("preview:keine-vorschau", { repo, issue: issueNr, pr: pr.number, sha: pr.sha });
       }
     } catch (e) { log("preview:error", { repo, issue: issueNr, pr: pr.number, error: String(e) }); }
@@ -940,10 +938,14 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], a
   for (const [issueNr, pr] of wanted) {
     const p = current.find((p) => p.repo === repo && p.issue === issueNr && p.sha === pr.sha && p.status === "running");
     // Bei unbestätigten Routen keinen Link veröffentlichen, aber alte Links zurückziehen.
-    const record = records.get(issueNr);
-    const status = record?.disabled ? PREVIEW_DISABLED_TEXT : record?.gaveUp ? previewGaveUpText(record) : undefined;
-    await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined, status, newlyDisabled.has(issueNr))
-      .catch((e) => log("preview:notice-error", { repo, pr: pr.number, error: String(e) }));
+    const record = records.get(issueNr)!;
+    const blocked = previewBlockedText(record);
+    // Die Meldung gilt erst nach erfolgreichem Kommentar als erledigt; bis dahin darf sie angelegt werden (nach gh-Fehler).
+    const create = blocked !== undefined && !record.notified;
+    try {
+      await syncPreviewNotice(repo, pr.number, p && routesReady ? previewLink(cfg, p.slot) : undefined, blocked, create);
+      if (create) writePreviewState(cfg, repo, issueNr, { ...record, notified: true });
+    } catch (e) { log("preview:notice-error", { repo, pr: pr.number, error: String(e) }); }
   }
 }
 
