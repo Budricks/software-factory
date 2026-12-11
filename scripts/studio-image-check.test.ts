@@ -770,3 +770,155 @@ test('checks/30.json: je Pflichtsuite eine Testreihe im root-Profil, die alle Te
   assert.doesNotMatch(result.stderr, /Prüfdatei ungültig/);
   assert.ok(existsSync(join(f.out, 'result.json')), result.stderr);
 });
+
+// Nachweis 1 für #30 (#69): Rechtewechsel root → pwuser im root-Profil, geprüft an der echten Prüfdatei checks/30.json.
+type Check30 = { name: string; argv?: string[]; test_suite?: string; builtin?: string; expect?: string; exit_code?: number; output_contains?: string; profile?: string };
+const checks30Raw = readFileSync(new URL('../checks/30.json', import.meta.url), 'utf8');
+const checks30: { version: number; checks: Check30[] } = JSON.parse(checks30Raw);
+const positiveName = 'rechtewechsel-werkzeug-als-pwuser';
+const counterName = 'gegenprobe-pwuser-schreibt-nicht-in-root-pfad';
+const measurement = 'Werkzeug-Messung (pwuser 1001:1001): Uid 1001 1001 1001 1001, Gid 1001 1001 1001 1001, CapEff 0000000000000000, NoNewPrivs 1';
+const denied = "touch: cannot touch '/tmp/sf69-root-eigen/pwuser-probe': Permission denied";
+const check30 = (name: string) => checks30.checks.find((c) => c.name === name)!;
+// Containernummer im simulierten docker (EXIT_<n>/OUT_<n>): Position unter den Checks mit Container (Befehl oder Testreihe).
+const inContainer = (c: Check30) => Boolean(c.argv || c.test_suite);
+const containerNo = (name: string) => checks30.checks.filter(inContainer).findIndex((c) => c.name === name) + 1;
+// Simulierte Ausgaben, bei denen jeder Check von checks/30.json grün ist.
+function green30(): Env {
+  const env: Env = {};
+  for (const c of checks30.checks.filter(inContainer)) {
+    const n = containerNo(c.name);
+    env[`EXIT_${n}`] = String(c.exit_code ?? (c.expect === 'fail' ? 1 : 0));
+    env[`OUT_${n}`] = c.test_suite ? tapGreen : c.output_contains ?? '';
+  }
+  return env;
+}
+const run30 = (t: Parameters<typeof fixture>[0], env: Env, args: string[] = ['--root-profile']) => {
+  const f = fixture(t, env);
+  f.writeChecks(checks30Raw);
+  const result = f.run([...args, ref, f.checksFile, f.out]);
+  return { f, result };
+};
+// Die Prüfskripte der root-Checks: Node-Zeilen, die argv per printf an node übergibt (nach dem Namen "sf69").
+const harness = (c: Check30) => c.argv!.slice(c.argv!.indexOf('sf69') + 1).join('\n');
+
+test('checks/30.json: Positiv-Check und Gegenprobe im root-Profil, bestehende Nicht-root-Checks bleiben', () => {
+  const positive = check30(positiveName), counter = check30(counterName);
+  assert.equal(positive.profile, 'root');
+  assert.equal(positive.expect ?? 'pass', 'pass');
+  assert.equal(positive.output_contains, measurement);
+  assert.equal(counter.profile, 'root');
+  assert.equal(counter.expect, 'fail');
+  assert.equal(counter.exit_code, 1);
+  assert.equal(counter.output_contains, denied);
+  for (const name of ['openai-verweigert-start-ohne-root', 'image-dateisystem-schreibgeschuetzt', 'falscher-digest']) {
+    assert.ok(check30(name), name);
+    assert.equal(check30(name).profile ?? 'nonroot', 'nonroot', name);
+  }
+  // Befehls-Checks im root-Profil; die Testreihen (#70) laufen ebenfalls als root.
+  assert.deepEqual(checks30.checks.filter((c) => c.profile === 'root' && c.argv).map((c) => c.name).sort(), [counterName, positiveName].sort());
+});
+
+test('checks/30.json: root-Checks laufen über den echten Entrypoint des OpenAI-Betriebs, nur mit dem Schlüssel-Platzhalter', () => {
+  for (const name of [positiveName, counterName]) {
+    const js = harness(check30(name));
+    assert.match(js, /spawn\('bash', \['\/factory\/entrypoint\.sh'\]/, name);
+    assert.match(js, /PROVIDER: 'openai'/, name);
+    assert.match(js, /functionCall\('run_command'/, name);
+    // Der Schlüssel kommt nur aus der Containerumgebung und muss der Platzhalter des Skripts sein; sonst Abbruch.
+    assert.ok(js.includes(`'${keyPlaceholder.split('=')[1]}'`), name);
+    assert.match(js, /OPENAI_API_KEY: process\.env\.OPENAI_API_KEY/, name);
+    assert.match(js, /process\.getuid\(\) !== 0/, name);
+    assert.match(js, /authorization !== `Bearer \$\{PLATZHALTER\}`/, name);
+  }
+  // Gemessen wird am Werkzeugprozess selbst, nicht aus der Konfiguration abgeleitet.
+  assert.match(harness(check30(positiveName)), /cat \/proc\/self\/status/);
+});
+
+test('checks/30.json: Prüfskripte der root-Checks sind gültiges JavaScript', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'checks30-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const name of [positiveName, counterName]) {
+    const file = join(dir, `${name}.mjs`);
+    writeFileSync(file, harness(check30(name)));
+    const result = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' });
+    assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+  }
+});
+
+test('checks/30.json: keine Host-Pfade und keine Schlüssel', () => {
+  for (const pattern of [/\bsk-[A-Za-z0-9_-]{16,}/, /\bgh[pousr]_[A-Za-z0-9]{20,}/, /github_pat_/, /xox[abprs]-[A-Za-z0-9-]{10,}/,
+    /\b(AKIA|ASIA)[0-9A-Z]{16}\b/, /PRIVATE KEY/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./, /Bearer [A-Za-z0-9._~+/=-]{20,}/]) {
+    assert.doesNotMatch(checks30Raw, pattern);
+  }
+  for (const hostPath of ['/Users/', '/etc/software-factory', 'docker.sock', '/var/run', 'colima', '/srv/', '/opt/software-factory', '/root/']) {
+    assert.ok(!checks30Raw.includes(hostPath), hostPath);
+  }
+  // Als Schlüsselwert stehen nur der Platzhalter des Skripts und der synthetische Testwert in der Datei.
+  const keyValues = [...checks30Raw.matchAll(/OPENAI_API_KEY(?:=|: ')([^'\s"\\]+)/g)].map((m) => m[1]);
+  assert.ok(keyValues.length > 0);
+  for (const value of keyValues) assert.ok(['synthetic-only-not-a-credential', keyPlaceholder.split('=')[1]].includes(value), value);
+});
+
+test('checks/30.json: ohne Schalter bricht der Lauf vor jedem Docker-Aufruf ab und nennt beide root-Checks', (t) => {
+  const { f, result } = run30(t, green30(), []);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, new RegExp(`root-Profil für: .*${positiveName}`));
+  assert.match(result.stderr, new RegExp(counterName));
+  assert.doesNotMatch(result.trace, /docker/);
+  assert.equal(existsSync(f.out), false);
+});
+
+test('checks/30.json: mit Schalter und richtiger Messung grün; nur die beiden root-Checks laufen als root', (t) => {
+  const { f, result } = run30(t, green30());
+  assert.equal(result.status, 0, result.stderr);
+  const json = readChecks(f.out);
+  assert.equal(json.result, 'pass');
+  const creates = createLines(result.trace);
+  for (const c of checks30.checks.filter((x) => x.argv)) {
+    const line = creates[containerNo(c.name) - 1];
+    if (c.profile === 'root') {
+      assert.ok(line.includes(`--user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --env ${keyPlaceholder} `), line);
+    } else {
+      assert.ok(line.includes('--user 65532:65532'), c.name);
+      assert.doesNotMatch(line, /--cap-add|PLATZHALTER/);
+    }
+  }
+  assert.deepEqual(json.checks.filter((c) => (c as SuiteResult).profile === 'root' && !(c as SuiteResult).test_suite).map((c) => [c.name, c.result]),
+    [[positiveName, 'pass'], [counterName, 'pass']]);
+});
+
+test('checks/30.json: falsche Messung macht den Positiv-Check und das Gesamtergebnis rot', (t) => {
+  const n = containerNo(positiveName);
+  const wrong: Array<[string, Env]> = [
+    ['UID 0', { [`OUT_${n}`]: measurement.replace('Uid 1001 1001 1001 1001', 'Uid 0 0 0 0') }],
+    ['nur effektive UID gewechselt', { [`OUT_${n}`]: measurement.replace('Uid 1001 1001 1001 1001', 'Uid 0 1001 0 1001') }],
+    ['GID 0', { [`OUT_${n}`]: measurement.replace('Gid 1001 1001 1001 1001', 'Gid 0 0 0 0') }],
+    ['CapEff ≠ 0', { [`OUT_${n}`]: measurement.replace('CapEff 0000000000000000', 'CapEff 00000000000000c0') }],
+    ['NoNewPrivs 0', { [`OUT_${n}`]: measurement.replace('NoNewPrivs 1', 'NoNewPrivs 0') }],
+    ['Messung bricht ab', { [`EXIT_${n}`]: '70', [`OUT_${n}`]: 'Abbruch der Messung: Check läuft nicht als root' }],
+    ['richtige Zeile, aber Exitcode ≠ 0', { [`EXIT_${n}`]: '1' }],
+  ];
+  for (const [label, env] of wrong) {
+    const { f, result } = run30(t, { ...green30(), ...env });
+    assert.equal(result.status, 1, label);
+    const json = readChecks(f.out);
+    assert.equal(json.result, 'fail', label);
+    assert.deepEqual(json.checks.filter((c) => c.result === 'fail').map((c) => c.name), [positiveName], label);
+  }
+});
+
+test('checks/30.json: gelingt die Gegenprobe oder scheitert sie aus anderem Grund, ist sie rot', (t) => {
+  const n = containerNo(counterName);
+  const wrong: Array<[string, Env]> = [
+    ['Schreiben gelingt', { [`EXIT_${n}`]: '0', [`OUT_${n}`]: 'exit_code: 0' }],
+    ['nur schreibgeschütztes Dateisystem', { [`EXIT_${n}`]: '1', [`OUT_${n}`]: "touch: cannot touch '/tmp/sf69-root-eigen/pwuser-probe': Read-only file system" }],
+    ['Messaufbau scheitert', { [`EXIT_${n}`]: '70', [`OUT_${n}`]: `Abbruch der Messung: root kann nicht schreiben. ${denied}` }],
+  ];
+  for (const [label, env] of wrong) {
+    const { f, result } = run30(t, { ...green30(), ...env });
+    assert.equal(result.status, 1, label);
+    const json = readChecks(f.out);
+    assert.deepEqual(json.checks.filter((c) => c.result === 'fail').map((c) => c.name), [counterName], label);
+  }
+});
