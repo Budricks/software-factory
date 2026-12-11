@@ -23,7 +23,7 @@ export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH" FACTORY_METRICS=/data/metrics.js
 PLAYBOOK=/work/repo/playbooks/improve.md
 [ -f "$PLAYBOOK" ] || PLAYBOOK=/factory/improve.md
 
-RUNS=$(ls /data/runs 2>/dev/null | wc -l)
+RUNS=$(find /data/runs -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) # nur Laufberichte, ohne Protokollkopien
 LINES=$(wc -l < /data/metrics.jsonl 2>/dev/null || echo 0)
 echo "[improve] $LINES Läufe in den Metriken, $RUNS Zusammenfassungen, Branch $BRANCH"
 
