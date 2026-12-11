@@ -10,6 +10,7 @@ import {
 import { join } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
+import { projectImage } from "./image.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
@@ -493,23 +494,8 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
   ].join("\n");
 }
 
-/** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes. */
-async function imageFor(cfg: Config, repo: string): Promise<string> {
-  let file: { sha: string; content: string };
-  try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); } catch { return cfg.image; }
-  const base = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim().replace("sha256:", "").slice(0, 12);
-  const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${file.sha.slice(0, 12)}-${base}`;
-  const exists = await docker(["image", "inspect", tag]).then(() => true).catch(() => false);
-  if (!exists) {
-    const dir = join(cfg.dataDir, "images", repo.replace("/", "__"));
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "Dockerfile"), Buffer.from(file.content, "base64").toString("utf8"));
-    log("image:building", { repo, tag });
-    await docker(["build", "-q", "-t", tag, dir], undefined, 45 * 60_000);
-    log("image:built", { repo, tag });
-  }
-  return tag;
-}
+/** Job-Image für ein Repo (runner/image.ts), mit den echten Docker- und GitHub-Aufrufen. */
+const imageFor = (cfg: Config, repo: string) => projectImage(cfg, repo, { gh: (args) => gh(args), docker, log });
 
 /**
  * Alle Prüfungen des gewählten Anbieters, bevor irgendetwas sichtbar passiert (Status, Board, Kommentare):

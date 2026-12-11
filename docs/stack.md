@@ -10,6 +10,7 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
   - `runner/provider.ts`: Anbietervertrag (siehe [providers.md](providers.md)), Adapter für Claude und OpenAI
   - `runner/selection.ts`: Anbieterwahl je Auftrag; `runner/pause.ts`: Pause bei Budgetfehlern; `runner/usage.ts`: Verbrauch und Kostenschätzung
   - `runner/guard.ts`: Prüftore für OpenAI-Läufe; `runner/limits.ts`: Grenzen eines OpenAI-Laufs aus der Config
+  - `runner/image.ts`: Job-Image je Repo (Projekt-Image aus `.factory/Dockerfile` auf dem Basis-Image, Build-Argument `BASE`)
   - `runner/jobfile.ts`: sicheres Lesen aus Job-Ordnern (keine Symlinks, keine Pipes)
 - **Job-Image** (`image/`): Docker-Image auf Basis von `mcr.microsoft.com/playwright` mit Claude Code, GitHub CLI, git, jq, Node und Chromium.
   Einstieg und Hilfsbefehle sind **Bash** (`image/entrypoint.sh`, `image/improve.sh`, `image/preview.sh`, `image/bin/factory-*`).
