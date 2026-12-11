@@ -136,7 +136,8 @@ function fuehreSuiteAus(stand: string, suite: (typeof PFLICHTSUITEN)[number], ti
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") grund = `Zeitüberschreitung nach ${timeoutMs} ms`;
   else if (r.signal) grund = `Abbruch durch Signal ${r.signal}`;
   else if (!vollstaendig) grund = "Abbruch: keine vollständige Testzusammenfassung";
-  else if (e.skipped > 0 || e.todo > 0) grund = `${e.skipped} übersprungen, ${e.todo} offen`;
+  else if (e.skipped > 0) grund = `${e.skipped} Tests übersprungen`;
+  else if (e.todo > 0) grund = `${e.todo} Tests offen (todo)`;
   else if (e.cancelled > 0) grund = `Abbruch: ${e.cancelled} Tests abgebrochen`;
   else if (e.tests === 0) grund = "keine Tests";
   else if (r.status !== 0 || e.fail > 0 || e.pass !== e.tests) grund = `Testreihe gescheitert: ${e.fail} fehlgeschlagen, Exit ${r.status}`;

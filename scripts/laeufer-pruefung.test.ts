@@ -122,9 +122,9 @@ test("Pflichtsuite image/openai/ im kleinen Stand: alle Testdateien laufen, Zäh
 test("Pflichtsuite image/openai/: übersprungen, offen, fehlgeschlagen, Abbruch, fehlende Datei, Zeitüberschreitung → rot", (t) => {
   const cases: [string, Record<string, string | null>, RegExp, number?][] = [
     ["übersprungen", { "phasen.test.ts": suiteTest("phase", "", "{ skip: 'als root' }") }, /übersprungen/],
-    ["offen", { "phasen.test.ts": suiteTest("phase", "", "{ todo: true }") }, /übersprungen|offen/],
+    ["offen", { "phasen.test.ts": suiteTest("phase", "", "{ todo: true }") }, /offen/],
     ["fehlgeschlagen", { "phasen.test.ts": suiteTest("phase", "assert.ok(false);") }, /gescheitert|fehlgeschlagen/],
-    ["Abbruch", { "nachbau-e2e.test.ts": suiteTest("e2e", "process.kill(process.pid, 'SIGKILL');") }, /Abbruch|gescheitert/],
+    ["Abbruch", { "nachbau-e2e.test.ts": suiteTest("e2e", "process.kill(process.pid, 'SIGKILL');") }, /gescheitert/],
     ["Datei fehlt", { "nachbau-e2e.test.ts": null }, /fehlt/],
     ["Zeitüberschreitung", { "nachbau-e2e.test.ts": suiteTest("e2e", "return new Promise(() => setInterval(() => {}, 1000));") }, /Zeit/, 3000],
   ];
@@ -137,6 +137,9 @@ test("Pflichtsuite image/openai/: übersprungen, offen, fehlgeschlagen, Abbruch,
     assert.match(beleg.testreihen[0].grund ?? "", grund, label);
     assert.match(beleg.gruende.join(" "), /image\/openai/, label);
     assert.ok(beleg.faelle.every((f) => f.ergebnis === "grün"), label);
+    if (label === "übersprungen") assert.equal(beleg.testreihen[0].skipped, 1, label);
+    if (label === "offen") assert.equal(beleg.testreihen[0].todo, 1, label);
+    if (label === "Abbruch") assert.notEqual(beleg.testreihen[0].exit_code, 0, label);
   }
 });
 

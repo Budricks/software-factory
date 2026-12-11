@@ -142,7 +142,7 @@ Worker-Abnahme: Shell-Syntax und Fixture-Tests mit simuliertem `docker` bzw. `gh
 
 Dieser Abschnitt steht für sich. Derselbe Lauf belegt auch die Pflichtsuite `image/openai/` für Nachweis 2 (siehe [root-Profil](#root-profil)). Nachweis 3 für #30 läuft **im Worker**, **nicht im Studio-Container** und nicht mit `studio-image-check.sh`. Die Prüftore leben im Läufer (`runner/main.ts`), nicht im Abbild; `runner/` liegt gar nicht im Abbild. Deshalb wird der Läufer-Stand des PR-#31-Commits `8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919` direkt aus git geprüft. Docker, Studio-Speicher, `gh` und Netz sind dafür nicht nötig.
 
-**Ausführen** (Worker oder beliebiger Checkout mit Node ≥ 22.6, `git`, `tar`; Testnutzer UID 1001 oder root, siehe `docs/stack.md`):
+**Ausführen** (Worker oder beliebiger Checkout mit Node ≥ 22.6, `git`, `tar`; **nicht als root**, z. B. Testnutzer UID 1001, siehe `docs/stack.md`; als root überspringt die Pflichtsuite `image/openai/` zwei Fälle und der Beleg wird rot):
 
 ```bash
 git cat-file -e 8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919^{commit} || git fetch origin 8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919
@@ -173,4 +173,4 @@ Ein Pflicht-Negativfall ist nur grün, wenn das Prüftor ablehnt bzw. sperrt. L�
 
 **Beleg und Zuordnung:** Die Pflichtsuite steht in `testreihen` (je Suite `nachweis: 2`, `name`, `dateien`, `tests`, `pass`, `fail`, `skipped`, `cancelled`, `todo`, `exit_code`, `signal`, `ergebnis`, ggf. `grund`). Sie ist über `commit` und `kandidat_digest` desselben Belegs eindeutig zugeordnet. Die Ergebnisdatei (JSON) enthält `commit` (voller geprüfter Commit), `commit_erwartet`, `kandidat_digest` (`sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1`, das Manifest aus #30, auf das sich der Nachweis bezieht), `laeufer_baum` (git-Baum von `runner/` im Commit), `faelle_sha256` (Hash der Falldatei), `skript_commit` (Stand des Prüfskripts), `zeitpunkt`, `node`, Gesamtergebnis `ergebnis` (`grün`/`rot`) mit `gruende` und je Fall `name`, `tor`, `art`, `pflicht`, `erwartet`, `exitcode`, `signal`, `tests`, `bestanden`, `uebersprungen`, `ergebnis` und bei Rot `grund`. Der Digest ordnet den Beleg dem Kandidaten zu; geprüft wird der Läufer-Quellstand, aus dem dieser Kandidat gebaut wurde, nicht das Abbild selbst.
 
-Die Abnahme kann den Prüflauf selbst im Worker ausführen. Für #30 die Ergebnisdatei unverändert in einem `json`-Block posten (Überschrift „Nachweis 3“, ohne die Image-Check-Marke, damit `factory-image-check` den Studio-Beleg weiter eindeutig findet).
+Die Abnahme kann den Prüflauf selbst im Worker ausführen. Für #30 die Ergebnisdatei unverändert in einem `json`-Block posten (Überschrift „Nachweis 3 und Nachweis 2: Pflichtsuite image/openai/“, damit der Teil von Nachweis 2 unter `testreihen` auffindbar ist, ohne die Image-Check-Marke, damit `factory-image-check` den Studio-Beleg weiter eindeutig findet).
