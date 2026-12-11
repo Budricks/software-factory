@@ -207,6 +207,6 @@ test('Befehl ist im Job-Image verfügbar wie die übrigen factory-*-Werkzeuge', 
   accessSync(command, constants.X_OK);
   const dockerfile = readFileSync(new URL('../image/Dockerfile', import.meta.url), 'utf8');
   assert.match(dockerfile, /COPY image\/bin\/ \/usr\/local\/bin\//);
-  assert.match(dockerfile, /chmod \+x \/usr\/local\/bin\/factory-\*/);
+  assert.match(dockerfile, /chmod a\+rx \/usr\/local\/bin\/factory-\*/);
   assert.equal(spawnSync('bash', ['-n', command]).status, 0);
 });
