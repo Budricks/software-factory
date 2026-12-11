@@ -156,3 +156,33 @@ test('kein Runner-Code und keine Agenten-Anweisung ruft das Studio-Skript auf', 
     .map((line) => `${relative(root, f)}: ${line.trim()}`));
   assert.deepEqual(hits, []);
 });
+
+test('Runbook: Abschnitt root-Profil mit Schalter, Begründung der Capabilities, Zulässigkeit und was nie gepostet wird', () => {
+  const section = runbook.split(/^## /m).find((s) => /^root-Profil/.test(s));
+  assert.ok(section, 'Abschnitt „root-Profil“');
+  assert.match(section!, /--root-profile/);
+  assert.match(section!, /"profile": "root"/);
+  assert.match(section!, /--cap-drop ALL/);
+  assert.match(section!, /SETUID[^.]*SETGID[^.]*setpriv[^.]*pwuser/);
+  assert.match(section!, /KILL[^.]*Arbeiter[^.]*Zeitüberschreitung[^.]*pwuser/);
+  assert.match(section!, /genau/i);
+  assert.match(section!, /gemergt/);
+  assert.match(section!, /Betreiber/);
+  assert.match(section!, /Studio/);
+  assert.match(section!, /Platzhalter/);
+  assert.match(section!, /PLATZHALTER-studio-image-check-kein-schluessel/);
+  for (const item of [/Platzhalter-Kontext/, /Umgebungswerte/, /rohe Logs/i]) assert.match(section!, item);
+  // Der Schalter steht nur im Runbook und im Skript, nie im Runner, Job-Image, Deploy oder in Agenten-Anweisungen.
+  assert.match(runbook, /bash scripts\/studio-image-check\.sh --root-profile/);
+});
+
+test('kein Runner-Code und keine Agenten-Anweisung schaltet das root-Profil ein', () => {
+  const files: string[] = [];
+  const walk = (p: string) => {
+    if (statSync(p).isDirectory()) { for (const e of readdirSync(p)) if (e !== 'node_modules') walk(join(p, e)); }
+    else files.push(p);
+  };
+  for (const p of ['runner', 'image', 'deploy', 'playbooks', 'workflows', '.factory', 'setup.sh']) walk(join(root, p));
+  const hits = files.filter((f) => readFileSync(f, 'utf8').includes('--root-profile')).map((f) => relative(root, f));
+  assert.deepEqual(hits, []);
+});

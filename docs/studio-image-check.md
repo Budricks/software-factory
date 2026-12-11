@@ -34,7 +34,7 @@ jq --version
 
 Format 1, unbekannte Felder werden abgelehnt. Jeder Check hat einen eindeutigen `name` (`[A-Za-z0-9._-]`, 1–64 Zeichen) und ist eine von zwei Arten:
 
-- **Befehl im Container:** `argv` (Liste, `argv[0]` ist der Befehl, wird als Entrypoint gesetzt), `expect` (`"pass"` Standard oder `"fail"`), optional `exit_code` (0–255; Standard bei `pass` ist 0, bei `fail` jeder Code ≠ 0), `output_contains` (Text, der in der Ausgabe stehen muss) und `timeout_seconds` (1–600, Standard 60). Eine Zeitüberschreitung ist immer rot, auch bei Negativfällen.
+- **Befehl im Container:** `argv` (Liste, `argv[0]` ist der Befehl, wird als Entrypoint gesetzt), `expect` (`"pass"` Standard oder `"fail"`), optional `exit_code` (0–255; Standard bei `pass` ist 0, bei `fail` jeder Code ≠ 0), `output_contains` (Text, der in der Ausgabe stehen muss), `timeout_seconds` (1–600, Standard 60) und `profile` (`"nonroot"` Standard oder `"root"`, siehe [root-Profil](#root-profil)). Eine Zeitüberschreitung ist immer rot, auch bei Negativfällen.
 - **Eingebauter Negativfall:** `{"name": …, "builtin": "wrong-digest"}`. Das Skript fragt mit einem bewusst falschen Digest nach; das Tor muss ablehnen.
 
 Pflicht ist **mindestens ein Negativfall im Container** (Befehl mit `expect: "fail"`), der die Abschottung belegt; der eingebaute `wrong-digest` allein reicht nicht. Jeder Negativfall im Container muss belegt scheitern: `exit_code` (≠ 0) oder `output_contains` ist Pflicht. Scheitert ein Negativfall nicht wie belegt, ist das Gesamtergebnis rot. Scheitert `docker create` oder `docker start` für einen Check, ist dieser Check rot; `result.json` wird trotzdem geschrieben. Beispiel (Befehle an das Abbild anpassen; `node` und `touch` müssen darin vorhanden sein):
@@ -64,12 +64,12 @@ bash scripts/studio-image-check.sh "$REF" checks/30.json "$OUT"
 echo "Exit $?"
 ```
 
-Aufruf: `studio-image-check.sh <name@sha256:<64 hex>> <Prüfdatei.json> <neuer Ergebnisordner>`. Ablauf:
+Aufruf: `studio-image-check.sh [--root-profile] <name@sha256:<64 hex>> <Prüfdatei.json> <neuer Ergebnisordner>`. Ablauf:
 
-1. Referenz ohne Digest, ungültige Prüfdatei, nicht eingecheckter Stand oder bestehender Ergebnisordner → Abbruch vor jedem Containerlauf.
+1. Referenz ohne Digest, ungültige Prüfdatei, root-Check ohne Schalter `--root-profile`, nicht eingecheckter Stand oder bestehender Ergebnisordner → Abbruch vor jedem Containerlauf.
 2. Digest- und Plattform-Tor über `docker image inspect`: Der Digest muss zum lokalen Abbild passen (Registry-Digest oder Abbild-ID) und die Plattform `linux/arm64` sein, sonst Abbruch.
-3. Je Befehls-Check ein eigener Container: `--network none`, UID/GID `65532:65532`, `--read-only` mit tmpfs unter `/tmp`, `--cap-drop ALL`, `--security-opt no-new-privileges`, 512 MB Speicher ohne Swap, 256 Prozesse, 1 CPU, `--pull never`, kein Socket- oder Host-Mount, Label `com.budricks.studio-image-check=<Lauf-ID>`.
-4. Ausgabe in `$OUT`: `result.json` (Format 1: `image`, `digest`, `platform`, `timestamp`, `script_commit`, `checks_file` mit Pfad und sha256, Gesamtergebnis `result`, je Check `name`, `expect`, `exit_code`, `result`, redigierte und auf 4000 Zeichen gekürzte `output`) und `result.json.sha256`.
+3. Je Befehls-Check ein eigener Container: `--network none`, UID/GID `65532:65532`, `--read-only` mit tmpfs unter `/tmp`, `--cap-drop ALL`, `--security-opt no-new-privileges`, 512 MB Speicher ohne Swap, 256 Prozesse, 1 CPU, `--pull never`, kein Socket- oder Host-Mount, Label `com.budricks.studio-image-check=<Lauf-ID>`. Checks mit `"profile": "root"` laufen nur mit Schalter im [root-Profil](#root-profil).
+4. Ausgabe in `$OUT`: `result.json` (Format 1: `image`, `digest`, `platform`, `timestamp`, `script_commit`, `checks_file` mit Pfad und sha256, Gesamtergebnis `result`, `root_profile` (Schalter gesetzt), je Check `name`, `expect`, `profile` (`nonroot`, `root` oder `none` beim eingebauten Fall), `exit_code`, `result`, redigierte und auf 4000 Zeichen gekürzte `output`) und `result.json.sha256`.
 
 Exitcode 0 heißt grün, 1 rot oder Abbruch (Meldung auf stderr), 130/143/129 Abbruch durch Signal. Auch ein rotes Ergebnis wird gepostet, ein Abbruch ohne `result.json` nicht (dann Ursache beheben und neu starten).
 
@@ -94,6 +94,22 @@ gh issue comment 30 -R Budricks/software-factory --body-file "$OUT/kommentar.md"
 ```
 
 Die Abnahme ruft im Job `factory-image-check <issue-nr>` (Repo aus `$REPO` oder `--repo owner/name`) auf. Grün (Exit 0) nur, wenn die sha256 zum geposteten JSON passt, der Digest dem einzigen Digest im Issue-Text entspricht, die Plattform `linux/arm64` ist, `script_commit` im Standard-Branch von software-factory liegt, `checks_file` auf `checks/<issue-nr>.json` zeigt und diese Datei beim `script_commit` mit derselben sha256 im Repo liegt und alle Checks sowie das Gesamtergebnis `pass` sind. Exit 1: Beleg fehlt, ungültig oder rot. Exit 2: Aufruf- oder gh-Fehler. Beides zählt in der Abnahme nie als bestanden.
+
+## root-Profil
+
+Manche Nachweise (#49) brauchen das Abbild so, wie es im OpenAI-Betrieb startet: als root, damit der Entrypoint per `setpriv` zu `pwuser` wechselt. Dafür gibt es ein root-Profil. Es ist **aus**, solange der Betreiber den Schalter nicht ausdrücklich setzt:
+
+```bash
+bash scripts/studio-image-check.sh --root-profile "$REF" checks/30.json "$OUT"
+```
+
+- **Markierung in der Prüfdatei:** Ein Befehls-Check verlangt das Profil mit `"profile": "root"`, z. B. `{ "name": "rechtewechsel", "argv": ["id", "-u"], "profile": "root", "output_contains": "0" }`. Ohne Feld (oder mit `"nonroot"`) läuft er wie bisher als `65532:65532`. Der eingebaute `wrong-digest` hat kein Profil.
+- **Ohne Schalter** bricht das Skript ab, sobald die Prüfdatei einen root-Check enthält, vor jedem Containerlauf und mit den Namen der Checks. **Mit Schalter** laufen nur die markierten Checks als root, alle anderen bleiben im Nicht-root-Profil.
+- **Abschottung:** Alles wie oben (`--network none`, `--read-only` mit tmpfs, `no-new-privileges`, Grenzen, `--pull never`, Label, Rückbau per `trap`, Digest- und Plattform-Tor, kein Socket- oder Host-Mount). Ein Tag ohne Digest wird auch mit Schalter abgelehnt.
+- **Capabilities:** `--cap-drop ALL` plus genau SETUID, SETGID und KILL, wie im OpenAI-Betrieb (`runner/provider.ts`), keine weitere. SETUID und SETGID braucht `setpriv` für den Wechsel zu `pwuser`. KILL braucht der Arbeiter (root), um bei Zeitüberschreitung die Prozessgruppe eines Werkzeugs zu beenden, das als `pwuser` läuft (`image/openai-worker/exec.ts`); ohne KILL verweigert der Kernel dieses Signal.
+- **Platzhalter statt Schlüssel:** Wo der OpenAI-Pfad einen Schlüssel erwartet, setzt das Profil nur `OPENAI_API_KEY=PLATZHALTER-studio-image-check-kein-schluessel` als festen Wert. Nie ein Wert aus der Umgebung des Betreibers; ohne Netz erreicht er keinen Anbieter.
+- **Wann erlaubt:** nur für gemergte Prüfdateien (`checks/<ticket>.json`), die das root-Profil ausdrücklich verlangen, und nur durch einen Betreiber auf dem Studio. Kein Runner, kein Job-Image und keine Agenten-Anweisung setzt den Schalter (durch `scripts/studio-image-check-runbook.test.ts` abgesichert).
+- **Was nie gepostet wird:** Platzhalter-Kontext (Umgebung des Containers, Werte rund um den Platzhalter), Umgebungswerte des Abbilds oder des Studios, Schlüssel oder Tokens, rohe Logs der Container oder des Skripts. Gepostet wird nur der Beleg aus `result.json` und `result.json.sha256`; dort steht je Check das Profil, unter dem er lief.
 
 ## Was nie gepostet wird
 

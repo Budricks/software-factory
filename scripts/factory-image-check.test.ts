@@ -210,3 +210,20 @@ test('Befehl ist im Job-Image verfügbar wie die übrigen factory-*-Werkzeuge', 
   assert.match(dockerfile, /chmod \+x \/usr\/local\/bin\/factory-\*/);
   assert.equal(spawnSync('bash', ['-n', command]).status, 0);
 });
+
+test('Beleg mit root-Profil (Profil je Check, #68) wird ausgewertet und das Profil angezeigt', (t) => {
+  const json = resultJson({ root_profile: true, checks: [
+    { name: 'als-nicht-root', expect: 'pass', profile: 'nonroot', exit_code: 0, result: 'pass', output: '65532', output_truncated: false },
+    { name: 'als-root', expect: 'pass', profile: 'root', exit_code: 0, result: 'pass', output: '0', output_truncated: false },
+    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', profile: 'none', exit_code: 1, result: 'pass', output: '', output_truncated: false },
+  ] });
+  const r = run(t, { comments: [comment(evidence(json))] });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.stdout, /3\/3 Checks grün/);
+  assert.match(r.stdout, /als-root: pass \(root\)/);
+  assert.match(r.stdout, /als-nicht-root: pass \(nonroot\)/);
+  const red = resultJson({ result: 'fail', root_profile: true, checks: [
+    { name: 'als-root', expect: 'pass', profile: 'root', exit_code: 1, result: 'fail', output: '', output_truncated: false },
+  ] });
+  fails(run(t, { comments: [comment(evidence(red))] }), /als-root \(fail\)/);
+});

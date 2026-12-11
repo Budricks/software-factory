@@ -125,10 +125,11 @@ test('gültiger Lauf schreibt result.json mit passender sha256 und ohne Umgebung
   assert.equal(json.checks_file.path, 'checks/30.json');
   assert.equal(json.checks_file.sha256, createHash('sha256').update(readFileSync(f.checksFile)).digest('hex'));
   assert.equal(json.result, 'pass');
+  assert.equal(json.root_profile, false);
   assert.deepEqual(json.checks, [
-    { name: 'node-version', expect: 'pass', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
-    { name: 'kein-schreibzugriff', expect: 'fail', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
-    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', exit_code: 1, result: 'pass',
+    { name: 'node-version', expect: 'pass', profile: 'nonroot', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
+    { name: 'kein-schreibzugriff', expect: 'fail', profile: 'nonroot', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
+    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', profile: 'none', exit_code: 1, result: 'pass',
       output: json.checks[2].output, output_truncated: false },
   ]);
   assert.match(json.checks[2].output, /No such image/);
@@ -465,4 +466,123 @@ test('Check-Ausgaben werden redigiert und danach auf feste Länge gekürzt', (t)
   assert.equal(lang.output.length, 4000);
   assert.equal(lang.output_truncated, true);
   assert.match(lang.output, /^(TOKEN=\[REDIGIERT\] ){10}y/);
+});
+
+// root-Profil (#68): nur mit Schalter --root-profile und nur für Checks mit "profile": "root".
+const rootChecks = { version: 1, checks: [
+  { name: 'als-nicht-root', argv: ['id', '-u'], output_contains: '65532' },
+  { name: 'als-root', argv: ['id', '-u'], profile: 'root', output_contains: '0' },
+  { name: 'kein-schreibzugriff', argv: ['touch', '/etc/x'], expect: 'fail', exit_code: 1 },
+  wrongDigestOnly,
+] };
+const keyPlaceholder = 'OPENAI_API_KEY=PLATZHALTER-studio-image-check-kein-schluessel';
+const createLines = (trace: string) => trace.split('\n').filter((line) => line.startsWith('docker create '));
+
+test('root-Check ohne Schalter bricht vor jedem Docker-Aufruf ab', (t) => {
+  const f = fixture(t);
+  f.writeChecks(rootChecks);
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /root-Profil.*--root-profile/);
+  assert.match(result.stderr, /als-root/);
+  assert.doesNotMatch(result.trace, /docker/);
+  assert.equal(existsSync(f.out), false);
+});
+
+test('profile ist nur "root" oder "nonroot" und nur bei Befehls-Checks erlaubt', (t) => {
+  for (const content of [
+    { version: 1, checks: [{ name: 'x', argv: ['true'], profile: 'admin' }, negativeInContainer] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], profile: true }, negativeInContainer] },
+    { version: 1, checks: [negativeInContainer, { ...wrongDigestOnly, profile: 'root' }] },
+  ]) {
+    const f = fixture(t);
+    f.writeChecks(content);
+    const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, JSON.stringify(content));
+    assert.match(result.stderr, /Prüfdatei ungültig.*profile/, JSON.stringify(content));
+    assert.doesNotMatch(result.trace, /docker/);
+  }
+});
+
+test('ein Tag ohne Digest wird auch mit Schalter abgelehnt', (t) => {
+  const f = fixture(t);
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', 'factory30-candidate:latest', f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Digest/);
+  assert.doesNotMatch(result.trace, /docker/);
+});
+
+test('mit Schalter läuft nur der markierte Check als root: cap-drop ALL und genau SETUID, SETGID, KILL', (t) => {
+  const f = fixture(t, { OUT_1: '65532', OUT_2: '0', EXIT_3: '1' });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const [nonroot, root, negative] = createLines(result.trace);
+  for (const line of [nonroot, negative]) {
+    assert.ok(line.includes('--user 65532:65532'), line);
+    assert.doesNotMatch(line, /--cap-add|--user 0:0|PLATZHALTER/);
+  }
+  assert.ok(root.includes('--user 0:0'), root);
+  assert.doesNotMatch(root, /65532/);
+  assert.match(root, / --cap-drop ALL /);
+  const caps = [...root.matchAll(/--cap-add[ =](\S+)/g)].map((m) => m[1]).sort();
+  assert.deepEqual(caps, ['KILL', 'SETGID', 'SETUID'], 'genau drei Capabilities, keine vierte');
+  assert.doesNotMatch(root, /--cap-add=|--privileged|CAP_|ALL --cap-add ALL/);
+  const json = readChecks(f.out);
+  assert.deepEqual(json.checks.map((c) => [c.name, (c as CheckResult & { profile: string }).profile]),
+    [['als-nicht-root', 'nonroot'], ['als-root', 'root'], ['kein-schreibzugriff', 'nonroot'], ['falscher-digest', 'none']]);
+  assert.equal((json as unknown as { root_profile: boolean }).root_profile, true);
+});
+
+test('root-Containerlauf bleibt voll abgeschottet, ohne Socket- oder Host-Mount', (t) => {
+  const f = fixture(t, { OUT_1: '65532', OUT_2: '0', EXIT_3: '1' });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const root = createLines(result.trace)[1];
+  for (const flag of ['--network none', '--read-only', '--tmpfs /tmp:', '--cap-drop ALL', '--security-opt no-new-privileges',
+    '--memory 512m', '--memory-swap 512m', '--pids-limit 256', '--cpus 1', '--pull never', '--platform linux/arm64',
+    '--label com.budricks.studio-image-check=']) {
+    assert.ok(root.includes(flag), `${flag} fehlt in: ${root}`);
+  }
+  assert.doesNotMatch(root, /(^| )(-v|--volume|--mount|--volumes-from|--device|--privileged|--env-file|-p|--publish|--network host|--pid|--ipc host|--userns|--cgroupns)( |=|$)/);
+  assert.doesNotMatch(root, /docker\.sock|\/var\/run|colima|seccomp=unconfined|apparmor=unconfined/);
+  assert.match(root, new RegExp(`--entrypoint id ${ref} -u$`));
+});
+
+test('Schlüssel-Platzhalter: benannt, erkennbar, kein Schlüsselwert aus der Umgebung des Betreibers', (t) => {
+  const secret = 'sk-proj-ECHTERSCHLUESSEL0123456789';
+  const f = fixture(t, { OUT_1: '65532', OUT_2: '0', EXIT_3: '1', OPENAI_API_KEY: secret, ANTHROPIC_API_KEY: secret, GH_TOKEN: secret });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const [nonroot, root] = createLines(result.trace);
+  // Genau eine Umgebungsvariable, mit festem Wert (nie "-e NAME" ohne Wert, das den Wert des Betreibers übernähme).
+  assert.deepEqual([...root.matchAll(/(?:^| )(?:-e|--env)[ =](\S+)/g)].map((m) => m[1]), [keyPlaceholder]);
+  assert.doesNotMatch(nonroot, /(^| )(-e|--env)( |=)/);
+  assert.ok(!result.trace.includes(secret), 'Schlüsselwert des Betreibers erreicht docker nicht');
+  assert.ok(!readFileSync(join(f.out, 'result.json'), 'utf8').includes(secret));
+});
+
+test('Rückbau nach Abbruch entfernt auch Container des root-Profils, nur eigene und nie per prune', (t) => {
+  const f = fixture(t, { OUT_1: '65532', TERM_AT: 'ctr-2', SIGNAL: 'TERM', LEFTOVER: 'ctr-9' });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 143);
+  assert.ok(createLines(result.trace)[1].includes('--user 0:0'));
+  const label = result.trace.match(/--label (com\.budricks\.studio-image-check=[0-9a-f]{16}) /)![1];
+  assert.match(result.trace, new RegExp(`docker ps -aq --filter label=${label}\\ndocker rm -f -v ctr-2\\ndocker rm -f -v ctr-9\\n$`));
+  assert.doesNotMatch(result.trace, /prune|docker rm -f (?!-v ctr-)/);
+  assert.equal(existsSync(f.out), false);
+});
+
+test('Schalter ohne root-Check ändert nichts: alle Läufe als 65532:65532', (t) => {
+  const f = fixture(t, { EXIT_2: '1', OUT_2: 'Read-only file system' });
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  for (const line of createLines(result.trace)) {
+    assert.ok(line.includes('--user 65532:65532'));
+    assert.doesNotMatch(line, /--cap-add|--env/);
+  }
 });

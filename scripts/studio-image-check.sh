@@ -8,6 +8,17 @@ umask 077
 label=com.budricks.studio-image-check
 platform=linux/arm64
 uid_gid=65532:65532
+# root-Profil (#68, Entscheidung A in #49): nur mit Schalter --root-profile und nur für Checks mit "profile": "root".
+# Startet das Abbild als root wie im OpenAI-Betrieb (runner/provider.ts), sonst mit derselben Abschottung wie alle Läufe.
+# Capabilities: --cap-drop ALL plus genau diese drei:
+#   SETUID, SETGID: setpriv im Entrypoint/Arbeiter wechselt damit zu pwuser.
+#   KILL: Der Arbeiter (root) beendet bei Zeitüberschreitung die Prozessgruppe eines Werkzeugs, das als pwuser läuft
+#         (image/openai-worker/exec.ts); ohne KILL verweigert der Kernel das Signal an eine fremde UID.
+root_uid_gid=0:0
+root_caps=(SETUID SETGID KILL)
+# Wo der OpenAI-Pfad einen Schlüssel erwartet, steht nur dieser feste Platzhalter (nie ein Wert aus der Umgebung des
+# Betreibers, daher immer NAME=Wert und nie "-e NAME"). Er erreicht keinen Anbieter: Der Lauf hat kein Netz.
+key_placeholder=OPENAI_API_KEY=PLATZHALTER-studio-image-check-kein-schluessel
 output_limit=4000
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 self="$here/$(basename -- "${BASH_SOURCE[0]}")"
@@ -16,7 +27,9 @@ fail() { echo "$*" >&2; exit 1; }
 d() { docker --context colima-factory "$@"; }
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
-usage='Aufruf: studio-image-check.sh <name@sha256:<64 hex>> <Prüfdatei.json> <neuer Ergebnisordner>'
+usage='Aufruf: studio-image-check.sh [--root-profile] <name@sha256:<64 hex>> <Prüfdatei.json> <neuer Ergebnisordner>'
+root_profile=false
+if [[ "${1:-}" == --root-profile ]]; then root_profile=true; shift; fi
 [[ $# == 3 ]] || fail "$usage"
 ref=$1 checks=$2 out=$3
 
@@ -55,7 +68,8 @@ work=$(mktemp -d)
 cp -- "$checks" "$work/checks.json"
 spec="$work/checks.json"
 # Format 1: {"version":1,"checks":[Check, …]} mit zwei Arten von Checks:
-#   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?}
+#   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?, profile?}
+#     profile: "nonroot" (Standard, UID 65532:65532) oder "root" (root-Profil, nur mit Schalter --root-profile)
 #   eingebauter Negativfall, vom Skript selbst ausgeführt: {name, builtin: "wrong-digest", expect?: "fail"}
 # Pflicht ist mindestens ein Negativfall im Container (argv mit expect "fail"), der die Abschottung belegt; der eingebaute
 # wrong-digest allein reicht nicht. Ein Negativfall im Container braucht exit_code oder output_contains (belegtes Scheitern).
@@ -63,7 +77,7 @@ spec="$work/checks.json"
 problem=$(jq -r '
   def check_problems:
     (if has("builtin") then ["name", "builtin", "expect"]
-     else ["name", "argv", "expect", "exit_code", "output_contains", "timeout_seconds"] end) as $allowed
+     else ["name", "argv", "expect", "exit_code", "output_contains", "timeout_seconds", "profile"] end) as $allowed
     | (keys - $allowed) as $extra
     | if ($extra | length) > 0 then "unbekannte Felder \($extra | join(", "))"
       elif (.name | type) != "string" or (.name | test("^[A-Za-z0-9._-]{1,64}$") | not) then "name fehlt oder ist ungültig ([A-Za-z0-9._-], 1–64 Zeichen)"
@@ -77,6 +91,7 @@ problem=$(jq -r '
       elif .expect == "fail" and has("exit_code") and .exit_code == 0 then "Negativfall braucht exit_code 1–255 oder keinen"
       elif .expect == "fail" and (has("exit_code") or has("output_contains") | not) then "Negativfall braucht exit_code oder output_contains als Beleg des Scheiterns"
       elif has("output_contains") and ((.output_contains | type) != "string" or .output_contains == "") then "output_contains muss eine nicht leere Zeichenkette sein"
+      elif has("profile") and .profile != "root" and .profile != "nonroot" then "profile muss \"root\" oder \"nonroot\" sein"
       elif has("timeout_seconds") and ((.timeout_seconds | type) != "number" or .timeout_seconds != (.timeout_seconds | floor) or .timeout_seconds < 1 or .timeout_seconds > 600) then "timeout_seconds muss eine ganze Zahl 1–600 sein"
       else empty end;
   if type != "object" then "kein JSON-Objekt"
@@ -92,6 +107,9 @@ problem=$(jq -r '
     // empty
   end' "$spec" 2>/dev/null) || fail "Prüfdatei ist kein gültiges JSON: $checks"
 [[ -z "$problem" ]] || fail "Prüfdatei ungültig ($checks): $problem"
+root_names=$(jq -r '[.checks[] | select(.profile == "root") | .name] | join(", ")' "$spec")
+"$root_profile" || [[ -z "$root_names" ]] ||
+  fail "Prüfdatei verlangt das root-Profil für: $root_names. Abbruch vor jedem Containerlauf; nur ein Betreiber schaltet es ausdrücklich mit --root-profile ein (docs/studio-image-check.md)."
 [[ ! -e "$out" && ! -L "$out" ]] || fail "Ergebnisordner existiert bereits; er muss frisch sein: $out"
 [[ -d "$(dirname -- "$out")" ]] || fail "Elternordner des Ergebnisordners fehlt: $out"
 
@@ -127,10 +145,10 @@ gate_message=$(image_gate "$ref" "$name" "$digest" 2>&1) || fail "$gate_message 
 # Redigiert: Zuweisungen an Umgebungsvariablen (NAME=…), Schlüssel-/Token-/Passwort-Felder jeder Schreibweise (auch
 # JSON/YAML wie "api_key": "…" oder token: …, und Schlüsselwort mit Leerraum wie TOKEN …) und
 # typische Geheimnisformen (GitHub-, OpenAI-/Anthropic-, AWS-, Slack-Token, Bearer/Basic, JWT, private Schlüssel).
-record() { # name expect builtin exit_code passed timed_out
+record() { # name expect builtin exit_code passed timed_out profile
   head -c 1048576 "$work/output" > "$work/head"
   jq -cn --arg name "$1" --arg expect "$2" --arg builtin "$3" --argjson code "$4" --argjson passed "$5" \
-    --argjson timed_out "$6" --rawfile output "$work/head" --argjson limit "$output_limit" '
+    --argjson timed_out "$6" --arg profile "$7" --rawfile output "$work/head" --argjson limit "$output_limit" '
     def r: "[REDIGIERT]";
     ($output
       | gsub("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"; r)
@@ -141,7 +159,7 @@ record() { # name expect builtin exit_code passed timed_out
       | gsub("(?<k>\\b(?i:[A-Za-z0-9_.-]*(key|token|secret|passw(or)?d|pwd|credential|auth)[A-Za-z0-9_.-]*)[ \\t]+)(?!\\[REDIGIERT\\])[^\\s]+"; "\(.k)" + r)
     ) as $clean
     | {name: $name, expect: $expect} + (if $builtin != "" then {builtin: $builtin} else {} end)
-      + {exit_code: $code, result: (if $passed then "pass" else "fail" end),
+      + {profile: $profile, exit_code: $code, result: (if $passed then "pass" else "fail" end),
          output: $clean[:$limit], output_truncated: (($clean | length) > $limit)}
       + (if $timed_out then {timed_out: true} else {} end)' >> "$work/results.jsonl"
 }
@@ -161,7 +179,7 @@ for ((i = 0; i < count; i++)); do
     image_gate "$name@$wrong" "$name" "$wrong" > "$work/output" 2>&1 || code=1
     passed=false
     [[ "$code" == 0 ]] || passed=true
-    record "$check_name" "$expect" "$builtin" "$code" "$passed" false
+    record "$check_name" "$expect" "$builtin" "$code" "$passed" false none
     continue
   fi
   # argv NUL-getrennt lesen (auch Zeilenumbrüche bleiben ein Argument; läuft unter macOS-Bash 3.2).
@@ -170,22 +188,30 @@ for ((i = 0; i < count; i++)); do
   want_exit=$(jq -r ".checks[$i].exit_code // (if \"$expect\" == \"fail\" then \"\" else 0 end)" "$spec")
   want_output=$(jq -r ".checks[$i].output_contains // \"\"" "$spec")
   timeout=$(jq -r ".checks[$i].timeout_seconds // 60" "$spec")
+  profile=$(jq -r ".checks[$i].profile // \"nonroot\"" "$spec")
+  if [[ "$profile" == root ]]; then
+    user_args=(--user "$root_uid_gid" --cap-drop ALL)
+    for cap in "${root_caps[@]}"; do user_args+=(--cap-add "$cap"); done
+    user_args+=(--env "$key_placeholder")
+  else
+    user_args=(--user "$uid_gid" --cap-drop ALL)
+  fi
 
   # Scheitert create oder start, ist der Check rot (Fehlermeldung von docker als Ausgabe); der Lauf geht weiter.
   if ! id=$(d create --name "sf-image-check-$run_id-$((i + 1))" --label "$label=$run_id" \
-    --pull never --platform "$platform" --network none --user "$uid_gid" \
+    --pull never --platform "$platform" --network none "${user_args[@]}" \
     --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --workdir /tmp \
-    --cap-drop ALL --security-opt no-new-privileges \
+    --security-opt no-new-privileges \
     --memory 512m --memory-swap 512m --pids-limit 256 --cpus 1 \
     --entrypoint "${argv[0]}" "$ref" "${argv[@]:1}" 2> "$work/output"); then
-    record "$check_name" "$expect" "" null false false
+    record "$check_name" "$expect" "" null false false "$profile"
     continue
   fi
   ids+=("$id")
   if ! d start "$id" > /dev/null 2> "$work/output"; then
     d rm -f -v "$id" >/dev/null
     ids=("${ids[@]:0:${#ids[@]}-1}")
-    record "$check_name" "$expect" "" null false false
+    record "$check_name" "$expect" "" null false false "$profile"
     continue
   fi
   deadline=$((SECONDS + timeout)) timed_out=false
@@ -212,14 +238,14 @@ for ((i = 0; i < count; i++)); do
       if [[ -z "$want_output" ]] || grep -Fq -- "$want_output" "$work/output"; then passed=true; fi
     fi
   fi
-  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out"
+  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out" "$profile"
 done
 
 jq -s --arg image "$ref" --arg digest "$digest" --arg platform "$platform" \
   --arg timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg commit "$commit" \
-  --arg checks_path "$checks_rel" --arg checks_sha "$checks_sha" '
+  --arg checks_path "$checks_rel" --arg checks_sha "$checks_sha" --argjson root_profile "$root_profile" '
   {format: 1, image: $image, digest: $digest, platform: $platform, timestamp: $timestamp,
-   script_commit: $commit, checks_file: {path: $checks_path, sha256: $checks_sha},
+   script_commit: $commit, checks_file: {path: $checks_path, sha256: $checks_sha}, root_profile: $root_profile,
    result: (if all(.[]; .result == "pass") then "pass" else "fail" end), checks: .}' \
   "$work/results.jsonl" > "$out/result.json"
 (cd -- "$out" && sha256 result.json > result.json.sha256)

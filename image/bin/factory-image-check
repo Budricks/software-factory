@@ -143,4 +143,5 @@ echo "  Plattform:     $platform"
 echo "  Skript-Commit: $commit (im Standard-Branch $default_branch von $FACTORY_REPO)"
 echo "  Prüfdatei:     $checks_path (sha256 $checks_sha, beim Skript-Commit)"
 echo "  Checks:        $total/$total Checks grün"
-jq -r '.checks[] | "    \(.name): \(.result)"' "$work/result.json"
+# Profil je Check (root-Profil, #68) nur anzeigen, wenn der Beleg es nennt; ältere Belege ohne profile bleiben gültig.
+jq -r '.checks[] | "    \(.name): \(.result)\(if (.profile | type) == "string" then " (\(.profile))" else "" end)"' "$work/result.json"
