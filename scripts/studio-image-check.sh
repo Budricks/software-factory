@@ -55,15 +55,16 @@ work=$(mktemp -d)
 cp -- "$checks" "$work/checks.json"
 spec="$work/checks.json"
 # Format 1: {"version":1,"checks":[Check, …]} mit zwei Arten von Checks:
-#   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?}
+#   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?, user?}
 #   eingebauter Negativfall, vom Skript selbst ausgeführt: {name, builtin: "wrong-digest", expect?: "fail"}
 # Pflicht ist mindestens ein Negativfall im Container (argv mit expect "fail"), der die Abschottung belegt; der eingebaute
 # wrong-digest allein reicht nicht. Ein Negativfall im Container braucht exit_code oder output_contains (belegtes Scheitern).
-# Unbekannte Felder werden abgelehnt.
+# user wählt den Nutzer im Container: nur der Standard "65532:65532" oder "pwuser" (Lesbarkeit wie im Job), sonst abgelehnt.
+# Die Wahl steht in der Prüfdatei und damit über deren sha256 im Beleg. Unbekannte Felder werden abgelehnt.
 problem=$(jq -r '
   def check_problems:
     (if has("builtin") then ["name", "builtin", "expect"]
-     else ["name", "argv", "expect", "exit_code", "output_contains", "timeout_seconds"] end) as $allowed
+     else ["name", "argv", "expect", "exit_code", "output_contains", "timeout_seconds", "user"] end) as $allowed
     | (keys - $allowed) as $extra
     | if ($extra | length) > 0 then "unbekannte Felder \($extra | join(", "))"
       elif (.name | type) != "string" or (.name | test("^[A-Za-z0-9._-]{1,64}$") | not) then "name fehlt oder ist ungültig ([A-Za-z0-9._-], 1–64 Zeichen)"
@@ -78,6 +79,7 @@ problem=$(jq -r '
       elif .expect == "fail" and (has("exit_code") or has("output_contains") | not) then "Negativfall braucht exit_code oder output_contains als Beleg des Scheiterns"
       elif has("output_contains") and ((.output_contains | type) != "string" or .output_contains == "") then "output_contains muss eine nicht leere Zeichenkette sein"
       elif has("timeout_seconds") and ((.timeout_seconds | type) != "number" or .timeout_seconds != (.timeout_seconds | floor) or .timeout_seconds < 1 or .timeout_seconds > 600) then "timeout_seconds muss eine ganze Zahl 1–600 sein"
+      elif has("user") and .user != "65532:65532" and .user != "pwuser" then "user muss \"65532:65532\" oder \"pwuser\" sein"
       else empty end;
   if type != "object" then "kein JSON-Objekt"
   elif (keys - ["version", "checks"]) != [] then "unbekannte Felder \(keys - ["version", "checks"] | join(", "))"
@@ -127,10 +129,10 @@ gate_message=$(image_gate "$ref" "$name" "$digest" 2>&1) || fail "$gate_message 
 # Redigiert: Zuweisungen an Umgebungsvariablen (NAME=…), Schlüssel-/Token-/Passwort-Felder jeder Schreibweise (auch
 # JSON/YAML wie "api_key": "…" oder token: …, und Schlüsselwort mit Leerraum wie TOKEN …) und
 # typische Geheimnisformen (GitHub-, OpenAI-/Anthropic-, AWS-, Slack-Token, Bearer/Basic, JWT, private Schlüssel).
-record() { # name expect builtin exit_code passed timed_out
+record() { # name expect builtin exit_code passed timed_out [user]
   head -c 1048576 "$work/output" > "$work/head"
   jq -cn --arg name "$1" --arg expect "$2" --arg builtin "$3" --argjson code "$4" --argjson passed "$5" \
-    --argjson timed_out "$6" --rawfile output "$work/head" --argjson limit "$output_limit" '
+    --argjson timed_out "$6" --arg user "${7:-}" --rawfile output "$work/head" --argjson limit "$output_limit" '
     def r: "[REDIGIERT]";
     ($output
       | gsub("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"; r)
@@ -141,6 +143,7 @@ record() { # name expect builtin exit_code passed timed_out
       | gsub("(?<k>\\b(?i:[A-Za-z0-9_.-]*(key|token|secret|passw(or)?d|pwd|credential|auth)[A-Za-z0-9_.-]*)[ \\t]+)(?!\\[REDIGIERT\\])[^\\s]+"; "\(.k)" + r)
     ) as $clean
     | {name: $name, expect: $expect} + (if $builtin != "" then {builtin: $builtin} else {} end)
+      + (if $user != "" then {user: $user} else {} end)
       + {exit_code: $code, result: (if $passed then "pass" else "fail" end),
          output: $clean[:$limit], output_truncated: (($clean | length) > $limit)}
       + (if $timed_out then {timed_out: true} else {} end)' >> "$work/results.jsonl"
@@ -170,22 +173,24 @@ for ((i = 0; i < count; i++)); do
   want_exit=$(jq -r ".checks[$i].exit_code // (if \"$expect\" == \"fail\" then \"\" else 0 end)" "$spec")
   want_output=$(jq -r ".checks[$i].output_contains // \"\"" "$spec")
   timeout=$(jq -r ".checks[$i].timeout_seconds // 60" "$spec")
+  # Nur die Nutzerwahl weicht ab; alle übrigen Abschottungen bleiben gleich.
+  user=$(jq -r --arg default "$uid_gid" ".checks[$i].user // \$default" "$spec")
 
   # Scheitert create oder start, ist der Check rot (Fehlermeldung von docker als Ausgabe); der Lauf geht weiter.
   if ! id=$(d create --name "sf-image-check-$run_id-$((i + 1))" --label "$label=$run_id" \
-    --pull never --platform "$platform" --network none --user "$uid_gid" \
+    --pull never --platform "$platform" --network none --user "$user" \
     --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --workdir /tmp \
     --cap-drop ALL --security-opt no-new-privileges \
     --memory 512m --memory-swap 512m --pids-limit 256 --cpus 1 \
     --entrypoint "${argv[0]}" "$ref" "${argv[@]:1}" 2> "$work/output"); then
-    record "$check_name" "$expect" "" null false false
+    record "$check_name" "$expect" "" null false false "$user"
     continue
   fi
   ids+=("$id")
   if ! d start "$id" > /dev/null 2> "$work/output"; then
     d rm -f -v "$id" >/dev/null
     ids=("${ids[@]:0:${#ids[@]}-1}")
-    record "$check_name" "$expect" "" null false false
+    record "$check_name" "$expect" "" null false false "$user"
     continue
   fi
   deadline=$((SECONDS + timeout)) timed_out=false
@@ -212,7 +217,7 @@ for ((i = 0; i < count; i++)); do
       if [[ -z "$want_output" ]] || grep -Fq -- "$want_output" "$work/output"; then passed=true; fi
     fi
   fi
-  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out"
+  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out" "$user"
 done
 
 jq -s --arg image "$ref" --arg digest "$digest" --arg platform "$platform" \

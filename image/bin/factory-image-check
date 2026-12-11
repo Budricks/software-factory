@@ -16,6 +16,7 @@
 # result.json; CR aus Zeilenenden wird vorher entfernt). Geprüft werden: sha256, Digest gegen den Issue-Text,
 # Plattform linux/arm64, Skript-Commit im Standard-Branch von software-factory, Prüfdatei checks/<issue-nr>.json
 # beim Skript-Commit vorhanden und byte-gleich (sha256) mit checks_file.sha256, Gesamtergebnis und alle Checks grün.
+# Optionales Feld je Check: user ("65532:65532" oder "pwuser", Nutzer im Container); Belege ohne das Feld bleiben gültig.
 # Exit 0 nur bei gültigem, grünem Beleg; 1 bei ungültigem oder rotem Beleg; 2 bei Aufruf- oder gh-Fehlern.
 set -euo pipefail
 
@@ -97,6 +98,8 @@ jq -e '.format == 1 and (.digest | type) == "string" and (.platform | type) == "
        and (.checks | type) == "array" and all(.checks[]; (.name | type) == "string" and (.result | type) == "string")' \
   "$work/result.json" >/dev/null 2>&1 ||
   invalid "$comment_url: result.json hat nicht das erwartete Format 1 (format, digest, platform, script_commit, checks_file.path/sha256, result, checks[].name/result)"
+bad_users=$(jq -r '[.checks[] | select(has("user") and .user != "65532:65532" and .user != "pwuser") | "\(.name) (\(.user | tojson))"] | join(", ")' "$work/result.json")
+[ -z "$bad_users" ] || invalid "$comment_url: unzulässiger Nutzer im Beleg (erlaubt: 65532:65532 oder pwuser): $bad_users"
 digest=$(jq -r .digest "$work/result.json")
 platform=$(jq -r .platform "$work/result.json")
 commit=$(jq -r .script_commit "$work/result.json")
@@ -143,4 +146,4 @@ echo "  Plattform:     $platform"
 echo "  Skript-Commit: $commit (im Standard-Branch $default_branch von $FACTORY_REPO)"
 echo "  Prüfdatei:     $checks_path (sha256 $checks_sha, beim Skript-Commit)"
 echo "  Checks:        $total/$total Checks grün"
-jq -r '.checks[] | "    \(.name): \(.result)"' "$work/result.json"
+jq -r '.checks[] | "    \(.name): \(.result)" + (if has("user") then " (als \(.user))" else "" end)' "$work/result.json"
