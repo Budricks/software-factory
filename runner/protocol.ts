@@ -15,17 +15,34 @@ export type ProtocolRetention = { maxCount: number; maxAgeDays: number };
 /** Vorgabe ohne Config-Schlüssel `protocolRetention`: höchstens 200 Kopien, höchstens 30 Tage alt. */
 export const DEFAULT_PROTOCOL_RETENTION: ProtocolRetention = { maxCount: 200, maxAgeDays: 30 };
 
-const positive = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+/** Positive, endliche Zahl (gemeinsame Prüfung für Config-Werte wie Aufbewahrung und Kostengrenze). */
+export const isPositiveNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
 
 /** Begrenzung aus der Config; fehlende oder ungültige Werte (keine positive Zahl) gelten mit der Vorgabe. */
 export function protocolRetention(cfg?: { maxCount?: number; maxAgeDays?: number }): ProtocolRetention {
   return {
-    maxCount: positive(cfg?.maxCount) && cfg.maxCount >= 1 ? Math.floor(cfg.maxCount) : DEFAULT_PROTOCOL_RETENTION.maxCount,
-    maxAgeDays: positive(cfg?.maxAgeDays) ? cfg.maxAgeDays : DEFAULT_PROTOCOL_RETENTION.maxAgeDays,
+    maxCount: isPositiveNumber(cfg?.maxCount) && cfg.maxCount >= 1 ? Math.floor(cfg.maxCount) : DEFAULT_PROTOCOL_RETENTION.maxCount,
+    maxAgeDays: isPositiveNumber(cfg?.maxAgeDays) ? cfg.maxAgeDays : DEFAULT_PROTOCOL_RETENTION.maxAgeDays,
   };
 }
 
-const MASK = "[Zugangsdaten entfernt]";
+/** Platzhalter für geschwärzte Zugangsdaten (Protokollkopien und öffentliche Texte, siehe `redact` in main.ts). */
+export const MASK = "[Zugangsdaten entfernt]";
+
+/** Gemeinsame Token-Muster der Schwärzung (Protokollkopien und `redact` in main.ts). */
+export const TOKEN_PATTERNS = {
+  /** Anthropic-Schlüssel und -Token */
+  anthropic: /sk-ant-[A-Za-z0-9_-]+/g,
+  /** GitHub-Token (klassisch und fein granular) */
+  github: /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+  /** OpenAI-Schlüssel (sk-…, sk-proj-…, sk-svcacct-…) */
+  openai: /\bsk-[A-Za-z0-9_-]{8,}/g,
+} as const;
+
+/** Zuweisungen bekannter Zugangsvariablen (NAME=Wert); `value` ist das Muster für den Wert. Ersatz: `$1=[entfernt]`. */
+export const secretAssignment = (value: string): RegExp =>
+  new RegExp(`(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=${value}`, "g");
+const PROTOCOL_ASSIGNMENT = secretAssignment(String.raw`[^\s"\\]+`);
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Formen, in denen ein Zugangswert in einer JSON-Zeilen-Datei stehen kann: roh, JSON-maskiert, mit \u-Maskierung. */
@@ -45,10 +62,10 @@ export function redactProtocol(text: string, secrets: string[]): string {
   let out = text;
   if (values.length) out = out.replace(new RegExp(values.map(escapeRe).join("|"), "g"), MASK);
   return out
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, MASK)
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, MASK)
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, MASK)
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=[^\s"\\]+/g, "$1=[entfernt]")
+    .replace(TOKEN_PATTERNS.anthropic, MASK)
+    .replace(TOKEN_PATTERNS.github, MASK)
+    .replace(TOKEN_PATTERNS.openai, MASK)
+    .replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]")
     .replace(/\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi, `$1 ${MASK}`);
 }
 

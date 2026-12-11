@@ -247,7 +247,7 @@ run_claude() {
     --model "$MODEL" \
     --dangerously-skip-permissions \
     --output-format stream-json --verbose \
-    "${BUDGET_ARGS[@]}" \
+    ${BUDGET_ARGS[@]+"${BUDGET_ARGS[@]}"} \
     >> "$WORK_DIR/claude.jsonl" 2>> "$WORK_DIR/claude.err" < /dev/null
 }
 
@@ -345,12 +345,15 @@ $(step_text finish)"; CODE=$?
       usageGaps: [$steps[] | {step, missing: (.reported | missing)} | select(.missing | length > 0)]}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 else
   log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
-  budget_before "$PHASE"
-  run_claude "$(cat "$WORK_DIR/prompt.md")"; CODE=$?
-  # Abbruch wegen der Kostengrenze: Ergebniszeile ohne Fehler wiederholen (Kosten und Verbrauch bleiben), dann Rückfrage
-  if budget_cut "$PHASE"; then
-    CODE=0
-    jq -s -c '[.[] | select(.type == "result")] | last | .is_error = false' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null || true
+  CODE=0
+  # Wie im Workflow pocock: Ist das Budget schon aufgebraucht, startet der Aufruf nicht (Rückfrage statt Lauf).
+  if budget_before "$PHASE"; then
+    run_claude "$(cat "$WORK_DIR/prompt.md")"; CODE=$?
+    # Abbruch wegen der Kostengrenze: Ergebniszeile ohne Fehler wiederholen (Kosten und Verbrauch bleiben), dann Rückfrage
+    if budget_cut "$PHASE"; then
+      CODE=0
+      jq -s -c '[.[] | select(.type == "result")] | last | .is_error = false' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null || true
+    fi
   fi
   budget_question
 fi

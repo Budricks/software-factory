@@ -17,7 +17,7 @@ import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, 
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
-import { keepProtocol, protocolRetention } from "./protocol.ts";
+import { isPositiveNumber, keepProtocol, MASK, protocolRetention, secretAssignment, TOKEN_PATTERNS } from "./protocol.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
@@ -144,7 +144,7 @@ export function loadConfig(path = CONFIG_PATH): Config {
 export function runCostLimit(cfg: Config): { limit: number | null; warning: string | null } {
   const v: unknown = cfg.maxRunCostUsd;
   if (v === undefined) return { limit: null, warning: null };
-  if (typeof v === "number" && Number.isFinite(v) && v > 0) return { limit: v, warning: null };
+  if (isPositiveNumber(v)) return { limit: v, warning: null };
   return { limit: null, warning: "`maxRunCostUsd` ist keine positive Zahl und wird ignoriert: Die Läufe haben keine Kostengrenze." };
 }
 
@@ -182,14 +182,16 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
   try { return JSON.parse(readJobFile(path, maxBytes) ?? ""); } catch { return null; }
 };
 
+const PUBLIC_ASSIGNMENT = secretAssignment(String.raw`\S+`);
+
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
 export function redact(text: string): string {
   return text
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]")
-    // OpenAI-Schlüssel (sk-…, sk-proj-…, sk-svcacct-…), z. B. vom Server in Fehlermeldungen zurückgespiegelt
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[Zugangsdaten entfernt]");
+    .replace(TOKEN_PATTERNS.anthropic, MASK)
+    .replace(TOKEN_PATTERNS.github, MASK)
+    .replace(PUBLIC_ASSIGNMENT, "$1=[entfernt]")
+    // OpenAI-Schlüssel, z. B. vom Server in Fehlermeldungen zurückgespiegelt
+    .replace(TOKEN_PATTERNS.openai, MASK);
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
