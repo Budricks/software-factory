@@ -282,7 +282,15 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   `output_tokens` das Reasoning (`output_tokens_details.reasoning_tokens`). Cache-Schreiben meldet OpenAI nicht → `null`.
 - Claude: `input_tokens` enthält den Cache **nicht**; die Eingabe ist `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
   (fehlt ein Anteil, ist die Eingabe unbekannt). Reasoning meldet Claude nicht getrennt → `null`. Bei mehreren Claude-Aufrufen
-  (Workflow `pocock`) summiert die Gesamtzeile in `image/entrypoint.sh` die `usage`-Felder; fehlt ein Feld bei einem Aufruf, ist es `null`.
+  (Workflow `pocock`) schreibt `image/entrypoint.sh` nach jedem Bau-Schritt (`to-tickets`, `implement-spec`, `implement`, `finish`)
+  eine Schrittzeile (`factory-step`, Funktion `run_step`) und am Ende die Gesamtzeile (`factory-total`). Sie summiert die `usage`-Felder;
+  fehlt ein Feld bei einem Schritt, ist es `null`. Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe
+  den Schrittnamen und die fehlenden Feldnamen (`result` = Schritt ohne Ergebniszeile, `usage`, `usage.<feld>`, `modelUsage`).
+  Ist die Liste nicht leer, ist `usageComplete` `false`, und der Laufbericht (`runs/*.json`) enthält das Feld **`usageGaps`**, z. B.
+  `[{"step": "implement-spec", "missing": ["usage", "modelUsage"]}]`. Inhalte (Ergebnistexte, Prompts) stehen dort nie: Der Runner
+  übernimmt nur bekannte Schritt- und Feldnamen, alles andere wird zu `unbekannt`. In `metrics.jsonl` steht nur `usageComplete`.
+  Eine Gesamtzeile ohne `usage` und `modelUsage` (Format älterer Basis-Images, Ursache von #50) ergibt `usage` und `reportedModel` `null`
+  und `usageComplete: false`; die gemeldeten Kosten (`costUsd`) bleiben erhalten.
 
 **Unbekannt bleibt unbekannt.** Fehlende Werte sind `null`, nie 0. Summen über mehrere Aufrufe oder Läufe eines Auftrags (Wiederaufnahmen)
 bilden die Summe der bekannten Werte und sind mit `complete: false` gekennzeichnet, sobald ein Teil fehlt (dann ist die Summe eine Untergrenze).

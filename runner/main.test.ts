@@ -13,6 +13,7 @@ import {
 } from "./main.ts";
 
 import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access.ts";
+import { getProvider } from "./provider.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -2301,4 +2302,111 @@ test("Integration: Anbieterwahl läuft am Startpunkt des Planers; eine abgelehnt
   // Board bleibt auf „Fehlgeschlagen“ und wird nicht auf die alte Spalte zurückgesetzt
   const board = boardCalls(calls, "a/b", 7).filter((o) => o.startsWith("S:"));
   assert.equal(board.at(-1), "S:Fehlgeschlagen", String(board));
+});
+
+// ---------- #53: Verbrauch je Bau-Schritt (Workflow pocock) ----------
+
+const stepUsage = (input: number, output: number) =>
+  ({ input_tokens: input, output_tokens: output, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 });
+
+/** Echter Entrypoint, Workflow pocock, Bau eines neuen Auftrags: je Claude-Aufruf eine Ergebniszeile aus `steps`. */
+function pocockBuild(steps: object[]) {
+  const work = tmp();
+  const bin = join(work, "bin");
+  mkdirSync(bin);
+  mkdirSync(join(work, "repo", ".git"), { recursive: true });
+  writeFileSync(join(work, "prompt.md"), "Testauftrag");
+  steps.forEach((s, i) => writeFileSync(join(work, `stream-${i + 1}`), JSON.stringify(s) + "\n"));
+  for (const [name, body] of Object.entries({
+    gh: 'case "$1" in api) echo test ;; repo) echo main ;; esac',
+    git: "exit 0",
+    "factory-report": "exit 0",
+    claude: 'n=$(( $(cat "$FACTORY_WORK/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/count"; cat "$FACTORY_WORK/stream-$n" 2>/dev/null; exit 0',
+  })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
+    PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
+    WORKFLOW: "pocock", PHASE: "build", MODE: "new", MODEL: "opus",
+  } });
+  assert.equal(r.status, 0, r.stderr);
+  return readFileSync(join(work, "claude.jsonl"), "utf8");
+}
+
+const secretResult = "Ergebnistext-mit-Inhalt-GEHEIM";
+
+test("#53 Pocock-Bau: ein Schritt ohne Verbrauch → usage unbekannt, usageComplete false, Laufbericht nennt Schritt und Feldnamen", async () => {
+  const stream = pocockBuild([
+    { type: "result", result: secretResult, num_turns: 2, total_cost_usd: 0.5, usage: stepUsage(100, 20), modelUsage: { "test-claude": {} } },
+    { type: "result", result: secretResult, num_turns: 3, total_cost_usd: 0.25 },
+    { type: "result", result: "fertig", num_turns: 1, total_cost_usd: 0.25, usage: stepUsage(50, 10), modelUsage: { "test-claude": {} } },
+  ]);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+  assert.equal(r.metric.usage, null);
+  assert.equal(r.metric.usageComplete, false);
+  assert.equal(r.metric.costUsd, 1);
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.equal(report.usageComplete, false);
+  assert.deepEqual(report.usageGaps, [{ step: "implement-spec", missing: ["usage", "modelUsage"] }]);
+});
+
+test("#53 Pocock-Bau: alle Schritte melden Verbrauch → usage summiert, Modell gesetzt, usageComplete true, keine Lückenangabe", async () => {
+  const stream = pocockBuild([
+    { type: "result", result: "a", num_turns: 2, total_cost_usd: 0.5, usage: stepUsage(100, 20), modelUsage: { "test-claude": {} } },
+    { type: "result", result: "b", num_turns: 3, total_cost_usd: 0.25, usage: stepUsage(200, 30), modelUsage: { "test-claude": {} } },
+    { type: "result", result: "fertig", num_turns: 1, total_cost_usd: 0.25, usage: stepUsage(50, 10), modelUsage: { "test-claude": {} } },
+  ]);
+  const total = JSON.parse(stream.trim().split("\n").at(-1)!);
+  assert.deepEqual(total.usageGaps, []);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+  // Eingabe je Schritt = input + Cache-Lesen (10) + Cache-Schreiben (5)
+  assert.deepEqual(r.metric.usage, { inputTokens: 395, cachedInputTokens: 30, cacheWriteTokens: 15, outputTokens: 60, reasoningTokens: null, totalTokens: 455 });
+  assert.equal(r.metric.reportedModel, "test-claude");
+  assert.equal(r.metric.usageComplete, true);
+  assert.equal(r.metric.costUsd, 1);
+  assert.equal("usageGaps" in r.metric, false);
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.equal(report.usageComplete, true);
+  assert.equal("usageGaps" in report, false);
+});
+
+test("#53 Ursache #50 nachgestellt: alte Gesamtzeile ohne usage/modelUsage → usage und Modell unbekannt, usageComplete false, Kosten vorhanden", async () => {
+  // Format der factory-total-Zeile im alten Basis-Image (Befund vom 11.12.): nur is_error, num_turns, duration_ms, total_cost_usd, result
+  const old = JSON.stringify({ type: "result", subtype: "factory-total", is_error: false, num_turns: 42, duration_ms: 900000, total_cost_usd: 3.5, result: "fertig" }) + "\n";
+  const read = getProvider("claude").readResult;
+  const dir = tmp();
+  writeFileSync(join(dir, "claude.jsonl"), old);
+  const res = read(dir);
+  assert.equal(res.usage, null);
+  assert.equal(res.reportedModel, null);
+  assert.equal(res.costUsd, 3.5);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": old });
+  assert.equal(r.metric.usage, null);
+  assert.equal(r.metric.reportedModel, null);
+  assert.equal(r.metric.usageComplete, false);
+  assert.equal(r.metric.costUsd, 3.5);
+});
+
+test("#53 Lückenangabe enthält nur Schritt- und Feldnamen, nie Ergebnistexte oder andere Inhalte", async () => {
+  const stream = pocockBuild([
+    { type: "result", result: secretResult, num_turns: 2, total_cost_usd: 0.5, usage: { input_tokens: 1, output_tokens: secretResult } },
+    { type: "result", result: secretResult, num_turns: 3, modelUsage: { "test-claude": {} } },
+  ]);
+  const total = JSON.parse(stream.trim().split("\n").at(-1)!);
+  assert.deepEqual(total.usageGaps, [
+    { step: "to-tickets", missing: ["usage.output_tokens", "usage.cache_read_input_tokens", "usage.cache_creation_input_tokens", "modelUsage"] },
+    { step: "implement-spec", missing: ["usage"] },
+    { step: "finish", missing: ["result"] },
+  ]);
+  assert.ok(!JSON.stringify(total.usageGaps).includes(secretResult));
+  // Auch eine manipulierte Gesamtzeile bringt keine Inhalte in den Laufbericht
+  const forged = JSON.stringify({ ...total, usageGaps: [{ step: secretResult, missing: ["usage", secretResult], extra: secretResult }, "x"] }) + "\n";
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": forged });
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.deepEqual(report.usageGaps, [{ step: "unbekannt", missing: ["usage", "unbekannt"] }, { step: "unbekannt", missing: ["unbekannt"] }]);
+  assert.equal(report.usageComplete, false);
+  assert.equal(r.metric.usageComplete, false);
+  assert.ok(!JSON.stringify(report.usageGaps).includes(secretResult));
+  assert.ok(!JSON.stringify(r.metric).includes(secretResult));
 });

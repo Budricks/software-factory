@@ -38,6 +38,11 @@ export type RunResult = {
   usage: Usage | null;
   /** false: usage ist nur eine Untergrenze (ein Teil des Laufs ohne Verbrauchsangabe). Fehlt: vollständig, sofern usage bekannt */
   usageComplete?: boolean;
+  /**
+   * Bau-Schritte (Workflow pocock), die keinen vollständigen Verbrauch gemeldet haben: nur Schrittname und fehlende Feldnamen,
+   * nie Inhalte. Fehlt: keine Lücke bekannt. Ist die Liste nicht leer, ist usageComplete false.
+   */
+  usageGaps?: UsageGap[];
   /** Nur ein tatsächlich gemeldeter Betrag, nie geschätzt */
   costUsd: number | null;
   /** Modell laut Anbieter (kann vom gewünschten abweichen) */
@@ -48,6 +53,27 @@ export type RunResult = {
   /** Ende der Fehlerausgabe des Laufs (ungeschwärzt) */
   errTail: string;
 };
+
+/** Ein Bau-Schritt ohne vollständige Verbrauchsangabe. */
+export type UsageGap = { step: string; missing: string[] };
+
+// Nur bekannte Schritt- und Feldnamen aus der Gesamtzeile des Entrypoints übernehmen: claude.jsonl liegt im Job-Ordner,
+// alles andere (z. B. Ergebnistexte in einer manipulierten Zeile) gelangt so nie in Laufbericht oder Metriken.
+const GAP_STEPS = ["to-tickets", "implement-spec", "implement", "finish"];
+const GAP_FIELDS = ["result", "usage", "usage.input_tokens", "usage.output_tokens", "usage.cache_read_input_tokens",
+  "usage.cache_creation_input_tokens", "modelUsage"];
+
+function usageGaps(raw: unknown): UsageGap[] | undefined {
+  if (!Array.isArray(raw)) return;
+  const gaps: UsageGap[] = [];
+  for (const g of raw) {
+    const step = g && typeof g === "object" && GAP_STEPS.includes(g.step) ? g.step as string : "unbekannt";
+    const fields: unknown[] = g && typeof g === "object" && Array.isArray(g.missing) ? g.missing : [];
+    const missing = [...new Set(fields.map((f) => (typeof f === "string" && GAP_FIELDS.includes(f) ? f : "unbekannt")))];
+    gaps.push({ step, missing: missing.length ? missing : ["unbekannt"] });
+  }
+  return gaps;
+}
 
 /** Was ein Lauf beim Container-Start bekommt. */
 export type ContainerEnv = {
@@ -159,6 +185,7 @@ const claude: Provider = {
     const errTail = readJobFile(join(jobDir, "claude.err"), 1500) ?? "";
     const error = detectClaudeExhaustion ? claudeError(r, tail, errTail, exitCode) : r.is_error ? { errorKind: "other" as const } : {};
     const isError = !!r.is_error || error.errorKind === "limit" || error.errorKind === "budget";
+    const gaps = r.subtype === "factory-total" ? usageGaps(r.usageGaps) : undefined;
     return {
       isError,
       resultText: typeof r.result === "string" ? r.result : null,
@@ -166,6 +193,7 @@ const claude: Provider = {
       durationMs: num(r.duration_ms),
       costUsd: num(r.total_cost_usd),
       usage: fromClaudeUsage(r.usage),
+      ...(gaps?.length ? { usageGaps: gaps, usageComplete: false } : {}),
       reportedModel: r.modelUsage && typeof r.modelUsage === "object" ? Object.keys(r.modelUsage)[0] ?? null : null,
       ...error,
       errTail,
