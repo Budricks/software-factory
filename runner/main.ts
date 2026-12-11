@@ -487,9 +487,12 @@ const BOARD_RECONCILE_MS = 60 * 60 * 1000;
 /** Höchstens so viele Archivierungen je Abgleich; der Rest folgt im nächsten Abgleich (eine Stunde später). */
 const BOARD_ARCHIVE_LIMIT = 10;
 /** Stellung des Abgleichs. Fehlt der Wert oder ist er unbekannt: Probelauf, damit nie unbeabsichtigt archiviert wird. */
-const archiveMode = (cfg: Config): ArchiveMode => cfg.project?.archive === "on" || cfg.project?.archive === "off" ? cfg.project.archive : "dry-run";
+const archiveMode = (cfg: Config): ArchiveMode => {
+  const mode = cfg.project?.archive;
+  return mode === "on" || mode === "off" ? mode : "dry-run";
+};
 /** Drosselung bzw. Rate-Limit von GitHub (primär oder sekundär) */
-const isRateLimited = (e: unknown) => /rate limit|abuse detection|submitted too quickly|\b429\b/i.test(String(e));
+const isThrottled = (e: unknown) => /rate limit|abuse detection|submitted too quickly|\b429\b/i.test(String(e));
 /** Zeitpunkt des letzten Abgleichs (nur im Speicher: nach einem Neustart gleicht der erste Durchlauf sofort ab). */
 let boardReconciledAt: number | undefined;
 
@@ -557,10 +560,10 @@ async function archiveReason(cfg: Config, card: BoardCard): Promise<string | und
   const repo = card.repo.toLowerCase();
   if (card.archived || !cfg.repos.some((r) => r.toLowerCase() === repo)) return undefined;
   if (card.subIssue || !card.column) return undefined;
-  const has = (name: string) => !!card.labels?.some((l) => l.toLowerCase() === name.toLowerCase());
-  const prefix = `${cfg.label.toLowerCase()}:`;
+  const matches = (test: (label: string) => boolean) => !!card.labels?.some((l) => test(l.toLowerCase()));
+  const has = (name: string) => matches((l) => l === name.toLowerCase());
   const factoryColumn = Object.values(STATUS).some((s) => s.name === card.column);
-  if (!factoryColumn && !card.labels?.some((l) => l.toLowerCase().startsWith(prefix))) return undefined;
+  if (!factoryColumn && !matches((l) => l.startsWith(`${cfg.label.toLowerCase()}:`))) return undefined;
   if (card.state === "CLOSED") {
     if (card.column === STATUS.done.name || has(`${cfg.label}:done`)) return undefined;
     if (has(`${cfg.label}:review`) && await findPr(card.repo, card.number, "merged")) return undefined;
@@ -592,12 +595,17 @@ async function reconcileBoard(cfg: Config) {
   boardReconciledAt = now;
   let cards: BoardCard[];
   try { cards = await listBoardCards(board.id); } catch (e) {
-    log("board:archive-error", { error: redact(String(e)) });
+    log("board:archive-error", { error: redact(String(e)), ...(isThrottled(e) ? { throttled: true } : {}) });
     return;
   }
   let archived = 0;
   for (const card of cards) {
     const ref = { repo: card.repo, issue: card.number, itemId: card.itemId };
+    // Obergrenze erreicht: abbrechen, bevor archiveReason weitere Lese-Aufrufe (findPr) auslöst
+    if (mode === "on" && archived >= BOARD_ARCHIVE_LIMIT) {
+      log("board:archive-limit", { limit: BOARD_ARCHIVE_LIMIT });
+      break;
+    }
     try {
       const reason = await archiveReason(cfg, card);
       if (!reason) continue;
@@ -606,17 +614,13 @@ async function reconcileBoard(cfg: Config) {
         log("board:would-archive", entry);
         continue;
       }
-      if (archived >= BOARD_ARCHIVE_LIMIT) {
-        log("board:archive-limit", { limit: BOARD_ARCHIVE_LIMIT });
-        break;
-      }
       await setItemArchived(card.itemId, true);
       archived++;
       boardItems.delete(card.url);
       forgetWaitReason(cfg, card.repo, card.number);
       log("board:archived", entry);
     } catch (e) {
-      const throttled = isRateLimited(e);
+      const throttled = isThrottled(e);
       log("board:archive-error", { ...ref, error: redact(String(e)), ...(throttled ? { throttled } : {}) });
       // Drosselung: keine weiteren Aufrufe in diesem Abgleich, der nächste Versuch folgt im nächsten Abgleich
       if (throttled) break;

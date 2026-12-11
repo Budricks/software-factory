@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, syncPreviews, writeJobFile, type Config,
+  reworksSinceApproval, setFactoryLogin, syncPreviews, writeJobFile, type ArchiveMode, type Config,
 } from "./main.ts";
 
 import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access.ts";
@@ -2244,7 +2244,7 @@ const writes = (cs: Call[]) => cs.filter((x) => (x.cmd[0] === "gh" && (x.cmd[1] 
 function boardWorld(cards: BoardCard[], opts: {
   repos?: string[]; merged?: number[]; closedReview?: number[]; failArchive?: string[]; failList?: boolean;
   /** Stellung des Abgleichs; Standard hier "on", `null`: nicht gesetzt (Vorgabe des Runners) */
-  archive?: "off" | "dry-run" | "on" | null; failMessage?: string;
+  archive?: ArchiveMode | null; failMessage?: string;
 } = {}) {
   const lists: string[] = [];
   const handler = (cmd: string[]) => {
