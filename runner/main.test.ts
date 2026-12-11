@@ -2312,3 +2312,179 @@ test("#53 Lückenangabe enthält nur Schritt- und Feldnamen, nie Ergebnistexte o
   assert.ok(!JSON.stringify(report.usageGaps).includes(secretResult));
   assert.ok(!JSON.stringify(r.metric).includes(secretResult));
 });
+
+// ---------- #55: Kostengrenze maxRunCostUsd je Lauf ----------
+
+import { loadConfig, runCostLimit } from "./main.ts";
+
+const runArgsWith = (extra: Partial<Config>, sel?: { provider: "claude" | "openai"; model?: string }) =>
+  dockerRunArgs(cfg({ model: "opus", workflow: "pocock", containerMemory: "3g", ...extra }), {
+    name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", dir: "/data/jobs/a__b__7", scen: "/data/scenarios/a__b__7", image: "img:1",
+  }, sel as any, { CLAUDE_CODE_OAUTH_TOKEN: "t" }).args;
+
+test("#55 aus: ohne maxRunCostUsd bekommt der Container keine Grenze (docker-Argumente unverändert)", () => {
+  const args = runArgsWith({});
+  assert.ok(!args.some((a) => a.includes("FACTORY_MAX_RUN_COST_USD")), args.join(" "));
+  assert.deepEqual(args, runArgs("build", { CLAUDE_CODE_OAUTH_TOKEN: "t" }).args);
+  assert.deepEqual(runCostLimit(cfg()), { limit: null, warning: null });
+});
+
+test("#55 gesetzt: gültige Grenze geht als FACTORY_MAX_RUN_COST_USD an den Claude-Job", () => {
+  const args = runArgsWith({ maxRunCostUsd: 2.5 });
+  const i = args.indexOf("FACTORY_MAX_RUN_COST_USD=2.5");
+  assert.ok(i > 0 && args[i - 1] === "-e", args.join(" "));
+  assert.ok(i < args.indexOf("img:1"));
+});
+
+test("#55 ungültiger Wert: nie als Grenze verwendet, sondern gemeldet", () => {
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "5", null, true, {}, []] as unknown[]) {
+    const c = cfg({ maxRunCostUsd: bad as number });
+    const r = runCostLimit(c);
+    assert.equal(r.limit, null, String(bad));
+    assert.match(r.warning ?? "", /maxRunCostUsd/);
+    assert.ok(!runArgsWith({ maxRunCostUsd: bad as number }).some((a) => a.includes("FACTORY_MAX_RUN_COST_USD")), String(bad));
+  }
+  // loadConfig meldet den ungültigen Wert im Protokoll und lässt die Grenze aus
+  const dir = tmp();
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ repos: [], maxRunCostUsd: "viel" }));
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  try { loadConfig(join(dir, "config.json")); } finally { console.log = orig; }
+  const warn = logs.map((l) => JSON.parse(l)).find((l) => l.event === "config:warning");
+  assert.match(warn?.message ?? "", /maxRunCostUsd/);
+});
+
+/** Echter Entrypoint mit gefälschtem claude (protokolliert Argumente je Aufruf) und factory-report (schreibt status.json). */
+function budgetRun(results: { line: object; code?: number }[], env: Record<string, string> = {}) {
+  const work = tmp();
+  const bin = join(work, "bin");
+  mkdirSync(bin);
+  mkdirSync(join(work, "repo", ".git"), { recursive: true });
+  writeFileSync(join(work, "prompt.md"), "Testauftrag");
+  results.forEach((s, i) => {
+    writeFileSync(join(work, `stream-${i + 1}`), JSON.stringify(s.line) + "\n");
+    writeFileSync(join(work, `code-${i + 1}`), String(s.code ?? 0));
+  });
+  for (const [name, body] of Object.entries({
+    gh: 'case "$1" in api) echo test ;; repo) echo main ;; esac',
+    git: "exit 0",
+    "factory-report": 'printf "%s\\0" "$@" >> "$FACTORY_WORK/reports"; printf "\\n" >> "$FACTORY_WORK/reports"\n' +
+      'case "$1" in question) s=question ;; *) s=working ;; esac; printf \'{"status":"%s"}\' "$s" > "$FACTORY_WORK/status.json"',
+    claude: 'n=$(( $(cat "$FACTORY_WORK/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/count"\n' +
+      'printf "%s\\n" "$@" > "$FACTORY_WORK/args-$n"; cat "$FACTORY_WORK/stream-$n" 2>/dev/null; exit $(cat "$FACTORY_WORK/code-$n" 2>/dev/null || echo 0)',
+  })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
+    PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
+    WORKFLOW: "pocock", PHASE: "build", MODE: "new", MODEL: "opus", ...env,
+  } });
+  const read = (f: string) => { try { return readFileSync(join(work, f), "utf8"); } catch { return ""; } };
+  const calls = Number(read("count") || 0);
+  return {
+    code: r.status, out: r.stdout + r.stderr, calls,
+    args: Array.from({ length: calls }, (_, i) => read(`args-${i + 1}`).replace(/\n$/, "").split("\n")),
+    reports: read("reports").split("\n").filter(Boolean).map((l) => l.split("\0").filter((x) => x !== "")),
+    status: read("status.json"), stream: read("claude.jsonl"),
+  };
+}
+const ok = (cost: number) => ({ line: { type: "result", subtype: "success", result: "ok", num_turns: 1, total_cost_usd: cost,
+  usage: stepUsage(10, 1), modelUsage: { "test-claude": {} } } });
+const cut = (cost: number) => ({ code: 1, line: { type: "result", subtype: "error_max_budget_usd", is_error: true, num_turns: 4, total_cost_usd: cost,
+  usage: stepUsage(10, 1), modelUsage: { "test-claude": {} } } });
+/** claude-Argumente ohne Prompt (der steht direkt hinter -p und kann mehrzeilig sein) */
+const flags = (a: string[]) => a.slice(a.indexOf("--append-system-prompt-file"));
+
+test("#55 aus: ohne Grenze startet der Entrypoint jeden Claude-Aufruf mit genau den bisherigen Argumenten", () => {
+  // Playbook wie im Entrypoint: eigenes des Workflows, falls vorhanden, sonst das allgemeine
+  const base = (wf: string) => ["--append-system-prompt-file",
+    existsSync(`/factory/workflows/${wf}/playbook.md`) ? `/factory/workflows/${wf}/playbook.md` : "/factory/playbook.md",
+    "--add-dir", "/factory/workflows", "--model", "opus", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"];
+  const r = budgetRun([ok(5), ok(5), ok(5)]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  for (const a of r.args) assert.deepEqual(flags(a), base("pocock"));
+  assert.ok(!r.reports.some((x) => x[0] === "question"));
+  const single = budgetRun([ok(5)], { WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.deepEqual(flags(single.args[0]), base("starter-kit"));
+  assert.equal(single.stream, JSON.stringify(ok(5).line) + "\n", "Ausgabe unverändert, keine Zusatzzeile");
+});
+
+test("#55 nicht erreicht: jeder Schritt bekommt nur das Restbudget, normaler Ablauf ohne Rückfrage", () => {
+  const r = budgetRun([ok(0.5), ok(0.25), ok(0.25)], { FACTORY_MAX_RUN_COST_USD: "10" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  assert.deepEqual(r.args.map((a) => a[a.indexOf("--max-budget-usd") + 1]), ["10", "9.5", "9.25"]);
+  assert.ok(!r.reports.some((x) => x[0] === "question"));
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  assert.equal(total.is_error, false);
+  assert.equal(total.total_cost_usd, 1);
+});
+
+test("#55 erreicht im Schritt: kein weiterer Schritt, Rückfrage mit Kosten und Schritt, kein Fehler", async () => {
+  const r = budgetRun([ok(0.5), cut(0.75), ok(0.1)], { FACTORY_MAX_RUN_COST_USD: "1" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 2, "finish startet nicht mehr");
+  assert.equal(r.args[1][r.args[1].indexOf("--max-budget-usd") + 1], "0.5");
+  const q = r.reports.filter((x) => x[0] === "question");
+  assert.equal(q.length, 1);
+  const text = q[0].join(" ");
+  assert.match(text, /1\.25 USD/);
+  assert.match(text, /implement-spec/);
+  assert.match(text, /Bau/);
+  assert.ok(q[0].includes("--question"));
+  assert.match(r.status, /"question"/);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.is_error, false);
+  assert.equal(total.total_cost_usd, 1.25);
+  // Runner: Rückfrage statt failed, Kosten und Verbrauch wie gewohnt in Laufbericht und Metriken
+  const f = await finishRun("build", { "status.json": r.status, "claude.jsonl": r.stream });
+  assert.equal(f.metric.status, "question");
+  assert.equal(f.metric.costUsd, 1.25);
+  assert.equal(f.metric.usageComplete, true);
+  assert.equal(f.failedComment, "");
+  assert.ok(!calls.some((x) => x.cmd.join(" ").includes("factory:failed")));
+  const runsDir = join(f.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.equal(report.status, "question");
+  assert.equal(report.costUsd, 1.25);
+  assert.ok(report.usage);
+});
+
+test("#55 erreicht vor dem Schritt: aufgebrauchtes Budget startet keinen weiteren Schritt", () => {
+  const r = budgetRun([ok(1.5), ok(0.1), ok(0.1)], { FACTORY_MAX_RUN_COST_USD: "1" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 1);
+  const q = r.reports.filter((x) => x[0] === "question");
+  assert.equal(q.length, 1);
+  assert.match(q[0].join(" "), /1\.5 USD/);
+  assert.match(q[0].join(" "), /implement-spec/);
+  assert.ok(!r.reports.some((x) => x[0] === "implementing"), "Schritt 2 wird nicht einmal angekündigt");
+});
+
+test("#55 erreicht im Einzelaufruf (Prüfung): Rückfrage mit Phase, letzte Zeile ohne Fehler, Kosten bleiben", async () => {
+  const r = budgetRun([cut(0.8)], { FACTORY_MAX_RUN_COST_USD: "0.5", WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.args[0][r.args[0].indexOf("--max-budget-usd") + 1], "0.5");
+  const q = r.reports.filter((x) => x[0] === "question");
+  assert.equal(q.length, 1);
+  assert.match(q[0].join(" "), /0\.8 USD/);
+  assert.match(q[0].join(" "), /Prüfung/);
+  const last = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(last.is_error, false);
+  assert.equal(last.total_cost_usd, 0.8);
+  const f = await finishRun("check", { "status.json": r.status, "claude.jsonl": r.stream });
+  assert.equal(f.metric.status, "question");
+  assert.equal(f.metric.costUsd, 0.8);
+  assert.equal(f.metric.usageComplete, true);
+});
+
+test("#55 ungültiger Wert im Job: keine Grenze an Claude, Warnung im Protokoll", () => {
+  for (const bad of ["abc", "0", "-2", "nan", "inf", "1e999", ""]) {
+    const r = budgetRun([ok(5), ok(5), ok(5)], { FACTORY_MAX_RUN_COST_USD: bad });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.calls, 3, bad);
+    assert.ok(!r.args.flat().includes("--max-budget-usd"), bad);
+    if (bad !== "") assert.match(r.out, /Kostengrenze.*ungültig/, bad);
+  }
+});
