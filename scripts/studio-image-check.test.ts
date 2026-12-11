@@ -192,6 +192,23 @@ test('Betreiber-UID-Trennung bleibt auch mit pwuser-Checks bestehen', (t) => {
   assert.doesNotMatch(result.trace, /docker/);
 });
 
+test('mit pwuser-Check wird eine Betreiber-UID gleich der pwuser-UID 1001 vor jedem Containerlauf abgelehnt', (t) => {
+  const f = fixture(t, { OPERATOR_UID: '1001' });
+  f.writeChecks({ version: 1, checks: [{ name: 'als-pwuser', argv: ['true'], user: 'pwuser' }, negativeInContainer] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Betreiber-UID gleicht der pwuser-UID 1001/);
+  assert.doesNotMatch(result.trace, /docker/);
+  assert.equal(existsSync(f.out), false);
+});
+
+test('ohne pwuser-Check bleibt die Betreiber-UID 1001 erlaubt', (t) => {
+  const f = fixture(t, { OPERATOR_UID: '1001', EXIT_2: '1', OUT_2: 'touch: /etc/x: Read-only file system' });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.trace, /docker create /);
+});
+
 function assertNoContainer(result: { status: number | null; trace: string }, out: string) {
   assert.notEqual(result.status, 0);
   assert.doesNotMatch(result.trace, /docker (create|start|run)/);
@@ -583,7 +600,10 @@ test('Lesbarkeits-Prüfdatei: factory-report ohne Exit 2 macht das Ergebnis rot'
 
 test('Lesbarkeitsprobe der Prüfdatei erkennt echte unlesbare Dateien und Ordner (lokal, ohne Docker)', { skip: process.getuid?.() === 0 && 'als root ist alles lesbar' }, (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'lesbarkeit-'));
-  t.after(() => spawnSync('chmod', ['-R', 'u+rwx', dir]) && rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    spawnSync('chmod', ['-R', 'u+rwx', dir]);
+    rmSync(dir, { recursive: true, force: true });
+  });
   // Probe genau wie in der Prüfdatei, nur mit eigenen Pfaden statt /factory und /usr/local/bin.
   const argv = byName('nichts-unlesbar-fuer-pwuser').argv!;
   const probe = (...paths: string[]) => spawnSync(argv[0], [...argv.slice(1, -2), ...paths], { encoding: 'utf8' });

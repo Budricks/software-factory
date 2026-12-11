@@ -8,6 +8,8 @@ umask 077
 label=com.budricks.studio-image-check
 platform=linux/arm64
 uid_gid=65532:65532
+# UID von pwuser im Playwright-Basisimage (wie CONTAINER_UID in runner/main.ts und docs/stack.md).
+pwuser_uid=1001
 output_limit=4000
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 self="$here/$(basename -- "${BASH_SOURCE[0]}")"
@@ -94,6 +96,10 @@ problem=$(jq -r '
     // empty
   end' "$spec" 2>/dev/null) || fail "Prüfdatei ist kein gültiges JSON: $checks"
 [[ -z "$problem" ]] || fail "Prüfdatei ungültig ($checks): $problem"
+# Läuft ein Check als pwuser, darf der Betreiber auch nicht dessen UID haben (UID-Trennung wie bei 65532).
+if jq -e 'any(.checks[]; .user == "pwuser")' "$spec" >/dev/null; then
+  [[ "$(id -u)" != "$pwuser_uid" ]] || fail "Betreiber-UID gleicht der pwuser-UID $pwuser_uid eines Checks; UID-Trennung verletzt."
+fi
 [[ ! -e "$out" && ! -L "$out" ]] || fail "Ergebnisordner existiert bereits; er muss frisch sein: $out"
 [[ -d "$(dirname -- "$out")" ]] || fail "Elternordner des Ergebnisordners fehlt: $out"
 

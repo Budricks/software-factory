@@ -219,7 +219,9 @@ test('Beleg mit unzulässigem Nutzer → Exit 1', (t) => {
     const bad = resultJson({ checks: [
       { name: 'a', expect: 'pass', user, exit_code: 0, result: 'pass', output: '', output_truncated: false },
     ] });
-    fails(run(t, { comments: [comment(evidence(bad))] }), /Nutzer|Format 1/);
+    const r = run(t, { comments: [comment(evidence(bad))] });
+    fails(r, /unzulässiger Nutzer im Beleg \(erlaubt: 65532:65532 oder pwuser\): a \(/);
+    assert.doesNotMatch(r.out, /Format 1/);
   }
 });
 

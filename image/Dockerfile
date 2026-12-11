@@ -30,7 +30,9 @@ COPY playbooks/improve.md /factory/improve.md
 COPY workflows/ /factory/workflows/
 # Rechte fest setzen statt die Plattenrechte des Bau-Rechners zu übernehmen (COPY behält sie, #51): alles lesbar, Ordner betretbar,
 # Skripte für alle ausführbar. Ein reines chmod +x ließ 600/700-Dateien für pwuser unlesbar (factory-report 711).
+# Auch der Zielordner /usr/local/bin selbst (nicht rekursiv), falls COPY die Rechte des Quellordners (700) übernimmt.
 RUN chmod -R a+rX /factory /usr/local/bin/factory-* \
+ && chmod a+rx /usr/local/bin \
  && chmod a+rx /usr/local/bin/factory-* /factory/entrypoint.sh /factory/preview.sh /factory/improve.sh
 
 # Claude Code als normaler Nutzer installieren (offizieller Installer)
