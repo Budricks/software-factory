@@ -9,10 +9,15 @@
 // einzeln in einem eigenen Node-Prozess aus. Ergebnis: JSON-Beleg mit vollem Commit, Kandidaten-Digest und je Fall
 // Name, Exitcode und Ergebnis. Exitcode 0 = grün, 1 = rot, 2 = falscher Aufruf (kein Beleg).
 // Fehlender oder abweichender Commit, Abbruch, Zeitüberschreitung, übersprungene oder fehlende Tests → rot.
+//
+// Im selben Lauf und Beleg: Nachweis 2, Teil Pflichtsuite image/openai/ (Entscheidung A in #49, 11.12.2026). Sie kann im
+// Kandidaten-Abbild nicht laufen (nachbau-e2e.test.ts importiert runner/, phasen.test.ts liest Repo-Dateien), deshalb
+// läuft sie hier vollständig aus demselben Stand: alle Testdateien des Ordners, Zählung je Suite. Übersprungene,
+// offene, abgebrochene oder fehlgeschlagene Tests, Zeitüberschreitung oder eine fehlende Pflichtdatei → rot.
 
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -25,11 +30,17 @@ export type FallErgebnis = Fall & {
   pflicht: boolean; exitcode: number | null; signal: string | null;
   tests: number; bestanden: number; uebersprungen: number; ergebnis: "grün" | "rot"; grund?: string;
 };
+/** Pflichtsuiten, die im Worker aus dem geprüften Stand laufen (Ordner relativ zur Repo-Wurzel, Pflichtdateien darin). */
+export const PFLICHTSUITEN = [{ name: "image/openai", dateien: ["nachbau-e2e.test.ts", "phasen.test.ts"] }] as const;
+export type TestreiheErgebnis = {
+  nachweis: 2; name: string; dateien: string[]; tests: number; pass: number; fail: number; skipped: number;
+  cancelled: number; todo: number; exit_code: number | null; signal: string | null; ergebnis: "grün" | "rot"; grund?: string;
+};
 export type Beleg = {
   version: 1; nachweis: 3; bezug: string; zeitpunkt: string; node: string;
   commit: string | null; commit_erwartet: string; kandidat_digest: string;
   laeufer_baum: string | null; faelle_sha256: string; skript_commit: string | null;
-  ergebnis: "grün" | "rot"; gruende: string[]; faelle: FallErgebnis[];
+  ergebnis: "grün" | "rot"; gruende: string[]; faelle: FallErgebnis[]; testreihen: TestreiheErgebnis[];
 };
 
 const V = "Nachweis 3 / Verify-SHA / ";
@@ -54,14 +65,25 @@ const FILTER = 'import { test as nachweis3Test } from "node:test";\n' +
   "const test = ((name: string, ...rest: any[]) => name === process.env.SF_NACHWEIS3_FALL ? " +
   "(nachweis3Test as any)(name, ...rest) : undefined) as unknown as typeof nachweis3Test;";
 
-type Optionen = { repo: string; commit?: string; erwartet?: string; faelle?: Fall[]; faelleCode?: string; timeoutMs?: number };
+type Optionen = {
+  repo: string; commit?: string; erwartet?: string; faelle?: Fall[]; faelleCode?: string; timeoutMs?: number; suiteTimeoutMs?: number;
+};
+
+const ohneTestKontext = (extra: Record<string, string> = {}) => {
+  const env: Record<string, string | undefined> = { ...process.env, ...extra };
+  delete env.NODE_TEST_CONTEXT; // sonst meldet ein verschachteltes `node --test` an den äußeren Testlauf statt per TAP
+  delete env.NODE_OPTIONS;
+  return env;
+};
+const TESTDATEI = /\.test\.(ts|mts|js|mjs)$/;
+const alleTestdateien = (dir: string, rel = ""): string[] => readdirSync(join(dir, rel), { withFileTypes: true }).flatMap((e) =>
+  e.name === "node_modules" ? [] : e.isDirectory() ? alleTestdateien(dir, join(rel, e.name))
+    : e.isFile() && TESTDATEI.test(e.name) ? [join(rel, e.name)] : []).sort();
 
 const git = (repo: string, args: string[]) => spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
 
 function fuehreAus(dir: string, fall: Fall, timeoutMs: number): FallErgebnis {
-  const env: Record<string, string | undefined> = { ...process.env, SF_NACHWEIS3_FALL: fall.name };
-  delete env.NODE_TEST_CONTEXT; // sonst meldet ein verschachteltes `node --test` an den äußeren Testlauf statt per TAP
-  delete env.NODE_OPTIONS;
+  const env = ohneTestKontext({ SF_NACHWEIS3_FALL: fall.name });
   const r = spawnSync(process.execPath, ["--experimental-strip-types", "--test", "--test-reporter=tap", GERUEST],
     { cwd: dir, env, encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 });
   const zahl = (key: string) => {
@@ -91,13 +113,45 @@ function fuehreAus(dir: string, fall: Fall, timeoutMs: number): FallErgebnis {
   return ergebnis;
 }
 
+/** Eine Pflichtsuite vollständig ausführen: alle Testdateien des Ordners (rekursiv, ohne node_modules), TAP-Zählung. */
+function fuehreSuiteAus(stand: string, suite: (typeof PFLICHTSUITEN)[number], timeoutMs: number): TestreiheErgebnis {
+  const dir = join(stand, suite.name);
+  const e: TestreiheErgebnis = { nachweis: 2, name: suite.name, dateien: [], tests: 0, pass: 0, fail: 0, skipped: 0,
+    cancelled: 0, todo: 0, exit_code: null, signal: null, ergebnis: "rot" };
+  if (!existsSync(dir)) return { ...e, grund: `Ordner ${suite.name} fehlt im Stand` };
+  e.dateien = alleTestdateien(dir);
+  const fehlt = suite.dateien.filter((d) => !e.dateien.includes(d));
+  if (fehlt.length) return { ...e, grund: `Pflichtdatei fehlt: ${fehlt.join(", ")}` };
+  const r = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--test", "--test-reporter=tap", ...e.dateien],
+    { cwd: dir, env: ohneTestKontext(), encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 });
+  e.exit_code = r.status;
+  e.signal = r.signal ?? null;
+  // Letzter nicht eingerückter Zusammenfassungsblock; fehlt eine Zahl, gilt die Zusammenfassung als fehlend.
+  const zahlen: Record<string, number> = {};
+  for (const m of String(r.stdout ?? "").matchAll(/^# (tests|pass|fail|skipped|cancelled|todo) (\d+)$/gm)) zahlen[m[1]] = Number(m[2]);
+  const vollstaendig = ["tests", "pass", "fail", "skipped", "cancelled", "todo"].every((k) => k in zahlen);
+  if (vollstaendig) Object.assign(e, { tests: zahlen.tests, pass: zahlen.pass, fail: zahlen.fail, skipped: zahlen.skipped,
+    cancelled: zahlen.cancelled, todo: zahlen.todo });
+  let grund: string | undefined;
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") grund = `Zeitüberschreitung nach ${timeoutMs} ms`;
+  else if (r.signal) grund = `Abbruch durch Signal ${r.signal}`;
+  else if (!vollstaendig) grund = "Abbruch: keine vollständige Testzusammenfassung";
+  else if (e.skipped > 0 || e.todo > 0) grund = `${e.skipped} übersprungen, ${e.todo} offen`;
+  else if (e.cancelled > 0) grund = `Abbruch: ${e.cancelled} Tests abgebrochen`;
+  else if (e.tests === 0) grund = "keine Tests";
+  else if (r.status !== 0 || e.fail > 0 || e.pass !== e.tests) grund = `Testreihe gescheitert: ${e.fail} fehlgeschlagen, Exit ${r.status}`;
+  if (grund) e.grund = grund;
+  else e.ergebnis = "grün";
+  return e;
+}
+
 /** Roter Beleg ohne Fälle; Ausgangspunkt jedes Laufs. */
 export function roterBeleg(erwartet: string, code: string): Beleg {
   return {
-    version: 1, nachweis: 3, bezug: "#30 (Läufer-Prüftore, PR #31)", zeitpunkt: new Date().toISOString(), node: process.version,
+    version: 1, nachweis: 3, bezug: "#30 (Läufer-Prüftore und Pflichtsuite image/openai/, PR #31)", zeitpunkt: new Date().toISOString(), node: process.version,
     commit: null, commit_erwartet: erwartet, kandidat_digest: KANDIDAT_DIGEST, laeufer_baum: null,
     faelle_sha256: createHash("sha256").update(code).digest("hex"),
-    skript_commit: git(import.meta.dirname, ["rev-parse", "--verify", "--quiet", "HEAD"]).stdout?.trim() || null, ergebnis: "rot", gruende: [], faelle: [],
+    skript_commit: git(import.meta.dirname, ["rev-parse", "--verify", "--quiet", "HEAD"]).stdout?.trim() || null, ergebnis: "rot", gruende: [], faelle: [], testreihen: [],
   };
 }
 
@@ -143,12 +197,15 @@ export function pruefeLaeufer(opt: Optionen): Beleg {
       beleg.gruende.push(`Testgerüst ${GERUEST} im Stand nicht erkannt.`);
       return beleg;
     }
+    // Pflichtsuiten zuerst, solange der Stand noch unverändert ist (vor dem Anhängen der Fälle an das Testgerüst).
+    for (const suite of PFLICHTSUITEN) beleg.testreihen.push(fuehreSuiteAus(dir, suite, opt.suiteTimeoutMs ?? 600_000));
     writeFileSync(join(dir, GERUEST), `${geruest.replace(IMPORT, FILTER)}\n\n// ---------- Nachweis 3 (#71) ----------\n${code}`);
     for (const fall of faelle) beleg.faelle.push(fuehreAus(dir, fall, opt.timeoutMs ?? 60_000));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
   for (const f of beleg.faelle) if (f.ergebnis === "rot") beleg.gruende.push(`${f.name}: ${f.grund}`);
+  for (const r of beleg.testreihen) if (r.ergebnis === "rot") beleg.gruende.push(`Pflichtsuite ${r.name}: ${r.grund}`);
   if (beleg.gruende.length === 0) beleg.ergebnis = "grün";
   return beleg;
 }
@@ -170,6 +227,10 @@ if (import.meta.main ?? process.argv[1] === import.meta.filename) {
     beleg.gruende.push(`Abbruch: ${String((e as Error)?.message ?? e).slice(0, 300)}`);
   }
   writeFileSync(ziel, JSON.stringify(beleg, null, 2) + "\n");
+  for (const r of beleg.testreihen) {
+    console.log(`${r.ergebnis === "grün" ? "✔" : "✖"} [Nachweis 2/Testreihe] ${r.name}: ${r.tests} Tests, ${r.pass} bestanden, ` +
+      `${r.fail} fehlgeschlagen, ${r.skipped} übersprungen, ${r.cancelled} abgebrochen, ${r.todo} offen (Exit ${r.exit_code})`);
+  }
   for (const f of beleg.faelle) console.log(`${f.ergebnis === "grün" ? "✔" : "✖"} [${f.tor}/${f.art}] ${f.name} (Exit ${f.exitcode})`);
   for (const g of beleg.gruende) console.error(`rot: ${g}`);
   console.log(`Nachweis 3: ${beleg.ergebnis} – Commit ${beleg.commit ?? "fehlt"}, Kandidat ${beleg.kandidat_digest}, Beleg ${ziel}`);

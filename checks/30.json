@@ -1,5 +1,10 @@
 {
   "version": 1,
+  "notes": [
+    "Pflichtsuite image/openai-worker/: läuft vollständig im Abbild als Testreihe testreihe-openai-worker im root-Profil (SETUID, SETGID, KILL); nur Testreihen bekommen /tmp ohne noexec, weil die Tests dort ausführbare Fälschungen anlegen.",
+    "Pflichtsuite image/openai/: läuft nicht im Abbild (Entscheidung A in #49 vom 11.12.2026), sondern vollständig im Worker per scripts/laeufer-pruefung.ts gegen den PR-#31-Stand 8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919. Grund: nachbau-e2e.test.ts importiert runner/main.ts und phasen.test.ts liest Repo-Dateien, beides liegt nicht im Abbild. Der Beleg ordnet Commit 8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919 und Kandidaten-Digest sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1 eindeutig zu. Jeder übersprungene oder abgebrochene Test ist rot.",
+    "Root-Skips in image/openai/: phasen.test.ts Z. 48 (OpenAI-Lauf je Phase/Workflow, als root übersprungen) und nachbau-e2e.test.ts Z. 53 (Nachbau-E2E, als root übersprungen) gelten als abgedeckt durch Nachweis 1 (rechtewechsel-werkzeug-als-pwuser und gegenprobe-pwuser-schreibt-nicht-in-root-pfad): Sie prüfen den Start als root über den echten Entrypoint mit Wechsel zu pwuser. Im Worker laufen beide Tests nicht als root und damit ohne Skip."
+  ],
   "checks": [
     {
       "name": "testreihe-openai-worker",
@@ -10,16 +15,6 @@
         "errors.test.ts",
         "main.test.ts",
         "worker.test.ts"
-      ],
-      "profile": "root",
-      "timeout_seconds": 600
-    },
-    {
-      "name": "testreihe-openai",
-      "test_suite": "/factory/openai",
-      "test_files": [
-        "nachbau-e2e.test.ts",
-        "phasen.test.ts"
       ],
       "profile": "root",
       "timeout_seconds": 600

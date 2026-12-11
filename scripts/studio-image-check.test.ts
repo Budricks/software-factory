@@ -622,6 +622,12 @@ test('Testreihe: vollständige grüne Ausgabe ergibt pass, Zählung und Exitcode
   assert.match(create, /find \. -type f/);
   assert.match(create, /--test-reporter=tap/);
   assert.match(create, / testreihe \/factory\/openai-worker access\.test\.ts main\.test\.ts$/);
+  // Nur Testreihen: tmpfs unter /tmp ohne noexec (Tests legen ausführbare Fälschungen an), nosuid/nodev und Größe bleiben.
+  assert.ok(create.includes('--tmpfs /tmp:rw,exec,nosuid,nodev,size=64m'), create);
+  assert.doesNotMatch(create, /noexec/);
+  // Befehls-Checks behalten noexec.
+  const other = createLines(result.trace)[1];
+  assert.ok(other.includes('--tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m'), other);
 });
 
 test('Testreihe: Übersprungene, abgebrochene, offene, fehlgeschlagene Tests, Exit ≠ 0, 0 Tests, fehlende Zusammenfassung oder Zeitüberschreitung sind rot', (t) => {
@@ -715,6 +721,21 @@ test('Testreihe im Container: wählt alle Testdateien aus dem Ordner, fehlende e
   assert.match(absent.stderr, /Ordner .* fehlt/);
 });
 
+test('Prüfdatei: notes sind erlaubte Begleittexte; nur eine nicht leere Liste nicht leerer Texte', (t) => {
+  const ok = fixture(t, { EXIT_1: '1' });
+  ok.writeChecks({ version: 1, notes: ['image/openai/ läuft im Worker.'], checks: [negativeInContainer] });
+  const good = ok.run([ref, ok.checksFile, ok.out]);
+  assert.equal(good.status, 0, good.stderr);
+  for (const notes of [[], [''], [7], 'text', [['x']]]) {
+    const f = fixture(t);
+    f.writeChecks({ version: 1, notes, checks: [negativeInContainer] });
+    const result = f.run([ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, JSON.stringify(notes));
+    assert.match(result.stderr, /Prüfdatei ungültig.*notes/, JSON.stringify(notes));
+    assert.doesNotMatch(result.trace, /docker/);
+  }
+});
+
 test('Testreihe: ungültige Felder werden vor jedem Docker-Aufruf abgelehnt', (t) => {
   const suite = { name: 's', test_suite: '/factory/openai-worker' };
   for (const bad of [
@@ -749,11 +770,19 @@ test('Testreihe: ungültige Felder werden vor jedem Docker-Aufruf abgelehnt', (t
   assert.doesNotMatch(result.trace, /docker/);
 });
 
-test('checks/30.json: je Pflichtsuite eine Testreihe im root-Profil, die alle Testdateien des Ordners erwartet', (t) => {
+test('checks/30.json: Testreihe image/openai-worker im root-Profil mit allen Testdateien; image/openai benannt im Worker', (t) => {
   const repoRoot = new URL('..', import.meta.url).pathname;
   const content = readFileSync(join(repoRoot, 'checks', '30.json'), 'utf8');
   const spec = JSON.parse(content) as { checks: { name: string; test_suite?: string; test_files?: string[]; profile?: string; argv?: string[] }[] };
-  for (const [folder, inImage] of [['image/openai-worker', '/factory/openai-worker'], ['image/openai', '/factory/openai']]) {
+  // Entscheidung A (#49, 11.12.2026): image/openai/ läuft nicht im Abbild, sondern im Worker gegen 8c8ad1b (laeufer-pruefung.ts).
+  assert.ok(!spec.checks.some((c) => c.test_suite === '/factory/openai' || c.name === 'testreihe-openai'), 'keine Testreihe /factory/openai im Abbild');
+  const notes = (JSON.parse(content) as { notes?: string[] }).notes ?? [];
+  const text = notes.join('\n');
+  assert.match(text, /image\/openai\/.*Worker.*8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919/s);
+  assert.match(text, /sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1/);
+  assert.match(text, /phasen\.test\.ts.*Z\. 48.*Nachweis 1/s);
+  assert.match(text, /nachbau-e2e\.test\.ts.*Z\. 53.*Nachweis 1/s);
+  for (const [folder, inImage] of [['image/openai-worker', '/factory/openai-worker']]) {
     const suites = spec.checks.filter((c) => c.test_suite === inImage);
     assert.equal(suites.length, 1, `genau eine Testreihe für ${inImage}`);
     assert.equal(suites[0].profile, 'root', inImage);

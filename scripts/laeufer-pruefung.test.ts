@@ -40,12 +40,22 @@ function mutierterStand(t: { after: (fn: () => void) => void }, ersetzen: [strin
   return { repo, sha: commitAll(repo) };
 }
 
-/** Minimaler Stand mit eigenem Testgerüst, um Abbruch, Skip und fehlende Fälle ohne 8c8ad1b zu prüfen. */
-function kleinerStand(t: { after: (fn: () => void) => void }): { repo: string; sha: string } {
+/** Minimaler Stand mit eigenem Testgerüst und kleiner Pflichtsuite image/openai/, um Abbruch, Skip und fehlende Fälle
+ * ohne 8c8ad1b zu prüfen. `suite` ersetzt den Inhalt der Testdateien (null = Datei fehlt). */
+function kleinerStand(t: { after: (fn: () => void) => void }, suite: Record<string, string | null> = {}): { repo: string; sha: string } {
   const repo = tempRepo(t);
   mkdirSync(join(repo, "runner"));
   writeFileSync(join(repo, "runner", "main.test.ts"), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\n');
+  mkdirSync(join(repo, "image", "openai"), { recursive: true });
+  const dateien: Record<string, string | null> = {
+    "nachbau-e2e.test.ts": suiteTest("e2e"), "phasen.test.ts": suiteTest("phase a") + suiteTest("phase b"), ...suite };
+  for (const [name, inhalt] of Object.entries(dateien)) if (inhalt !== null) {
+    writeFileSync(join(repo, "image", "openai", name), `import { test } from "node:test";\nimport assert from "node:assert/strict";\n${inhalt}`);
+  }
   return { repo, sha: commitAll(repo) };
+}
+function suiteTest(name: string, body = "assert.ok(true);", opts = ""): string {
+  return `test(${JSON.stringify(name)}, ${opts ? opts + ", " : ""}() => { ${body} });\n`;
 }
 const kleineFaelle: Fall[] = [
   { name: "V positiv", tor: "Verify-SHA", art: "positiv", erwartet: "angenommen" },
@@ -86,7 +96,60 @@ test("Prüflauf über die Kommandozeile gegen 8c8ad1b: grün, Beleg mit Commit, 
     const neg = beleg.faelle.filter((f: Fall) => f.art === "negativ").map((f: Fall) => f.name).join("\n");
     assert.match(neg, /falscher SHA/);
     assert.match(neg, /wiederholter/);
+    // Nachweis 2, Teil image/openai/ (Entscheidung A in #49): vollständig im Worker gegen denselben Commit, im selben Beleg.
+    assert.equal(beleg.testreihen.length, 1);
+    const [reihe] = beleg.testreihen;
+    assert.equal(reihe.nachweis, 2);
+    assert.equal(reihe.name, "image/openai");
+    assert.deepEqual(reihe.dateien, ["nachbau-e2e.test.ts", "phasen.test.ts"]);
+    assert.ok(reihe.tests >= 2, String(reihe.tests));
+    assert.deepEqual([reihe.pass, reihe.fail, reihe.skipped, reihe.cancelled, reihe.todo, reihe.exit_code, reihe.ergebnis],
+      [reihe.tests, 0, 0, 0, 0, 0, "grün"]);
   });
+
+test("Pflichtsuite image/openai/ im kleinen Stand: alle Testdateien laufen, Zählung je Suite, grün", (t) => {
+  const { repo, sha } = kleinerStand(t, { "extra.test.ts": suiteTest("extra") });
+  const beleg = pruefeLaeufer({ repo, commit: sha, erwartet: sha, faelle: kleineFaelle, faelleCode: alleGruen });
+  assert.deepEqual(beleg.gruende, []);
+  assert.equal(beleg.ergebnis, "grün");
+  const [reihe] = beleg.testreihen;
+  assert.deepEqual(reihe.dateien, ["extra.test.ts", "nachbau-e2e.test.ts", "phasen.test.ts"]);
+  assert.deepEqual([reihe.tests, reihe.pass, reihe.fail, reihe.skipped, reihe.exit_code, reihe.ergebnis], [4, 4, 0, 0, 0, "grün"]);
+  assert.equal(beleg.commit, sha);
+  assert.equal(beleg.kandidat_digest, KANDIDAT_DIGEST);
+});
+
+test("Pflichtsuite image/openai/: übersprungen, offen, fehlgeschlagen, Abbruch, fehlende Datei, Zeitüberschreitung → rot", (t) => {
+  const cases: [string, Record<string, string | null>, RegExp, number?][] = [
+    ["übersprungen", { "phasen.test.ts": suiteTest("phase", "", "{ skip: 'als root' }") }, /übersprungen/],
+    ["offen", { "phasen.test.ts": suiteTest("phase", "", "{ todo: true }") }, /übersprungen|offen/],
+    ["fehlgeschlagen", { "phasen.test.ts": suiteTest("phase", "assert.ok(false);") }, /gescheitert|fehlgeschlagen/],
+    ["Abbruch", { "nachbau-e2e.test.ts": suiteTest("e2e", "process.kill(process.pid, 'SIGKILL');") }, /Abbruch|gescheitert/],
+    ["Datei fehlt", { "nachbau-e2e.test.ts": null }, /fehlt/],
+    ["Zeitüberschreitung", { "nachbau-e2e.test.ts": suiteTest("e2e", "return new Promise(() => setInterval(() => {}, 1000));") }, /Zeit/, 3000],
+  ];
+  for (const [label, suite, grund, suiteTimeoutMs] of cases) {
+    const { repo, sha } = kleinerStand(t, suite);
+    const beleg = pruefeLaeufer({ repo, commit: sha, erwartet: sha, faelle: kleineFaelle, faelleCode: alleGruen, suiteTimeoutMs });
+    assert.equal(beleg.ergebnis, "rot", label);
+    assert.equal(beleg.testreihen.length, 1, label);
+    assert.equal(beleg.testreihen[0].ergebnis, "rot", label);
+    assert.match(beleg.testreihen[0].grund ?? "", grund, label);
+    assert.match(beleg.gruende.join(" "), /image\/openai/, label);
+    assert.ok(beleg.faelle.every((f) => f.ergebnis === "grün"), label);
+  }
+});
+
+test("Pflichtsuite image/openai/ fehlt im Stand → rot", (t) => {
+  const repo = tempRepo(t);
+  mkdirSync(join(repo, "runner"));
+  writeFileSync(join(repo, "runner", "main.test.ts"), 'import { test } from "node:test";\nimport assert from "node:assert/strict";\n');
+  const sha = commitAll(repo);
+  const beleg = pruefeLaeufer({ repo, commit: sha, erwartet: sha, faelle: kleineFaelle, faelleCode: alleGruen });
+  assert.equal(beleg.ergebnis, "rot");
+  assert.equal(beleg.testreihen[0].ergebnis, "rot");
+  assert.equal(beleg.testreihen[0].tests, 0);
+});
 
 test("Verify-SHA lässt einen falschen SHA fälschlich durch → Pflicht-Negativfälle und Beleg rot", { skip: ohneCommit }, (t) => {
   const { repo, sha } = mutierterStand(t, [

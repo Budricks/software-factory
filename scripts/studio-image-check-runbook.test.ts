@@ -199,3 +199,14 @@ test('Runbook: Abschnitt zur Prüfdatei beschreibt die Check-Art Testreihe (#70)
   assert.match(section!, /fehlende Zusammenfassung/);
   assert.match(section!, /mindestens einem Test/);
 });
+
+test('Runbook: Pflichtsuiten für #30 (Entscheidung A in #49): Ort, tmpfs ohne noexec, Root-Skips namentlich mit Begründung', () => {
+  // image/openai-worker/ im Abbild, image/openai/ im Worker gegen 8c8ad1b mit Commit und Digest im selben Beleg.
+  assert.match(runbook, /image\/openai-worker\/.*im Abbild/);
+  assert.match(runbook, /image\/openai\/.*im Worker.*8c8ad1b/);
+  assert.match(runbook, /sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1/);
+  // Nur Testreihen bekommen /tmp ohne noexec, mit Begründung.
+  assert.match(runbook, /Testreihen.*ohne `noexec`.*ausführbare/s);
+  // Die beiden Root-Skips stehen namentlich und gelten als durch Nachweis 1 abgedeckt.
+  for (const skip of [/phasen\.test\.ts[^\n]*Z\. 48[^\n]*Nachweis 1/, /nachbau-e2e\.test\.ts[^\n]*Z\. 53[^\n]*Nachweis 1/]) assert.match(runbook, skip);
+});

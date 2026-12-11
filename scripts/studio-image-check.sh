@@ -20,6 +20,11 @@ root_caps=(SETUID SETGID KILL)
 # Betreibers, daher immer NAME=Wert und nie "-e NAME"). Er erreicht keinen Anbieter: Der Lauf hat kein Netz.
 key_placeholder=OPENAI_API_KEY=PLATZHALTER-studio-image-check-kein-schluessel
 output_limit=4000
+# tmpfs unter /tmp. Befehls-Checks: noexec. Testreihen (Entscheidung A in #49, 11.12.2026): ohne noexec, weil die Tests
+# in ihren Temp-Ordnern ausführbare Fälschungen (z. B. gh, git, docker) anlegen und starten. nosuid, nodev und Größe
+# bleiben; sonst ist die Abschottung gleich (read-only Wurzel, kein Netz, keine Mounts, Grenzen).
+tmpfs_cmd=/tmp:rw,noexec,nosuid,nodev,size=64m
+tmpfs_suite=/tmp:rw,exec,nosuid,nodev,size=64m
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 self="$here/$(basename -- "${BASH_SOURCE[0]}")"
 
@@ -76,6 +81,7 @@ spec="$work/checks.json"
 #   eingebauter Negativfall, vom Skript selbst ausgeführt: {name, builtin: "wrong-digest", expect?: "fail"}
 # Pflicht ist mindestens ein Negativfall im Container (argv mit expect "fail"), der die Abschottung belegt; der eingebaute
 # wrong-digest allein reicht nicht. Ein Negativfall im Container braucht exit_code oder output_contains (belegtes Scheitern).
+# Optional oben: notes (nicht leere Liste nicht leerer Texte), z. B. was bewusst außerhalb des Abbilds belegt wird.
 # Unbekannte Felder werden abgelehnt.
 problem=$(jq -r '
   def check_problems:
@@ -101,8 +107,9 @@ problem=$(jq -r '
       elif has("timeout_seconds") and ((.timeout_seconds | type) != "number" or .timeout_seconds != (.timeout_seconds | floor) or .timeout_seconds < 1 or .timeout_seconds > 600) then "timeout_seconds muss eine ganze Zahl 1–600 sein"
       else empty end;
   if type != "object" then "kein JSON-Objekt"
-  elif (keys - ["version", "checks"]) != [] then "unbekannte Felder \(keys - ["version", "checks"] | join(", "))"
+  elif (keys - ["version", "notes", "checks"]) != [] then "unbekannte Felder \(keys - ["version", "notes", "checks"] | join(", "))"
   elif .version != 1 then "version muss 1 sein"
+  elif has("notes") and ((.notes | type) != "array" or (.notes | length) == 0 or any(.notes[]; type != "string" or . == "")) then "notes muss eine nicht leere Liste nicht leerer Texte sein"
   elif (.checks | type) != "array" or (.checks | length) == 0 then "checks muss eine nicht leere Liste sein"
   elif ([.checks[] | type] | any(. != "object")) then "jeder Check muss ein Objekt sein"
   else
@@ -235,11 +242,13 @@ for ((i = 0; i < count; i++)); do
   else
     user_args=(--user "$uid_gid" --cap-drop ALL)
   fi
+  tmpfs=$tmpfs_cmd
+  [[ -z "$suite" ]] || tmpfs=$tmpfs_suite
 
   # Scheitert create oder start, ist der Check rot (Fehlermeldung von docker als Ausgabe); der Lauf geht weiter.
   if ! id=$(d create --name "sf-image-check-$run_id-$((i + 1))" --label "$label=$run_id" \
     --pull never --platform "$platform" --network none "${user_args[@]}" \
-    --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m --workdir /tmp \
+    --read-only --tmpfs "$tmpfs" --workdir /tmp \
     --security-opt no-new-privileges \
     --memory 512m --memory-swap 512m --pids-limit 256 --cpus 1 \
     --entrypoint "${argv[0]}" "$ref" "${argv[@]:1}" 2> "$work/output"); then
