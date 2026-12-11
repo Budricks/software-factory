@@ -2471,6 +2471,7 @@ test("Änderungswunsch #50: usage ohne modelUsage ist kein Ersatz → Lücke sic
   const total = JSON.parse(stream.trim().split("\n").at(-1)!);
   assert.deepEqual(total.usageGaps, [{ step: "implement-spec", missing: ["modelUsage"] }]);
   assert.equal(total.usage.input_tokens, null);
+  assert.equal(total.duration_ms, null, "Schritte ohne duration_ms: Dauer unbekannt, nicht 0");
   const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
   assert.equal(r.metric.usageComplete, false);
   assert.equal(r.metric.usage, null);

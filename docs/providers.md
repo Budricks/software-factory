@@ -291,7 +291,8 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   - **Tokens:** je Schritt aus `modelUsage` der letzten Zeile, summiert über alle Modelle (`inputTokens`, `outputTokens`,
     `cacheReadInputTokens`, `cacheCreationInputTokens`), in der Gesamtzeile als `usage` (`input_tokens` …). `usage` einer Ergebniszeile
     ist kein Ersatz. Fehlt ein Feld bei einem Schritt, ist es in der Summe `null`.
-  - **`duration_ms`:** Summe der CLI-Angaben je Schritt, also nicht die Wanduhr (siehe Laufbericht unten).
+  - **`duration_ms`:** Summe der CLI-Angaben je Schritt, also nicht die Wanduhr (siehe Laufbericht unten); `null`, sobald ein Schritt
+    keine Dauer meldet.
   - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
     (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
     Ist die Liste nicht leer, ist `usageComplete` `false`, und der Laufbericht (`runs/*.json`) enthält das Feld **`usageGaps`**, z. B.

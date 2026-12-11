@@ -327,7 +327,8 @@ $(step_text finish)"; CODE=$?
   # für die letzte Runde und ist deshalb kein Ersatz: Tokens kommen je Schritt aus modelUsage der letzten Zeile, über alle Modelle
   # summiert. Ein Feld ist in der Summe nur gesetzt, wenn jeder Schritt es meldet, sonst null (unbekannt, nie 0).
   # usageGaps: je Schritt ohne vollständige Verbrauchsangabe nur Schrittname und fehlende Feldnamen, nie Inhalte.
-  # duration_ms ist die Summe der CLI-Angaben je Schritt (nicht die Wanduhr; die misst der Runner am Container).
+  # duration_ms ist die Summe der CLI-Angaben je Schritt (nicht die Wanduhr; die misst der Runner am Container),
+  # null, sobald ein Schritt keine Dauer meldet.
   # Ein Abbruch wegen der Kostengrenze (#55) ist kein Fehler des Laufs: Er endet mit der Rückfrage.
   jq -s -c --arg cut "$BUDGET_STOP" 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
     def models: if (.modelUsage | type) == "object" and (.modelUsage | length) > 0 then [.modelUsage[]] else null end;
@@ -340,7 +341,7 @@ $(step_text finish)"; CODE=$?
     | [$all[] | select(. != null) | if $cut != "" and .subtype == "error_max_budget_usd" then .is_error = false else . end]
     | {type: "result", subtype: "factory-total",
       is_error: (map(.is_error // false) | any), num_turns: (map(.num_turns // 0) | add // 0),
-      duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
+      duration_ms: total(.duration_ms | numbers // null), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
       result: (last.result // ""),
       errors: [ .[] | select(.is_error == true) | .result, (if (.errors | type) == "array" then .errors[] else empty end) | strings ],
       usage: ($all | {input_tokens: total(tokens("inputTokens")), output_tokens: total(tokens("outputTokens")),
