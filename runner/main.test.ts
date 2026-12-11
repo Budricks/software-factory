@@ -2066,7 +2066,8 @@ test("Improve: nimmt nicht den Platz eines im selben Durchlauf fehlgeschlagenen 
 import { initBoard, resetBoardCache } from "./main.ts";
 
 // Board mit allen Spalten und Schritten; Options-IDs sind lesbar: "S:<Spalte>", "T:<Schritt>". Item-ID = "item:<url>".
-const boardRespond = (cmd: string[]) => {
+const boardRespond = (cmd: string[]): { out: string; code?: number } | undefined => {
+  if (isBoardItems(cmd)) return boardItemsPage([]);
   if (cmd[0] !== "gh" || cmd[1] !== "project") return undefined;
   if (cmd[2] === "view") return { out: JSON.stringify({ id: "P", title: "Board" }) };
   if (cmd[2] === "field-list") {
@@ -2079,6 +2080,8 @@ const boardRespond = (cmd: string[]) => {
   if (cmd[2] === "item-add") return { out: JSON.stringify({ id: `item:${cmd[cmd.indexOf("--url") + 1]}` }) };
   return { out: "" };
 };
+/** Leere Kartenliste für den stündlichen Board-Abgleich, damit andere Board-Tests davon unberührt bleiben. */
+const isBoardItems = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryBoardItems"));
 const project = { owner: "o", number: 1 };
 /** Board-Aufrufe für ein Issue: gesetzte Option je item-edit ("clear" fürs Leeren), "add" für item-add. */
 function boardCalls(cs: Call[], repo: string, n: number) {
@@ -2203,4 +2206,191 @@ test("Integration: Anbieterwahl läuft am Startpunkt des Planers; eine abgelehnt
   // Board bleibt auf „Fehlgeschlagen“ und wird nicht auf die alte Spalte zurückgesetzt
   const board = boardCalls(calls, "a/b", 7).filter((o) => o.startsWith("S:"));
   assert.equal(board.at(-1), "S:Fehlgeschlagen", String(board));
+});
+
+// ---------- Board-Abgleich: Karten geschlossener oder entlabelter Tickets archivieren (#65) ----------
+
+/** Karte auf dem simulierten Board. Ohne `type`: Issue. `column`: Spalte (Status-Feld). */
+type BoardCard = {
+  id: string; type?: "ISSUE" | "PULL_REQUEST" | "DRAFT_ISSUE"; archived?: boolean; column?: string;
+  repo?: string; number?: number; state?: "OPEN" | "CLOSED"; labels?: string[];
+};
+function boardItemsPage(cards: BoardCard[], endCursor: string | null = null) {
+  return { out: JSON.stringify({ data: { node: { items: {
+    nodes: cards.map((k) => ({
+      id: k.id, type: k.type ?? "ISSUE", isArchived: !!k.archived,
+      fieldValueByName: k.column ? { name: k.column } : null,
+      content: (k.type ?? "ISSUE") === "DRAFT_ISSUE" ? { title: "Entwurf" } : {
+        number: k.number, state: k.state ?? "OPEN", url: issueUrl(k.repo!, k.number!),
+        repository: { nameWithOwner: k.repo },
+        labels: { totalCount: (k.labels ?? []).length, nodes: (k.labels ?? []).map((name) => ({ name })) },
+      },
+    })),
+    pageInfo: { hasNextPage: endCursor !== null, endCursor },
+  } } } }) };
+}
+const isArchive = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.includes("archiveProjectV2Item"));
+const archivedIds = (cs: Call[]) => cs.filter((x) => isArchive(x.cmd)).map((x) => ghField(x.cmd, "item"));
+/** Alle Aufrufe, die GitHub verändern (Issues, Labels, Kommentare, Board, Container-Starts). */
+const writes = (cs: Call[]) => cs.filter((x) => (x.cmd[0] === "gh" && (x.cmd[1] === "issue" && ["edit", "comment", "close", "reopen"].includes(x.cmd[2]) ||
+  x.cmd[1] === "project" && ["item-edit", "item-add", "item-archive"].includes(x.cmd[2]) || isArchive(x.cmd) ||
+  x.cmd[1] === "api" && x.cmd.some((a) => a.startsWith("query=mutation")))) || (x.cmd[0] === "docker" && x.cmd[1] === "run"));
+
+/**
+ * Ein Durchlauf mit Board. `cards` liegen auf dem Board; archivierte Karten werden im simulierten Board als archiviert
+ * markiert (wie bei GitHub). `failArchive`: diese Item-IDs lassen sich nicht archivieren.
+ */
+function boardWorld(cards: BoardCard[], opts: { repos?: string[]; merged?: number[]; closedReview?: number[]; failArchive?: string[]; failList?: boolean } = {}) {
+  const lists: string[] = [];
+  const handler = (cmd: string[]) => {
+    if (isBoardItems(cmd)) {
+      lists.push(cmd.join(" "));
+      if (opts.failList) return { out: "Board nicht lesbar", code: 1 };
+      return boardItemsPage(cards);
+    }
+    if (isArchive(cmd)) {
+      const id = ghField(cmd, "item");
+      if (opts.failArchive?.includes(id!)) return { out: "archivieren fehlgeschlagen", code: 1 };
+      const k = cards.find((x) => x.id === id);
+      if (k) k.archived = true;
+      return { out: JSON.stringify({ data: { archiveProjectV2Item: { item: { id } } } }) };
+    }
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) {
+      const repo = cmd[cmd.indexOf("-R") + 1];
+      return { out: JSON.stringify((opts.closedReview ?? []).map((n) => ({ ...issue([]), number: n, url: issueUrl(repo, n),
+        labels: [{ name: "factory" }, { name: "factory:review" }] }))) };
+    }
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) {
+      const n = Number(cmd[cmd.indexOf("--head") + 1].slice("factory/".length));
+      return { out: JSON.stringify(opts.merged?.includes(n) ? [{ number: 100 + n, url: "pr", state: "MERGED" }] : []) };
+    }
+    return boardRespond(cmd);
+  };
+  const repos = opts.repos ?? ["a/b"];
+  const run = (dataDir = tmp()) => tickRepos(Object.fromEntries(repos.map((r) => [r, []])), [], { project, dataDir, maxParallel: 2 }, handler);
+  return { cards, lists, run };
+}
+
+test("Board-Abgleich: geschlossenes Issue mit factory:failed wird genau einmal archiviert, ohne jede andere Änderung", async () => {
+  await freshBoard();
+  const b = boardWorld([{ id: "I1", repo: "a/b", number: 7, state: "CLOSED", labels: ["factory", "factory:failed"], column: "Fehlgeschlagen" }]);
+  const r = await b.run();
+  assert.deepEqual(archivedIds(calls), ["I1"]);
+  assert.deepEqual(writes(calls).map((x) => ghField(x.cmd, "item")), ["I1"], "nur das Archivieren schreibt");
+  assert.ok(!r.logs.some((l) => l.event === "job:started"));
+  const log = r.logs.find((l) => l.event === "board:archived");
+  assert.deepEqual({ repo: log.repo, issue: log.issue, column: log.column }, { repo: "a/b", issue: 7, column: "Fehlgeschlagen" });
+});
+
+test("Board-Abgleich: offenes Issue ohne factory wird archiviert, offenes Issue mit factory nicht", async () => {
+  await freshBoard();
+  const b = boardWorld([
+    { id: "I1", repo: "a/b", number: 1, labels: ["factory:approved"], column: "Freigegeben" },
+    { id: "I2", repo: "a/b", number: 2, labels: ["Factory", "factory:approved"], column: "Freigegeben" },
+  ]);
+  const r = await b.run();
+  assert.deepEqual(archivedIds(calls), ["I1"]);
+  assert.equal(r.logs.find((l) => l.event === "board:archived").reason, "Label entfernt");
+});
+
+test("Board-Abgleich: gemergtes factory:review geht weiter nach „Fertig“ und wird nicht archiviert", async () => {
+  await freshBoard();
+  const b = boardWorld([
+    { id: "I7", repo: "a/b", number: 7, state: "CLOSED", labels: ["factory", "factory:review"], column: "Review" },
+    { id: "I8", repo: "a/b", number: 8, state: "CLOSED", labels: ["factory", "factory:done"], column: "Fertig" },
+    { id: "I9", repo: "a/b", number: 9, state: "CLOSED", labels: ["factory", "factory:review"], column: "Review" },
+  ], { merged: [7, 8], closedReview: [7, 9] });
+  const r = await b.run();
+  // Fertig-Pfad wie bisher: #7 bekommt factory:done und steht in „Fertig“
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Fertig", "clear"]);
+  assert.ok(r.logs.some((l) => l.event === "job:done" && l.issue === 7));
+  // #7 (gemergt) und #8 (Fertig) bleiben, #9 (geschlossen ohne Merge) wird archiviert
+  assert.deepEqual(archivedIds(calls), ["I9"]);
+});
+
+test("Board-Abgleich: fremde Repos, Entwürfe und PR-Karten bleiben unberührt", async () => {
+  await freshBoard();
+  const b = boardWorld([
+    { id: "X1", repo: "x/y", number: 1, state: "CLOSED", labels: [] },
+    { id: "D1", type: "DRAFT_ISSUE" },
+    { id: "P1", type: "PULL_REQUEST", repo: "a/b", number: 3, state: "CLOSED", labels: [] },
+  ]);
+  await b.run();
+  assert.deepEqual(archivedIds(calls), []);
+  assert.deepEqual(writes(calls), []);
+});
+
+test("Board-Abgleich: bereits archivierte Karten werden nicht erneut angefasst, ein zweiter Abgleich schreibt nichts", async (t) => {
+  await freshBoard();
+  const b = boardWorld([
+    { id: "A0", repo: "a/b", number: 1, state: "CLOSED", labels: [], archived: true },
+    { id: "I2", repo: "a/b", number: 2, state: "CLOSED", labels: ["factory", "factory:failed"] },
+  ]);
+  await b.run();
+  assert.deepEqual(archivedIds(calls), ["I2"]);
+  // Eine Stunde später: erneuter Abgleich, aber keine weiteren Schreibaufrufe
+  const later = Date.now() + 60 * 60 * 1000 + 1;
+  t.mock.method(Date, "now", () => later);
+  await b.run();
+  assert.equal(b.lists.length, 2, "zweiter Abgleich hat stattgefunden");
+  assert.deepEqual(writes(calls), []);
+});
+
+test("Board-Abgleich: beim Start und danach höchstens stündlich, nicht in jedem Takt; ohne Board passiert nichts", async (t) => {
+  await freshBoard();
+  const b = boardWorld([]);
+  await b.run();
+  await b.run();
+  assert.equal(b.lists.length, 1, "zweiter Takt innerhalb der Stunde gleicht nicht ab");
+  const start = Date.now();
+  t.mock.method(Date, "now", () => start + 59 * 60 * 1000);
+  await b.run();
+  assert.equal(b.lists.length, 1);
+  t.mock.method(Date, "now", () => start + 61 * 60 * 1000);
+  await b.run();
+  assert.equal(b.lists.length, 2, "nach einer Stunde wieder");
+  // Ohne konfiguriertes Board: kein Abgleich, auch nicht nach einem Neustart
+  resetBoardCache();
+  const none = await tickRepos({ "a/b": [] }, [], { maxParallel: 2 }, (cmd) => isBoardItems(cmd) ? (b.lists.push("x"), boardItemsPage([])) : undefined);
+  assert.equal(b.lists.length, 2);
+  assert.ok(!none.logs.some((l) => String(l.event).startsWith("board:")));
+});
+
+test("Board-Abgleich: API-Fehler stehen als board:archive-error im Protokoll, der Takt läuft weiter", async () => {
+  await freshBoard();
+  const b = boardWorld([
+    { id: "I1", repo: "a/b", number: 1, state: "CLOSED", labels: [] },
+    { id: "I2", repo: "a/b", number: 2, state: "CLOSED", labels: [] },
+  ], { failArchive: ["I1"] });
+  const r = await b.run();
+  assert.deepEqual(archivedIds(calls), ["I1", "I2"], "nach dem Fehler geht es mit der nächsten Karte weiter");
+  const err = r.logs.find((l) => l.event === "board:archive-error");
+  assert.deepEqual({ repo: err.repo, issue: err.issue }, { repo: "a/b", issue: 1 });
+  assert.deepEqual(r.logs.filter((l) => l.event === "board:archived").map((l) => l.issue), [2]);
+
+  await freshBoard();
+  const broken = boardWorld([], { failList: true });
+  // Board nicht lesbar: Protokolleintrag, der Durchlauf endet regulär (tick wirft nicht) und nichts wird geschrieben
+  const r2 = await broken.run();
+  assert.ok(r2.logs.some((l) => l.event === "board:archive-error"));
+  assert.deepEqual(writes(calls), []);
+});
+
+test("Board-Abgleich: Zwischenspeicher und gemerkter Wartegrund der archivierten Karte werden verworfen", async () => {
+  await freshBoard();
+  const dataDir = tmp();
+  const conf = { project, dataDir, maxParallel: 1 };
+  // a/b#7 wartet (Platz durch c/d#8 belegt): Karte im Zwischenspeicher, Wartegrund gemerkt
+  await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, boardRespond);
+  assert.ok("a/b#7" in JSON.parse(readFileSync(join(dataDir, "wait-reasons.json"), "utf8")));
+  // Label entfernt, nächste Stunde: Karte wird archiviert
+  resetBoardCache(); // wie Neustart: Abgleich fällig; den Zwischenspeicher füllt der folgende Durchlauf wieder
+  const cards: BoardCard[] = [{ id: `item:${issueUrl("a/b", 7)}`, repo: "a/b", number: 7, labels: ["factory:approved"], column: "Freigegeben" }];
+  const handler = (cmd: string[]) => isBoardItems(cmd) ? boardItemsPage(cards) : isArchive(cmd) ? { out: "{}" } : boardRespond(cmd);
+  await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, handler);
+  assert.deepEqual(archivedIds(calls), [`item:${issueUrl("a/b", 7)}`]);
+  assert.ok(!("a/b#7" in JSON.parse(readFileSync(join(dataDir, "wait-reasons.json"), "utf8"))), "Wartegrund verworfen");
+  // Taucht das Ticket wieder auf, wird es sauber neu synchronisiert: item-add, Spalte und Wartegrund
+  await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, handler);
+  assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: globales Limit"]);
 });

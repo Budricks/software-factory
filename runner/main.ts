@@ -424,8 +424,118 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
     return false;
   }
 }
-/** Nur für Tests: vergisst die im Speicher gemerkten Board-Items (wie ein Neustart des Runners). */
-const resetBoardCache = () => boardItems.clear();
+/** Nur für Tests: vergisst die im Speicher gemerkten Board-Items und den letzten Board-Abgleich (wie ein Neustart des Runners). */
+const resetBoardCache = () => { boardItems.clear(); boardReconciledAt = undefined; };
+
+// ---------- Board-Abgleich: Karten geschlossener oder entlabelter Tickets archivieren ----------
+// Läuft beim Start (erster Durchlauf) und danach höchstens einmal je Stunde. Archiviert nur Board-Karten, ändert nie ein
+// Issue (kein Kommentar, kein Label, keine Spalte) und zählt nie als Antwort oder Anstoß. Beschreibung: docs/scheduler.md.
+
+const BOARD_RECONCILE_MS = 60 * 60 * 1000;
+/** Zeitpunkt des letzten Abgleichs (nur im Speicher: nach einem Neustart gleicht der erste Durchlauf sofort ab). */
+let boardReconciledAt: number | undefined;
+
+const BOARD_ITEMS_QUERY = `query FactoryBoardItems($project: ID!, $endCursor: String) {
+  node(id: $project) {
+    ... on ProjectV2 {
+      items(first: 100, after: $endCursor) {
+        nodes {
+          id type isArchived
+          fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          content { ... on Issue { number state url repository { nameWithOwner } labels(first: 100) { totalCount nodes { name } } } }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}`;
+
+/** Issue-Karte des Boards, wie sie der Abgleich braucht. `labels`: null, wenn die Liste abgeschnitten ist. */
+type BoardCard = {
+  itemId: string; archived: boolean; column?: string;
+  repo: string; number: number; url: string; state: string; labels: string[] | null;
+};
+
+/** Alle Issue-Karten des Boards (Entwürfe und PR-Karten fallen weg). Wirft bei unvollständiger Antwort. */
+async function listBoardCards(projectId: string): Promise<BoardCard[]> {
+  const cards: BoardCard[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  for (;;) {
+    const response = JSON.parse(await gh(["api", "graphql", "-f", `query=${BOARD_ITEMS_QUERY}`, "-f", `project=${projectId}`,
+      ...(cursor ? ["-f", `endCursor=${cursor}`] : [])]));
+    const page = response.data?.node?.items;
+    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error("Unvollständige Board-Seite");
+    }
+    for (const item of page.nodes) {
+      const c = item?.content;
+      if (item?.type !== "ISSUE" || typeof c?.number !== "number" || typeof c.repository?.nameWithOwner !== "string") continue;
+      const nodes = c.labels?.nodes;
+      const complete = Array.isArray(nodes) && c.labels.totalCount === nodes.length;
+      cards.push({
+        itemId: item.id, archived: item.isArchived === true, column: item.fieldValueByName?.name ?? undefined,
+        repo: c.repository.nameWithOwner, number: c.number, url: c.url, state: c.state,
+        labels: complete ? nodes.map((l: any) => String(l?.name)) : null,
+      });
+    }
+    if (!page.pageInfo.hasNextPage) return cards;
+    cursor = page.pageInfo.endCursor;
+    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Ungültiger Board-Cursor");
+    cursors.add(cursor);
+  }
+}
+
+/**
+ * Warum die Karte archiviert werden soll, oder undefined. Nur Issues aus cfg.repos. Geschlossen zählt nicht, wenn der
+ * Fertig-Pfad greift (Spalte „Fertig“, factory:done oder factory:review mit gemergtem PR). Offen ohne Label `cfg.label`
+ * zählt nur, wenn die Label-Liste vollständig ist.
+ */
+async function archiveReason(cfg: Config, card: BoardCard): Promise<string | undefined> {
+  if (card.archived || !cfg.repos.includes(card.repo)) return undefined;
+  const has = (name: string) => !!card.labels?.some((l) => l.toLowerCase() === name.toLowerCase());
+  if (card.state === "CLOSED") {
+    if (card.column === STATUS.done.name || has(`${cfg.label}:done`)) return undefined;
+    if (has(`${cfg.label}:review`) && await findPr(card.repo, card.number, "merged")) return undefined;
+    return "Issue geschlossen";
+  }
+  if (card.state === "OPEN" && card.labels && !has(cfg.label)) return "Label entfernt";
+}
+
+/** Vergisst den gemerkten Wartegrund eines Auftrags, damit ein Wiederauftauchen ihn neu aufs Board schreibt. */
+function forgetWaitReason(cfg: Config, repo: string, issue: number) {
+  const reasons = readStateJson<Record<string, string>>(cfg, WAIT_REASONS_FILE);
+  const key = jobKey({ repo, issue });
+  if (!(key in reasons)) return;
+  delete reasons[key];
+  writeStateJson(cfg, WAIT_REASONS_FILE, reasons);
+}
+
+/** Board-Abgleich, beim Start und danach höchstens stündlich. Fehler landen im Protokoll, der Durchlauf läuft weiter. */
+async function reconcileBoard(cfg: Config) {
+  if (!board || !cfg.project) return;
+  const now = Date.now();
+  if (boardReconciledAt !== undefined && now - boardReconciledAt < BOARD_RECONCILE_MS) return;
+  boardReconciledAt = now;
+  let cards: BoardCard[];
+  try { cards = await listBoardCards(board.id); } catch (e) {
+    log("board:archive-error", { error: redact(String(e)) });
+    return;
+  }
+  for (const card of cards) {
+    try {
+      const reason = await archiveReason(cfg, card);
+      if (!reason) continue;
+      await gh(["api", "graphql", "-f", "query=mutation($project: ID!, $item: ID!) { archiveProjectV2Item(input: {projectId: $project, itemId: $item}) { item { id } } }",
+        "-f", `project=${board.id}`, "-f", `item=${card.itemId}`]);
+      boardItems.delete(card.url);
+      forgetWaitReason(cfg, card.repo, card.number);
+      log("board:archived", { repo: card.repo, issue: card.number, column: card.column ?? null, reason });
+    } catch (e) {
+      log("board:archive-error", { repo: card.repo, issue: card.number, error: redact(String(e)) });
+    }
+  }
+}
 
 // ---------- Jobs ----------
 
@@ -1465,6 +1575,8 @@ async function tickOnce(cfg: Config) {
     log("plan:result", { waiting: waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason })) });
   }
   await showWaitReasons(cfg, waiting, seenRepos);
+  // Board aufräumen (beim Start, danach höchstens stündlich); ändert keine Issues und startet nichts
+  await reconcileBoard(cfg);
 
   // Improve belegt keinen Platz, den ein regulärer Auftrag im nächsten Durchlauf brauchen könnte.
   await maybeImprove(cfg, improving || startFailed || regularWaiting ? 0 : free, net).catch((e) => log("improve:error", { error: String(e) }));

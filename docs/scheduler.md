@@ -127,6 +127,33 @@ Regeln:
   Schritte fehlen). Die vorhandenen Schritte behalten dabei ihre IDs, gesetzte Werte auf den Items bleiben also stehen;
   nur ihre Farbe wird auf Grau und ihre Beschreibung auf leer gesetzt.
 
+## Board aufräumen: Karten archivieren
+
+Der Runner gleicht das Board (falls `project` konfiguriert ist) beim Start und danach **höchstens einmal je Stunde** ab,
+nicht in jedem Durchlauf. Dabei liest er alle nicht archivierten Karten und **archiviert** eine Karte, wenn ihr Issue aus
+`repos` stammt und
+
+- **geschlossen** ist, außer auf dem Fertig-Pfad (Spalte „Fertig“, Label `factory:done` oder `factory:review` mit
+  gemergtem PR: diese Karten bleiben in „Fertig“ stehen), oder
+- **offen** ist, aber das Label `label` (`factory`) nicht mehr trägt. Hat das Issue mehr als 100 Labels, gilt das
+  nicht als bewiesen, die Karte bleibt.
+
+Archiviert statt in eine Endspalte verschoben, weil so keine Spalte und kein Feld des Boards geändert wird.
+Karten aus anderen Repos, Entwürfe und PR-Karten bleiben unberührt; bereits archivierte Karten fasst der Runner nicht an.
+
+- **Keine Nebenwirkung.** Der Abgleich schreibt keinen Kommentar, ändert kein Label und keine Spalte, startet keinen Job
+  und zählt nie als Antwort oder Anstoß.
+- **Protokoll.** Je archivierter Karte `board:archived` mit `repo`, `issue`, `column` (letzte Spalte) und `reason`.
+  Fehler (Board nicht lesbar, Archivieren abgelehnt) stehen als `board:archive-error` im Log; der Durchlauf läuft weiter,
+  der nächste Versuch folgt nach einer Stunde.
+- **Vergessen.** Nach dem Archivieren verwirft der Runner die Karte im Board-Zwischenspeicher und den gemerkten
+  Wartegrund in `wait-reasons.json`. Taucht das Ticket wieder auf, wird seine Karte neu synchronisiert.
+
+**Karte wiederherstellen:** Im Projekt oben rechts im Menü (`…`) „Archived items“ öffnen, die Karte suchen und
+„Restore“ wählen. Per CLI: `gh api graphql -f query='mutation { unarchiveProjectV2Item(input: {projectId: "<Projekt-ID>",
+itemId: "<Item-ID>"}) { item { id } } }'`. Ein geschlossenes oder entlabeltes Ticket archiviert der nächste Abgleich
+wieder; erst das Issue öffnen bzw. das Label `factory` setzen.
+
 ## Start- und Rückwegkonfiguration
 
 Die Limits stehen in `/etc/software-factory/config.json` (Felder siehe
