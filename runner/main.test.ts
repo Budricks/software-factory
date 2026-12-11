@@ -2321,6 +2321,14 @@ test("Board-Abgleich: fremde Repos, Entwürfe und PR-Karten bleiben unberührt",
   assert.deepEqual(writes(calls), []);
 });
 
+test("Board-Abgleich: Repo-Name aus repos gilt unabhängig von Groß-/Kleinschreibung", async () => {
+  await freshBoard();
+  // GitHub liefert nameWithOwner in der echten Schreibweise, die Konfiguration kann anders geschrieben sein
+  const b = boardWorld([{ id: "I1", repo: "Org/Repo", number: 7, state: "CLOSED", labels: ["factory", "factory:failed"] }], { repos: ["org/repo"] });
+  await b.run();
+  assert.deepEqual(archivedIds(calls), ["I1"]);
+});
+
 test("Board-Abgleich: bereits archivierte Karten werden nicht erneut angefasst, ein zweiter Abgleich schreibt nichts", async (t) => {
   await freshBoard();
   const b = boardWorld([

@@ -407,20 +407,21 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
   const key = `${status}:${wait ? `wait:${wait}` : step ?? ""}`;
   let entry = boardItems.get(url);
   if (entry?.key === key) return true;
-  let restored = true;
+  // true, wenn die Karte archiviert war und sich nicht zurückholen ließ
+  let unarchiveFailed = false;
   try {
     if (!entry) {
       const item = JSON.parse(await gh(["project", "item-add", String(cfg.project.number), "--owner", cfg.project.owner, "--url", url, "--format", "json"]));
       entry = { itemId: item.id };
       boardItems.set(url, entry);
-      restored = await restoreArchivedItem(url, entry.itemId);
+      unarchiveFailed = !(await restoreArchivedItem(url, entry.itemId));
     }
     await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
     const stepId = wait ? board.step.options[WAIT_STEPS[wait]] : status === "working" && step ? board.step.options[STEPS[step]] : undefined;
     if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
     else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
     // Wiederherstellen gescheitert: Spalte steht trotzdem, aber nichts merken, damit der nächste Takt es erneut versucht
-    if (!restored) {
+    if (unarchiveFailed) {
       boardItems.delete(url);
       return false;
     }
@@ -448,14 +449,19 @@ async function restoreArchivedItem(url: string, itemId: string): Promise<boolean
     const archived = response.data?.node?.isArchived;
     if (response.errors?.length || typeof archived !== "boolean") throw new Error("Archiv-Zustand der Karte nicht lesbar");
     if (!archived) return true;
-    await gh(["api", "graphql", "-f", "query=mutation($project: ID!, $item: ID!) { unarchiveProjectV2Item(input: {projectId: $project, itemId: $item}) { item { id } } }",
-      "-f", `project=${board!.id}`, "-f", `item=${itemId}`]);
+    await setItemArchived(itemId, false);
     log("board:unarchived", ref);
     return true;
   } catch (e) {
     log("board:unarchive-error", { ...ref, error: redact(String(e)) });
     return false;
   }
+}
+/** Archiviert eine Board-Karte (true) oder holt sie aus dem Archiv zurück (false). Wirft bei Fehler. */
+async function setItemArchived(itemId: string, archived: boolean) {
+  const mutation = archived ? "archiveProjectV2Item" : "unarchiveProjectV2Item";
+  await gh(["api", "graphql", "-f", `query=mutation($project: ID!, $item: ID!) { ${mutation}(input: {projectId: $project, itemId: $item}) { item { id } } }`,
+    "-f", `project=${board!.id}`, "-f", `item=${itemId}`]);
 }
 /** repo und issue aus einer Issue-URL fürs Protokoll. */
 function issueRef(url: string) {
@@ -530,7 +536,9 @@ async function listBoardCards(projectId: string): Promise<BoardCard[]> {
  * zählt nur, wenn die Label-Liste vollständig ist.
  */
 async function archiveReason(cfg: Config, card: BoardCard): Promise<string | undefined> {
-  if (card.archived || !cfg.repos.includes(card.repo)) return undefined;
+  // GitHub liefert nameWithOwner in der echten Schreibweise; repos kann anders geschrieben sein
+  const repo = card.repo.toLowerCase();
+  if (card.archived || !cfg.repos.some((r) => r.toLowerCase() === repo)) return undefined;
   const has = (name: string) => !!card.labels?.some((l) => l.toLowerCase() === name.toLowerCase());
   if (card.state === "CLOSED") {
     if (card.column === STATUS.done.name || has(`${cfg.label}:done`)) return undefined;
@@ -564,8 +572,7 @@ async function reconcileBoard(cfg: Config) {
     try {
       const reason = await archiveReason(cfg, card);
       if (!reason) continue;
-      await gh(["api", "graphql", "-f", "query=mutation($project: ID!, $item: ID!) { archiveProjectV2Item(input: {projectId: $project, itemId: $item}) { item { id } } }",
-        "-f", `project=${board.id}`, "-f", `item=${card.itemId}`]);
+      await setItemArchived(card.itemId, true);
       boardItems.delete(card.url);
       forgetWaitReason(cfg, card.repo, card.number);
       log("board:archived", { repo: card.repo, issue: card.number, column: card.column ?? null, reason });

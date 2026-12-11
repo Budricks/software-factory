@@ -159,6 +159,14 @@ Karten kosten keinen zusätzlichen Schreibaufruf. Es entsteht keine zweite Karte
 Protokoll: `board:unarchived` mit `repo` und `issue`; Fehler als `board:unarchive-error`. Der Durchlauf läuft dann weiter,
 die Spalte wird trotzdem gesetzt, und der nächste Durchlauf versucht es erneut.
 
+**Grenze: von Hand archivierte Karten.** Archiviert jemand eine Karte von Hand, während sie noch im
+Board-Zwischenspeicher des Runners liegt (das Ticket ist offen und trägt `factory`), bemerkt der Runner das nicht: Er
+prüft den Archiv-Zustand nur nach `item-add`, und das läuft für gemerkte Karten nicht. Er setzt Spalte und Schritt
+weiter auf der archivierten Karte, sie bleibt archiviert. Zurück kommt sie erst nach einem Neustart des Runners (der
+Zwischenspeicher liegt nur im Speicher) oder nachdem der Runner sie selbst archiviert und dabei vergessen hat (Ticket
+schließen oder Label entfernen, nächster stündlicher Abgleich, dann wieder öffnen bzw. labeln). Schneller geht es von
+Hand, siehe unten.
+
 **Karte von Hand wiederherstellen:** Im Projekt oben rechts im Menü (`…`) „Archived items“ öffnen, die Karte suchen und
 „Restore“ wählen. Per CLI: `gh api graphql -f query='mutation { unarchiveProjectV2Item(input: {projectId: "<Projekt-ID>",
 itemId: "<Item-ID>"}) { item { id } } }'`. Ein geschlossenes oder entlabeltes Ticket archiviert der nächste Abgleich
