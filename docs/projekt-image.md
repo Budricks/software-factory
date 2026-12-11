@@ -6,10 +6,11 @@ Hat ein Projekt eine `.factory/Dockerfile`, baut der Runner daraus ein eigenes J
 
 ## So baut der Runner
 
-- Gebaut wird mit `docker build --build-arg BASE=<Image-ID von image>`. Die ID ist die tatsächliche ID des konfigurierten Basis-Images, nicht der Name.
+- Der Runner ermittelt die tatsächliche Image-ID des konfigurierten Basis-Images und gibt ihr vor dem Bau einen eigenen lokalen Tag: `docker tag <Image-ID> sf-base:<base-id12>`. Gebaut wird mit `docker build --build-arg BASE=sf-base:<base-id12>`. So hängt der Bau an genau dieser ID, nicht an einem Namen, der inzwischen woandershin zeigen kann. (Die rohe ID `sha256:…` direkt als `BASE` nimmt BuildKit nicht zuverlässig an.)
 - **Empfohlene Form:** `ARG BASE` und `FROM $BASE` (oder `FROM ${BASE}`). Diese Datei wird unverändert gebaut.
-- **Ein festes `FROM`** (genau eine Stufe, genau ein `FROM <name>`, z. B. `FROM software-factory-job:latest`): Der Runner ersetzt es vor dem Bau durch das konfigurierte Basis-Image und schreibt dazu eine sichtbare Meldung ins Runner-Log. Das ist ein Übergang, keine Dauerlösung: bitte auf `ARG BASE` umstellen.
-- **Abgelehnt** werden mehrstufige Dockerfiles, Dateien ohne `FROM` und nicht lesbare Dateien. Der Runner meldet den Grund klar, der Job startet nicht.
+- **Ein festes `FROM`** (genau eine Stufe, genau ein `FROM <name>`, z. B. `FROM software-factory-job:latest` oder `FROM node:20`): Der Runner ersetzt es vor dem Bau durch `FROM sf-base:<base-id12>` und schreibt dazu die Meldung `image:from-ersetzt` ins Runner-Log (Repo, alter Name, neue Basis, Hinweis auf `ARG BASE` / `FROM $BASE`). Ein Stufenname (`AS app`) bleibt erhalten, `--platform` entfällt (es gilt die Plattform des Basis-Images). Ebenso ersetzt wird `FROM $BASE` ohne vorheriges `ARG BASE`. Das ist ein Übergang, keine Dauerlösung: bitte auf `ARG BASE` umstellen.
+- **Abgelehnt** werden mehrstufige Dockerfiles (mehr als ein `FROM`), Dateien ohne `FROM` und nicht lesbare Dateien (z. B. `FROM` ohne Image, Binärinhalt). Die Meldung nennt Repo, Grund und die erwartete Form; es wird nichts gebaut, der Job startet nicht (Runner-Log `job:start-failed`, bei der Vorschau `preview:error`).
+- Kommentare, Parser-Direktiven (`# syntax=…`, `# escape=…`), Fortsetzungszeilen, Heredocs und kleingeschriebenes `from` werden beim Lesen beachtet; außer der `FROM`-Anweisung bleibt die Datei Zeichen für Zeichen gleich.
 - **Tag:** `sf-job-<repo>:<dockerfile-sha12>-<base-id12>`. `<repo>` ist `owner/name` in Kleinbuchstaben mit `-` statt Sonderzeichen (z. B. `budricks-hausverwaltung`), `<dockerfile-sha12>` die ersten 12 Zeichen des Git-Blob-SHA der Datei, `<base-id12>` die ersten 12 Zeichen der Basis-Image-ID (ohne `sha256:`).
 - Gibt es den Tag schon, wird nicht neu gebaut. Neu gebaut wird also nur, wenn sich die Dockerfile oder das Basis-Image ändert.
 - Zeitlimit für den Bau: 45 Minuten.
