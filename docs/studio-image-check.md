@@ -15,7 +15,7 @@ Manueller Studio-Betrieb (#37), **kein Einstiegspunkt des Runners**. Ein Betreib
 - `jq` ab 1.6, `git`, `bash` (auch macOS-Bash 3.2) und `sha256sum` oder `shasum`; `gh` mit Schreibrecht für Kommentare im Ticket-Repo.
 - Ein sauberer Checkout von `Budricks/software-factory` auf dem **gemergten Stand** des Standard-Branchs (keine lokalen Änderungen an Skript oder Prüfdatei). Die Abnahme akzeptiert nur Belege, deren `script_commit` im Standard-Branch liegt.
 - Die Prüfdatei des Tickets liegt unter `checks/<ticket>.json` (z. B. `checks/30.json` für Ticket 30) und ist gemergt. Das Skript liest sie nur aus dem Repo und verweigert abweichende, nicht von git verfolgte (auch gitignorierte) Stände.
-- Als normaler Betreiber arbeiten, nicht als UID 65532 (Prüf-UID im Container).
+- Als normaler Betreiber arbeiten, nicht als UID 65532 (Prüf-UID im Container); enthält die Prüfdatei einen Check mit `user` `"pwuser"`, auch nicht als UID 1001 (`pwuser` im Job-Image). Sonst bricht das Skript vor jedem Containerlauf ab.
 - Bei Druck auf laufende Aufträge (Speicher, CPU) verschieben, nicht andere Container stoppen.
 
 Kurzprüfung vor dem Lauf:
@@ -34,7 +34,7 @@ jq --version
 
 Format 1, unbekannte Felder werden abgelehnt. Jeder Check hat einen eindeutigen `name` (`[A-Za-z0-9._-]`, 1–64 Zeichen) und ist eine von zwei Arten:
 
-- **Befehl im Container:** `argv` (Liste, `argv[0]` ist der Befehl, wird als Entrypoint gesetzt), `expect` (`"pass"` Standard oder `"fail"`), optional `exit_code` (0–255; Standard bei `pass` ist 0, bei `fail` jeder Code ≠ 0), `output_contains` (Text, der in der Ausgabe stehen muss) und `timeout_seconds` (1–600, Standard 60). Eine Zeitüberschreitung ist immer rot, auch bei Negativfällen.
+- **Befehl im Container:** `argv` (Liste, `argv[0]` ist der Befehl, wird als Entrypoint gesetzt), `expect` (`"pass"` Standard oder `"fail"`), optional `exit_code` (0–255; Standard bei `pass` ist 0, bei `fail` jeder Code ≠ 0), `output_contains` (Text, der in der Ausgabe stehen muss) und `timeout_seconds` (1–600, Standard 60). Eine Zeitüberschreitung ist immer rot, auch bei Negativfällen. Optional `user` wählt den Nutzer im Container: `"65532:65532"` (Standard, Prüf-UID ohne Namen im Abbild) oder `"pwuser"` (der Nutzer, als der der Agent im Job läuft; für Lesbarkeitsprüfungen). Andere Werte lehnt das Skript vor jedem Containerlauf ab. Die Wahl steht in der Prüfdatei und damit über deren sha256 im Beleg; `result.json` nennt je Container-Check den Nutzer (`user`). Alle übrigen Abschottungen gelten für beide Nutzer gleich.
 - **Eingebauter Negativfall:** `{"name": …, "builtin": "wrong-digest"}`. Das Skript fragt mit einem bewusst falschen Digest nach; das Tor muss ablehnen.
 
 Pflicht ist **mindestens ein Negativfall im Container** (Befehl mit `expect: "fail"`), der die Abschottung belegt; der eingebaute `wrong-digest` allein reicht nicht. Jeder Negativfall im Container muss belegt scheitern: `exit_code` (≠ 0) oder `output_contains` ist Pflicht. Scheitert ein Negativfall nicht wie belegt, ist das Gesamtergebnis rot. Scheitert `docker create` oder `docker start` für einen Check, ist dieser Check rot; `result.json` wird trotzdem geschrieben. Beispiel (Befehle an das Abbild anpassen; `node` und `touch` müssen darin vorhanden sein):
@@ -50,6 +50,8 @@ Pflicht ist **mindestens ein Negativfall im Container** (Befehl mit `expect: "fa
   ]
 }
 ```
+
+Die Lesbarkeits-Prüfdatei für das Job-Image ist `checks/51.json` (alle Checks als `pwuser`, siehe [Pflicht nach jedem Image-Bau](#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)).
 
 Die Prüfdatei gehört nach `checks/<ticket>.json` (Nummer des Tickets, in dem der Beleg gepostet wird), kommt per PR ins Repo und ist vor dem Lauf gemergt. Die Abnahme verlangt genau diesen Pfad und prüft, dass die Datei beim `script_commit` mit derselben sha256 im Repo liegt.
 
@@ -94,6 +96,34 @@ gh issue comment 30 -R Budricks/software-factory --body-file "$OUT/kommentar.md"
 ```
 
 Die Abnahme ruft im Job `factory-image-check <issue-nr>` (Repo aus `$REPO` oder `--repo owner/name`) auf. Grün (Exit 0) nur, wenn die sha256 zum geposteten JSON passt, der Digest dem einzigen Digest im Issue-Text entspricht, die Plattform `linux/arm64` ist, `script_commit` im Standard-Branch von software-factory liegt, `checks_file` auf `checks/<issue-nr>.json` zeigt und diese Datei beim `script_commit` mit derselben sha256 im Repo liegt und alle Checks sowie das Gesamtergebnis `pass` sind. Exit 1: Beleg fehlt, ungültig oder rot. Exit 2: Aufruf- oder gh-Fehler. Beides zählt in der Abnahme nie als bestanden.
+
+## Pflicht nach jedem Image-Bau: Lesbarkeit als pwuser
+
+**Anlass (#51):** Am 11.12. scheiterten nach einem Rollout alle Jobs außerhalb eines Repos mit „Der Lauf hat kein Ergebnis gemeldet“. Im Runner-Ordner auf dem Bau-Rechner hatten Dateien die Plattenrechte 600 bzw. 700; Git zeigt nur das x-Bit an, `git status` blieb sauber. Das Dockerfile übernahm diese Rechte beim COPY, im Image war `factory-report` 711 und für den Agenten (`pwuser`) unlesbar. Seit #61 setzt `image/Dockerfile` die Rechte fest (`chmod -R a+rX`); ob das im gebauten Image wirklich greift, belegt nur diese Prüfung.
+
+Deshalb ist die **Lesbarkeitsprüfung Pflicht nach jedem Image-Bau** (`setup.sh`, `factory-rollout`, manueller Rollout und Rückweg), bevor das Image Jobs bekommt. Sie läuft über diesen Prüfweg mit der Lesbarkeits-Prüfdatei `checks/51.json`:
+
+- `nichts-unlesbar-fuer-pwuser`: Als `pwuser` ist keine Datei unter `/factory` und `/usr/local/bin` unlesbar und jedes Verzeichnis betretbar.
+- `factory-report-unbekannter-stand`: Als `pwuser` lässt sich `factory-report` ohne Netz aufrufen; ein unbekannter Stand endet mit Exit 2.
+- `lesbarkeitsprobe-erkennt-unlesbares`: Gegenprobe, die Probe meldet `/etc/shadow` als unlesbar.
+- `falscher-digest`: eingebauter Negativfall.
+
+**Auf dem VPS** (kein Kontext `colima-factory`, kein `linux/arm64`) wird dieser Prüfweg nie grün. Dort gilt stattdessen die Prüfung direkt per `docker run` mit derselben Probe als `pwuser`, siehe [hostinger-vps-setup.md, Schritt 3](hostinger-vps-setup.md#3-die-factory-installieren). Auf dem Mac Studio bleibt es beim Prüfweg unten.
+
+Aufruf im sauberen Checkout von `main` (Voraussetzungen wie in Abschnitt 1, Kontext `colima-factory`, Abbild `linux/arm64`). Ein lokal gebautes Abbild hat keinen Registry-Digest; das Skript nimmt dann die Abbild-ID als Digest an:
+
+```bash
+cd ~/software-factory
+REF="software-factory-job@$(docker --context colima-factory image inspect software-factory-job:latest --format '{{.Id}}')"
+OUT="$(mktemp -d)/image-check"
+bash scripts/studio-image-check.sh "$REF" checks/51.json "$OUT"
+echo "Exit $?"
+jq -r '.result, (.checks[] | "\(.name) \(.user // "-") \(.result)")' "$OUT/result.json"
+```
+
+**Erwartet (grün):** `Exit 0`, in `result.json` `"result": "pass"`, alle vier Checks `pass`, die drei Container-Checks mit Nutzer `pwuser`; die Ausgabe von `nichts-unlesbar-fuer-pwuser` beginnt mit „Alles lesbar für Nutzer pwuser“. Danach `rm -rf "$OUT"`. Ein Beleg im Ticket ist dafür nicht nötig (die Abnahme mit `factory-image-check` akzeptiert ohnehin nur `checks/<ticket>.json` des Tickets).
+
+**Bei Rot nicht ausrollen** (Exit 1, `"result": "fail"` oder Abbruch ohne `result.json`): Der Runner wird nicht neu gestartet, das Image bekommt keine Jobs. Die Ausgabe nennt nach „Unlesbar für Nutzer pwuser:“ die betroffenen Pfade. Ist der Runner schon mit dem neuen Image gestartet (z. B. nach `factory-rollout`), sofort den Rückweg nehmen: vorigen Stand auschecken, Image neu bauen, diese Prüfung wiederholen, erst bei Grün neu starten (siehe [Rückweg in openai-betrieb.md](openai-betrieb.md#2-version-zurück)). Ein Abbruch vor dem Containerlauf (z. B. kein Kontext `colima-factory`, andere Plattform als `linux/arm64`) zählt nie als grün.
 
 ## Was nie gepostet wird
 

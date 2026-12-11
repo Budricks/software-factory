@@ -59,6 +59,7 @@ docker pull -q caddy:2-alpine >/dev/null
 say "Job-Image bauen (dauert beim ersten Mal ein paar Minuten)"
 docker build -q -t software-factory-job:latest -f image/Dockerfile . >/dev/null
 echo "  ✓ software-factory-job:latest"
+echo "  Pflicht vor dem ersten Job: Lesbarkeitsprüfung des Images als pwuser per docker run (siehe docs/hostinger-vps-setup.md, Schritt 3)"
 
 say "Befehl factory-stats einrichten"
 printf '#!/bin/sh\nexec /root/.bun/bin/bun %s/scripts/factory-stats.ts "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-stats

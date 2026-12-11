@@ -24,7 +24,7 @@ Niemand liest diesen Chat mit. Dein Ergebnis ist ein Pull Request im Factory-Rep
 4. **Pull Request** gegen den Standard-Branch des Factory-Repos, Titel `Verbesserung: <kurz>`. Inhalt:
    - **Datengrundlage:** Zeitraum, Anzahl Läufe, wichtigste Kennzahlen
    - Pro Verbesserung: **Beobachtung** (mit Belegen) → **Änderung** (welche Datei, was genau) → **erwartete Wirkung** → **so messen wir es** (welche Kennzahl sich mit `factory-stats --seit <merge-datum>` verbessern sollte)
-   - Hinweis: „Nach dem Merge auf dem Server `factory-rollout` ausführen."
+   - Hinweis: „Nach dem Merge auf dem Server `factory-rollout` ausführen, danach die Pflicht-Lesbarkeitsprüfung des Job-Images (`checks/51.json`, siehe `docs/studio-image-check.md`)."
 5. **Nichts gefunden?** Kein PR. Lege stattdessen ein Issue im Factory-Repo an, Titel `Factory-Auswertung <datum>`, mit den Kennzahlen und der Begründung, warum gerade keine Änderung sinnvoll ist.
 
 ## Grenzen (nie verändern oder aufweichen)
