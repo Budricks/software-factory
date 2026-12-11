@@ -15,7 +15,7 @@ Manueller Studio-Betrieb (#37), **kein Einstiegspunkt des Runners**. Ein Betreib
 - `jq` ab 1.6, `git`, `bash` (auch macOS-Bash 3.2) und `sha256sum` oder `shasum`; `gh` mit Schreibrecht für Kommentare im Ticket-Repo.
 - Ein sauberer Checkout von `Budricks/software-factory` auf dem **gemergten Stand** des Standard-Branchs (keine lokalen Änderungen an Skript oder Prüfdatei). Die Abnahme akzeptiert nur Belege, deren `script_commit` im Standard-Branch liegt.
 - Die Prüfdatei des Tickets liegt unter `checks/<ticket>.json` (z. B. `checks/30.json` für Ticket 30) und ist gemergt. Das Skript liest sie nur aus dem Repo und verweigert abweichende, nicht von git verfolgte (auch gitignorierte) Stände.
-- Als normaler Betreiber arbeiten, nicht als UID 65532 (Prüf-UID im Container).
+- Als normaler Betreiber arbeiten, nicht als UID 65532 (Prüf-UID im Container); enthält die Prüfdatei einen Check mit `user` `"pwuser"`, auch nicht als UID 1001 (`pwuser` im Job-Image). Sonst bricht das Skript vor jedem Containerlauf ab.
 - Bei Druck auf laufende Aufträge (Speicher, CPU) verschieben, nicht andere Container stoppen.
 
 Kurzprüfung vor dem Lauf:
@@ -107,6 +107,8 @@ Deshalb ist die **Lesbarkeitsprüfung Pflicht nach jedem Image-Bau** (`setup.sh`
 - `factory-report-unbekannter-stand`: Als `pwuser` lässt sich `factory-report` ohne Netz aufrufen; ein unbekannter Stand endet mit Exit 2.
 - `lesbarkeitsprobe-erkennt-unlesbares`: Gegenprobe, die Probe meldet `/etc/shadow` als unlesbar.
 - `falscher-digest`: eingebauter Negativfall.
+
+**Auf dem VPS** (kein Kontext `colima-factory`, kein `linux/arm64`) wird dieser Prüfweg nie grün. Dort gilt stattdessen die Prüfung direkt per `docker run` mit derselben Probe als `pwuser`, siehe [hostinger-vps-setup.md, Schritt 3](hostinger-vps-setup.md#3-die-factory-installieren). Auf dem Mac Studio bleibt es beim Prüfweg unten.
 
 Aufruf im sauberen Checkout von `main` (Voraussetzungen wie in Abschnitt 1, Kontext `colima-factory`, Abbild `linux/arm64`). Ein lokal gebautes Abbild hat keinen Registry-Digest; das Skript nimmt dann die Abbild-ID als Digest an:
 

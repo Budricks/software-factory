@@ -61,7 +61,9 @@ function kopiere(quelle: string, ziel: string, chmod: string | undefined): void 
   if (chmod) spawnSync('chmod', [chmod, ziel]);
 }
 
-// Wendet die Schritte an; `wurzel` vertritt "/" im Image. Zielordner, die COPY anlegt, bekommen wie bei Docker 755.
+// Wendet die Schritte an; `wurzel` vertritt "/" im Image. Elternordner, die COPY anlegt, bekommen wie bei Docker 755.
+// Beim COPY eines Ordners wird bewusst ungünstig angenommen, dass der Zielordner die Rechte des Quellordners übernimmt
+// (auch ein schon vorhandener wie /usr/local/bin); der Normalisierungsschritt muss ihn dann selbst wieder betretbar machen.
 function baue(schritte: Schritt[], baum: string, wurzel: string): void {
   for (const s of schritte) {
     if (s.art === 'COPY') {
@@ -72,7 +74,8 @@ function baue(schritte: Schritt[], baum: string, wurzel: string): void {
       for (const q of s.quellen) {
         const quelle = join(baum, q);
         if (statSync(quelle).isDirectory()) {
-          if (!existsSync(ziel)) { mkdirSync(ziel, { recursive: true }); chmodSync(ziel, 0o755); }
+          mkdirSync(ziel, { recursive: true });
+          chmodSync(ziel, statSync(quelle).mode & 0o7777);
           for (const name of readdirSync(quelle)) kopiere(join(quelle, name), join(ziel, name), s.chmod);
         } else {
           kopiere(quelle, zielIstOrdner ? join(ziel, q.split('/').pop()!) : ziel, s.chmod);
@@ -131,6 +134,7 @@ function bauAusStrengemBaum(t: { after: (fn: () => void) => void }, dockerfile: 
   arbeitsbaum(schritte, baum);
   assert.equal(statSync(join(baum, 'image', 'bin', 'factory-report')).mode & 0o777, 0o700, 'Arbeitsbaum ist nicht streng genug');
   assert.equal(statSync(join(baum, 'playbooks', 'factory.md')).mode & 0o777, 0o600, 'Arbeitsbaum ist nicht streng genug');
+  assert.equal(statSync(join(baum, 'image', 'bin')).mode & 0o777, 0o700, 'Arbeitsbaum ist nicht streng genug');
   baue(schritte, baum, wurzel);
   return wurzel;
 }
@@ -139,6 +143,9 @@ test('Bau aus einem Arbeitsbaum mit 600/700-Rechten ergibt ein für alle lesbare
   const wurzel = bauAusStrengemBaum(t, DOCKERFILE);
   assert.ok(existsSync(join(wurzel, 'factory', 'openai-worker')), 'COPY-Schritte wurden nicht angewendet');
   assert.deepEqual(unlesbar(wurzel), []);
+  // Der Zielordner der Werkzeuge selbst, nicht nur seine Dateien: Im strengen Arbeitsbaum war image/bin/ 700.
+  const bin = statSync(join(wurzel, 'usr', 'local', 'bin')).mode & 0o777;
+  assert.equal(bin & 0o055, 0o055, `/usr/local/bin hat ${bin.toString(8)}`);
   const report = statSync(join(wurzel, 'usr', 'local', 'bin', 'factory-report')).mode & 0o777;
   assert.equal(report & 0o755, 0o755, `factory-report hat ${report.toString(8)}`);
   for (const skript of ['usr/local/bin/factory-verify', 'usr/local/bin/factory-image-check', 'factory/entrypoint.sh',
