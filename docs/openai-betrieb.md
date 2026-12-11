@@ -250,6 +250,16 @@ Nicht `factory-rollout` verwenden: Das zieht per `git pull` den jeweils neuesten
    ```bash
    docker build -t software-factory-job:latest -f image/Dockerfile .
    ```
+   Danach **Pflicht: Lesbarkeitsprüfung als pwuser** mit der Prüfdatei `checks/51.json` über den Studio-Prüfweg
+   ([Aufruf und Anlass](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser); Anlass: Plattenrechte 600/700 im
+   Arbeitsbaum, Git zeigt nur das x-Bit):
+   ```bash
+   REF="software-factory-job@$(docker --context colima-factory image inspect software-factory-job:latest --format '{{.Id}}')"
+   OUT="$(mktemp -d)/image-check"
+   bash scripts/studio-image-check.sh "$REF" checks/51.json "$OUT"; echo "Exit $?"
+   ```
+   Erwartet: `Exit 0`, `"result": "pass"` in `$OUT/result.json`, Ausgabe „Alles lesbar für Nutzer pwuser“. Bei Rot nicht ausrollen:
+   Runner nicht neu starten, [Rückweg](#2-version-zurück).
 5. Zugangstrennung im echten Image prüfen (als root, synthetischer Schlüssel, lokaler API-Nachbau, kein Netz zu OpenAI):
    ```bash
    image/zugangstrennung-pruefen.sh
@@ -307,6 +317,12 @@ OpenAI-Aufträge** starten keinen weiteren Lauf mehr (die festgehaltene Auswahl 
 3. ```bash
    cd /opt/software-factory && git checkout <VORIGER-COMMIT>
    docker build -t software-factory-job:latest -f image/Dockerfile .
+   ```
+   Auch hier vor dem Neustart **Pflicht: Lesbarkeitsprüfung als pwuser** wie in Schritt A.4 (Prüfdatei `checks/51.json` aus einem
+   sauberen Checkout von `main`, [Aufruf](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)). Erwartet:
+   `Exit 0` und „Alles lesbar für Nutzer pwuser“. Bei Rot nicht ausrollen: Rechte im Arbeitsbaum auf den Git-Stand setzen, neu bauen
+   und erneut prüfen. Erst bei Grün:
+   ```bash
    systemctl restart software-factory
    ```
 4. Danach wieder auf den Branch wechseln, sobald ein neuer Stand freigegeben ist (`git checkout main`); `factory-rollout` braucht einen Branch.

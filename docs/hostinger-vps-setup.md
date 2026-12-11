@@ -49,7 +49,7 @@ cd /opt/software-factory
 ./setup.sh
 ```
 
-Das Skript installiert Docker, die GitHub CLI und Bun, legt die Konfiguration unter `/etc/software-factory/` an, baut das Image für die Agent-Container und richtet den Runner als Systemdienst ein. Beim ersten Mal dauert das ein paar Minuten.
+Das Skript installiert Docker, die GitHub CLI und Bun, legt die Konfiguration unter `/etc/software-factory/` an, baut das Image für die Agent-Container und richtet den Runner als Systemdienst ein. Beim ersten Mal dauert das ein paar Minuten. Nach dem Bau ist die Lesbarkeitsprüfung des Images als `pwuser` Pflicht, bevor Jobs laufen ([Aufruf und erwartetes Ergebnis](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)).
 
 > **Tipp:** Willst du später die Verbesserungs-Vorschläge der Factory nutzen (Schritt 11), forke das Repo vorher auf GitHub und klone deinen Fork statt `AlexPEClub/software-factory`. Die Factory erkennt das automatisch.
 
@@ -256,6 +256,16 @@ Hast du einen Verbesserungs-PR gemergt, holst du die neue Version auf den Server
 factory-rollout
 ```
 
+**Pflicht danach: Lesbarkeitsprüfung als pwuser.** `factory-rollout` baut das Job-Image neu und startet die Factory sofort neu. Deshalb direkt danach im sauberen Checkout von `main` mit der Prüfdatei `checks/51.json` über den Studio-Prüfweg prüfen ([Aufruf, Anlass und Einzelheiten](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)). Anlass: Dateien mit Plattenrechten 600/700 im Factory-Ordner landeten so im Image und waren für den Agenten unlesbar; Git zeigt nur das x-Bit, `git status` bleibt sauber.
+
+```bash
+REF="software-factory-job@$(docker --context colima-factory image inspect software-factory-job:latest --format '{{.Id}}')"
+OUT="$(mktemp -d)/image-check"
+bash scripts/studio-image-check.sh "$REF" checks/51.json "$OUT"; echo "Exit $?"
+```
+
+Erwartet: `Exit 0`, `"result": "pass"` in `$OUT/result.json`, Ausgabe „Alles lesbar für Nutzer pwuser“. Bei Rot nicht weiter ausrollen und sofort den Rückweg nehmen: vorigen Stand auschecken, Image neu bauen, erneut prüfen, erst bei Grün `systemctl restart software-factory` ([Rückweg](openai-betrieb.md#2-version-zurück)). Der Prüfweg braucht den Docker-Kontext `colima-factory` und ein Abbild für `linux/arm64` (Mac Studio); ohne diese bricht das Skript vor jedem Containerlauf ab, und das zählt nie als grün.
+
 > Damit Verbesserungs-PRs bei dir landen, brauchst du eine eigene Kopie: Hast du auf dem Server deinen Fork geklont (Tipp in Schritt 3), trägt `add-repo.sh` ihn automatisch als `factoryRepo` ein. Sonst kannst du ihn später in `/etc/software-factory/config.json` eintragen.
 
 ## 12. Einstellungen
@@ -309,7 +319,7 @@ Höhere Werte (Zielprofil `maxParallel: 8` / `maxParallelPerRepo: 2`) erst nach 
 | Status **Fehlgeschlagen** | Der Fehler steht als Kommentar im Issue. Ursache beheben, dann im Issue kommentieren |
 | Vorschau lädt nicht | Nach jedem neuen Stand braucht sie 1–2 Minuten. Ist schon eine Vorschau aktiv (`preview.max`), bekommt der PR keine weitere. Mit Domain: Zeigt die Subdomain auf den Server und sind Port 80 und 443 offen? |
 | Claude-Limit erreicht | Die Läufe schlagen fehl, bis dein Limit zurückgesetzt ist. `maxParallel` senken oder auf API-Key umsteigen |
-| Neue Version der Factory holen | `factory-rollout` |
+| Neue Version der Factory holen | `factory-rollout`, danach Pflicht-Lesbarkeitsprüfung mit `checks/51.json` ([Abschnitt 11](#11-messen-und-verbessern) bzw. [studio-image-check.md](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)) |
 
 ## Was die Factory nie tut
 
