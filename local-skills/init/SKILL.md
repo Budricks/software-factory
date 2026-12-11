@@ -66,9 +66,10 @@ After the documents are approved:
    ```
    `dev` and `preview` must listen on `$PORT` and on all interfaces (`0.0.0.0`). Remove the `_hinweis` key.
 3. **Run every check once locally** and fix until all pass.
-4. **Runtime not covered by the factory?** The factory job image has Node and Python (uv). For anything else (PHP, Ruby, Go, Java …) create `.factory/Dockerfile`:
+4. **Runtime not covered by the factory?** The factory job image has Node and Python (uv). For anything else (PHP, Ruby, Go, Java …) create `.factory/Dockerfile`. Always start with `ARG BASE` + `FROM $BASE` (the runner passes the configured base image as `BASE`), never a fixed `FROM` (see `docs/projekt-image.md` in the factory repo):
    ```dockerfile
-   FROM software-factory-job:latest
+   ARG BASE
+   FROM $BASE
    USER root
    RUN apt-get update && apt-get install -y --no-install-recommends php-cli composer && rm -rf /var/lib/apt/lists/*
    USER pwuser

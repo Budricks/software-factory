@@ -173,7 +173,10 @@ const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCurs
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
     if (cmd[0] === "gh" && cmd[1] === "api" && cmd[4] === ".default_branch") out = "main\n";
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
-    const r = respond?.(cmd);
+    // Test-Repos haben keine .factory/Dockerfile: so meldet gh die fehlende Datei (Projekt-Images: runner/image.test.ts)
+    const noDockerfile = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).endsWith("/contents/.factory/Dockerfile");
+    if (noDockerfile) { out = "gh: Not Found (HTTP 404)"; code = 1; }
+    const r = noDockerfile ? null : respond?.(cmd);
     if (r) { out = r.out; code = r.code ?? 0; }
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
