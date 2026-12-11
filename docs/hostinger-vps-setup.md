@@ -51,6 +51,19 @@ cd /opt/software-factory
 
 Das Skript installiert Docker, die GitHub CLI und Bun, legt die Konfiguration unter `/etc/software-factory/` an, baut das Image für die Agent-Container und richtet den Runner als Systemdienst ein. Beim ersten Mal dauert das ein paar Minuten.
 
+**Pflicht danach: Lesbarkeitsprüfung als pwuser,** bevor Jobs laufen. Anlass: Dateien mit Plattenrechten 600/700 im Factory-Ordner landeten im Image und waren für den Agenten unlesbar; Git zeigt nur das x-Bit. Auf dem Server prüfst du das gebaute Image direkt mit `docker run`: ohne Netz, schreibgeschützt, ohne Capabilities, als `pwuser`. Die Probe ist dieselbe wie im Check `nichts-unlesbar-fuer-pwuser` der Prüfdatei `checks/51.json`, der zweite Aufruf entspricht `factory-report-unbekannter-stand`. Der Studio-Prüfweg (`scripts/studio-image-check.sh`) gilt hier nicht: Er braucht den Docker-Kontext des Mac Studio und ein `linux/arm64`-Abbild und wird auf dem Server nie grün ([Anlass und Einzelheiten](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)).
+
+```bash
+PROBE=$(cat <<'EOF'
+bad=$(LC_ALL=C find "$@" \( ! -readable -o -type d ! -executable \) -print 2>&1); rc=$?; if [ "$rc" -ne 0 ] || [ -n "$bad" ]; then printf 'Unlesbar für Nutzer %s:\n%s\n' "$(id -un)" "$bad"; exit 1; fi; echo "Alles lesbar für Nutzer $(id -un) unter: $*"
+EOF
+)
+docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint bash software-factory-job:latest -c "$PROBE" lesbarkeit /factory /usr/local/bin; echo "Exit $?"
+docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint /usr/bin/env software-factory-job:latest -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LC_ALL=C /usr/local/bin/factory-report unbekannt "Lesbarkeitsprobe ohne Netz und ohne gh-Zugang"; echo "Exit $?"
+```
+
+Erwartet: Der erste Aufruf gibt „Alles lesbar für Nutzer pwuser unter: /factory /usr/local/bin“ und `Exit 0` aus, der zweite „Unbekannter Stand 'unbekannt'. …“ und `Exit 2`. Alles andere ist Rot, etwa „Unlesbar für Nutzer pwuser:“ mit Pfaden, `Permission denied` oder ein anderer Exit-Code. Bei Rot nicht ausrollen: Die Factory nicht starten bzw. sofort anhalten (`systemctl stop software-factory`). Die Ausgabe nennt die betroffenen Pfade; Ursache beheben, `./setup.sh` erneut ausführen und beide Aufrufe wiederholen. Erst bei Grün die Factory starten.
+
 > **Tipp:** Willst du später die Verbesserungs-Vorschläge der Factory nutzen (Schritt 11), forke das Repo vorher auf GitHub und klone deinen Fork statt `AlexPEClub/software-factory`. Die Factory erkennt das automatisch.
 
 Am Ende listet es auf, was noch fehlt. Das sind die nächsten drei Schritte. Du kannst `./setup.sh` jederzeit erneut ausführen; schon Installiertes wird übersprungen.
@@ -256,6 +269,19 @@ Hast du einen Verbesserungs-PR gemergt, holst du die neue Version auf den Server
 factory-rollout
 ```
 
+**Pflicht danach: Lesbarkeitsprüfung als pwuser.** `factory-rollout` baut das Job-Image neu und startet die Factory sofort neu. Deshalb direkt danach prüfen. Anlass: Dateien mit Plattenrechten 600/700 im Factory-Ordner landeten so im Image und waren für den Agenten unlesbar; Git zeigt nur das x-Bit, `git status` bleibt sauber. Auf dem Server prüfst du das gebaute Image direkt mit `docker run`: ohne Netz, schreibgeschützt, ohne Capabilities, als `pwuser`. Die Probe ist dieselbe wie im Check `nichts-unlesbar-fuer-pwuser` der Prüfdatei `checks/51.json`, der zweite Aufruf entspricht `factory-report-unbekannter-stand`. Der Studio-Prüfweg (`scripts/studio-image-check.sh`) gilt hier nicht: Er braucht den Docker-Kontext des Mac Studio und ein `linux/arm64`-Abbild und wird auf dem Server nie grün ([Anlass und Einzelheiten](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)).
+
+```bash
+PROBE=$(cat <<'EOF'
+bad=$(LC_ALL=C find "$@" \( ! -readable -o -type d ! -executable \) -print 2>&1); rc=$?; if [ "$rc" -ne 0 ] || [ -n "$bad" ]; then printf 'Unlesbar für Nutzer %s:\n%s\n' "$(id -un)" "$bad"; exit 1; fi; echo "Alles lesbar für Nutzer $(id -un) unter: $*"
+EOF
+)
+docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint bash software-factory-job:latest -c "$PROBE" lesbarkeit /factory /usr/local/bin; echo "Exit $?"
+docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint /usr/bin/env software-factory-job:latest -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LC_ALL=C /usr/local/bin/factory-report unbekannt "Lesbarkeitsprobe ohne Netz und ohne gh-Zugang"; echo "Exit $?"
+```
+
+Erwartet: Der erste Aufruf gibt „Alles lesbar für Nutzer pwuser unter: /factory /usr/local/bin“ und `Exit 0` aus, der zweite „Unbekannter Stand 'unbekannt'. …“ und `Exit 2`. Alles andere ist Rot, etwa „Unlesbar für Nutzer pwuser:“ mit Pfaden, `Permission denied` oder ein anderer Exit-Code. Bei Rot nicht weiter ausrollen und sofort den Rückweg nehmen: `systemctl stop software-factory`, vorigen Stand auschecken (`git checkout 'HEAD@{1}'` direkt nach `factory-rollout`, sonst den vor dem Rollout notierten Commit), Image neu bauen, beide Aufrufe wiederholen, erst bei Grün `systemctl start software-factory` ([Rückweg](openai-betrieb.md#2-version-zurück)).
+
 > Damit Verbesserungs-PRs bei dir landen, brauchst du eine eigene Kopie: Hast du auf dem Server deinen Fork geklont (Tipp in Schritt 3), trägt `add-repo.sh` ihn automatisch als `factoryRepo` ein. Sonst kannst du ihn später in `/etc/software-factory/config.json` eintragen.
 
 ## 12. Einstellungen
@@ -312,7 +338,7 @@ Höhere Werte (Zielprofil `maxParallel: 8` / `maxParallelPerRepo: 2`) erst nach 
 | Status **Fehlgeschlagen** | Der Fehler steht als Kommentar im Issue. Ursache beheben, dann im Issue kommentieren |
 | Vorschau lädt nicht | Nach jedem neuen Stand braucht sie 1–2 Minuten. Ist schon eine Vorschau aktiv (`preview.max`), bekommt der PR keine weitere. Mit Domain: Zeigt die Subdomain auf den Server und sind Port 80 und 443 offen? |
 | Claude-Limit erreicht | Die Läufe schlagen fehl, bis dein Limit zurückgesetzt ist. `maxParallel` senken oder auf API-Key umsteigen |
-| Neue Version der Factory holen | `factory-rollout` |
+| Neue Version der Factory holen | `factory-rollout`, danach Pflicht-Lesbarkeitsprüfung per `docker run` als `pwuser` ([Abschnitt 11](#11-messen-und-verbessern)) |
 
 ## Was die Factory nie tut
 

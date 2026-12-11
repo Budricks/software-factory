@@ -68,6 +68,19 @@ factory-rollout
 
 `factory-rollout` holt deinen Fork, baut das Job-Image mit Matts Skills neu und startet die Factory neu. Das dauert ein paar Minuten.
 
+**Pflicht danach: Lesbarkeitsprüfung als pwuser.** `factory-rollout` baut das Job-Image neu und startet die Factory sofort neu. Deshalb direkt danach prüfen. Anlass: Dateien mit Plattenrechten 600/700 im Factory-Ordner landeten so im Image und waren für den Agenten unlesbar; Git zeigt nur das x-Bit, `git status` bleibt sauber. Auf dem Server prüfst du das gebaute Image direkt mit `docker run`: ohne Netz, schreibgeschützt, ohne Capabilities, als `pwuser`. Die Probe ist dieselbe wie im Check `nichts-unlesbar-fuer-pwuser` der Prüfdatei `checks/51.json`, der zweite Aufruf entspricht `factory-report-unbekannter-stand`. Der Studio-Prüfweg (`scripts/studio-image-check.sh`) gilt hier nicht: Er braucht den Docker-Kontext des Mac Studio und ein `linux/arm64`-Abbild und wird auf dem Server nie grün ([Anlass und Einzelheiten](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)).
+
+```bash
+PROBE=$(cat <<'EOF'
+bad=$(LC_ALL=C find "$@" \( ! -readable -o -type d ! -executable \) -print 2>&1); rc=$?; if [ "$rc" -ne 0 ] || [ -n "$bad" ]; then printf 'Unlesbar für Nutzer %s:\n%s\n' "$(id -un)" "$bad"; exit 1; fi; echo "Alles lesbar für Nutzer $(id -un) unter: $*"
+EOF
+)
+docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint bash software-factory-job:latest -c "$PROBE" lesbarkeit /factory /usr/local/bin; echo "Exit $?"
+docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint /usr/bin/env software-factory-job:latest -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LC_ALL=C /usr/local/bin/factory-report unbekannt "Lesbarkeitsprobe ohne Netz und ohne gh-Zugang"; echo "Exit $?"
+```
+
+Erwartet: Der erste Aufruf gibt „Alles lesbar für Nutzer pwuser unter: /factory /usr/local/bin“ und `Exit 0` aus, der zweite „Unbekannter Stand 'unbekannt'. …“ und `Exit 2`. Alles andere ist Rot, etwa „Unlesbar für Nutzer pwuser:“ mit Pfaden, `Permission denied` oder ein anderer Exit-Code. Bei Rot nicht weiter ausrollen und sofort den Rückweg nehmen: `systemctl stop software-factory`, vorigen Stand auschecken (`git checkout 'HEAD@{1}'` direkt nach `factory-rollout`, sonst den vor dem Rollout notierten Commit), Image neu bauen, beide Aufrufe wiederholen, erst bei Grün `systemctl start software-factory` ([Rückweg](openai-betrieb.md#2-version-zurück)).
+
 Dann den Workflow umschalten. `/implement-spec` braucht etwas länger, deshalb gleich ein höheres Zeitlimit:
 
 ```bash

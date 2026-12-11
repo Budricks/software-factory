@@ -51,7 +51,7 @@ if [ -f "$CONF" ]; then
     NR=$(gh project create --owner "$OWNER" --title "Software Factory" --format json --jq .number) \
       || { echo "Board konnte nicht angelegt werden. Fehlt die Berechtigung? → gh auth refresh -s project"; exit 1; }
     TMP=$(mktemp)
-    jq --arg o "$OWNER" --argjson n "$NR" '.project = {owner: $o, number: $n}' "$CONF" > "$TMP" && mv "$TMP" "$CONF"
+    jq --arg o "$OWNER" --argjson n "$NR" '.project = ((.project // {}) + {owner: $o, number: $n})' "$CONF" > "$TMP" && mv "$TMP" "$CONF"
     echo "  ✓ Board $NR angelegt und in $CONF eingetragen"
     NEW_BOARD=1
   fi

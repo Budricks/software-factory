@@ -10,6 +10,11 @@
   "jobTimeoutMinutes": 90,
   "containerMemory": "3g",
   "allowedUsers": [],
+  "project": {
+    "owner": "DEIN-GITHUB-NAME",
+    "number": 1,
+    "archive": "dry-run"
+  },
   "preview": {
     "host": "AUTO",
     "domain": "",
