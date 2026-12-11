@@ -111,7 +111,7 @@ Die Factory liest `.factory/setup.json` im Ziel-Repo:
 }
 ```
 
-`/init` legt sie passend zum Stack an. Braucht dein Stack eine andere Laufzeit als Node oder Python, ergänzt `/init` eine `.factory/Dockerfile`, die auf dem Factory-Image aufbaut.
+`/init` legt sie passend zum Stack an. Braucht dein Stack eine andere Laufzeit als Node oder Python, ergänzt `/init` eine `.factory/Dockerfile`, die auf dem Factory-Image aufbaut. Sie beginnt mit `ARG BASE` und `FROM $BASE`; der Runner setzt `BASE` auf das konfigurierte Basis-Image (`image`). Ein einzelnes festes `FROM` (z. B. `FROM software-factory-job:latest`) ersetzt der Runner vor dem Bau durch das Basis-Image und meldet das im Log; mehrstufige Dockerfiles oder solche ohne `FROM` lehnt er ab. Einzelheiten, Umstellung bestehender Projekte und Prüfung: [docs/projekt-image.md](docs/projekt-image.md).
 
 ## Claude-Abo: was ist erlaubt?
 
