@@ -68,6 +68,16 @@ factory-rollout
 
 `factory-rollout` holt deinen Fork, baut das Job-Image mit Matts Skills neu und startet die Factory neu. Das dauert ein paar Minuten.
 
+**Pflicht danach: Lesbarkeitsprüfung als pwuser.** `factory-rollout` baut das Job-Image neu und startet die Factory sofort neu. Deshalb direkt danach im sauberen Checkout von `main` mit der Prüfdatei `checks/51.json` über den Studio-Prüfweg prüfen ([Aufruf, Anlass und Einzelheiten](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)). Anlass: Dateien mit Plattenrechten 600/700 im Factory-Ordner landeten so im Image und waren für den Agenten unlesbar; Git zeigt nur das x-Bit, `git status` bleibt sauber.
+
+```bash
+REF="software-factory-job@$(docker --context colima-factory image inspect software-factory-job:latest --format '{{.Id}}')"
+OUT="$(mktemp -d)/image-check"
+bash scripts/studio-image-check.sh "$REF" checks/51.json "$OUT"; echo "Exit $?"
+```
+
+Erwartet: `Exit 0`, `"result": "pass"` in `$OUT/result.json`, Ausgabe „Alles lesbar für Nutzer pwuser“. Bei Rot nicht weiter ausrollen und sofort den Rückweg nehmen: vorigen Stand auschecken, Image neu bauen, erneut prüfen, erst bei Grün `systemctl restart software-factory` ([Rückweg](openai-betrieb.md#2-version-zurück)). Der Prüfweg braucht den Docker-Kontext `colima-factory` und ein Abbild für `linux/arm64` (Mac Studio); ohne diese bricht das Skript vor jedem Containerlauf ab, und das zählt nie als grün.
+
 Dann den Workflow umschalten. `/implement-spec` braucht etwas länger, deshalb gleich ein höheres Zeitlimit:
 
 ```bash
