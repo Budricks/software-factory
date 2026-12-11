@@ -238,3 +238,38 @@ test('Befehl ist im Job-Image verfügbar wie die übrigen factory-*-Werkzeuge', 
   assert.match(dockerfile, /chmod a\+rx \/usr\/local\/bin\/factory-\*/);
   assert.equal(spawnSync('bash', ['-n', command]).status, 0);
 });
+
+test('Beleg mit root-Profil (Profil je Check, #68) wird ausgewertet und das Profil angezeigt', (t) => {
+  const json = resultJson({ root_profile: true, checks: [
+    { name: 'als-nicht-root', expect: 'pass', profile: 'nonroot', exit_code: 0, result: 'pass', output: '65532', output_truncated: false },
+    { name: 'als-root', expect: 'pass', profile: 'root', exit_code: 0, result: 'pass', output: '0', output_truncated: false },
+    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', profile: 'none', exit_code: 1, result: 'pass', output: '', output_truncated: false },
+  ] });
+  const r = run(t, { comments: [comment(evidence(json))] });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.stdout, /3\/3 Checks grün/);
+  assert.match(r.stdout, /als-root: pass \(root\)/);
+  assert.match(r.stdout, /als-nicht-root: pass \(nonroot\)/);
+  const red = resultJson({ result: 'fail', root_profile: true, checks: [
+    { name: 'als-root', expect: 'pass', profile: 'root', exit_code: 1, result: 'fail', output: '', output_truncated: false },
+  ] });
+  fails(run(t, { comments: [comment(evidence(red))] }), /als-root \(fail\)/);
+});
+
+test('Beleg mit Testreihen (#70): Zählung wird angezeigt und gegen die Grün-Regel geprüft', (t) => {
+  const suite = (over: Record<string, unknown> = {}) => ({ name: '/factory/openai-worker', tests: 42, pass: 42, fail: 0, skipped: 0, cancelled: 0, todo: 0, exit_code: 0, ...over });
+  const withSuite = (s: Record<string, unknown>, result = 'pass') => resultJson({ root_profile: true, result, checks: [
+    { name: 'testreihe-openai-worker', expect: 'pass', profile: 'root', test_suite: s, exit_code: s.exit_code, result, output: '', output_truncated: true },
+    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', profile: 'none', exit_code: 1, result: 'pass', output: '', output_truncated: false },
+  ] });
+  const r = run(t, { comments: [comment(evidence(withSuite(suite())))] });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.stdout, /testreihe-openai-worker: pass \(root\) – Testreihe \/factory\/openai-worker: 42 Tests, 42 bestanden, 0 fehlgeschlagen, 0 übersprungen, 0 abgebrochen, 0 offen, Exit 0/);
+  // Ein als pass gemeldeter Check, dessen Zählung die Grün-Regel verletzt, ist kein gültiger Beleg.
+  for (const bad of [suite({ skipped: 1, pass: 41 }), suite({ cancelled: 1 }), suite({ todo: 1 }), suite({ tests: 0, pass: 0 }),
+    suite({ exit_code: 1 }), suite({ fail: 1 }), suite({ tests: null, pass: null, fail: null, skipped: null, cancelled: null, todo: null })]) {
+    fails(run(t, { comments: [comment(evidence(withSuite(bad)))] }), /Testreihe testreihe-openai-worker/);
+  }
+  // Rote Testreihe bleibt rot.
+  fails(run(t, { comments: [comment(evidence(withSuite(suite({ skipped: 1 }), 'fail')))] }), /testreihe-openai-worker \(fail\)/);
+});

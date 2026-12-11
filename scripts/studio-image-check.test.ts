@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -42,6 +42,7 @@ case "$1" in
       '{Id: $id, RepoDigests: $rd, Os: $os, Architecture: $arch, Config: {Env: ["GEHEIM=nie-ausgeben"]}}';;
   create)
     n=$(cat "$TRACE.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$TRACE.n"
+    printf '%s\\0' "$@" > "$TRACE.create-$n"
     [[ "\${FAIL_CREATE:-}" != "ctr-$n" ]] || { echo "Error response from daemon: create ctr-$n" >&2; exit 1; }
     echo "ctr-$n";;
   start)
@@ -88,7 +89,9 @@ esac`);
       const result = spawnSync('bash', [script, ...args], { encoding: 'utf8', env: {
         ...process.env, PATH: `${bin}:${process.env.PATH}`, TRACE: trace, TEST_COMMIT: commit, REPO_TOP: repo, ...overrides,
       } });
-      return { ...result, trace: readFileSync(trace, 'utf8') };
+      // Argumente des n-ten docker create, unverändert (NUL-getrennt protokolliert).
+      const createArgs = (n: number) => readFileSync(`${trace}.create-${n}`, 'utf8').split('\0').slice(0, -1);
+      return { ...result, trace: readFileSync(trace, 'utf8'), createArgs };
     },
   };
 }
@@ -125,10 +128,11 @@ test('gültiger Lauf schreibt result.json mit passender sha256 und ohne Umgebung
   assert.equal(json.checks_file.path, 'checks/30.json');
   assert.equal(json.checks_file.sha256, createHash('sha256').update(readFileSync(f.checksFile)).digest('hex'));
   assert.equal(json.result, 'pass');
+  assert.equal(json.root_profile, false);
   assert.deepEqual(json.checks, [
-    { name: 'node-version', expect: 'pass', user: '65532:65532', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
-    { name: 'kein-schreibzugriff', expect: 'fail', user: '65532:65532', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
-    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', exit_code: 1, result: 'pass',
+    { name: 'node-version', expect: 'pass', profile: 'nonroot', user: '65532:65532', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
+    { name: 'kein-schreibzugriff', expect: 'fail', profile: 'nonroot', user: '65532:65532', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
+    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', profile: 'none', exit_code: 1, result: 'pass',
       output: json.checks[2].output, output_truncated: false },
   ]);
   assert.match(json.checks[2].output, /No such image/);
@@ -175,7 +179,7 @@ test('Check als pwuser läuft mit denselben Abschottungs-Flags, nur mit anderem 
   // Bis auf Name/Lauf-ID und --user sind die Aufrufe gleich.
   const normalize = (line: string) => line.replace(/sf-image-check-[0-9a-f]{16}-\d+/, 'NAME').replace(/=[0-9a-f]{16} /, '=ID ');
   assert.equal(normalize(creates[1]), normalize(creates[0]).replace('--user 65532:65532', '--user pwuser'));
-  assert.ok(creates[1].includes(' --network none --user pwuser --read-only '), creates[1]);
+  assert.ok(creates[1].includes(' --network none --user pwuser --cap-drop ALL --read-only '), creates[1]);
   assert.ok(creates[2].includes(' --user 65532:65532 '), creates[2]);
   assert.equal([...result.trace.matchAll(/--user /g)].length, 3);
   const json = readChecks(f.out);
@@ -524,6 +528,508 @@ test('Check-Ausgaben werden redigiert und danach auf feste Länge gekürzt', (t)
   assert.match(lang.output, /^(TOKEN=\[REDIGIERT\] ){10}y/);
 });
 
+// root-Profil (#68): nur mit Schalter --root-profile und nur für Checks mit "profile": "root".
+const rootChecks = { version: 1, checks: [
+  { name: 'als-nicht-root', argv: ['id', '-u'], output_contains: '65532' },
+  { name: 'als-root', argv: ['id', '-u'], profile: 'root', output_contains: '0' },
+  { name: 'kein-schreibzugriff', argv: ['touch', '/etc/x'], expect: 'fail', exit_code: 1 },
+  wrongDigestOnly,
+] };
+const keyPlaceholder = 'OPENAI_API_KEY=PLATZHALTER-studio-image-check-kein-schluessel';
+const createLines = (trace: string) => trace.split('\n').filter((line) => line.startsWith('docker create '));
+
+test('root-Check ohne Schalter bricht vor jedem Docker-Aufruf ab', (t) => {
+  const f = fixture(t);
+  f.writeChecks(rootChecks);
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /root-Profil.*--root-profile/);
+  assert.match(result.stderr, /als-root/);
+  assert.doesNotMatch(result.trace, /docker/);
+  assert.equal(existsSync(f.out), false);
+});
+
+test('profile ist nur "root" oder "nonroot" und nur bei Befehls-Checks erlaubt', (t) => {
+  for (const content of [
+    { version: 1, checks: [{ name: 'x', argv: ['true'], profile: 'admin' }, negativeInContainer] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], profile: true }, negativeInContainer] },
+    { version: 1, checks: [negativeInContainer, { ...wrongDigestOnly, profile: 'root' }] },
+  ]) {
+    const f = fixture(t);
+    f.writeChecks(content);
+    const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, JSON.stringify(content));
+    assert.match(result.stderr, /Prüfdatei ungültig.*profile/, JSON.stringify(content));
+    assert.doesNotMatch(result.trace, /docker/);
+  }
+});
+
+test('user (#62) gibt es nur im Nicht-root-Profil: zusammen mit profile root abgelehnt, root-Checks ohne user im Beleg', (t) => {
+  for (const user of ['pwuser', '65532:65532']) {
+    const f = fixture(t);
+    const content = { version: 1, checks: [{ name: 'x', argv: ['true'], profile: 'root', user }, negativeInContainer] };
+    f.writeChecks(content);
+    const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, user);
+    assert.match(result.stderr, /Prüfdatei ungültig.*user gibt es nur im Nicht-root-Profil/, user);
+    assert.doesNotMatch(result.trace, /docker/);
+  }
+  const f = fixture(t, { OUT_1: '65532', OUT_2: '0', EXIT_3: '1' });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const json = readChecks(f.out);
+  for (const c of json.checks) {
+    if (c.profile === 'root') assert.ok(!('user' in c), c.name);
+    if (c.profile === 'nonroot') assert.equal(c.user, '65532:65532', c.name);
+  }
+});
+
+test('ein Tag ohne Digest wird auch mit Schalter abgelehnt', (t) => {
+  const f = fixture(t);
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', 'factory30-candidate:latest', f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Digest/);
+  assert.doesNotMatch(result.trace, /docker/);
+});
+
+test('mit Schalter läuft nur der markierte Check als root: cap-drop ALL und genau SETUID, SETGID, KILL', (t) => {
+  const f = fixture(t, { OUT_1: '65532', OUT_2: '0', EXIT_3: '1' });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const [nonroot, root, negative] = createLines(result.trace);
+  for (const line of [nonroot, negative]) {
+    assert.ok(line.includes('--user 65532:65532'), line);
+    assert.doesNotMatch(line, /--cap-add|--user 0:0|PLATZHALTER/);
+  }
+  assert.ok(root.includes('--user 0:0'), root);
+  assert.doesNotMatch(root, /65532/);
+  assert.match(root, / --cap-drop ALL /);
+  const caps = [...root.matchAll(/--cap-add[ =](\S+)/g)].map((m) => m[1]).sort();
+  assert.deepEqual(caps, ['KILL', 'SETGID', 'SETUID'], 'genau drei Capabilities, keine vierte');
+  assert.doesNotMatch(root, /--cap-add=|--privileged|CAP_|ALL --cap-add ALL/);
+  const json = readChecks(f.out);
+  assert.deepEqual(json.checks.map((c) => [c.name, (c as CheckResult & { profile: string }).profile]),
+    [['als-nicht-root', 'nonroot'], ['als-root', 'root'], ['kein-schreibzugriff', 'nonroot'], ['falscher-digest', 'none']]);
+  assert.equal((json as unknown as { root_profile: boolean }).root_profile, true);
+});
+
+test('root-Containerlauf bleibt voll abgeschottet, ohne Socket- oder Host-Mount', (t) => {
+  const f = fixture(t, { OUT_1: '65532', OUT_2: '0', EXIT_3: '1' });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const root = createLines(result.trace)[1];
+  for (const flag of ['--network none', '--read-only', '--tmpfs /tmp:', '--cap-drop ALL', '--security-opt no-new-privileges',
+    '--memory 512m', '--memory-swap 512m', '--pids-limit 256', '--cpus 1', '--pull never', '--platform linux/arm64',
+    '--label com.budricks.studio-image-check=']) {
+    assert.ok(root.includes(flag), `${flag} fehlt in: ${root}`);
+  }
+  assert.doesNotMatch(root, /(^| )(-v|--volume|--mount|--volumes-from|--device|--privileged|--env-file|-p|--publish|--network host|--pid|--ipc host|--userns|--cgroupns)( |=|$)/);
+  assert.doesNotMatch(root, /docker\.sock|\/var\/run|colima|seccomp=unconfined|apparmor=unconfined/);
+  assert.match(root, new RegExp(`--entrypoint id ${ref} -u$`));
+});
+
+test('Schlüssel-Platzhalter: benannt, erkennbar, kein Schlüsselwert aus der Umgebung des Betreibers', (t) => {
+  const secret = 'sk-proj-ECHTERSCHLUESSEL0123456789';
+  const f = fixture(t, { OUT_1: '65532', OUT_2: '0', EXIT_3: '1', OPENAI_API_KEY: secret, ANTHROPIC_API_KEY: secret, GH_TOKEN: secret });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const [nonroot, root] = createLines(result.trace);
+  // Genau eine Umgebungsvariable, mit festem Wert (nie "-e NAME" ohne Wert, das den Wert des Betreibers übernähme).
+  assert.deepEqual([...root.matchAll(/(?:^| )(?:-e|--env)[ =](\S+)/g)].map((m) => m[1]), [keyPlaceholder]);
+  assert.doesNotMatch(nonroot, /(^| )(-e|--env)( |=)/);
+  assert.ok(!result.trace.includes(secret), 'Schlüsselwert des Betreibers erreicht docker nicht');
+  assert.ok(!readFileSync(join(f.out, 'result.json'), 'utf8').includes(secret));
+});
+
+test('Rückbau nach Abbruch entfernt auch Container des root-Profils, nur eigene und nie per prune', (t) => {
+  const f = fixture(t, { OUT_1: '65532', TERM_AT: 'ctr-2', SIGNAL: 'TERM', LEFTOVER: 'ctr-9' });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 143);
+  assert.ok(createLines(result.trace)[1].includes('--user 0:0'));
+  const label = result.trace.match(/--label (com\.budricks\.studio-image-check=[0-9a-f]{16}) /)![1];
+  assert.match(result.trace, new RegExp(`docker ps -aq --filter label=${label}\\ndocker rm -f -v ctr-2\\ndocker rm -f -v ctr-9\\n$`));
+  assert.doesNotMatch(result.trace, /prune|docker rm -f (?!-v ctr-)/);
+  assert.equal(existsSync(f.out), false);
+});
+
+test('Schalter ohne root-Check ändert nichts: alle Läufe als 65532:65532', (t) => {
+  const f = fixture(t, { EXIT_2: '1', OUT_2: 'Read-only file system' });
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  for (const line of createLines(result.trace)) {
+    assert.ok(line.includes('--user 65532:65532'));
+    assert.doesNotMatch(line, /--cap-add|--env/);
+  }
+});
+
+// Testreihe (#70): alle Testdateien eines Ordners im Abbild, Zählung aus der node-test-Zusammenfassung (TAP).
+type Counts = { tests: number; suites?: number; pass: number; fail: number; cancelled: number; skipped: number; todo: number };
+const tapSummary = (c: Counts) => ['tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo']
+  .map((k) => `# ${k} ${(c as Record<string, number>)[k] ?? 0}`).join('\n') + '\n# duration_ms 1234.5\n';
+const tapGreen = `TAP version 13\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 1\n  ...\n${tapSummary({ tests: 12, suites: 2, pass: 12, fail: 0, cancelled: 0, skipped: 0, todo: 0 })}`;
+const suiteChecks = { version: 1, checks: [
+  { name: 'suite-worker', test_suite: '/factory/openai-worker', test_files: ['access.test.ts', 'main.test.ts'], profile: 'root', timeout_seconds: 600 },
+  negativeInContainer,
+] };
+type SuiteResult = CheckResult & { profile: string; timed_out?: boolean;
+  test_suite: { name: string; tests: number | null; pass: number | null; fail: number | null; skipped: number | null; cancelled: number | null; todo: number | null; exit_code: number | null } };
+const readSuite = (out: string) => (readChecks(out) as unknown as { result: string; checks: SuiteResult[] });
+
+test('Testreihe: vollständige grüne Ausgabe ergibt pass, Zählung und Exitcode stehen je Suite im result.json', (t) => {
+  const f = fixture(t, { OUT_1: tapGreen, EXIT_2: '1' });
+  f.writeChecks(suiteChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const json = readSuite(f.out);
+  assert.equal(json.result, 'pass');
+  const [suite] = json.checks;
+  assert.equal(suite.name, 'suite-worker');
+  assert.equal(suite.result, 'pass');
+  assert.equal(suite.profile, 'root');
+  assert.deepEqual(suite.test_suite, { name: '/factory/openai-worker', tests: 12, pass: 12, fail: 0, skipped: 0, cancelled: 0, todo: 0, exit_code: 0 });
+  // Im root-Profil, Auswahl aller Testdateien im Ordner des Abbilds, TAP-Reporter, erwartete Dateien als Argumente.
+  const create = result.trace.match(/^docker create [\s\S]*?(?=\ndocker start )/m)![0];
+  assert.ok(create.includes('--user 0:0'), create);
+  assert.match(create, /--entrypoint \/usr\/bin\/env /);
+  assert.match(create, /find \. -type f/);
+  assert.match(create, /--test-reporter=tap/);
+  assert.match(create, / testreihe \/factory\/openai-worker access\.test\.ts main\.test\.ts$/);
+  // Nur Testreihen: tmpfs unter /tmp ohne noexec (Tests legen ausführbare Fälschungen an), nosuid/nodev und Größe bleiben.
+  assert.ok(create.includes('--tmpfs /tmp:rw,exec,nosuid,nodev,size=64m'), create);
+  assert.doesNotMatch(create, /noexec/);
+  // Befehls-Checks behalten noexec.
+  const other = createLines(result.trace)[1];
+  assert.ok(other.includes('--tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m'), other);
+});
+
+test('Testreihe: Übersprungene, abgebrochene, offene, fehlgeschlagene Tests, Exit ≠ 0, 0 Tests, fehlende Zusammenfassung oder Zeitüberschreitung sind rot', (t) => {
+  const counts = (c: Partial<Counts>) => tapSummary({ tests: 5, pass: 5, fail: 0, cancelled: 0, skipped: 0, todo: 0, ...c });
+  const cases: [string, Env, Partial<SuiteResult['test_suite']>][] = [
+    ['übersprungen', { OUT_1: counts({ pass: 4, skipped: 1 }) }, { tests: 5, skipped: 1, exit_code: 0 }],
+    ['abgebrochen', { OUT_1: counts({ pass: 4, cancelled: 1 }), EXIT_1: '1' }, { cancelled: 1, exit_code: 1 }],
+    ['offen', { OUT_1: counts({ pass: 4, todo: 1 }) }, { todo: 1, exit_code: 0 }],
+    ['fehlgeschlagen', { OUT_1: counts({ pass: 4, fail: 1 }), EXIT_1: '1' }, { fail: 1, exit_code: 1 }],
+    ['exit-ungleich-0', { OUT_1: counts({}), EXIT_1: '7' }, { tests: 5, exit_code: 7 }],
+    ['keine-tests', { OUT_1: counts({ tests: 0, pass: 0 }) }, { tests: 0, exit_code: 0 }],
+    ['ohne-zusammenfassung', { OUT_1: 'TAP version 13\nok 1 - a\n' }, { tests: null, pass: null, skipped: null, exit_code: 0 }],
+    ['unvollstaendige-zusammenfassung', { OUT_1: '# tests 5\n# pass 5\n# fail 0\n' }, { tests: null, exit_code: 0 }],
+    ['erwartete-datei-fehlt', { OUT_1: 'Testreihe: erwartete Testdatei fehlt: /factory/openai-worker/main.test.ts', EXIT_1: '3' }, { tests: null, exit_code: 3 }],
+    ['zeitueberschreitung', { OUT_1: 'TAP version 13\nok 1 - a\n', STATE_1: 'running' }, { tests: null, exit_code: null }],
+  ];
+  for (const [label, env, expected] of cases) {
+    const f = fixture(t, { ...env, EXIT_2: '1' });
+    f.writeChecks({ ...suiteChecks, checks: [{ ...suiteChecks.checks[0], timeout_seconds: 1 }, negativeInContainer] });
+    const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+    assert.equal(result.status, 1, label + result.stderr);
+    assert.match(result.stdout, /Ergebnis: rot/, label);
+    const json = readSuite(f.out);
+    assert.equal(json.result, 'fail', label);
+    const [suite, negative] = json.checks;
+    assert.equal(suite.result, 'fail', label);
+    assert.equal(negative.result, 'pass', label);
+    assert.equal(suite.test_suite.name, '/factory/openai-worker', label);
+    for (const [k, v] of Object.entries(expected)) assert.equal(suite.test_suite[k as keyof SuiteResult['test_suite']], v, `${label}: ${k}`);
+    if (label === 'zeitueberschreitung') {
+      assert.equal(suite.timed_out, true);
+      assert.match(result.trace, /docker kill ctr-1\n/);
+    }
+  }
+});
+
+test('Testreihe: Zählung kommt auch bei gekürzter Ausgabe korrekt an (Auswertung vor dem Kürzen)', (t) => {
+  const noise = Array.from({ length: 400 }, (_, i) => `# Subtest: fall ${i}\nok ${i + 1} - fall ${i}`).join('\n');
+  const output = `TAP version 13\n${noise}\n${tapSummary({ tests: 400, pass: 400, fail: 0, cancelled: 0, skipped: 0, todo: 0 })}`;
+  assert.ok(output.length > 8000);
+  const f = fixture(t, { OUT_1: output, EXIT_2: '1' });
+  f.writeChecks(suiteChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const [suite] = readSuite(f.out).checks;
+  assert.equal(suite.output_truncated, true);
+  assert.equal(suite.output.length, 4000);
+  assert.doesNotMatch(suite.output, /# tests 400/, 'Zusammenfassung liegt hinter der Kürzung');
+  assert.deepEqual(suite.test_suite, { name: '/factory/openai-worker', tests: 400, pass: 400, fail: 0, skipped: 0, cancelled: 0, todo: 0, exit_code: 0 });
+  assert.equal(suite.result, 'pass');
+});
+
+test('Testreihe im Container: wählt alle Testdateien aus dem Ordner, fehlende erwartete Datei oder leerer Ordner ist rot', (t) => {
+  const f = fixture(t, { OUT_1: tapGreen, EXIT_2: '1' });
+  f.writeChecks(suiteChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const args = result.createArgs(1);
+  // Leere Umgebung im Container, danach bash -c <Auswahl> testreihe <Ordner> <erwartete Dateien>.
+  const entry = args.indexOf('--entrypoint');
+  assert.deepEqual(args.slice(entry, entry + 3), ['--entrypoint', '/usr/bin/env', ref]);
+  assert.deepEqual(args.slice(entry + 3, entry + 8), ['-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/tmp', 'GIT_ALLOW_PROTOCOL=file', 'bash']);
+  const inner = args.slice(args.indexOf('bash', entry) + 1);
+  assert.deepEqual(inner.slice(-4), ['testreihe', '/factory/openai-worker', 'access.test.ts', 'main.test.ts']);
+
+  // Auswahl lokal ausführen, mit gefälschtem node, das seine Argumente meldet.
+  const dir = mkdtempSync(join(tmpdir(), 'testreihe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin');
+  const suite = join(dir, 'suite');
+  mkdirSync(bin);
+  mkdirSync(join(suite, 'sub'), { recursive: true });
+  writeFileSync(join(bin, 'node'), '#!/bin/bash\nprintf "node %s\\n" "$*"\n', { mode: 0o700 });
+  for (const file of ['access.test.ts', 'main.test.ts', 'sub/tief.test.mjs', 'helfer.ts', 'fake-api.ts']) writeFileSync(join(suite, file), '');
+  const runInner = (dirArg: string, expected: string[]) => spawnSync('bash', [...inner.slice(0, inner.indexOf('testreihe') + 1), dirArg, ...expected],
+    { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}` } });
+  const ok = runInner(suite, ['access.test.ts', 'main.test.ts']);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^node --experimental-strip-types --no-warnings --test --test-reporter=tap \.\/access\.test\.ts \.\/main\.test\.ts \.\/sub\/tief\.test\.mjs$/m);
+  assert.match(ok.stdout, /3 Testdateien/);
+  const missing = runInner(suite, ['access.test.ts', 'worker.test.ts']);
+  assert.equal(missing.status, 3);
+  assert.match(missing.stderr, /erwartete Testdatei fehlt: .*worker\.test\.ts/);
+  assert.doesNotMatch(missing.stdout, /^node /m);
+  mkdirSync(join(dir, 'leer'));
+  const empty = runInner(join(dir, 'leer'), []);
+  assert.equal(empty.status, 3);
+  assert.match(empty.stderr, /keine Testdateien/);
+  const absent = runInner(join(dir, 'fehlt'), []);
+  assert.equal(absent.status, 3);
+  assert.match(absent.stderr, /Ordner .* fehlt/);
+});
+
+test('Prüfdatei: notes sind erlaubte Begleittexte; nur eine nicht leere Liste nicht leerer Texte', (t) => {
+  const ok = fixture(t, { EXIT_1: '1' });
+  ok.writeChecks({ version: 1, notes: ['image/openai/ läuft im Worker.'], checks: [negativeInContainer] });
+  const good = ok.run([ref, ok.checksFile, ok.out]);
+  assert.equal(good.status, 0, good.stderr);
+  for (const notes of [[], [''], [7], 'text', [['x']]]) {
+    const f = fixture(t);
+    f.writeChecks({ version: 1, notes, checks: [negativeInContainer] });
+    const result = f.run([ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, JSON.stringify(notes));
+    assert.match(result.stderr, /Prüfdatei ungültig.*notes/, JSON.stringify(notes));
+    assert.doesNotMatch(result.trace, /docker/);
+  }
+});
+
+test('Testreihe: ungültige Felder werden vor jedem Docker-Aufruf abgelehnt', (t) => {
+  const suite = { name: 's', test_suite: '/factory/openai-worker' };
+  for (const bad of [
+    { ...suite, test_suite: 'factory/openai-worker' },
+    { ...suite, test_suite: '/factory/../etc' },
+    { ...suite, test_suite: '/factory/x y' },
+    { ...suite, test_suite: 7 },
+    { ...suite, test_files: [] },
+    { ...suite, test_files: ['../x.test.ts'] },
+    { ...suite, test_files: ['/abs.test.ts'] },
+    { ...suite, test_files: 'a.test.ts' },
+    { ...suite, argv: ['node'] },
+    { ...suite, expect: 'fail' },
+    { ...suite, output_contains: 'ok' },
+    { ...suite, exit_code: 0 },
+    { ...suite, profile: 'admin' },
+    { ...suite, timeout_seconds: 601 },
+  ]) {
+    const f = fixture(t);
+    f.writeChecks({ version: 1, checks: [bad, negativeInContainer] });
+    const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, JSON.stringify(bad));
+    assert.match(result.stderr, /Prüfdatei ungültig/, JSON.stringify(bad));
+    assert.doesNotMatch(result.trace, /docker/);
+  }
+  // root-Testreihe ohne Schalter: Abbruch wie bei jedem root-Check.
+  const f = fixture(t);
+  f.writeChecks(suiteChecks);
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /suite-worker/);
+  assert.doesNotMatch(result.trace, /docker/);
+});
+
+test('checks/30.json: Testreihe image/openai-worker im root-Profil mit allen Testdateien; image/openai benannt im Worker', (t) => {
+  const repoRoot = new URL('..', import.meta.url).pathname;
+  const content = readFileSync(join(repoRoot, 'checks', '30.json'), 'utf8');
+  const spec = JSON.parse(content) as { checks: { name: string; test_suite?: string; test_files?: string[]; profile?: string; argv?: string[] }[] };
+  // Entscheidung A (#49, 11.12.2026): image/openai/ läuft nicht im Abbild, sondern im Worker gegen 8c8ad1b (laeufer-pruefung.ts).
+  assert.ok(!spec.checks.some((c) => c.test_suite === '/factory/openai' || c.name === 'testreihe-openai'), 'keine Testreihe /factory/openai im Abbild');
+  const notes = (JSON.parse(content) as { notes?: string[] }).notes ?? [];
+  const text = notes.join('\n');
+  assert.match(text, /image\/openai\/.*Worker.*8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919/s);
+  assert.match(text, /sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1/);
+  assert.match(text, /phasen\.test\.ts.*Z\. 48.*Nachweis 1/s);
+  assert.match(text, /nachbau-e2e\.test\.ts.*Z\. 53.*Nachweis 1/s);
+  for (const [folder, inImage] of [['image/openai-worker', '/factory/openai-worker']]) {
+    const suites = spec.checks.filter((c) => c.test_suite === inImage);
+    assert.equal(suites.length, 1, `genau eine Testreihe für ${inImage}`);
+    assert.equal(suites[0].profile, 'root', inImage);
+    const inRepo = readdirSync(join(repoRoot, folder)).filter((name) => /\.test\.(ts|mts|js|mjs)$/.test(name)).sort();
+    assert.ok(inRepo.length > 0);
+    assert.deepEqual([...(suites[0].test_files ?? [])].sort(), inRepo, `${inImage}: erwartete Dateien = alle Testdateien in ${folder}`);
+  }
+  // Die frühere Teilmenge ist in den Testreihen aufgegangen.
+  assert.ok(!spec.checks.some((c) => c.name === 'openai-worker-paket-tests'));
+  // Die echte Prüfdatei ist für das Skript gültig (mit Schalter, simuliertes docker).
+  const f = fixture(t);
+  f.writeChecks(content);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.doesNotMatch(result.stderr, /Prüfdatei ungültig/);
+  assert.ok(existsSync(join(f.out, 'result.json')), result.stderr);
+});
+
+// Nachweis 1 für #30 (#69): Rechtewechsel root → pwuser im root-Profil, geprüft an der echten Prüfdatei checks/30.json.
+type Check30 = { name: string; argv?: string[]; test_suite?: string; builtin?: string; expect?: string; exit_code?: number; output_contains?: string; profile?: string };
+const checks30Raw = readFileSync(new URL('../checks/30.json', import.meta.url), 'utf8');
+const checks30: { version: number; checks: Check30[] } = JSON.parse(checks30Raw);
+const positiveName = 'rechtewechsel-werkzeug-als-pwuser';
+const counterName = 'gegenprobe-pwuser-schreibt-nicht-in-root-pfad';
+const measurement = 'Werkzeug-Messung (pwuser 1001:1001): Uid 1001 1001 1001 1001, Gid 1001 1001 1001 1001, CapEff 0000000000000000, NoNewPrivs 1';
+const denied = "touch: cannot touch '/tmp/sf69-root-eigen/pwuser-probe': Permission denied";
+const check30 = (name: string) => checks30.checks.find((c) => c.name === name)!;
+// Containernummer im simulierten docker (EXIT_<n>/OUT_<n>): Position unter den Checks mit Container (Befehl oder Testreihe).
+const inContainer = (c: Check30) => Boolean(c.argv || c.test_suite);
+const containerNo = (name: string) => checks30.checks.filter(inContainer).findIndex((c) => c.name === name) + 1;
+// Simulierte Ausgaben, bei denen jeder Check von checks/30.json grün ist.
+function green30(): Env {
+  const env: Env = {};
+  for (const c of checks30.checks.filter(inContainer)) {
+    const n = containerNo(c.name);
+    env[`EXIT_${n}`] = String(c.exit_code ?? (c.expect === 'fail' ? 1 : 0));
+    env[`OUT_${n}`] = c.test_suite ? tapGreen : c.output_contains ?? '';
+  }
+  return env;
+}
+const run30 = (t: Parameters<typeof fixture>[0], env: Env, args: string[] = ['--root-profile']) => {
+  const f = fixture(t, env);
+  f.writeChecks(checks30Raw);
+  const result = f.run([...args, ref, f.checksFile, f.out]);
+  return { f, result };
+};
+// Die Prüfskripte der root-Checks: Node-Zeilen, die argv per printf an node übergibt (nach dem Namen "sf69").
+const harness = (c: Check30) => c.argv!.slice(c.argv!.indexOf('sf69') + 1).join('\n');
+
+test('checks/30.json: Positiv-Check und Gegenprobe im root-Profil, bestehende Nicht-root-Checks bleiben', () => {
+  const positive = check30(positiveName), counter = check30(counterName);
+  assert.equal(positive.profile, 'root');
+  assert.equal(positive.expect ?? 'pass', 'pass');
+  assert.equal(positive.output_contains, measurement);
+  assert.equal(counter.profile, 'root');
+  assert.equal(counter.expect, 'fail');
+  assert.equal(counter.exit_code, 1);
+  assert.equal(counter.output_contains, denied);
+  for (const name of ['openai-verweigert-start-ohne-root', 'image-dateisystem-schreibgeschuetzt', 'falscher-digest']) {
+    assert.ok(check30(name), name);
+    assert.equal(check30(name).profile ?? 'nonroot', 'nonroot', name);
+  }
+  // Befehls-Checks im root-Profil; die Testreihen (#70) laufen ebenfalls als root.
+  assert.deepEqual(checks30.checks.filter((c) => c.profile === 'root' && c.argv).map((c) => c.name).sort(), [counterName, positiveName].sort());
+});
+
+test('checks/30.json: root-Checks laufen über den echten Entrypoint des OpenAI-Betriebs, nur mit dem Schlüssel-Platzhalter', () => {
+  for (const name of [positiveName, counterName]) {
+    const js = harness(check30(name));
+    assert.match(js, /spawn\('bash', \['\/factory\/entrypoint\.sh'\]/, name);
+    assert.match(js, /PROVIDER: 'openai'/, name);
+    assert.match(js, /functionCall\('run_command'/, name);
+    // Der Schlüssel kommt nur aus der Containerumgebung und muss der Platzhalter des Skripts sein; sonst Abbruch.
+    assert.ok(js.includes(`'${keyPlaceholder.split('=')[1]}'`), name);
+    assert.match(js, /OPENAI_API_KEY: process\.env\.OPENAI_API_KEY/, name);
+    assert.match(js, /process\.getuid\(\) !== 0/, name);
+    assert.match(js, /authorization !== `Bearer \$\{PLATZHALTER\}`/, name);
+  }
+  // Gemessen wird am Werkzeugprozess selbst, nicht aus der Konfiguration abgeleitet.
+  assert.match(harness(check30(positiveName)), /cat \/proc\/self\/status/);
+});
+
+test('checks/30.json: Prüfskripte der root-Checks sind gültiges JavaScript', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'checks30-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const name of [positiveName, counterName]) {
+    const file = join(dir, `${name}.mjs`);
+    writeFileSync(file, harness(check30(name)));
+    const result = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' });
+    assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+  }
+});
+
+test('checks/30.json: keine Host-Pfade und keine Schlüssel', () => {
+  for (const pattern of [/\bsk-[A-Za-z0-9_-]{16,}/, /\bgh[pousr]_[A-Za-z0-9]{20,}/, /github_pat_/, /xox[abprs]-[A-Za-z0-9-]{10,}/,
+    /\b(AKIA|ASIA)[0-9A-Z]{16}\b/, /PRIVATE KEY/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./, /Bearer [A-Za-z0-9._~+/=-]{20,}/]) {
+    assert.doesNotMatch(checks30Raw, pattern);
+  }
+  for (const hostPath of ['/Users/', '/etc/software-factory', 'docker.sock', '/var/run', 'colima', '/srv/', '/opt/software-factory', '/root/']) {
+    assert.ok(!checks30Raw.includes(hostPath), hostPath);
+  }
+  // Als Schlüsselwert stehen nur der Platzhalter des Skripts und der synthetische Testwert in der Datei.
+  const keyValues = [...checks30Raw.matchAll(/OPENAI_API_KEY(?:=|: ')([^'\s"\\]+)/g)].map((m) => m[1]);
+  assert.ok(keyValues.length > 0);
+  for (const value of keyValues) assert.ok(['synthetic-only-not-a-credential', keyPlaceholder.split('=')[1]].includes(value), value);
+});
+
+test('checks/30.json: ohne Schalter bricht der Lauf vor jedem Docker-Aufruf ab und nennt beide root-Checks', (t) => {
+  const { f, result } = run30(t, green30(), []);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, new RegExp(`root-Profil für: .*${positiveName}`));
+  assert.match(result.stderr, new RegExp(counterName));
+  assert.doesNotMatch(result.trace, /docker/);
+  assert.equal(existsSync(f.out), false);
+});
+
+test('checks/30.json: mit Schalter und richtiger Messung grün; nur die beiden root-Checks laufen als root', (t) => {
+  const { f, result } = run30(t, green30());
+  assert.equal(result.status, 0, result.stderr);
+  const json = readChecks(f.out);
+  assert.equal(json.result, 'pass');
+  const creates = createLines(result.trace);
+  for (const c of checks30.checks.filter((x) => x.argv)) {
+    const line = creates[containerNo(c.name) - 1];
+    if (c.profile === 'root') {
+      assert.ok(line.includes(`--user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add KILL --env ${keyPlaceholder} `), line);
+    } else {
+      assert.ok(line.includes('--user 65532:65532'), c.name);
+      assert.doesNotMatch(line, /--cap-add|PLATZHALTER/);
+    }
+  }
+  assert.deepEqual(json.checks.filter((c) => (c as SuiteResult).profile === 'root' && !(c as SuiteResult).test_suite).map((c) => [c.name, c.result]),
+    [[positiveName, 'pass'], [counterName, 'pass']]);
+});
+
+test('checks/30.json: falsche Messung macht den Positiv-Check und das Gesamtergebnis rot', (t) => {
+  const n = containerNo(positiveName);
+  const wrong: Array<[string, Env]> = [
+    ['UID 0', { [`OUT_${n}`]: measurement.replace('Uid 1001 1001 1001 1001', 'Uid 0 0 0 0') }],
+    ['nur effektive UID gewechselt', { [`OUT_${n}`]: measurement.replace('Uid 1001 1001 1001 1001', 'Uid 0 1001 0 1001') }],
+    ['GID 0', { [`OUT_${n}`]: measurement.replace('Gid 1001 1001 1001 1001', 'Gid 0 0 0 0') }],
+    ['CapEff ≠ 0', { [`OUT_${n}`]: measurement.replace('CapEff 0000000000000000', 'CapEff 00000000000000c0') }],
+    ['NoNewPrivs 0', { [`OUT_${n}`]: measurement.replace('NoNewPrivs 1', 'NoNewPrivs 0') }],
+    ['Messung bricht ab', { [`EXIT_${n}`]: '70', [`OUT_${n}`]: 'Abbruch der Messung: Check läuft nicht als root' }],
+    ['richtige Zeile, aber Exitcode ≠ 0', { [`EXIT_${n}`]: '1' }],
+  ];
+  for (const [label, env] of wrong) {
+    const { f, result } = run30(t, { ...green30(), ...env });
+    assert.equal(result.status, 1, label);
+    const json = readChecks(f.out);
+    assert.equal(json.result, 'fail', label);
+    assert.deepEqual(json.checks.filter((c) => c.result === 'fail').map((c) => c.name), [positiveName], label);
+  }
+});
+
+test('checks/30.json: gelingt die Gegenprobe oder scheitert sie aus anderem Grund, ist sie rot', (t) => {
+  const n = containerNo(counterName);
+  const wrong: Array<[string, Env]> = [
+    ['Schreiben gelingt', { [`EXIT_${n}`]: '0', [`OUT_${n}`]: 'exit_code: 0' }],
+    ['nur schreibgeschütztes Dateisystem', { [`EXIT_${n}`]: '1', [`OUT_${n}`]: "touch: cannot touch '/tmp/sf69-root-eigen/pwuser-probe': Read-only file system" }],
+    ['Messaufbau scheitert', { [`EXIT_${n}`]: '70', [`OUT_${n}`]: `Abbruch der Messung: root kann nicht schreiben. ${denied}` }],
+  ];
+  for (const [label, env] of wrong) {
+    const { f, result } = run30(t, { ...green30(), ...env });
+    assert.equal(result.status, 1, label);
+    const json = readChecks(f.out);
+    assert.deepEqual(json.checks.filter((c) => c.result === 'fail').map((c) => c.name), [counterName], label);
+  }
+});
+
 // Lesbarkeits-Prüfdatei (#51/#62): Job-Image als pwuser lesbar, factory-report aufrufbar.
 const readabilityFile = new URL('../checks/51.json', import.meta.url).pathname;
 type ReadabilityCheck = { name: string; argv?: string[]; expect?: string; exit_code?: number; output_contains?: string; user?: string; builtin?: string };
@@ -572,7 +1078,7 @@ test('Lesbarkeits-Prüfdatei: lesbares Image ist grün, alle Container laufen al
   assert.equal(json!.result, 'pass');
   const creates = result.trace.split('\n').filter((line) => line.startsWith('docker create '));
   assert.equal(creates.length, 3);
-  for (const line of creates) assert.ok(line.includes(' --network none --user pwuser --read-only '), line);
+  for (const line of creates) assert.ok(line.includes(' --network none --user pwuser --cap-drop ALL --read-only '), line);
   assert.deepEqual(json!.checks.filter((c) => !c.builtin).map((c) => c.user), ['pwuser', 'pwuser', 'pwuser']);
 });
 

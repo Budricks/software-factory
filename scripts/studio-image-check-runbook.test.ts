@@ -156,3 +156,57 @@ test('kein Runner-Code und keine Agenten-Anweisung ruft das Studio-Skript auf', 
     .map((line) => `${relative(root, f)}: ${line.trim()}`));
   assert.deepEqual(hits, []);
 });
+
+test('Runbook: Abschnitt root-Profil mit Schalter, Begründung der Capabilities, Zulässigkeit und was nie gepostet wird', () => {
+  const section = runbook.split(/^## /m).find((s) => /^root-Profil/.test(s));
+  assert.ok(section, 'Abschnitt „root-Profil“');
+  assert.match(section!, /--root-profile/);
+  assert.match(section!, /"profile": "root"/);
+  assert.match(section!, /--cap-drop ALL/);
+  assert.match(section!, /SETUID[^.]*SETGID[^.]*setpriv[^.]*pwuser/);
+  assert.match(section!, /KILL[^.]*Arbeiter[^.]*Zeitüberschreitung[^.]*pwuser/);
+  assert.match(section!, /genau/i);
+  assert.match(section!, /gemergt/);
+  assert.match(section!, /Betreiber/);
+  assert.match(section!, /Studio/);
+  assert.match(section!, /Platzhalter/);
+  assert.match(section!, /PLATZHALTER-studio-image-check-kein-schluessel/);
+  for (const item of [/Platzhalter-Kontext/, /Umgebungswerte/, /rohe Logs/i]) assert.match(section!, item);
+  // Der Schalter steht nur im Runbook und im Skript, nie im Runner, Job-Image, Deploy oder in Agenten-Anweisungen.
+  assert.match(runbook, /bash scripts\/studio-image-check\.sh --root-profile/);
+});
+
+test('kein Runner-Code und keine Agenten-Anweisung schaltet das root-Profil ein', () => {
+  const files: string[] = [];
+  const walk = (p: string) => {
+    if (statSync(p).isDirectory()) { for (const e of readdirSync(p)) if (e !== 'node_modules') walk(join(p, e)); }
+    else files.push(p);
+  };
+  for (const p of ['runner', 'image', 'deploy', 'playbooks', 'workflows', '.factory', 'setup.sh']) walk(join(root, p));
+  const hits = files.filter((f) => readFileSync(f, 'utf8').includes('--root-profile')).map((f) => relative(root, f));
+  assert.deepEqual(hits, []);
+});
+
+test('Runbook: Abschnitt zur Prüfdatei beschreibt die Check-Art Testreihe (#70)', () => {
+  const section = runbook.split(/^## /m).find((s) => /^2\. Prüfdatei/.test(s));
+  assert.ok(section, 'Abschnitt „2. Prüfdatei anlegen“');
+  assert.match(section!, /\*\*Testreihe/);
+  for (const needed of ['`test_suite`', '`test_files`', '`tests`', '`pass`', '`fail`', '`skipped`', '`cancelled`', '`todo`', '`exit_code`']) {
+    assert.ok(section!.includes(needed), needed);
+  }
+  assert.match(section!, /vor dem (Redigieren und )?Kürzen/);
+  assert.match(section!, /Zeitüberschreitung/);
+  assert.match(section!, /fehlende Zusammenfassung/);
+  assert.match(section!, /mindestens einem Test/);
+});
+
+test('Runbook: Pflichtsuiten für #30 (Entscheidung A in #49): Ort, tmpfs ohne noexec, Root-Skips namentlich mit Begründung', () => {
+  // image/openai-worker/ im Abbild, image/openai/ im Worker gegen 8c8ad1b mit Commit und Digest im selben Beleg.
+  assert.match(runbook, /image\/openai-worker\/.*im Abbild/);
+  assert.match(runbook, /image\/openai\/.*im Worker.*8c8ad1b/);
+  assert.match(runbook, /sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1/);
+  // Nur Testreihen bekommen /tmp ohne noexec, mit Begründung.
+  assert.match(runbook, /Testreihen.*ohne `noexec`.*ausführbare/s);
+  // Die beiden Root-Skips stehen namentlich und gelten als durch Nachweis 1 abgedeckt.
+  for (const skip of [/phasen\.test\.ts[^\n]*Z\. 48[^\n]*Nachweis 1/, /nachbau-e2e\.test\.ts[^\n]*Z\. 53[^\n]*Nachweis 1/]) assert.match(runbook, skip);
+});
