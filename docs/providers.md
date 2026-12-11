@@ -283,14 +283,27 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
 - Claude: `input_tokens` enthält den Cache **nicht**; die Eingabe ist `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
   (fehlt ein Anteil, ist die Eingabe unbekannt). Reasoning meldet Claude nicht getrennt → `null`. Bei mehreren Claude-Aufrufen
   (Workflow `pocock`) schreibt `image/entrypoint.sh` nach jedem Bau-Schritt (`to-tickets`, `implement-spec`, `implement`, `finish`)
-  eine Schrittzeile (`factory-step`, Funktion `run_step`) und am Ende die Gesamtzeile (`factory-total`). Sie summiert die `usage`-Felder;
-  fehlt ein Feld bei einem Schritt, ist es `null`. Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe
-  den Schrittnamen und die fehlenden Feldnamen (`result` = Schritt ohne Ergebniszeile, `usage`, `usage.<feld>`, `modelUsage`).
-  Ist die Liste nicht leer, ist `usageComplete` `false`, und der Laufbericht (`runs/*.json`) enthält das Feld **`usageGaps`**, z. B.
-  `[{"step": "implement-spec", "missing": ["usage", "modelUsage"]}]`. Inhalte (Ergebnistexte, Prompts) stehen dort nie: Der Runner
+  eine Schrittzeile (`factory-step`, Funktion `run_step`) und am Ende die Gesamtzeile (`factory-total`).
+  - **Je Schritt zählt nur die letzte Ergebniszeile des Aufrufs.** Laufen Hintergrund-Agenten nach, schreibt ein `claude -p`-Aufruf
+    mehrere Ergebniszeilen; `total_cost_usd` und `modelUsage` sind darin kumuliert, `usage` gilt nur für die letzte Runde.
+    Die Summe aller Zeilen wäre eine Mehrfachzählung (Befund an entscheidungs-eingang#165: 123,00 statt 21,30 USD).
+  - **Kosten:** `total_cost_usd` der letzten Zeile je Schritt, summiert über die Schritte. Damit rechnet auch die Kostengrenze.
+  - **Tokens:** je Schritt aus `modelUsage` der letzten Zeile, summiert über alle Modelle (`inputTokens`, `outputTokens`,
+    `cacheReadInputTokens`, `cacheCreationInputTokens`), in der Gesamtzeile als `usage` (`input_tokens` …). `usage` einer Ergebniszeile
+    ist kein Ersatz. Fehlt ein Feld bei einem Schritt, ist es in der Summe `null`.
+  - **`duration_ms`:** Summe der CLI-Angaben je Schritt, also nicht die Wanduhr (siehe Laufbericht unten).
+  - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
+    (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
+    Ist die Liste nicht leer, ist `usageComplete` `false`, und der Laufbericht (`runs/*.json`) enthält das Feld **`usageGaps`**, z. B.
+    `[{"step": "implement-spec", "missing": ["modelUsage"]}]`. Inhalte (Ergebnistexte, Prompts) stehen dort nie: Der Runner
   übernimmt nur bekannte Schritt- und Feldnamen, alles andere wird zu `unbekannt`. In `metrics.jsonl` steht nur `usageComplete`.
   Eine Gesamtzeile ohne `usage` und `modelUsage` (Format älterer Basis-Images, Ursache von #50) ergibt `usage` und `reportedModel` `null`
   und `usageComplete: false`; die gemeldeten Kosten (`costUsd`) bleiben erhalten.
+
+**Dauer.** Der Laufbericht (`runs/*.json`) trennt zwei Werte: `cliDurationMs` ist die vom Anbieter gemeldete Laufzeit (bei Claude
+`duration_ms`, im Pocock-Bau die Summe über die Schritte; ohne Container-Start, Setup und Wartezeit zwischen den Schritten),
+`wallSeconds` ist die Wanduhr des Containers von Start bis Ende (wie `seconds` in `metrics.jsonl`). Die Log-Zeile `job:finished`
+nennt beides gerundet als `cliMinutes` und `wallMinutes`.
 
 **Unbekannt bleibt unbekannt.** Fehlende Werte sind `null`, nie 0. Summen über mehrere Aufrufe oder Läufe eines Auftrags (Wiederaufnahmen)
 bilden die Summe der bekannten Werte und sind mit `complete: false` gekennzeichnet, sobald ein Teil fehlt (dann ist die Summe eine Untergrenze).

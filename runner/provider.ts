@@ -60,8 +60,10 @@ export type UsageGap = { step: string; missing: string[] };
 // Nur bekannte Schritt- und Feldnamen aus der Gesamtzeile des Entrypoints übernehmen: claude.jsonl liegt im Job-Ordner,
 // alles andere (z. B. Ergebnistexte in einer manipulierten Zeile) gelangt so nie in Laufbericht oder Metriken.
 const GAP_STEPS = ["to-tickets", "implement-spec", "implement", "finish"];
-const GAP_FIELDS = ["result", "usage", "usage.input_tokens", "usage.output_tokens", "usage.cache_read_input_tokens",
-  "usage.cache_creation_input_tokens", "modelUsage"];
+// Tokens je Schritt kommen aus modelUsage (Änderungswunsch #50); die usage-Namen stammen aus Gesamtzeilen älterer Stände.
+const GAP_FIELDS = ["result", "modelUsage", "modelUsage.inputTokens", "modelUsage.outputTokens", "modelUsage.cacheReadInputTokens",
+  "modelUsage.cacheCreationInputTokens", "usage", "usage.input_tokens", "usage.output_tokens", "usage.cache_read_input_tokens",
+  "usage.cache_creation_input_tokens"];
 
 function usageGaps(raw: unknown): UsageGap[] | undefined {
   if (!Array.isArray(raw)) return;

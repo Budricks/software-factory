@@ -725,10 +725,12 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.deepEqual(runs, { repo: "a/b", issue: 7, phase: "accept", mode: "new", exitCode: 0, status: "review", problem: null,
     reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
+    // Dauer klar getrennt: Summe der CLI-duration_ms (Anbieter) und Wanduhr des Containers (Start bis Ende)
+    cliDurationMs: 150000, wallSeconds: 300,
     provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
   assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
-    status: "review", problem: null, minutes: 3, turns: 4, costUsd: 0.25 });
+    status: "review", problem: null, cliMinutes: 3, wallMinutes: 5, turns: 4, costUsd: 0.25 });
 });
 
 test("Claude-Lauf: Verbrauch normalisiert, gemeldetes Modell, gemeldete Kosten getrennt von der Schätzung", async () => {
@@ -2308,15 +2310,18 @@ test("Integration: Anbieterwahl läuft am Startpunkt des Planers; eine abgelehnt
 
 const stepUsage = (input: number, output: number) =>
   ({ input_tokens: input, output_tokens: output, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 });
+/** modelUsage einer Ergebniszeile (kumuliert je Aufruf) mit einem Modell, Cache-Werte wie stepUsage */
+const modelUsage = (input: number, output: number, model = "test-claude") =>
+  ({ [model]: { inputTokens: input, outputTokens: output, cacheReadInputTokens: 10, cacheCreationInputTokens: 5, costUSD: 0 } });
 
-/** Echter Entrypoint, Workflow pocock, Bau eines neuen Auftrags: je Claude-Aufruf eine Ergebniszeile aus `steps`. */
-function pocockBuild(steps: object[]) {
+/** Echter Entrypoint, Workflow pocock, Bau eines neuen Auftrags: je Claude-Aufruf die Ergebniszeile(n) aus `steps`. */
+function pocockBuild(steps: (object | object[])[]) {
   const work = tmp();
   const bin = join(work, "bin");
   mkdirSync(bin);
   mkdirSync(join(work, "repo", ".git"), { recursive: true });
   writeFileSync(join(work, "prompt.md"), "Testauftrag");
-  steps.forEach((s, i) => writeFileSync(join(work, `stream-${i + 1}`), JSON.stringify(s) + "\n"));
+  steps.forEach((s, i) => writeFileSync(join(work, `stream-${i + 1}`), [s].flat().map((l) => JSON.stringify(l) + "\n").join("")));
   for (const [name, body] of Object.entries({
     gh: 'case "$1" in api) echo test ;; repo) echo main ;; esac',
     git: "exit 0",
@@ -2335,9 +2340,9 @@ const secretResult = "Ergebnistext-mit-Inhalt-GEHEIM";
 
 test("#53 Pocock-Bau: ein Schritt ohne Verbrauch → usage unbekannt, usageComplete false, Laufbericht nennt Schritt und Feldnamen", async () => {
   const stream = pocockBuild([
-    { type: "result", result: secretResult, num_turns: 2, total_cost_usd: 0.5, usage: stepUsage(100, 20), modelUsage: { "test-claude": {} } },
+    { type: "result", result: secretResult, num_turns: 2, total_cost_usd: 0.5, usage: stepUsage(100, 20), modelUsage: modelUsage(100, 20) },
     { type: "result", result: secretResult, num_turns: 3, total_cost_usd: 0.25 },
-    { type: "result", result: "fertig", num_turns: 1, total_cost_usd: 0.25, usage: stepUsage(50, 10), modelUsage: { "test-claude": {} } },
+    { type: "result", result: "fertig", num_turns: 1, total_cost_usd: 0.25, usage: stepUsage(50, 10), modelUsage: modelUsage(50, 10) },
   ]);
   const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
   assert.equal(r.metric.usage, null);
@@ -2346,14 +2351,14 @@ test("#53 Pocock-Bau: ein Schritt ohne Verbrauch → usage unbekannt, usageCompl
   const runsDir = join(r.dir, "..", "..", "runs");
   const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.equal(report.usageComplete, false);
-  assert.deepEqual(report.usageGaps, [{ step: "implement-spec", missing: ["usage", "modelUsage"] }]);
+  assert.deepEqual(report.usageGaps, [{ step: "implement-spec", missing: ["modelUsage"] }]);
 });
 
 test("#53 Pocock-Bau: alle Schritte melden Verbrauch → usage summiert, Modell gesetzt, usageComplete true, keine Lückenangabe", async () => {
   const stream = pocockBuild([
-    { type: "result", result: "a", num_turns: 2, total_cost_usd: 0.5, usage: stepUsage(100, 20), modelUsage: { "test-claude": {} } },
-    { type: "result", result: "b", num_turns: 3, total_cost_usd: 0.25, usage: stepUsage(200, 30), modelUsage: { "test-claude": {} } },
-    { type: "result", result: "fertig", num_turns: 1, total_cost_usd: 0.25, usage: stepUsage(50, 10), modelUsage: { "test-claude": {} } },
+    { type: "result", result: "a", num_turns: 2, total_cost_usd: 0.5, usage: stepUsage(100, 20), modelUsage: modelUsage(100, 20) },
+    { type: "result", result: "b", num_turns: 3, total_cost_usd: 0.25, usage: stepUsage(200, 30), modelUsage: modelUsage(200, 30) },
+    { type: "result", result: "fertig", num_turns: 1, total_cost_usd: 0.25, usage: stepUsage(50, 10), modelUsage: modelUsage(50, 10) },
   ]);
   const total = JSON.parse(stream.trim().split("\n").at(-1)!);
   assert.deepEqual(total.usageGaps, []);
@@ -2389,13 +2394,13 @@ test("#53 Ursache #50 nachgestellt: alte Gesamtzeile ohne usage/modelUsage → u
 
 test("#53 Lückenangabe enthält nur Schritt- und Feldnamen, nie Ergebnistexte oder andere Inhalte", async () => {
   const stream = pocockBuild([
-    { type: "result", result: secretResult, num_turns: 2, total_cost_usd: 0.5, usage: { input_tokens: 1, output_tokens: secretResult } },
-    { type: "result", result: secretResult, num_turns: 3, modelUsage: { "test-claude": {} } },
+    { type: "result", result: secretResult, num_turns: 2, total_cost_usd: 0.5, modelUsage: { "test-claude": { inputTokens: 1, outputTokens: secretResult } } },
+    { type: "result", result: secretResult, num_turns: 3, usage: stepUsage(1, 1) },
   ]);
   const total = JSON.parse(stream.trim().split("\n").at(-1)!);
   assert.deepEqual(total.usageGaps, [
-    { step: "to-tickets", missing: ["usage.output_tokens", "usage.cache_read_input_tokens", "usage.cache_creation_input_tokens", "modelUsage"] },
-    { step: "implement-spec", missing: ["usage"] },
+    { step: "to-tickets", missing: ["modelUsage.outputTokens", "modelUsage.cacheReadInputTokens", "modelUsage.cacheCreationInputTokens"] },
+    { step: "implement-spec", missing: ["modelUsage"] },
     { step: "finish", missing: ["result"] },
   ]);
   assert.ok(!JSON.stringify(total.usageGaps).includes(secretResult));
@@ -2409,6 +2414,69 @@ test("#53 Lückenangabe enthält nur Schritt- und Feldnamen, nie Ergebnistexte o
   assert.equal(r.metric.usageComplete, false);
   assert.ok(!JSON.stringify(report.usageGaps).includes(secretResult));
   assert.ok(!JSON.stringify(r.metric).includes(secretResult));
+});
+
+test("Änderungswunsch #50: mehrere kumulierte Ergebniszeilen je Aufruf → Kosten und Tokens aus der letzten Zeile je Schritt, keine Doppelzählung", async () => {
+  // Nachbildung (ohne echte Inhalte): Laufen Hintergrund-Agenten nach, schreibt ein Aufruf mehrere Ergebniszeilen.
+  // total_cost_usd und modelUsage sind kumuliert, usage gilt nur für die letzte Runde.
+  const round = (cost: number, cacheRead: number, cumulative: number, extra: Record<string, unknown> = {}) => ({
+    type: "result", subtype: "success", result: "Zwischenstand", num_turns: 3, duration_ms: 60000, total_cost_usd: cost,
+    usage: { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 3 },
+    modelUsage: { "test-claude": { inputTokens: 100, outputTokens: 50, cacheReadInputTokens: cumulative, cacheCreationInputTokens: 20, costUSD: cost } },
+    ...extra });
+  const stream = pocockBuild([
+    // to-tickets: eine Zeile
+    round(1, 500, 500, { duration_ms: 30000 }),
+    // implement-spec: drei kumulierte Zeilen; die letzte gilt (zwei Modelle, Summe über beide)
+    [round(2, 700, 700), round(2, 400, 1100),
+      round(2.5, 300, 1400, { duration_ms: 120000, modelUsage: {
+        "test-claude": { inputTokens: 100, outputTokens: 50, cacheReadInputTokens: 1400, cacheCreationInputTokens: 20, costUSD: 2 },
+        "test-haiku": { inputTokens: 7, outputTokens: 3, cacheReadInputTokens: 0, cacheCreationInputTokens: 1, costUSD: 0.5 } } })],
+    // finish: zwei kumulierte Zeilen
+    [round(0.25, 100, 100), round(0.5, 200, 300, { duration_ms: 90000 })],
+  ]);
+  const total = JSON.parse(stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  // Kosten = letzte Zeile je Schritt (1 + 2,5 + 0,5), nicht die Summe aller Zeilen (1 + 6,5 + 0,75)
+  assert.equal(total.total_cost_usd, 4);
+  // Tokens = modelUsage der letzten Zeile je Schritt, über alle Modelle summiert; usage der letzten Runde zählt nicht
+  assert.deepEqual(total.usage, { input_tokens: 100 + 107 + 100, output_tokens: 50 + 53 + 50,
+    cache_read_input_tokens: 500 + 1400 + 300, cache_creation_input_tokens: 20 + 21 + 20 });
+  assert.deepEqual(Object.keys(total.modelUsage).sort(), ["test-claude", "test-haiku"]);
+  assert.deepEqual(total.usageGaps, []);
+  assert.equal(total.duration_ms, 30000 + 120000 + 90000);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+  assert.equal(r.metric.costUsd, 4);
+  assert.equal(r.metric.usageComplete, true);
+  assert.deepEqual(r.metric.usage, { inputTokens: 307 + 2200 + 61, cachedInputTokens: 2200, cacheWriteTokens: 61, outputTokens: 153,
+    reasoningTokens: null, totalTokens: 307 + 2200 + 61 + 153 });
+});
+
+test("Änderungswunsch #50: Kostengrenze rechnet mit den echten Kosten je Schritt (letzte von mehreren kumulierten Zeilen)", () => {
+  const line = (cost: number) => ({ type: "result", subtype: "success", result: "ok", num_turns: 1, total_cost_usd: cost, modelUsage: modelUsage(10, 1) });
+  const r = budgetRun([{ line: line(0.5), more: [line(1), line(1.5)] }, { line: line(0.25) }, { line: line(0.25) }], { FACTORY_MAX_RUN_COST_USD: "10" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  // 10 − 1,5 (letzte Zeile, nicht 0,5 + 1 + 1,5) − 0,25
+  assert.deepEqual(r.args.map((a) => a[a.indexOf("--max-budget-usd") + 1]), ["10", "8.5", "8.25"]);
+  assert.equal(JSON.parse(r.stream.trim().split("\n").at(-1)!).total_cost_usd, 2);
+});
+
+test("Änderungswunsch #50: usage ohne modelUsage ist kein Ersatz → Lücke sichtbar, usageComplete false", async () => {
+  const stream = pocockBuild([
+    { type: "result", result: "a", num_turns: 2, total_cost_usd: 0.5, modelUsage: modelUsage(100, 20) },
+    { type: "result", result: "b", num_turns: 3, total_cost_usd: 0.25, usage: stepUsage(200, 30) },
+    { type: "result", result: "c", num_turns: 1, total_cost_usd: 0.25, modelUsage: modelUsage(50, 10) },
+  ]);
+  const total = JSON.parse(stream.trim().split("\n").at(-1)!);
+  assert.deepEqual(total.usageGaps, [{ step: "implement-spec", missing: ["modelUsage"] }]);
+  assert.equal(total.usage.input_tokens, null);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+  assert.equal(r.metric.usageComplete, false);
+  assert.equal(r.metric.usage, null);
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir).find((f) => f.endsWith(".json"))!), "utf8"));
+  assert.deepEqual(report.usageGaps, [{ step: "implement-spec", missing: ["modelUsage"] }]);
 });
 
 // ---------- #55: Kostengrenze maxRunCostUsd je Lauf ----------
@@ -2454,14 +2522,14 @@ test("#55 ungültiger Wert: nie als Grenze verwendet, sondern gemeldet", () => {
 });
 
 /** Echter Entrypoint mit gefälschtem claude (protokolliert Argumente je Aufruf) und factory-report (schreibt status.json). */
-function budgetRun(results: { line: object; code?: number }[], env: Record<string, string> = {}) {
+function budgetRun(results: { line: object; more?: object[]; code?: number }[], env: Record<string, string> = {}) {
   const work = tmp();
   const bin = join(work, "bin");
   mkdirSync(bin);
   mkdirSync(join(work, "repo", ".git"), { recursive: true });
   writeFileSync(join(work, "prompt.md"), "Testauftrag");
   results.forEach((s, i) => {
-    writeFileSync(join(work, `stream-${i + 1}`), JSON.stringify(s.line) + "\n");
+    writeFileSync(join(work, `stream-${i + 1}`), [s.line, ...(s.more ?? [])].map((l) => JSON.stringify(l) + "\n").join(""));
     writeFileSync(join(work, `code-${i + 1}`), String(s.code ?? 0));
   });
   for (const [name, body] of Object.entries({
@@ -2486,9 +2554,9 @@ function budgetRun(results: { line: object; code?: number }[], env: Record<strin
   };
 }
 const ok = (cost: number) => ({ line: { type: "result", subtype: "success", result: "ok", num_turns: 1, total_cost_usd: cost,
-  usage: stepUsage(10, 1), modelUsage: { "test-claude": {} } } });
+  usage: stepUsage(10, 1), modelUsage: modelUsage(10, 1) } });
 const cut = (cost: number) => ({ code: 1, line: { type: "result", subtype: "error_max_budget_usd", is_error: true, num_turns: 4, total_cost_usd: cost,
-  usage: stepUsage(10, 1), modelUsage: { "test-claude": {} } } });
+  usage: stepUsage(10, 1), modelUsage: modelUsage(10, 1) } });
 /** claude-Argumente ohne Prompt (der steht direkt hinter -p und kann mehrzeilig sein) */
 const flags = (a: string[]) => a.slice(a.indexOf("--append-system-prompt-file"));
 

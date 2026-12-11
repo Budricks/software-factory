@@ -322,16 +322,20 @@ $(step_text finish)"; CODE=$?
   fi
   budget_question
   # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen, aus den Schrittzeilen (run_step).
-  # Tokens (usage) nur, wenn jeder Schritt sie meldet, sonst null (unbekannt, nie 0); modelUsage: gemeldete Modelle.
+  # Je Schritt zählt nur die letzte Ergebniszeile: Laufen Hintergrund-Agenten nach, schreibt ein Aufruf mehrere Ergebniszeilen,
+  # und total_cost_usd und modelUsage sind darin kumuliert (Summe über alle Zeilen = Mehrfachzählung). usage gilt dagegen nur
+  # für die letzte Runde und ist deshalb kein Ersatz: Tokens kommen je Schritt aus modelUsage der letzten Zeile, über alle Modelle
+  # summiert. Ein Feld ist in der Summe nur gesetzt, wenn jeder Schritt es meldet, sonst null (unbekannt, nie 0).
   # usageGaps: je Schritt ohne vollständige Verbrauchsangabe nur Schrittname und fehlende Feldnamen, nie Inhalte.
+  # duration_ms ist die Summe der CLI-Angaben je Schritt (nicht die Wanduhr; die misst der Runner am Container).
   # Ein Abbruch wegen der Kostengrenze (#55) ist kein Fehler des Laufs: Er endet mit der Rückfrage.
   jq -s -c --arg cut "$BUDGET_STOP" 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
-    def tokens($k): if (.usage | type) == "object" and (.usage[$k] | type) == "number" then .usage[$k] else null end;
-    def missing: if . == null then ["result"] else
-        (if (.usage | type) != "object" then ["usage"]
-         else ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] as $f
-           | [$f[] as $k | select(tokens($k) == null) | "usage." + $k] end)
-        + (if (.modelUsage | type) != "object" or (.modelUsage | length) == 0 then ["modelUsage"] else [] end) end;
+    def models: if (.modelUsage | type) == "object" and (.modelUsage | length) > 0 then [.modelUsage[]] else null end;
+    def tokens($k): models as $m | if $m != null and all($m[]; type == "object" and (.[$k] | type) == "number")
+      then $m | map(.[$k]) | add else null end;
+    def missing: if . == null then ["result"] elif models == null then ["modelUsage"]
+      else ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"] as $f
+        | [$f[] as $k | select(tokens($k) == null) | "modelUsage." + $k] end;
     [.[] | select(.type == "factory-step")] as $steps | [$steps[].reported] as $all
     | [$all[] | select(. != null) | if $cut != "" and .subtype == "error_max_budget_usd" then .is_error = false else . end]
     | {type: "result", subtype: "factory-total",
@@ -339,8 +343,8 @@ $(step_text finish)"; CODE=$?
       duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
       result: (last.result // ""),
       errors: [ .[] | select(.is_error == true) | .result, (if (.errors | type) == "array" then .errors[] else empty end) | strings ],
-      usage: ($all | {input_tokens: total(tokens("input_tokens")), output_tokens: total(tokens("output_tokens")),
-        cache_read_input_tokens: total(tokens("cache_read_input_tokens")), cache_creation_input_tokens: total(tokens("cache_creation_input_tokens"))}),
+      usage: ($all | {input_tokens: total(tokens("inputTokens")), output_tokens: total(tokens("outputTokens")),
+        cache_read_input_tokens: total(tokens("cacheReadInputTokens")), cache_creation_input_tokens: total(tokens("cacheCreationInputTokens"))}),
       modelUsage: (reduce (map(if (.modelUsage | type) == "object" then .modelUsage | keys_unsorted else [] end) | add // [])[] as $m ({}; .[$m] = {})),
       usageGaps: [$steps[] | {step, missing: (.reported | missing)} | select(.missing | length > 0)]}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 else

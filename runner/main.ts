@@ -750,9 +750,14 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     ...(result.errorKind ? { errorKind: result.errorKind } : {}),
   };
 
+  // Dauer klar getrennt: cli = Summe der vom Anbieter gemeldeten duration_ms (ohne Start, Setup, Wartezeit zwischen Schritten),
+  // wall = Wanduhr des Containers von Start bis Ende
+  const wallSecs = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
+  const wallSeconds = Number.isFinite(wallSecs) ? wallSecs : null;
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
-    minutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
+    cliMinutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
+    wallMinutes: wallSeconds === null ? null : Math.round(wallSeconds / 60),
     turns: result.turns, costUsd: result.costUsd,
   });
   // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
@@ -768,7 +773,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
-      turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
+      turns: result.turns, costUsd: result.costUsd, errTail,
+      cliDurationMs: result.durationMs, wallSeconds, ...usageReport,
       // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
       ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
     }, null, 2));
@@ -782,10 +788,9 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     } catch (e) { log("protocol:error", { error: redact(String(e)) }); }
   }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
-  const seconds = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
-    status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
+    status: metricStatus, exitCode: c.exitCode, seconds: wallSeconds,
     // model: das Modell, mit dem der Lauf gestartet wurde (bei Claude festgehalten bzw. bei Altaufträgen das Config-Modell)
     turns: result.turns, costUsd: result.costUsd, model: requestedModel, ...usageReport,
   }) + "\n");
