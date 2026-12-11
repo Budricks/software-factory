@@ -67,6 +67,11 @@ export type Config = {
    */
   pricing?: Pricing;
   /**
+   * Kostengrenze je Lauf eines Claude-Jobs in USD, über alle Claude-Aufrufe des Laufs zusammen (Bau im Workflow pocock: alle Schritte).
+   * Nicht gesetzt = aus (bisheriges Verhalten). Beim Erreichen hält der Lauf an und stellt eine Rückfrage. Beschreibung: docs/hostinger-vps-setup.md
+   */
+  maxRunCostUsd?: number;
+  /**
    * Aufbewahrung der Claude-Protokollkopien in data/runs (runner/protocol.ts): höchstens `maxCount` Kopien, keine älter als
    * `maxAgeDays` Tage. Fehlt ein Wert oder ist er keine positive Zahl: 200 Kopien bzw. 30 Tage.
    */
@@ -127,7 +132,20 @@ export function loadConfig(path = CONFIG_PATH): Config {
     containerMemory: "3g", maxReworks: 2, ...c,
   };
   accessCascade(cfg);
+  const { warning } = runCostLimit(cfg);
+  if (warning) log("config:warning", { message: warning });
   return cfg;
+}
+
+/**
+ * Kostengrenze je Lauf aus der Config (#55). Nicht gesetzt: keine Grenze, keine Warnung.
+ * Alles außer einer positiven, endlichen Zahl wird nie als Grenze verwendet, sondern als Warnung gemeldet (Grenze aus).
+ */
+export function runCostLimit(cfg: Config): { limit: number | null; warning: string | null } {
+  const v: unknown = cfg.maxRunCostUsd;
+  if (v === undefined) return { limit: null, warning: null };
+  if (typeof v === "number" && Number.isFinite(v) && v > 0) return { limit: v, warning: null };
+  return { limit: null, warning: "`maxRunCostUsd` ist keine positive Zahl und wird ignoriert: Die Läufe haben keine Kostengrenze." };
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -603,6 +621,9 @@ export function dockerRunArgs(
   const providerLabel = sel.provider === "claude" ? [] : ["--label", `sf.provider=${sel.provider}`];
   // Der Job erfährt den Anbieter über PROVIDER; fehlt die Variable, ist es Claude (wie bisher)
   const providerEnv = sel.provider === "claude" ? [] : ["-e", `PROVIDER=${sel.provider}`];
+  // Kostengrenze je Lauf (#55), nur für Claude-Läufe; ohne gültige Grenze kein Argument (Lauf wie bisher)
+  const costLimit = runCostLimit(cfg).limit;
+  const costEnv = sel.provider === "claude" && costLimit !== null ? ["-e", `FACTORY_MAX_RUN_COST_USD=${costLimit}`] : [];
   return {
     args: [
       "run", "-d", "--name", name,
@@ -612,7 +633,7 @@ export function dockerRunArgs(
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
-      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv,
+      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv, ...costEnv,
       "-e", "GH_TOKEN", ...p.env.flatMap((e) => ["-e", e]), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
       "-v", `${dir}:/work`, ...scenarioMount,
       job.image,

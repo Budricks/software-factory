@@ -269,6 +269,7 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `model` | `opus` | Modell für alle Agents |
 | `jobTimeoutMinutes` | `90` | Danach wird ein Lauf abgebrochen |
 | `containerMemory` | `3g` | Arbeitsspeicher pro Agent-Container |
+| `maxRunCostUsd` | nicht gesetzt (aus) | Optionale Kostengrenze je Lauf eines Claude-Jobs in USD (positive Zahl, eigener Wert, die Factory schlägt keinen vor). Sie gilt für den ganzen Lauf, beim Bau im Workflow `pocock` für alle Schritte zusammen: Jeder Claude-Aufruf bekommt nur das restliche Budget (`--max-budget-usd`), und ist es aufgebraucht, startet kein weiterer Schritt. Der Lauf hält dann an und stellt eine Rückfrage mit den Kosten bis dahin und Phase bzw. Schritt, nicht „Fehlgeschlagen“ und ohne automatischen Neustart. Verbrauch und Kosten stehen wie sonst in Laufbericht und Metriken. Nicht gesetzt: keine Grenze, Läufe wie bisher. Ein ungültiger Wert (keine positive Zahl) wird nie als Grenze verwendet; der Runner meldet ihn beim Start im Log (`config:warning`), die Läufe haben dann keine Grenze. Die Claude-CLI prüft die Grenze erst nach einem Arbeitsschritt, die Kosten können sie also etwas überschreiten. Wirkt nur mit einem Job-Image, das auf dem aktuellen Basis-Image (`image`) aufbaut |
 | `preview.max` | `1` | Gleichzeitige Vorschauen |
 | `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
 | `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
