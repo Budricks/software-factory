@@ -726,6 +726,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
       status: metricStatus, problem, reported: status,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
+      // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
+      ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats

@@ -197,6 +197,20 @@ run_claude() {
     >> "$WORK_DIR/claude.jsonl" 2>> "$WORK_DIR/claude.err" < /dev/null
 }
 
+# Ein Bau-Schritt (Workflow pocock): ein Claude-Aufruf plus eine Schrittzeile in claude.jsonl.
+# Die Schrittzeile {"type":"factory-step","step":…,"reported":…} trägt die letzte Ergebniszeile dieses Aufrufs
+# (null, wenn der Aufruf keine geliefert hat). Daraus bildet die Gesamtzeile Summen und die Lückenangabe je Schritt.
+run_step() {
+  local step="$1" from code
+  from=$(wc -l < "$WORK_DIR/claude.jsonl")
+  run_claude "$2"; code=$?
+  tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jq -s -c --arg step "$step" \
+    '{type: "factory-step", step: $step, reported: ([.[] | select(.type == "result")] | last)}' \
+    >> "$WORK_DIR/claude.jsonl" 2>/dev/null \
+    || jq -n -c --arg step "$step" '{type: "factory-step", step: $step, reported: null}' >> "$WORK_DIR/claude.jsonl"
+  return $code
+}
+
 # Hat der Agent schon einen Endstand gemeldet (Rückfrage, Fehlschlag …)? Dann keinen weiteren Schritt starten.
 reported_end() {
   local st; st=$(jq -r '.status // empty' "$WORK_DIR/status.json" 2>/dev/null || true)
@@ -218,7 +232,7 @@ if [ "$WORKFLOW" = "pocock" ] && [ "$PHASE" = "build" ]; then
     if [ "${SUBS:-0}" = "0" ]; then
       log "Schritt 1: /to-tickets"
       factory-report architecture "Spec wird in Tickets zerlegt (/to-tickets)" >/dev/null
-      run_claude "/to-tickets $ISSUE_URL
+      run_step to-tickets "/to-tickets $ISSUE_URL
 
 $(step_text to-tickets)
 
@@ -227,7 +241,7 @@ $(cat "$WORK_DIR/prompt.md")"; CODE=$?
     if [ $CODE -eq 0 ] && ! reported_end; then
       log "Schritt 2: /implement-spec"
       factory-report implementing "Tickets werden umgesetzt (/implement-spec)" >/dev/null
-      run_claude "/implement-spec $ISSUE_URL
+      run_step implement-spec "/implement-spec $ISSUE_URL
 
 $(step_text implement-spec)
 
@@ -236,7 +250,7 @@ $(cat "$WORK_DIR/prompt.md")"; CODE=$?
   else
     log "Schritt 2: /implement ($MODE)"
     factory-report implementing "Befunde bzw. Änderungswunsch werden umgesetzt (/implement)" >/dev/null
-    run_claude "/implement $ISSUE_URL
+    run_step implement "/implement $ISSUE_URL
 
 $(step_text implement)
 
@@ -244,21 +258,30 @@ $(cat "$WORK_DIR/prompt.md")"; CODE=$?
   fi
   if [ $CODE -eq 0 ] && ! reported_end; then
     log "Schritt 3: Abschluss"
-    run_claude "$(cat "$WORK_DIR/prompt.md")
+    run_step finish "$(cat "$WORK_DIR/prompt.md")
 
 $(step_text finish)"; CODE=$?
   fi
-  # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen.
-  # Tokens (usage) nur, wenn jeder Aufruf sie meldet, sonst null (unbekannt, nie 0); modelUsage: gemeldete Modelle.
+  # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen, aus den Schrittzeilen (run_step).
+  # Tokens (usage) nur, wenn jeder Schritt sie meldet, sonst null (unbekannt, nie 0); modelUsage: gemeldete Modelle.
+  # usageGaps: je Schritt ohne vollständige Verbrauchsangabe nur Schrittname und fehlende Feldnamen, nie Inhalte.
   jq -s -c 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
-    [.[] | select(.type == "result")] | {type: "result", subtype: "factory-total",
+    def tokens($k): if (.usage | type) == "object" and (.usage[$k] | type) == "number" then .usage[$k] else null end;
+    def missing: if . == null then ["result"] else
+        (if (.usage | type) != "object" then ["usage"]
+         else ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] as $f
+           | [$f[] as $k | select(tokens($k) == null) | "usage." + $k] end)
+        + (if (.modelUsage | type) != "object" or (.modelUsage | length) == 0 then ["modelUsage"] else [] end) end;
+    [.[] | select(.type == "factory-step")] as $steps | [$steps[].reported] as $all | [$all[] | select(. != null)]
+    | {type: "result", subtype: "factory-total",
       is_error: (map(.is_error // false) | any), num_turns: (map(.num_turns // 0) | add // 0),
       duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
       result: (last.result // ""),
       errors: [ .[] | select(.is_error == true) | .result, (if (.errors | type) == "array" then .errors[] else empty end) | strings ],
-      usage: {input_tokens: total(.usage.input_tokens), output_tokens: total(.usage.output_tokens),
-        cache_read_input_tokens: total(.usage.cache_read_input_tokens), cache_creation_input_tokens: total(.usage.cache_creation_input_tokens)},
-      modelUsage: (reduce (map(.modelUsage // {} | keys_unsorted) | add // [])[] as $m ({}; .[$m] = {}))}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
+      usage: ($all | {input_tokens: total(tokens("input_tokens")), output_tokens: total(tokens("output_tokens")),
+        cache_read_input_tokens: total(tokens("cache_read_input_tokens")), cache_creation_input_tokens: total(tokens("cache_creation_input_tokens"))}),
+      modelUsage: (reduce (map(if (.modelUsage | type) == "object" then .modelUsage | keys_unsorted else [] end) | add // [])[] as $m ({}; .[$m] = {})),
+      usageGaps: [$steps[] | {step, missing: (.reported | missing)} | select(.missing | length > 0)]}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 else
   log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
   run_claude "$(cat "$WORK_DIR/prompt.md")"; CODE=$?
