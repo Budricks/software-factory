@@ -10,13 +10,14 @@ import {
 import { join } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
-import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
+import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
+import { keepProtocol, protocolRetention } from "./protocol.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
@@ -65,6 +66,11 @@ export type Config = {
    * Fehlt sie oder das Modell, bleibt die Schätzung unbekannt. Beschreibung: docs/providers.md (Verbrauchsausweis)
    */
   pricing?: Pricing;
+  /**
+   * Aufbewahrung der Claude-Protokollkopien in data/runs (runner/protocol.ts): höchstens `maxCount` Kopien, keine älter als
+   * `maxAgeDays` Tage. Fehlt ein Wert oder ist er keine positive Zahl: 200 Kopien bzw. 30 Tage.
+   */
+  protocolRetention?: { maxCount?: number; maxAgeDays?: number };
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -653,6 +659,19 @@ async function checkGuardsAfterRun(cfg: Config, c: Container): Promise<string | 
   }
 }
 
+/** Zugangswerte, die der Runner kennt (GitHub-Token, Claude-Zugang, OpenAI-Schlüssel, Kaskadenzugänge): werden in Protokollkopien geschwärzt. */
+async function knownSecrets(cfg: Config): Promise<string[]> {
+  const values = ["GH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    .map((k) => process.env[k] ?? "");
+  try { values.push((await gh(["auth", "token"])).trim()); } catch {}
+  const openaiKey = readOpenaiKey(cfg);
+  if ("key" in openaiKey) values.push(openaiKey.key);
+  let cascade: AccessEntry[] | undefined;
+  try { cascade = accessCascade(cfg); } catch {}
+  for (const e of cascade ?? []) values.push((readJobFile(e.keyFile ?? e.oauthTokenFile, 64_000) ?? "").split(/\r?\n/)[0]);
+  return values.filter((v) => v.trim());
+}
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
@@ -718,16 +737,25 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const privateFailure = !!c.accessId && !ended;
   const errTail = privateFailure ? "" : redact(result.errTail);
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
+  const runsDir = join(cfg.dataDir, "runs");
+  const runBase = `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}`;
   try {
-    const runsDir = join(cfg.dataDir, "runs");
     mkdirSync(runsDir, { recursive: true });
-    writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
+    writeFileSync(join(runsDir, `${runBase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
+  // Claude-Protokoll neben dem Laufbericht aufbewahren (geschwärzt, 0600, begrenzt). Fehler hier ändern die Auswertung nicht.
+  // Wie die Fehlertexte bleibt das Protokoll eines gescheiterten Kaskadenlaufs nur im Job (kann fremde Zugangswerte spiegeln).
+  if (provider.id === "claude" && !privateFailure) {
+    try {
+      const copy = keepProtocol({ jobDir: dir, runsDir, base: runBase, secrets: await knownSecrets(cfg), retention: protocolRetention(cfg.protocolRetention) });
+      if (copy) log("protocol:kept", { repo: c.repo, issue: c.issue, phase: c.phase });
+    } catch (e) { log("protocol:error", { error: redact(String(e)) }); }
+  }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
   const seconds = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({

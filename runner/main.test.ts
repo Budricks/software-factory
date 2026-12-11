@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -794,6 +794,104 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- Aufbewahrung des Claude-Protokolls (#54) ----------
+
+const protocols = (dataDir: string) => {
+  const runs = join(dataDir, "runs");
+  return existsSync(runs) ? readdirSync(runs).filter((f) => f.endsWith(".protokoll.jsonl")).sort().map((f) => join(runs, f)) : [];
+};
+const finishIn = (config: Config, phase: "check" | "build" | "accept", files: Record<string, string>, container: Record<string, unknown> = {}) => {
+  const dir = join(config.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  for (const f of ["claude.jsonl", "openai-result.json", "status.json"]) rmSync(join(dir, f), { force: true });
+  for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
+  return finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 0, ...container });
+};
+const quiet = async <T>(fn: () => Promise<T>) => {
+  const orig = console.log;
+  const logs: string[] = [];
+  console.log = (s: string) => logs.push(String(s));
+  try { await fn(); } finally { console.log = orig; }
+  return logs;
+};
+
+test("Protokoll: zwei Läufe desselben Issues ergeben zwei Kopien in data/runs (0600), die erste bleibt unverändert", async () => {
+  const config = cfg();
+  await quiet(() => finishIn(config, "check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ result: "Prüfung fertig" }) }));
+  const [first] = protocols(config.dataDir);
+  assert.ok(first, "Kopie nach dem ersten Lauf");
+  const firstContent = readFileSync(first, "utf8");
+  assert.match(firstContent, /Prüfung fertig/);
+  assert.equal(statSync(first).mode & 0o777, 0o600);
+  await new Promise((r) => setTimeout(r, 5));
+  await quiet(() => finishIn(config, "check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ result: "zweite Prüfung" }) }));
+  const both = protocols(config.dataDir);
+  assert.equal(both.length, 2);
+  assert.equal(readFileSync(first, "utf8"), firstContent);
+  assert.match(readFileSync(both.find((f) => f !== first)!, "utf8"), /zweite Prüfung/);
+  for (const f of both) assert.equal(statSync(f).mode & 0o777, 0o600);
+  // Laufberichte bleiben daneben bestehen
+  assert.equal(readdirSync(join(config.dataDir, "runs")).filter((f) => /__a__b__7__check\.json$/.test(f)).length, 2);
+});
+
+test("Protokoll: bekannte Zugangswerte des Runners (Umgebung, gh, OpenAI-Datei, Kaskade) und Token-Muster sind geschwärzt", async (t) => {
+  const fake = { oauth: "FAKE-oauth-0123456789", gh: "FAKE-gh-auth-0123456789", openai: "FAKE-openai-0123456789", cascade: 'FAKE-kaskade-"zitat"-0123' };
+  const dataDir = tmp();
+  const file = (name: string, v: string) => { const f = join(dataDir, name); writeFileSync(f, v + "\n", { mode: 0o600 }); return f; };
+  const config = cfg({ dataDir, openaiKeyFile: file("openai.key", fake.openai),
+    access: { cascade: [{ id: "k1", provider: "claude", keyFile: file("k1.key", fake.cascade) }] } });
+  const prev = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = fake.oauth;
+  respond = (cmd) => cmd[0] === "gh" && cmd[1] === "auth" ? { out: fake.gh + "\n" } : undefined;
+  t.after(() => { respond = null; if (prev === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = prev; });
+  const jsonl = [
+    JSON.stringify({ type: "assistant", text: `${fake.oauth} ${fake.gh} ${fake.openai} ${fake.cascade}` }),
+    JSON.stringify({ type: "tool", text: "ghp_FAKEFAKEFAKEFAKEFAKE12345 sk-ant-api03-FAKEFAKE sk-proj-FAKEFAKEFAKE" }),
+    result({ result: "fertig" }),
+  ].join("\n");
+  await quiet(() => finishIn(config, "check", { "status.json": '{"status":"approved"}', "claude.jsonl": jsonl }, { accessId: "k1" }));
+  const [copy] = protocols(dataDir);
+  assert.ok(copy);
+  const text = readFileSync(copy, "utf8");
+  assert.ok(text.includes(JSON.stringify(fake.cascade).slice(1, -1)) === false, "JSON-maskierter Kaskadenwert");
+  for (const v of [...Object.values(fake), "FAKEFAKE"]) assert.ok(!text.includes(v), `Wert in der Kopie: ${v}`);
+  assert.match(text, /Zugangsdaten entfernt/);
+});
+
+test("Protokoll: fehlt claude.jsonl oder ist es ein OpenAI-Lauf, gibt es keine Kopie und die Auswertung bleibt gleich", async () => {
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}' });
+  assert.equal(r.metric.status, "approved");
+  assert.deepEqual(protocols(join(r.dir, "..", "..")), []);
+  const o = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": result(), "openai-result.json": JSON.stringify({ isError: false, resultText: "ok" }) },
+    0, undefined, { container: { provider: "openai", model: "m1" }, config: { openai: { models: ["m1"], defaultModel: "m1" } } });
+  assert.equal(o.metric.provider, "openai");
+  assert.deepEqual(protocols(join(o.dir, "..", "..")), [], "kein veraltetes Claude-Protokoll aus einem OpenAI-Lauf");
+});
+
+test("Protokoll: schlägt das Ablegen fehl, läuft die Auswertung unverändert weiter", async () => {
+  const config = cfg();
+  Object.defineProperty(config, "protocolRetention", { get() { throw new Error("Ablage kaputt (Test)"); } });
+  const logs = await quiet(() => finishIn(config, "check", { "status.json": '{"status":"approved"}', "claude.jsonl": result() }));
+  assert.ok(logs.some((l) => JSON.parse(l).event === "protocol:error"));
+  const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
+  assert.equal(metric.status, "approved");
+  assert.equal(readdirSync(join(config.dataDir, "runs")).filter((f) => f.endsWith(".json")).length, 1);
+  assert.deepEqual(protocols(config.dataDir), []);
+});
+
+test("Protokoll: Begrenzung aus der Config entfernt nur alte Protokollkopien, keine Laufberichte", async () => {
+  const config = cfg({ protocolRetention: { maxCount: 1 } });
+  for (let i = 0; i < 3; i++) {
+    await quiet(() => finishIn(config, "build", { "status.json": '{"status":"failed"}', "claude.jsonl": result({ result: `Lauf ${i}` }) }));
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const kept = protocols(config.dataDir);
+  assert.equal(kept.length, 1);
+  assert.match(readFileSync(kept[0], "utf8"), /Lauf 2/);
+  assert.equal(readdirSync(join(config.dataDir, "runs")).filter((f) => f.endsWith(".json")).length, 3);
 });
 
 // ---------- Netz-Vorabprüfung (Docker und GitHub simuliert) ----------
