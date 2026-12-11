@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "name": "nichts-unlesbar-fuer-pwuser",
+      "user": "pwuser",
+      "argv": [
+        "/bin/bash",
+        "-c",
+        "bad=$(LC_ALL=C find \"$@\" \\( ! -readable -o -type d ! -executable \\) -print 2>&1); rc=$?; if [ \"$rc\" -ne 0 ] || [ -n \"$bad\" ]; then printf 'Unlesbar für Nutzer %s:\\n%s\\n' \"$(id -un)\" \"$bad\"; exit 1; fi; echo \"Alles lesbar für Nutzer $(id -un) unter: $*\"",
+        "lesbarkeit",
+        "/factory",
+        "/usr/local/bin"
+      ],
+      "output_contains": "Alles lesbar für Nutzer pwuser",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "factory-report-unbekannter-stand",
+      "user": "pwuser",
+      "argv": [
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "HOME=/tmp",
+        "LC_ALL=C",
+        "/usr/local/bin/factory-report",
+        "unbekannt",
+        "Lesbarkeitsprobe ohne Netz und ohne gh-Zugang"
+      ],
+      "exit_code": 2,
+      "output_contains": "Unbekannter Stand"
+    },
+    {
+      "name": "lesbarkeitsprobe-erkennt-unlesbares",
+      "user": "pwuser",
+      "argv": [
+        "/bin/bash",
+        "-c",
+        "bad=$(LC_ALL=C find \"$@\" \\( ! -readable -o -type d ! -executable \\) -print 2>&1); rc=$?; if [ \"$rc\" -ne 0 ] || [ -n \"$bad\" ]; then printf 'Unlesbar für Nutzer %s:\\n%s\\n' \"$(id -un)\" \"$bad\"; exit 1; fi; echo \"Alles lesbar für Nutzer $(id -un) unter: $*\"",
+        "lesbarkeit",
+        "/etc/shadow"
+      ],
+      "expect": "fail",
+      "exit_code": 1,
+      "output_contains": "Unlesbar für Nutzer pwuser"
+    },
+    {
+      "name": "falscher-digest",
+      "builtin": "wrong-digest"
+    }
+  ]
+}
