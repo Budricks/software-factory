@@ -20,14 +20,43 @@ export type BuildPlan = { dockerfile: string; buildArgs: Record<string, string>;
 /** Eine Dockerfile-Anweisung über ihre Zeilen (Fortsetzungszeilen und Heredocs eingeschlossen). */
 type Instruction = { keyword: string; args: string; first: number; last: number };
 
-/** Zerlegt ein Dockerfile in Anweisungen: Parser-Direktiven, Kommentare, Fortsetzungszeilen und Heredocs beachtet. */
-function instructions(lines: string[]): Instruction[] {
+/** Parser-Direktiven, die Docker kennt. Eine andere `# x=y`-Zeile ist ein Kommentar und beendet die Direktiven. */
+const DIRECTIVES = ["syntax", "escape", "check"];
+
+/**
+ * Ende-Markierungen der Heredocs (`<<EOF`, `<<-"EOF"`) in den Argumenten einer Anweisung. `<<` in Anführungszeichen
+ * und `<<<` (Here-String der Shell) zählen nicht.
+ */
+function heredocWords(args: string): string[] {
+  const words: string[] = [];
+  let quote = "";
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i];
+    if (quote) {
+      if (c === "\\" && quote === '"') i++;
+      else if (c === quote) quote = "";
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (args.startsWith("<<<", i)) { i += 2; continue; }
+    const m = /^<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(args.slice(i));
+    if (m) { words.push(m[2]); i += m[0].length - 1; }
+  }
+  return words;
+}
+
+/**
+ * Zerlegt ein Dockerfile in Anweisungen: Parser-Direktiven, Kommentare, Fortsetzungszeilen und Heredocs beachtet.
+ * Ein Heredoc ohne Ende-Markierung ist unlesbar: `unreadable` liefert dann den Grund.
+ */
+function instructions(lines: string[], unreadable: (reason: string) => Error): Instruction[] {
   let escape = "\\";
   let i = 0;
-  // Parser-Direktiven (`# syntax=…`, `# escape=…`) stehen nur ganz oben, vor jeder anderen Zeile
+  // Parser-Direktiven (`# syntax=…`, `# escape=…`) stehen nur ganz oben. Wie bei Docker endet der Block an der ersten
+  // anderen Zeile, auch an einem Kommentar, einer Leerzeile oder einer unbekannten Direktive.
   for (; i < lines.length; i++) {
     const m = /^\s*#\s*([a-zA-Z]+)\s*=\s*(\S+)\s*$/.exec(lines[i]);
-    if (!m) break;
+    if (!m || !DIRECTIVES.includes(m[1].toLowerCase())) break;
     if (m[1].toLowerCase() === "escape") escape = m[2];
   }
   const skippable = (line: string) => /^\s*(#|$)/.test(line);
@@ -50,18 +79,19 @@ function instructions(lines: string[]): Instruction[] {
     const args = m[2].trim();
     // Heredocs (`RUN <<EOF … EOF`): deren Inhalt ist keine Anweisung, auch wenn dort „FROM“ steht
     if (["RUN", "COPY", "ADD"].includes(keyword)) {
-      for (const h of args.matchAll(/<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/g)) {
-        while (i < lines.length && lines[i].trim() !== h[2]) i++;
+      for (const word of heredocWords(args)) {
+        while (i < lines.length && lines[i].trim() !== word) i++;
+        if (i >= lines.length) throw unreadable(`hat ein Heredoc ohne Ende-Markierung "${word}" (Zeile ${first + 1})`);
         i++;
       }
     }
-    result.push({ keyword, args, first, last: Math.min(i, lines.length) - 1 });
+    result.push({ keyword, args, first, last: i - 1 });
   }
   return result;
 }
 
 /** Fehler, wenn das Projekt-Dockerfile nicht eindeutig auf das Basis-Image gebracht werden kann. */
-function rejected(repo: string, reason: string): Error {
+function rejectionError(repo: string, reason: string): Error {
   return new Error(`Projekt-Image für ${repo} abgelehnt: .factory/Dockerfile ${reason}. ` +
     `Erwartet wird ein einstufiges Dockerfile, das mit "ARG BASE" und danach "FROM $BASE" beginnt ` +
     `(der Runner setzt BASE auf das konfigurierte Basis-Image). Es wurde nichts gebaut, der Job startet nicht.`);
@@ -69,27 +99,28 @@ function rejected(repo: string, reason: string): Error {
 
 /**
  * Bereitet den Bau eines Projekt-Images vor (rein, ohne Docker). Die Basis kommt als Build-Argument BASE.
- * - `ARG BASE` vor `FROM $BASE` / `FROM ${BASE}`: unverändert.
+ * - `ARG BASE` vor `FROM $BASE` / `FROM ${BASE}` / `FROM ${BASE:-…}`: unverändert. (`${BASE:+…}` liefert bei gesetztem
+ *   BASE den Ersatzwert, zählt also als festes Image.)
  * - Genau ein `FROM` mit anderem Image (einstufig): wird auf `base` umgeschrieben, `replaced` nennt das alte Image.
  * - Mehrere `FROM`, kein `FROM` oder unlesbar: Fehler mit klarer Meldung, kein Bau.
  */
 export function prepareBuild(repo: string, dockerfile: string, base: string): BuildPlan {
   const buildArgs = { BASE: base };
-  if (dockerfile.includes("\0") || dockerfile.includes("\uFFFD")) throw rejected(repo, "ist keine lesbare Textdatei");
+  if (dockerfile.includes("\0")) throw rejectionError(repo, "ist keine lesbare Textdatei");
   const lines = dockerfile.split("\n");
-  const all = instructions(lines.map((l) => l.replace(/\r$/, "")));
+  const all = instructions(lines.map((l) => l.replace(/\r$/, "")), (reason) => rejectionError(repo, reason));
   const froms = all.filter((x) => x.keyword === "FROM");
-  if (froms.length === 0) throw rejected(repo, "hat keine FROM-Zeile");
-  if (froms.length > 1) throw rejected(repo, `hat ${froms.length} FROM-Zeilen (mehrstufig)`);
+  if (froms.length === 0) throw rejectionError(repo, "hat keine FROM-Zeile");
+  if (froms.length > 1) throw rejectionError(repo, `hat ${froms.length} FROM-Zeilen (mehrstufig)`);
   const from = froms[0];
   const words = from.args.split(/\s+/).filter((w) => w && !w.startsWith("--"));
   const [image, as, stage] = words;
   const stageOk = words.length === 1 || (words.length === 3 && as.toLowerCase() === "as");
-  if (!image || !stageOk) throw rejected(repo, `hat eine nicht lesbare FROM-Zeile ("FROM ${from.args}")`);
+  if (!image || !stageOk) throw rejectionError(repo, `hat eine nicht lesbare FROM-Zeile ("FROM ${from.args}")`);
 
   const argBase = all.slice(0, all.indexOf(from))
     .some((x) => x.keyword === "ARG" && x.args.split(/\s+/).some((a) => a.split("=")[0] === "BASE"));
-  if (argBase && /^\$(BASE|\{BASE(:[-+][^}]*)?\})$/.test(image)) return { dockerfile, buildArgs };
+  if (argBase && /^\$(BASE|\{BASE(:-[^}]*)?\})$/.test(image)) return { dockerfile, buildArgs };
 
   // Festes (oder ohne ARG BASE nicht gesetztes) Basis-Image: die FROM-Anweisung durch die Basis ersetzen.
   // --platform entfällt: Die Plattform ist die des konfigurierten Basis-Images.
@@ -99,9 +130,15 @@ export function prepareBuild(repo: string, dockerfile: string, base: string): Bu
   return { dockerfile: rewritten, buildArgs, replaced: image };
 }
 
-/** Tag eines Projekt-Images: gebunden an Repo, Dockerfile-SHA und Basis-ID. */
+/**
+ * Kennung des Bauverfahrens im Tag. Tags ohne sie stammen vom alten Bau (ohne BASE, auf beliebigem FROM) und werden
+ * nie wiederverwendet. Ändert sich das Bauverfahren erneut so, dass alte Images falsch wären: hochzählen.
+ */
+const BUILD_SCHEME = "b2";
+
+/** Tag eines Projekt-Images: gebunden an Repo, Dockerfile-SHA, Basis-ID und Bauverfahren. */
 export function projectTag(repo: string, dockerfileSha: string, baseId: string): string {
-  return `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${dockerfileSha.slice(0, 12)}-${shortId(baseId)}`;
+  return `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${dockerfileSha.slice(0, 12)}-${shortId(baseId)}-${BUILD_SCHEME}`;
 }
 
 /** Die ersten 12 Zeichen einer Image-ID, ohne `sha256:`. */
@@ -113,19 +150,45 @@ const shortId = (id: string) => id.replace("sha256:", "").slice(0, 12);
  */
 export const baseRef = (baseId: string) => `sf-base:${shortId(baseId)}`;
 
+/** Inhalt der .factory/Dockerfile laut GitHub-API, oder null, wenn das Repo keine hat (404). */
+async function fetchDockerfile(repo: string, io: ImageIo): Promise<{ sha: string; text: string } | null> {
+  let raw: string;
+  try {
+    raw = await io.gh(["api", `repos/${repo}/contents/.factory/Dockerfile`]);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (/\(HTTP 404\)/.test(message)) return null;
+    throw new Error(`Projekt-Image für ${repo}: .factory/Dockerfile konnte nicht von GitHub gelesen werden (${message}). ` +
+      `Der Job startet nicht und wird später erneut versucht.`);
+  }
+  const file = JSON.parse(raw) as { sha: string; content?: string; encoding?: string; size?: number };
+  // Dateien über 1 MB liefert die API ohne Inhalt (encoding "none")
+  if (file.encoding === "none" || typeof file.content !== "string") {
+    throw rejectionError(repo, `ist zu groß, die GitHub-API liefert keinen Inhalt (${file.size ?? "?"} Bytes, Grenze 1 MB)`);
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(file.content, "base64"));
+  } catch {
+    throw rejectionError(repo, "ist keine lesbare Textdatei (kein gültiges UTF-8)");
+  }
+  return { sha: file.sha, text };
+}
+
 /**
  * Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein auf dem konfigurierten
- * Basis-Image aufbauendes eigenes. Existiert der Tag schon, wird nicht neu gebaut.
+ * Basis-Image aufbauendes eigenes. Die Datei wird immer zuerst geprüft; existiert der Tag danach schon, wird nicht
+ * neu gebaut.
  */
 export async function projectImage(cfg: { image: string; dataDir: string }, repo: string, io: ImageIo): Promise<string> {
-  let file: { sha: string; content: string };
-  try { file = JSON.parse(await io.gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); } catch { return cfg.image; }
+  const file = await fetchDockerfile(repo, io);
+  if (!file) return cfg.image;
   const baseId = (await io.docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim();
+  const base = baseRef(baseId);
+  const plan = prepareBuild(repo, file.text, base);
   const tag = projectTag(repo, file.sha, baseId);
   const exists = await io.docker(["image", "inspect", tag]).then(() => true).catch(() => false);
   if (exists) return tag;
-  const base = baseRef(baseId);
-  const plan = prepareBuild(repo, Buffer.from(file.content ?? "", "base64").toString("utf8"), base);
   if (plan.replaced) {
     io.log("image:from-ersetzt", {
       repo, alt: plan.replaced, basis: `${cfg.image} (${base})`,

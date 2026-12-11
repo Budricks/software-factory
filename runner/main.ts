@@ -494,7 +494,10 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
   ].join("\n");
 }
 
-/** Job-Image für ein Repo (runner/image.ts), mit den echten Docker- und GitHub-Aufrufen. */
+/**
+ * Job-Image für ein Repo (runner/image.ts), mit den echten Docker- und GitHub-Aufrufen. `gh` ist umhüllt, damit nur die
+ * Argumente durchgehen (kein stdin). Eine fehlende Datei meldet `run` als Fehler mit "(HTTP 404)".
+ */
 const imageFor = (cfg: Config, repo: string) => projectImage(cfg, repo, { gh: (args) => gh(args), docker, log });
 
 /**

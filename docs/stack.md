@@ -10,7 +10,8 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
   - `runner/provider.ts`: Anbietervertrag (siehe [providers.md](providers.md)), Adapter für Claude und OpenAI
   - `runner/selection.ts`: Anbieterwahl je Auftrag; `runner/pause.ts`: Pause bei Budgetfehlern; `runner/usage.ts`: Verbrauch und Kostenschätzung
   - `runner/guard.ts`: Prüftore für OpenAI-Läufe; `runner/limits.ts`: Grenzen eines OpenAI-Laufs aus der Config
-  - `runner/image.ts`: Job-Image je Repo (Projekt-Image aus `.factory/Dockerfile` auf dem Basis-Image, Build-Argument `BASE`)
+  - `runner/image.ts`: Job-Image je Repo: liest `.factory/Dockerfile`, prüft/ersetzt das `FROM` und baut das Projekt-Image
+    auf dem Basis-Image (Build-Argument `BASE`, siehe [projekt-image.md](projekt-image.md)); Docker/GitHub kommen als `ImageIo` von außen
   - `runner/jobfile.ts`: sicheres Lesen aus Job-Ordnern (keine Symlinks, keine Pipes)
 - **Job-Image** (`image/`): Docker-Image auf Basis von `mcr.microsoft.com/playwright` mit Claude Code, GitHub CLI, git, jq, Node und Chromium.
   Einstieg und Hilfsbefehle sind **Bash** (`image/entrypoint.sh`, `image/improve.sh`, `image/preview.sh`, `image/bin/factory-*`).
@@ -24,7 +25,8 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
 
 - TypeScript nur „erasable“ (keine `enum`, keine Parameter-Properties, keine `namespace`), Importe mit `.ts`-Endung.
   So laufen dieselben Dateien unter Bun und unter `node` mit Type-Stripping.
-- Keine neuen Abhängigkeiten. Docker und `gh` werden in Tests gefälscht (globales `Bun.spawn` im Test), nie echt aufgerufen.
+- Keine neuen Abhängigkeiten. Docker und `gh` werden in Tests gefälscht, nie echt aufgerufen: in `runner/main.test.ts` über ein
+  globales `Bun.spawn`, für die Image-Logik (`runner/image.ts`) über die übergebenen Aufrufe (`ImageIo`).
 - Sprache von Doku, Kommentaren und Meldungen: Deutsch.
 
 ## Prüfen

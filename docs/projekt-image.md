@@ -2,17 +2,18 @@
 
 Hat ein Projekt eine `.factory/Dockerfile`, baut der Runner daraus ein eigenes Job-Image. Es baut auf dem konfigurierten Basis-Image auf (`image` in `factory.config.json`, Standard `software-factory-job:latest`).
 
-> Stand: Das hier beschriebene Verhalten wird parallel in den Tickets zu #52 umgesetzt. Bis zu deren Merge und Rollout gilt noch der alte Bau ohne `--build-arg BASE`.
+> Stand: Das hier beschriebene Verhalten gilt ab dem Rollout der Änderung zu #52. Davor gebaute Projekt-Images werden nicht weiterverwendet (siehe Rollout-Hinweis).
 
 ## So baut der Runner
 
-- Der Runner ermittelt die tatsächliche Image-ID des konfigurierten Basis-Images und gibt ihr vor dem Bau einen eigenen lokalen Tag: `docker tag <Image-ID> sf-base:<base-id12>`. Gebaut wird mit `docker build --build-arg BASE=sf-base:<base-id12>`. So hängt der Bau an genau dieser ID, nicht an einem Namen, der inzwischen woandershin zeigen kann. (Die rohe ID `sha256:…` direkt als `BASE` nimmt BuildKit nicht zuverlässig an.)
-- **Empfohlene Form:** `ARG BASE` und `FROM $BASE` (oder `FROM ${BASE}`). Diese Datei wird unverändert gebaut.
+- Der Runner ermittelt die tatsächliche Image-ID des konfigurierten Basis-Images und gibt ihr vor dem Bau einen eigenen lokalen Tag: `docker tag <Image-ID> sf-base:<base-id12>`. Gebaut wird mit `docker build --build-arg BASE=sf-base:<base-id12>`: `BASE` ist also dieser lokale Tag, festgelegt auf die geprüfte ID, nicht der Name aus der Config. So hängt der Bau an genau dieser ID, nicht an einem Namen, der inzwischen woandershin zeigen kann. (Die rohe ID `sha256:…` direkt als `BASE` nimmt BuildKit nicht zuverlässig an.)
+- **Empfohlene Form:** `ARG BASE` und `FROM $BASE` (oder `FROM ${BASE}`, `FROM ${BASE:-…}`). Diese Datei wird unverändert gebaut. `FROM ${BASE:+…}` gilt dagegen als festes Image (bei gesetztem `BASE` nimmt Docker den Ersatzwert) und wird wie unten ersetzt.
 - **Ein festes `FROM`** (genau eine Stufe, genau ein `FROM <name>`, z. B. `FROM software-factory-job:latest` oder `FROM node:20`): Der Runner ersetzt es vor dem Bau durch `FROM sf-base:<base-id12>` und schreibt dazu die Meldung `image:from-ersetzt` ins Runner-Log (Repo, alter Name, neue Basis, Hinweis auf `ARG BASE` / `FROM $BASE`). Ein Stufenname (`AS app`) bleibt erhalten, `--platform` entfällt (es gilt die Plattform des Basis-Images). Ebenso ersetzt wird `FROM $BASE` ohne vorheriges `ARG BASE`. Das ist ein Übergang, keine Dauerlösung: bitte auf `ARG BASE` umstellen.
-- **Abgelehnt** werden mehrstufige Dockerfiles (mehr als ein `FROM`), Dateien ohne `FROM` und nicht lesbare Dateien (z. B. `FROM` ohne Image, Binärinhalt). Die Meldung nennt Repo, Grund und die erwartete Form; es wird nichts gebaut, der Job startet nicht (Runner-Log `job:start-failed`, bei der Vorschau `preview:error`).
-- Kommentare, Parser-Direktiven (`# syntax=…`, `# escape=…`), Fortsetzungszeilen, Heredocs und kleingeschriebenes `from` werden beim Lesen beachtet; außer der `FROM`-Anweisung bleibt die Datei Zeichen für Zeichen gleich.
-- **Tag:** `sf-job-<repo>:<dockerfile-sha12>-<base-id12>`. `<repo>` ist `owner/name` in Kleinbuchstaben mit `-` statt Sonderzeichen (z. B. `budricks-hausverwaltung`), `<dockerfile-sha12>` die ersten 12 Zeichen des Git-Blob-SHA der Datei, `<base-id12>` die ersten 12 Zeichen der Basis-Image-ID (ohne `sha256:`).
-- Gibt es den Tag schon, wird nicht neu gebaut. Neu gebaut wird also nur, wenn sich die Dockerfile oder das Basis-Image ändert.
+- **Abgelehnt** werden mehrstufige Dockerfiles (mehr als ein `FROM`), Dateien ohne `FROM`, nicht lesbare Dateien (z. B. `FROM` ohne Image, Binärinhalt, kein gültiges UTF-8, Heredoc ohne Ende-Markierung) und Dateien über 1 MB (die GitHub-API liefert dann keinen Inhalt). Geprüft wird bei jedem Lauf, auch wenn das Image schon gebaut ist. Die Meldung nennt Repo, Grund und die erwartete Form; es wird nichts gebaut, der Job startet nicht (Runner-Log `job:start-failed`, bei der Vorschau `preview:error`).
+- Kommentare, Parser-Direktiven (`# syntax=…`, `# escape=…`, `# check=…`; wie bei Docker nur bis zur ersten anderen Zeile), Fortsetzungszeilen, Heredocs (`<<` in Anführungszeichen zählt nicht) und kleingeschriebenes `from` werden beim Lesen beachtet; außer der `FROM`-Anweisung bleibt die Datei Zeichen für Zeichen gleich.
+- **Tag:** `sf-job-<repo>:<dockerfile-sha12>-<base-id12>-b2`. `<repo>` ist `owner/name` in Kleinbuchstaben mit `-` statt Sonderzeichen (z. B. `budricks-hausverwaltung`), `<dockerfile-sha12>` die ersten 12 Zeichen des Git-Blob-SHA der Datei, `<base-id12>` die ersten 12 Zeichen der Basis-Image-ID (ohne `sha256:`). `b2` kennzeichnet das Bauverfahren mit `BASE`: Tags ohne diese Endung stammen vom alten Bau (auf einem beliebigen `FROM`) und werden nie wiederverwendet.
+- Gibt es den Tag schon, wird nicht neu gebaut. Neu gebaut wird also nur, wenn sich die Dockerfile, das Basis-Image oder das Bauverfahren ändert.
+- Fehlt `.factory/Dockerfile` (GitHub meldet 404), läuft der Job auf dem Basis-Image. Jeder andere Fehler beim Lesen (z. B. GitHub nicht erreichbar) lässt den Jobstart mit klarer Meldung scheitern; er wird wie andere Startfehler später erneut versucht.
 - Zeitlimit für den Bau: 45 Minuten.
 
 ## Vorlage
@@ -45,7 +46,7 @@ Alles nach dem `FROM` bleibt, wie es ist. Committen, auf den Standard-Branch bri
 
 ## Rollout-Hinweis
 
-- Der **erste Lauf nach dem Rollout** (neues Basis-Image gebaut und konfiguriert, oder Dockerfile geändert) baut das Projekt-Image neu. Das dauert **bis zu 45 Minuten**, bevor der eigentliche Job beginnt. Im Rollout einplanen, z. B. nicht direkt vor einem dringenden Lauf.
+- Der **erste Lauf nach dem Rollout** baut für **jedes Repo mit `.factory/Dockerfile`** das Projekt-Image neu, auch wenn sich Dockerfile und Basis-Image nicht geändert haben (neue Tag-Endung `-b2`). Ebenso nach jedem neuen Basis-Image oder geänderter Dockerfile. Das dauert **bis zu 45 Minuten**, bevor der eigentliche Job beginnt. Im Rollout einplanen, z. B. nicht direkt vor einem dringenden Lauf.
 - Merge, Bau des Basis-Images, Config-Änderung und die Umstellung der Projekt-Dockerfile gehören zum Rollout und sind Sache von Thomas.
 
 ## Prüfen: läuft das Projekt-Image auf dem aktuellen Basis-Image?
@@ -55,20 +56,25 @@ Auf dem Runner-Host:
 ```bash
 # ID des konfigurierten Basis-Images (Name aus "image" in factory.config.json)
 docker image inspect software-factory-job:latest --format '{{.Id}}'
-# -> sha256:<64 Hex-Zeichen>; die ersten 12 davon merken
+# -> sha256:<64 Hex-Zeichen>; die ersten 12 davon sind <base-id12>
 
 # Vorhandene Projekt-Images und ihre Tags
 docker image ls 'sf-job-budricks-hausverwaltung'
 ```
 
-Das Suffix nach dem letzten `-` im Tag (`…:<dockerfile-sha12>-<base-id12>`) muss den ersten 12 Zeichen der Basis-ID entsprechen. Passt es nicht, wurde das Projekt-Image noch nicht auf dem aktuellen Basis-Image gebaut; das passiert beim nächsten Lauf.
+Der Tag des aktuellen Projekt-Images muss auf `-<base-id12>-b2` enden. Ein Tag ohne `-b2` ist ein altes Image vom Bau ohne `BASE` und zählt nicht, auch wenn die Basis-ID darin passt. Gibt es keinen passenden Tag, wurde noch nicht auf dem aktuellen Basis-Image gebaut; das passiert beim nächsten Lauf.
 
-Zusätzlich prüfen:
+Zusätzlich prüfen, dass das Image wirklich auf der Basis aufsetzt:
 
 ```bash
-tag=sf-job-budricks-hausverwaltung:<dockerfile-sha12>-<base-id12>
-docker image inspect "$tag" --format '{{.Created}}'
+base=sf-base:<base-id12>
+tag=sf-job-budricks-hausverwaltung:<dockerfile-sha12>-<base-id12>-b2
+# Der lokale Basis-Tag muss auf genau die geprüfte ID zeigen
+docker image inspect "$base" --format '{{.Id}}'
+# Die Schichten der Basis müssen die untersten Schichten des Projekt-Images sein
+docker image inspect "$base" --format '{{json .RootFS.Layers}}'
+docker image inspect "$tag" --format '{{json .RootFS.Layers}}'
 docker history "$tag"
 ```
 
-In `docker history` müssen die unteren Schichten mit denen von `docker history software-factory-job:latest` übereinstimmen; darüber liegen nur die Schichten aus der Projekt-Dockerfile. Im Runner-Log zeigen `image:building` / `image:built` mit dem Tag, wann gebaut wurde.
+Die Liste `RootFS.Layers` des Projekt-Images muss mit der vollständigen Liste von `sf-base:<base-id12>` beginnen; darüber liegen nur die Schichten aus der Projekt-Dockerfile (in `docker history` oben). Im Runner-Log zeigen `image:building` / `image:built` mit dem Tag, wann gebaut wurde.

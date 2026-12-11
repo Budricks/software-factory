@@ -12,7 +12,10 @@ const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 const BASE_DF = "ARG BASE\nFROM $BASE\nRUN echo hallo\n";
 
 /** Gefälschtes Docker/GitHub: ein Basis-Image, optional ein Repo-Dockerfile, gebaute Tags merken. */
-function fake(opts: { dockerfile?: { sha: string; content: string }; baseId?: string; existing?: string[] } = {}) {
+function fake(opts: {
+  dockerfile?: { sha: string; content: string }; baseId?: string; existing?: string[];
+  ghError?: string; ghResponse?: Record<string, unknown>;
+} = {}) {
   const calls: { cmd: string[]; timeoutMs?: number; dockerfile?: string }[] = [];
   const tags = new Set(opts.existing ?? []);
   const logs: { event: string; data: Record<string, unknown> }[] = [];
@@ -20,10 +23,15 @@ function fake(opts: { dockerfile?: { sha: string; content: string }; baseId?: st
   const io: ImageIo = {
     gh: async (args) => {
       calls.push({ cmd: ["gh", ...args] });
-      if (args[0] === "api" && args[1].endsWith("/contents/.factory/Dockerfile") && opts.dockerfile) {
-        return JSON.stringify({ sha: opts.dockerfile.sha, content: b64(opts.dockerfile.content) });
+      if (opts.ghError) throw new Error(opts.ghError);
+      if (args[0] === "api" && args[1].endsWith("/contents/.factory/Dockerfile")) {
+        if (opts.ghResponse) return JSON.stringify(opts.ghResponse);
+        if (opts.dockerfile) {
+          return JSON.stringify({ sha: opts.dockerfile.sha, encoding: "base64", content: b64(opts.dockerfile.content) });
+        }
       }
-      throw new Error("gh api: Not Found (HTTP 404)");
+      // So meldet der gh-Aufruf des Runners eine fehlende Datei (runner/main.ts: run())
+      throw new Error("gh api repos/a/b/contents/.factory/Dockerfile: gh: Not Found (HTTP 404)");
     },
     docker: async (args, _env, timeoutMs) => {
       const call: { cmd: string[]; timeoutMs?: number; dockerfile?: string } = { cmd: ["docker", ...args], timeoutMs };
@@ -55,7 +63,7 @@ test("Ohne .factory/Dockerfile läuft der Job auf dem konfigurierten Image, ohne
 test("Projekt-Image: Basis per ID an einen lokalen Tag gebunden und als BASE übergeben, Dockerfile unverändert, Zeitlimit 45 min", async () => {
   const f = fake({ dockerfile: { sha: "0123456789abcdef0123", content: BASE_DF } });
   const tag = await projectImage(cfg(), "Org/Mein.Repo", f.io);
-  assert.equal(tag, "sf-job-org-mein-repo:0123456789ab-aaaaaaaaaaaa");
+  assert.equal(tag, "sf-job-org-mein-repo:0123456789ab-aaaaaaaaaaaa-b2");
   const [build] = f.builds();
   assert.ok(build, "es wurde gebaut");
   const args = build.cmd;
@@ -87,8 +95,8 @@ test("Gleiches Dockerfile und gleiche Basis: kein zweiter Bau", async () => {
 });
 
 test("Vorhandener Tag wird nicht neu gebaut", async () => {
-  const f = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: ["sf-job-a-b:0123456789ab-aaaaaaaaaaaa"] });
-  assert.equal(await projectImage(cfg(), "a/b", f.io), "sf-job-a-b:0123456789ab-aaaaaaaaaaaa");
+  const f = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: ["sf-job-a-b:0123456789ab-aaaaaaaaaaaa-b2"] });
+  assert.equal(await projectImage(cfg(), "a/b", f.io), "sf-job-a-b:0123456789ab-aaaaaaaaaaaa-b2");
   assert.equal(f.builds().length, 0);
 });
 
@@ -99,7 +107,7 @@ test("Neues Basis-Image: anderer Tag, Neubau auf der neuen Basis-ID", async () =
   f.state.baseId = "sha256:bbbbbbbbbbbb2222222222222222222222222222222222222222222222222222";
   const neu = await projectImage(c, "a/b", f.io);
   assert.notEqual(neu, old);
-  assert.equal(neu, "sf-job-a-b:0123456789ab-bbbbbbbbbbbb");
+  assert.equal(neu, "sf-job-a-b:0123456789ab-bbbbbbbbbbbb-b2");
   const builds = f.builds();
   assert.equal(builds.length, 2);
   const args = builds[1].cmd;
@@ -111,7 +119,7 @@ test("Neues Basis-Image: anderer Tag, Neubau auf der neuen Basis-ID", async () =
 /** Baut das Dockerfile für Repo a/b und liefert den gebauten Text samt Log. */
 async function buildOf(content: string) {
   const f = fake({ dockerfile: { sha: "0123456789abcdef", content } });
-  const tag = await projectImage(cfg(), "Budricks/hausverwaltung", f.io);
+  const tag = await projectImage(cfg(), "beispiel/projekt", f.io);
   const builds = f.builds();
   assert.equal(builds.length, 1, "genau ein Bau");
   const args = builds[0].cmd;
@@ -123,10 +131,10 @@ test("Festes FROM software-factory-job:latest wird auf die Basis umgeschrieben u
   const { tag, dockerfile, f } = await buildOf("FROM software-factory-job:latest\nUSER root\nRUN apt-get update\n");
   assert.equal(dockerfile, "FROM sf-base:aaaaaaaaaaaa\nUSER root\nRUN apt-get update\n");
   // Tag-Bindung unverändert: Dockerfile-SHA und Basis-ID
-  assert.equal(tag, "sf-job-budricks-hausverwaltung:0123456789ab-aaaaaaaaaaaa");
+  assert.equal(tag, "sf-job-beispiel-projekt:0123456789ab-aaaaaaaaaaaa-b2");
   const [w] = warnings(f);
   assert.ok(w, "Meldung im Log");
-  assert.equal(w.data.repo, "Budricks/hausverwaltung");
+  assert.equal(w.data.repo, "beispiel/projekt");
   assert.equal(w.data.alt, "software-factory-job:latest");
   assert.equal(w.data.basis, "base:latest (sf-base:aaaaaaaaaaaa)");
   assert.match(String(w.data.hinweis), /ARG BASE/);
@@ -163,8 +171,8 @@ test("ARG BASE mit Kommentar und Direktive davor, FROM ${BASE} AS app: unveränd
 /** Erwartet die Ablehnung: klare Meldung mit Repo und erwarteter Form, kein Tag, kein Bau. */
 async function assertRejected(content: string, reason: RegExp) {
   const f = fake({ dockerfile: { sha: "0123456789abcdef", content } });
-  await assert.rejects(projectImage(cfg(), "Budricks/hausverwaltung", f.io), (e: Error) => {
-    assert.match(e.message, /Budricks\/hausverwaltung/);
+  await assert.rejects(projectImage(cfg(), "beispiel/projekt", f.io), (e: Error) => {
+    assert.match(e.message, /beispiel\/projekt/);
     assert.match(e.message, /ARG BASE/);
     assert.match(e.message, /FROM \$BASE/);
     assert.match(e.message, reason);
@@ -201,4 +209,75 @@ test("FROM im Heredoc-Inhalt zählt nicht als zweite Stufe", async () => {
 test("Parser-Direktive escape=` für Fortsetzungszeilen wird beachtet", async () => {
   const { dockerfile } = await buildOf("# escape=`\nFROM `\n  node:20\nRUN echo a `\n  b\n");
   assert.equal(dockerfile, "# escape=`\nFROM sf-base:aaaaaaaaaaaa\nRUN echo a `\n  b\n");
+});
+
+test("Tag eines Projekt-Images trägt die Bau-Kennung b2: ein alter Tag (ohne Kennung) wird nicht wiederverwendet", async () => {
+  // Vom alten Bau (ohne BASE, auf einem beliebigen FROM) gebaut: gleiche Dockerfile-SHA, gleiche Basis-ID
+  const f = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: ["sf-job-a-b:0123456789ab-aaaaaaaaaaaa"] });
+  assert.equal(await projectImage(cfg(), "a/b", f.io), "sf-job-a-b:0123456789ab-aaaaaaaaaaaa-b2");
+  assert.equal(f.builds().length, 1, "neu gebaut");
+});
+
+test("Ablehnbares Dockerfile wird auch abgelehnt, wenn sein Tag schon existiert", async () => {
+  const f = fake({
+    dockerfile: { sha: "0123456789abcdef", content: "FROM a\nFROM b\n" },
+    existing: ["sf-job-a-b:0123456789ab-aaaaaaaaaaaa-b2"],
+  });
+  await assert.rejects(projectImage(cfg(), "a/b", f.io), /mehrstufig/);
+});
+
+test("FROM ${BASE:+…} gilt nicht als Basis-Variable und wird auf die Basis umgeschrieben", async () => {
+  const { dockerfile, f } = await buildOf("ARG BASE\nFROM ${BASE:+node:20}\nRUN true\n");
+  assert.equal(dockerfile, "ARG BASE\nFROM sf-base:aaaaaaaaaaaa\nRUN true\n");
+  assert.equal(warnings(f)[0]?.data.alt, "${BASE:+node:20}");
+});
+
+test("FROM ${BASE:-…} mit ARG BASE bleibt unverändert", async () => {
+  const content = "ARG BASE\nFROM ${BASE:-node:20}\n";
+  const { dockerfile, f } = await buildOf(content);
+  assert.equal(dockerfile, content);
+  assert.equal(warnings(f).length, 0);
+});
+
+test("<< in Anführungszeichen ist kein Heredoc: eine zweite Stufe dahinter wird erkannt", async () => {
+  await assertRejected("FROM node:20\nRUN echo \"a<<b\" 'c<<d'\nFROM software-factory-job:latest\nRUN true\n", /mehrstufig/);
+});
+
+test("Heredoc ohne Ende-Markierung wird als unlesbar abgelehnt", async () => {
+  await assertRejected("FROM node:20\nRUN <<EOF\necho a\nFROM etwas\n", /Heredoc/);
+});
+
+test("Nach einer unbekannten Direktive zählt ein späteres # escape= nur als Kommentar", async () => {
+  // Wäre escape=` aktiv, hinge "FROM b" als Fortsetzung am RUN und es gäbe nur eine Stufe
+  await assertRejected("# foo=bar\n# escape=`\nFROM node:20\nRUN echo a `\nFROM b\n", /mehrstufig/);
+});
+
+test("Fehlende .factory/Dockerfile (404): konfiguriertes Image", async () => {
+  const f = fake({ ghError: "gh api repos/a/b/contents/.factory/Dockerfile: gh: Not Found (HTTP 404)" });
+  assert.equal(await projectImage(cfg(), "a/b", f.io), "base:latest");
+});
+
+test("Anderer GitHub-Fehler beim Lesen der .factory/Dockerfile: klarer Fehler statt Standard-Image", async () => {
+  const f = fake({ ghError: "gh api repos/a/b/contents/.factory/Dockerfile: gh: Server Error (HTTP 502)" });
+  await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+    assert.match(e.message, /a\/b/);
+    assert.match(e.message, /\.factory\/Dockerfile/);
+    assert.match(e.message, /HTTP 502/);
+    return true;
+  });
+  assert.equal(f.builds().length, 0);
+});
+
+test("Zu große .factory/Dockerfile (kein Inhalt von der API) wird mit Größen-Hinweis abgelehnt", async () => {
+  const f = fake({ ghResponse: { sha: "0123456789abcdef", encoding: "none", content: "", size: 2_000_000 } });
+  await assert.rejects(projectImage(cfg(), "a/b", f.io), /zu groß/);
+  assert.equal(f.builds().length, 0);
+});
+
+test("Gültiger Text mit U+FFFD wird gebaut, ungültiges UTF-8 abgelehnt", async () => {
+  const { dockerfile } = await buildOf("FROM node:20\nRUN echo \uFFFD\n");
+  assert.equal(dockerfile, "FROM sf-base:aaaaaaaaaaaa\nRUN echo \uFFFD\n");
+  const f = fake({ ghResponse: { sha: "0123456789abcdef", encoding: "base64",
+    content: Buffer.concat([Buffer.from("FROM node:20\nRUN echo "), Buffer.from([0xff, 0xfe])]).toString("base64") } });
+  await assert.rejects(projectImage(cfg(), "a/b", f.io), /keine lesbare Textdatei/);
 });
