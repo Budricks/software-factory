@@ -67,9 +67,12 @@ work=$(mktemp -d)
 # Einmal einlesen: alle weiteren Schritte nutzen nur diese Kopie.
 cp -- "$checks" "$work/checks.json"
 spec="$work/checks.json"
-# Format 1: {"version":1,"checks":[Check, …]} mit zwei Arten von Checks:
+# Format 1: {"version":1,"checks":[Check, …]} mit drei Arten von Checks:
 #   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?, profile?}
 #     profile: "nonroot" (Standard, UID 65532:65532) oder "root" (root-Profil, nur mit Schalter --root-profile)
+#   Testreihe im Container (#70): {name, test_suite: "/absoluter/Ordner/im/Abbild", test_files?: [Datei, …],
+#     timeout_seconds?, profile?}. Führt alle Testdateien des Ordners im Abbild mit node --test aus; test_files sind
+#     Dateien, die dort liegen müssen (fehlt eine, ist der Check rot). Siehe suite_script und suite_verdict.
 #   eingebauter Negativfall, vom Skript selbst ausgeführt: {name, builtin: "wrong-digest", expect?: "fail"}
 # Pflicht ist mindestens ein Negativfall im Container (argv mit expect "fail"), der die Abschottung belegt; der eingebaute
 # wrong-digest allein reicht nicht. Ein Negativfall im Container braucht exit_code oder output_contains (belegtes Scheitern).
@@ -77,6 +80,7 @@ spec="$work/checks.json"
 problem=$(jq -r '
   def check_problems:
     (if has("builtin") then ["name", "builtin", "expect"]
+     elif has("test_suite") then ["name", "test_suite", "test_files", "timeout_seconds", "profile"]
      else ["name", "argv", "expect", "exit_code", "output_contains", "timeout_seconds", "profile"] end) as $allowed
     | (keys - $allowed) as $extra
     | if ($extra | length) > 0 then "unbekannte Felder \($extra | join(", "))"
@@ -84,9 +88,11 @@ problem=$(jq -r '
       elif has("builtin") and .builtin != "wrong-digest" then "builtin muss \"wrong-digest\" sein"
       elif has("builtin") and has("expect") and .expect != "fail" then "eingebaute Fälle sind Negativfälle (expect \"fail\")"
       elif has("builtin") then empty
+      elif has("test_suite") and ((.test_suite | type) != "string" or (.test_suite | test("^(/[A-Za-z0-9._-]+)+/?$") | not) or (.test_suite | test("(^|/)\\.\\.?(/|$)"))) then "test_suite muss ein absoluter Ordner im Abbild sein ([A-Za-z0-9._-], ohne . und ..)"
+      elif has("test_files") and ((.test_files | type) != "array" or (.test_files | length) == 0 or any(.test_files[]; type != "string" or (test("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$") | not) or test("(^|/)\\.\\.?(/|$)"))) then "test_files muss eine nicht leere Liste relativer Dateinamen sein (ohne . und ..)"
       elif has("expect") and .expect != "pass" and .expect != "fail" then "expect muss \"pass\" oder \"fail\" sein"
-      elif (.argv | type) != "array" or (.argv | length) == 0 or any(.argv[]; type != "string") then "argv muss eine nicht leere Liste von Zeichenketten sein"
-      elif (.argv[0] | length) == 0 or (.argv[0] | startswith("-")) then "argv[0] muss ein Befehl sein"
+      elif (has("test_suite") | not) and ((.argv | type) != "array" or (.argv | length) == 0 or any(.argv[]; type != "string")) then "argv muss eine nicht leere Liste von Zeichenketten sein"
+      elif (has("test_suite") | not) and ((.argv[0] | length) == 0 or (.argv[0] | startswith("-"))) then "argv[0] muss ein Befehl sein"
       elif has("exit_code") and ((.exit_code | type) != "number" or .exit_code != (.exit_code | floor) or .exit_code < 0 or .exit_code > 255) then "exit_code muss eine ganze Zahl 0–255 sein"
       elif .expect == "fail" and has("exit_code") and .exit_code == 0 then "Negativfall braucht exit_code 1–255 oder keinen"
       elif .expect == "fail" and (has("exit_code") or has("output_contains") | not) then "Negativfall braucht exit_code oder output_contains als Beleg des Scheiterns"
@@ -145,10 +151,10 @@ gate_message=$(image_gate "$ref" "$name" "$digest" 2>&1) || fail "$gate_message 
 # Redigiert: Zuweisungen an Umgebungsvariablen (NAME=…), Schlüssel-/Token-/Passwort-Felder jeder Schreibweise (auch
 # JSON/YAML wie "api_key": "…" oder token: …, und Schlüsselwort mit Leerraum wie TOKEN …) und
 # typische Geheimnisformen (GitHub-, OpenAI-/Anthropic-, AWS-, Slack-Token, Bearer/Basic, JWT, private Schlüssel).
-record() { # name expect builtin exit_code passed timed_out profile
+record() { # name expect builtin exit_code passed timed_out profile [test_suite-JSON]
   head -c 1048576 "$work/output" > "$work/head"
   jq -cn --arg name "$1" --arg expect "$2" --arg builtin "$3" --argjson code "$4" --argjson passed "$5" \
-    --argjson timed_out "$6" --arg profile "$7" --rawfile output "$work/head" --argjson limit "$output_limit" '
+    --argjson timed_out "$6" --arg profile "$7" --argjson suite "${8:-null}" --rawfile output "$work/head" --argjson limit "$output_limit" '
     def r: "[REDIGIERT]";
     ($output
       | gsub("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"; r)
@@ -159,9 +165,36 @@ record() { # name expect builtin exit_code passed timed_out profile
       | gsub("(?<k>\\b(?i:[A-Za-z0-9_.-]*(key|token|secret|passw(or)?d|pwd|credential|auth)[A-Za-z0-9_.-]*)[ \\t]+)(?!\\[REDIGIERT\\])[^\\s]+"; "\(.k)" + r)
     ) as $clean
     | {name: $name, expect: $expect} + (if $builtin != "" then {builtin: $builtin} else {} end)
-      + {profile: $profile, exit_code: $code, result: (if $passed then "pass" else "fail" end),
+      + {profile: $profile} + (if $suite != null then {test_suite: $suite} else {} end) + {exit_code: $code, result: (if $passed then "pass" else "fail" end),
          output: $clean[:$limit], output_truncated: (($clean | length) > $limit)}
       + (if $timed_out then {timed_out: true} else {} end)' >> "$work/results.jsonl"
+}
+
+# Testreihe (#70): läuft im Container mit leerer Umgebung. Wählt alle Testdateien (*.test.ts/.mts/.js/.mjs) aus dem Ordner
+# im Abbild, damit keine Datei unbemerkt fehlt; fehlt eine erwartete Datei (test_files) oder gibt es keine, Exit 3 ohne
+# Zusammenfassung (rot). Der TAP-Reporter schreibt am Ende die Zusammenfassung "# tests N", "# pass N", … .
+suite_script='dir=$1; shift
+cd -- "$dir" || { echo "Testreihe: Ordner $dir fehlt im Abbild." >&2; exit 3; }
+for f in "$@"; do [[ -f "$f" ]] || { echo "Testreihe: erwartete Testdatei fehlt: $dir/$f" >&2; exit 3; }; done
+mapfile -t files < <(find . -type f \( -name "*.test.ts" -o -name "*.test.mts" -o -name "*.test.js" -o -name "*.test.mjs" \) -not -path "*/node_modules/*" | LC_ALL=C sort)
+(( ${#files[@]} > 0 )) || { echo "Testreihe: keine Testdateien in $dir." >&2; exit 3; }
+echo "Testreihe $dir: ${#files[@]} Testdateien: ${files[*]}"
+exec node --experimental-strip-types --no-warnings --test --test-reporter=tap "${files[@]}"'
+# Zählung aus der vollständigen Ausgabe, also vor dem Redigieren und Kürzen in record(). Es gilt der letzte
+# Zusammenfassungsblock (nicht eingerückt); fehlt eine Zahl, sind alle Zählungen null (fehlende Zusammenfassung).
+suite_counts() { # Ordner Exitcode → JSON {name, tests, pass, fail, skipped, cancelled, todo, exit_code}
+  awk '/^# (tests|pass|fail|skipped|cancelled|todo) [0-9]+$/ { n[$2] = $3 }
+    END { for (k in n) print k, n[k] }' "$work/output" |
+    jq -cRn --arg name "$1" --argjson code "$2" '
+      [inputs | split(" ") | {(.[0]): (.[1] | tonumber)}] | add // {} | . as $n
+      | ["tests", "pass", "fail", "skipped", "cancelled", "todo"] as $keys
+      | (all($keys[]; $n[.] != null)) as $complete
+      | {name: $name} + ([$keys[] | {(.): (if $complete then $n[.] else null end)}] | add) + {exit_code: $code}'
+}
+# Grün nur bei Exit 0, mindestens einem Test, 0 fehlgeschlagenen, übersprungenen, abgebrochenen und offenen Tests.
+suite_json() { [[ -z "$suite" ]] || suite_counts "$suite" "$1"; } # leer bei Checks ohne test_suite
+suite_verdict() { # JSON aus suite_counts → true|false
+  jq -r '.exit_code == 0 and .tests != null and .tests >= 1 and .fail == 0 and .skipped == 0 and .cancelled == 0 and .todo == 0' <<< "$1"
 }
 
 mkdir -- "$out"
@@ -182,9 +215,15 @@ for ((i = 0; i < count; i++)); do
     record "$check_name" "$expect" "$builtin" "$code" "$passed" false none
     continue
   fi
+  suite=$(jq -r ".checks[$i].test_suite // \"\"" "$spec")
   # argv NUL-getrennt lesen (auch Zeilenumbrüche bleiben ein Argument; läuft unter macOS-Bash 3.2).
   argv=()
-  while IFS= read -r -d '' arg; do argv+=("$arg"); done < <(jq -j ".checks[$i].argv[] | (., \"\\u0000\")" "$spec")
+  if [[ -n "$suite" ]]; then
+    argv=(/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp GIT_ALLOW_PROTOCOL=file bash -euo pipefail -c "$suite_script" testreihe "$suite")
+    while IFS= read -r -d '' arg; do argv+=("$arg"); done < <(jq -j ".checks[$i].test_files // [] | .[] | (., \"\\u0000\")" "$spec")
+  else
+    while IFS= read -r -d '' arg; do argv+=("$arg"); done < <(jq -j ".checks[$i].argv[] | (., \"\\u0000\")" "$spec")
+  fi
   want_exit=$(jq -r ".checks[$i].exit_code // (if \"$expect\" == \"fail\" then \"\" else 0 end)" "$spec")
   want_output=$(jq -r ".checks[$i].output_contains // \"\"" "$spec")
   timeout=$(jq -r ".checks[$i].timeout_seconds // 60" "$spec")
@@ -204,14 +243,14 @@ for ((i = 0; i < count; i++)); do
     --security-opt no-new-privileges \
     --memory 512m --memory-swap 512m --pids-limit 256 --cpus 1 \
     --entrypoint "${argv[0]}" "$ref" "${argv[@]:1}" 2> "$work/output"); then
-    record "$check_name" "$expect" "" null false false "$profile"
+    record "$check_name" "$expect" "" null false false "$profile" "$(suite_json null)"
     continue
   fi
   ids+=("$id")
   if ! d start "$id" > /dev/null 2> "$work/output"; then
     d rm -f -v "$id" >/dev/null
     ids=("${ids[@]:0:${#ids[@]}-1}")
-    record "$check_name" "$expect" "" null false false "$profile"
+    record "$check_name" "$expect" "" null false false "$profile" "$(suite_json null)"
     continue
   fi
   deadline=$((SECONDS + timeout)) timed_out=false
@@ -230,15 +269,20 @@ for ((i = 0; i < count; i++)); do
   ids=("${ids[@]:0:${#ids[@]}-1}")
 
   passed=false
+  counts=$(suite_json "$code")
   # Positivfall: genau der erwartete Exitcode. Negativfall: belegtes Scheitern (≠ 0, ggf. genau exit_code);
   # eine Zeitüberschreitung belegt kein Scheitern und ist immer rot.
-  if ! "$timed_out"; then
+  if "$timed_out"; then
+    :
+  elif [[ -n "$suite" ]]; then
+    passed=$(suite_verdict "$counts")
+  else
     if [[ "$expect" == pass && "$code" == "$want_exit" ]] ||
       [[ "$expect" == fail && "$code" != 0 && ( -z "$want_exit" || "$code" == "$want_exit" ) ]]; then
       if [[ -z "$want_output" ]] || grep -Fq -- "$want_output" "$work/output"; then passed=true; fi
     fi
   fi
-  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out" "$profile"
+  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out" "$profile" "$counts"
 done
 
 jq -s --arg image "$ref" --arg digest "$digest" --arg platform "$platform" \

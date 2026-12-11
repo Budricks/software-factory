@@ -186,3 +186,16 @@ test('kein Runner-Code und keine Agenten-Anweisung schaltet das root-Profil ein'
   const hits = files.filter((f) => readFileSync(f, 'utf8').includes('--root-profile')).map((f) => relative(root, f));
   assert.deepEqual(hits, []);
 });
+
+test('Runbook: Abschnitt zur Prüfdatei beschreibt die Check-Art Testreihe (#70)', () => {
+  const section = runbook.split(/^## /m).find((s) => /^2\. Prüfdatei/.test(s));
+  assert.ok(section, 'Abschnitt „2. Prüfdatei anlegen“');
+  assert.match(section!, /\*\*Testreihe/);
+  for (const needed of ['`test_suite`', '`test_files`', '`tests`', '`pass`', '`fail`', '`skipped`', '`cancelled`', '`todo`', '`exit_code`']) {
+    assert.ok(section!.includes(needed), needed);
+  }
+  assert.match(section!, /vor dem (Redigieren und )?Kürzen/);
+  assert.match(section!, /Zeitüberschreitung/);
+  assert.match(section!, /fehlende Zusammenfassung/);
+  assert.match(section!, /mindestens einem Test/);
+});

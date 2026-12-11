@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -42,6 +42,7 @@ case "$1" in
       '{Id: $id, RepoDigests: $rd, Os: $os, Architecture: $arch, Config: {Env: ["GEHEIM=nie-ausgeben"]}}';;
   create)
     n=$(cat "$TRACE.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$TRACE.n"
+    printf '%s\\0' "$@" > "$TRACE.create-$n"
     [[ "\${FAIL_CREATE:-}" != "ctr-$n" ]] || { echo "Error response from daemon: create ctr-$n" >&2; exit 1; }
     echo "ctr-$n";;
   start)
@@ -88,7 +89,9 @@ esac`);
       const result = spawnSync('bash', [script, ...args], { encoding: 'utf8', env: {
         ...process.env, PATH: `${bin}:${process.env.PATH}`, TRACE: trace, TEST_COMMIT: commit, REPO_TOP: repo, ...overrides,
       } });
-      return { ...result, trace: readFileSync(trace, 'utf8') };
+      // Argumente des n-ten docker create, unverändert (NUL-getrennt protokolliert).
+      const createArgs = (n: number) => readFileSync(`${trace}.create-${n}`, 'utf8').split('\0').slice(0, -1);
+      return { ...result, trace: readFileSync(trace, 'utf8'), createArgs };
     },
   };
 }
@@ -585,4 +588,185 @@ test('Schalter ohne root-Check ändert nichts: alle Läufe als 65532:65532', (t)
     assert.ok(line.includes('--user 65532:65532'));
     assert.doesNotMatch(line, /--cap-add|--env/);
   }
+});
+
+// Testreihe (#70): alle Testdateien eines Ordners im Abbild, Zählung aus der node-test-Zusammenfassung (TAP).
+type Counts = { tests: number; suites?: number; pass: number; fail: number; cancelled: number; skipped: number; todo: number };
+const tapSummary = (c: Counts) => ['tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo']
+  .map((k) => `# ${k} ${(c as Record<string, number>)[k] ?? 0}`).join('\n') + '\n# duration_ms 1234.5\n';
+const tapGreen = `TAP version 13\n# Subtest: a\nok 1 - a\n  ---\n  duration_ms: 1\n  ...\n${tapSummary({ tests: 12, suites: 2, pass: 12, fail: 0, cancelled: 0, skipped: 0, todo: 0 })}`;
+const suiteChecks = { version: 1, checks: [
+  { name: 'suite-worker', test_suite: '/factory/openai-worker', test_files: ['access.test.ts', 'main.test.ts'], profile: 'root', timeout_seconds: 600 },
+  negativeInContainer,
+] };
+type SuiteResult = CheckResult & { profile: string; timed_out?: boolean;
+  test_suite: { name: string; tests: number | null; pass: number | null; fail: number | null; skipped: number | null; cancelled: number | null; todo: number | null; exit_code: number | null } };
+const readSuite = (out: string) => (readChecks(out) as unknown as { result: string; checks: SuiteResult[] });
+
+test('Testreihe: vollständige grüne Ausgabe ergibt pass, Zählung und Exitcode stehen je Suite im result.json', (t) => {
+  const f = fixture(t, { OUT_1: tapGreen, EXIT_2: '1' });
+  f.writeChecks(suiteChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const json = readSuite(f.out);
+  assert.equal(json.result, 'pass');
+  const [suite] = json.checks;
+  assert.equal(suite.name, 'suite-worker');
+  assert.equal(suite.result, 'pass');
+  assert.equal(suite.profile, 'root');
+  assert.deepEqual(suite.test_suite, { name: '/factory/openai-worker', tests: 12, pass: 12, fail: 0, skipped: 0, cancelled: 0, todo: 0, exit_code: 0 });
+  // Im root-Profil, Auswahl aller Testdateien im Ordner des Abbilds, TAP-Reporter, erwartete Dateien als Argumente.
+  const create = result.trace.match(/^docker create [\s\S]*?(?=\ndocker start )/m)![0];
+  assert.ok(create.includes('--user 0:0'), create);
+  assert.match(create, /--entrypoint \/usr\/bin\/env /);
+  assert.match(create, /find \. -type f/);
+  assert.match(create, /--test-reporter=tap/);
+  assert.match(create, / testreihe \/factory\/openai-worker access\.test\.ts main\.test\.ts$/);
+});
+
+test('Testreihe: Übersprungene, abgebrochene, offene, fehlgeschlagene Tests, Exit ≠ 0, 0 Tests, fehlende Zusammenfassung oder Zeitüberschreitung sind rot', (t) => {
+  const counts = (c: Partial<Counts>) => tapSummary({ tests: 5, pass: 5, fail: 0, cancelled: 0, skipped: 0, todo: 0, ...c });
+  const cases: [string, Env, Partial<SuiteResult['test_suite']>][] = [
+    ['übersprungen', { OUT_1: counts({ pass: 4, skipped: 1 }) }, { tests: 5, skipped: 1, exit_code: 0 }],
+    ['abgebrochen', { OUT_1: counts({ pass: 4, cancelled: 1 }), EXIT_1: '1' }, { cancelled: 1, exit_code: 1 }],
+    ['offen', { OUT_1: counts({ pass: 4, todo: 1 }) }, { todo: 1, exit_code: 0 }],
+    ['fehlgeschlagen', { OUT_1: counts({ pass: 4, fail: 1 }), EXIT_1: '1' }, { fail: 1, exit_code: 1 }],
+    ['exit-ungleich-0', { OUT_1: counts({}), EXIT_1: '7' }, { tests: 5, exit_code: 7 }],
+    ['keine-tests', { OUT_1: counts({ tests: 0, pass: 0 }) }, { tests: 0, exit_code: 0 }],
+    ['ohne-zusammenfassung', { OUT_1: 'TAP version 13\nok 1 - a\n' }, { tests: null, pass: null, skipped: null, exit_code: 0 }],
+    ['unvollstaendige-zusammenfassung', { OUT_1: '# tests 5\n# pass 5\n# fail 0\n' }, { tests: null, exit_code: 0 }],
+    ['erwartete-datei-fehlt', { OUT_1: 'Testreihe: erwartete Testdatei fehlt: /factory/openai-worker/main.test.ts', EXIT_1: '3' }, { tests: null, exit_code: 3 }],
+    ['zeitueberschreitung', { OUT_1: 'TAP version 13\nok 1 - a\n', STATE_1: 'running' }, { tests: null, exit_code: null }],
+  ];
+  for (const [label, env, expected] of cases) {
+    const f = fixture(t, { ...env, EXIT_2: '1' });
+    f.writeChecks({ ...suiteChecks, checks: [{ ...suiteChecks.checks[0], timeout_seconds: 1 }, negativeInContainer] });
+    const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+    assert.equal(result.status, 1, label + result.stderr);
+    assert.match(result.stdout, /Ergebnis: rot/, label);
+    const json = readSuite(f.out);
+    assert.equal(json.result, 'fail', label);
+    const [suite, negative] = json.checks;
+    assert.equal(suite.result, 'fail', label);
+    assert.equal(negative.result, 'pass', label);
+    assert.equal(suite.test_suite.name, '/factory/openai-worker', label);
+    for (const [k, v] of Object.entries(expected)) assert.equal(suite.test_suite[k as keyof SuiteResult['test_suite']], v, `${label}: ${k}`);
+    if (label === 'zeitueberschreitung') {
+      assert.equal(suite.timed_out, true);
+      assert.match(result.trace, /docker kill ctr-1\n/);
+    }
+  }
+});
+
+test('Testreihe: Zählung kommt auch bei gekürzter Ausgabe korrekt an (Auswertung vor dem Kürzen)', (t) => {
+  const noise = Array.from({ length: 400 }, (_, i) => `# Subtest: fall ${i}\nok ${i + 1} - fall ${i}`).join('\n');
+  const output = `TAP version 13\n${noise}\n${tapSummary({ tests: 400, pass: 400, fail: 0, cancelled: 0, skipped: 0, todo: 0 })}`;
+  assert.ok(output.length > 8000);
+  const f = fixture(t, { OUT_1: output, EXIT_2: '1' });
+  f.writeChecks(suiteChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const [suite] = readSuite(f.out).checks;
+  assert.equal(suite.output_truncated, true);
+  assert.equal(suite.output.length, 4000);
+  assert.doesNotMatch(suite.output, /# tests 400/, 'Zusammenfassung liegt hinter der Kürzung');
+  assert.deepEqual(suite.test_suite, { name: '/factory/openai-worker', tests: 400, pass: 400, fail: 0, skipped: 0, cancelled: 0, todo: 0, exit_code: 0 });
+  assert.equal(suite.result, 'pass');
+});
+
+test('Testreihe im Container: wählt alle Testdateien aus dem Ordner, fehlende erwartete Datei oder leerer Ordner ist rot', (t) => {
+  const f = fixture(t, { OUT_1: tapGreen, EXIT_2: '1' });
+  f.writeChecks(suiteChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const args = result.createArgs(1);
+  // Leere Umgebung im Container, danach bash -c <Auswahl> testreihe <Ordner> <erwartete Dateien>.
+  const entry = args.indexOf('--entrypoint');
+  assert.deepEqual(args.slice(entry, entry + 3), ['--entrypoint', '/usr/bin/env', ref]);
+  assert.deepEqual(args.slice(entry + 3, entry + 8), ['-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/tmp', 'GIT_ALLOW_PROTOCOL=file', 'bash']);
+  const inner = args.slice(args.indexOf('bash', entry) + 1);
+  assert.deepEqual(inner.slice(-4), ['testreihe', '/factory/openai-worker', 'access.test.ts', 'main.test.ts']);
+
+  // Auswahl lokal ausführen, mit gefälschtem node, das seine Argumente meldet.
+  const dir = mkdtempSync(join(tmpdir(), 'testreihe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin');
+  const suite = join(dir, 'suite');
+  mkdirSync(bin);
+  mkdirSync(join(suite, 'sub'), { recursive: true });
+  writeFileSync(join(bin, 'node'), '#!/bin/bash\nprintf "node %s\\n" "$*"\n', { mode: 0o700 });
+  for (const file of ['access.test.ts', 'main.test.ts', 'sub/tief.test.mjs', 'helfer.ts', 'fake-api.ts']) writeFileSync(join(suite, file), '');
+  const runInner = (dirArg: string, expected: string[]) => spawnSync('bash', [...inner.slice(0, inner.indexOf('testreihe') + 1), dirArg, ...expected],
+    { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}` } });
+  const ok = runInner(suite, ['access.test.ts', 'main.test.ts']);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^node --experimental-strip-types --no-warnings --test --test-reporter=tap \.\/access\.test\.ts \.\/main\.test\.ts \.\/sub\/tief\.test\.mjs$/m);
+  assert.match(ok.stdout, /3 Testdateien/);
+  const missing = runInner(suite, ['access.test.ts', 'worker.test.ts']);
+  assert.equal(missing.status, 3);
+  assert.match(missing.stderr, /erwartete Testdatei fehlt: .*worker\.test\.ts/);
+  assert.doesNotMatch(missing.stdout, /^node /m);
+  mkdirSync(join(dir, 'leer'));
+  const empty = runInner(join(dir, 'leer'), []);
+  assert.equal(empty.status, 3);
+  assert.match(empty.stderr, /keine Testdateien/);
+  const absent = runInner(join(dir, 'fehlt'), []);
+  assert.equal(absent.status, 3);
+  assert.match(absent.stderr, /Ordner .* fehlt/);
+});
+
+test('Testreihe: ungültige Felder werden vor jedem Docker-Aufruf abgelehnt', (t) => {
+  const suite = { name: 's', test_suite: '/factory/openai-worker' };
+  for (const bad of [
+    { ...suite, test_suite: 'factory/openai-worker' },
+    { ...suite, test_suite: '/factory/../etc' },
+    { ...suite, test_suite: '/factory/x y' },
+    { ...suite, test_suite: 7 },
+    { ...suite, test_files: [] },
+    { ...suite, test_files: ['../x.test.ts'] },
+    { ...suite, test_files: ['/abs.test.ts'] },
+    { ...suite, test_files: 'a.test.ts' },
+    { ...suite, argv: ['node'] },
+    { ...suite, expect: 'fail' },
+    { ...suite, output_contains: 'ok' },
+    { ...suite, exit_code: 0 },
+    { ...suite, profile: 'admin' },
+    { ...suite, timeout_seconds: 601 },
+  ]) {
+    const f = fixture(t);
+    f.writeChecks({ version: 1, checks: [bad, negativeInContainer] });
+    const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, JSON.stringify(bad));
+    assert.match(result.stderr, /Prüfdatei ungültig/, JSON.stringify(bad));
+    assert.doesNotMatch(result.trace, /docker/);
+  }
+  // root-Testreihe ohne Schalter: Abbruch wie bei jedem root-Check.
+  const f = fixture(t);
+  f.writeChecks(suiteChecks);
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /suite-worker/);
+  assert.doesNotMatch(result.trace, /docker/);
+});
+
+test('checks/30.json: je Pflichtsuite eine Testreihe im root-Profil, die alle Testdateien des Ordners erwartet', (t) => {
+  const repoRoot = new URL('..', import.meta.url).pathname;
+  const content = readFileSync(join(repoRoot, 'checks', '30.json'), 'utf8');
+  const spec = JSON.parse(content) as { checks: { name: string; test_suite?: string; test_files?: string[]; profile?: string; argv?: string[] }[] };
+  for (const [folder, inImage] of [['image/openai-worker', '/factory/openai-worker'], ['image/openai', '/factory/openai']]) {
+    const suites = spec.checks.filter((c) => c.test_suite === inImage);
+    assert.equal(suites.length, 1, `genau eine Testreihe für ${inImage}`);
+    assert.equal(suites[0].profile, 'root', inImage);
+    const inRepo = readdirSync(join(repoRoot, folder)).filter((name) => /\.test\.(ts|mts|js|mjs)$/.test(name)).sort();
+    assert.ok(inRepo.length > 0);
+    assert.deepEqual([...(suites[0].test_files ?? [])].sort(), inRepo, `${inImage}: erwartete Dateien = alle Testdateien in ${folder}`);
+  }
+  // Die frühere Teilmenge ist in den Testreihen aufgegangen.
+  assert.ok(!spec.checks.some((c) => c.name === 'openai-worker-paket-tests'));
+  // Die echte Prüfdatei ist für das Skript gültig (mit Schalter, simuliertes docker).
+  const f = fixture(t);
+  f.writeChecks(content);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.doesNotMatch(result.stderr, /Prüfdatei ungültig/);
+  assert.ok(existsSync(join(f.out, 'result.json')), result.stderr);
 });

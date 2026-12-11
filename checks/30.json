@@ -2,23 +2,27 @@
   "version": 1,
   "checks": [
     {
-      "name": "openai-worker-paket-tests",
-      "argv": [
-        "/usr/bin/env",
-        "-i",
-        "PATH=/usr/local/bin:/usr/bin:/bin",
-        "HOME=/tmp",
-        "GIT_ALLOW_PROTOCOL=file",
-        "node",
-        "--experimental-strip-types",
-        "--test",
-        "--test-reporter=tap",
-        "/factory/openai-worker/main.test.ts",
-        "/factory/openai-worker/worker.test.ts",
-        "/factory/openai-worker/errors.test.ts"
+      "name": "testreihe-openai-worker",
+      "test_suite": "/factory/openai-worker",
+      "test_files": [
+        "access.test.ts",
+        "entrypoint.test.ts",
+        "errors.test.ts",
+        "main.test.ts",
+        "worker.test.ts"
       ],
-      "output_contains": "# skipped 0",
-      "timeout_seconds": 120
+      "profile": "root",
+      "timeout_seconds": 600
+    },
+    {
+      "name": "testreihe-openai",
+      "test_suite": "/factory/openai",
+      "test_files": [
+        "nachbau-e2e.test.ts",
+        "phasen.test.ts"
+      ],
+      "profile": "root",
+      "timeout_seconds": 600
     },
     {
       "name": "abnahmepfade-im-paket",

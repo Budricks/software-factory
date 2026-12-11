@@ -136,6 +136,13 @@ red=$(jq -r '[.checks[] | select(.result != "pass") | "\(.name) (\(.result))"] |
 overall=$(jq -r .result "$work/result.json")
 [ -z "$red" ] || invalid "$comment_url: Ergebnis rot – Checks nicht grün: $red"
 [ "$overall" = pass ] || invalid "$comment_url: Gesamtergebnis ist '$overall', nicht 'pass'"
+# Testreihen (#70): grün nur bei Exit 0, mindestens einem Test und 0 fehlgeschlagenen, übersprungenen, abgebrochenen
+# und offenen Tests. Ein als pass gemeldeter Check mit anderer Zählung ist kein gültiger Beleg.
+bad_suites=$(jq -r '[.checks[] | select(has("test_suite")) | select(.test_suite | (type == "object" and .exit_code == 0
+    and (.tests | type) == "number" and .tests >= 1 and .fail == 0 and .skipped == 0 and .cancelled == 0 and .todo == 0) | not)
+  | .name] | join(", ")' "$work/result.json")
+[ -z "$bad_suites" ] ||
+  invalid "$comment_url: Testreihe $bad_suites als pass gemeldet, aber die Zählung verletzt die Grün-Regel (Exit 0, mindestens ein Test, 0 fehlgeschlagen, übersprungen, abgebrochen, offen)"
 
 echo "Image-Check grün ($comment_url)"
 echo "  Digest:        $digest"
@@ -144,4 +151,6 @@ echo "  Skript-Commit: $commit (im Standard-Branch $default_branch von $FACTORY_
 echo "  Prüfdatei:     $checks_path (sha256 $checks_sha, beim Skript-Commit)"
 echo "  Checks:        $total/$total Checks grün"
 # Profil je Check (root-Profil, #68) nur anzeigen, wenn der Beleg es nennt; ältere Belege ohne profile bleiben gültig.
-jq -r '.checks[] | "    \(.name): \(.result)\(if (.profile | type) == "string" then " (\(.profile))" else "" end)"' "$work/result.json"
+# Bei Testreihen (#70) folgt die Zählung der Suite.
+jq -r '.checks[] | "    \(.name): \(.result)\(if (.profile | type) == "string" then " (\(.profile))" else "" end)\(
+  if has("test_suite") then .test_suite | " – Testreihe \(.name): \(.tests) Tests, \(.pass) bestanden, \(.fail) fehlgeschlagen, \(.skipped) übersprungen, \(.cancelled) abgebrochen, \(.todo) offen, Exit \(.exit_code)" else "" end)"' "$work/result.json"
