@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +13,7 @@ import {
 } from "./main.ts";
 
 import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access.ts";
+import { getProvider } from "./provider.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -727,10 +728,12 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.deepEqual(runs, { repo: "a/b", issue: 7, phase: "accept", mode: "new", exitCode: 0, status: "review", problem: null,
     reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
+    // Dauer klar getrennt: Summe der CLI-duration_ms (Anbieter) und Wanduhr des Containers (Start bis Ende)
+    cliDurationMs: 150000, wallSeconds: 300,
     provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
   assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
-    status: "review", problem: null, minutes: 3, turns: 4, costUsd: 0.25 });
+    status: "review", problem: null, cliMinutes: 3, wallMinutes: 5, turns: 4, costUsd: 0.25 });
 });
 
 test("Claude-Lauf: Verbrauch normalisiert, gemeldetes Modell, gemeldete Kosten getrennt von der Schätzung", async () => {
@@ -797,6 +800,104 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- Aufbewahrung des Claude-Protokolls (#54) ----------
+
+const protocols = (dataDir: string) => {
+  const runs = join(dataDir, "runs");
+  return existsSync(runs) ? readdirSync(runs).filter((f) => f.endsWith(".protokoll.jsonl")).sort().map((f) => join(runs, f)) : [];
+};
+const finishIn = (config: Config, phase: "check" | "build" | "accept", files: Record<string, string>, container: Record<string, unknown> = {}) => {
+  const dir = join(config.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  for (const f of ["claude.jsonl", "openai-result.json", "status.json"]) rmSync(join(dir, f), { force: true });
+  for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
+  return finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 0, ...container });
+};
+const quiet = async <T>(fn: () => Promise<T>) => {
+  const orig = console.log;
+  const logs: string[] = [];
+  console.log = (s: string) => logs.push(String(s));
+  try { await fn(); } finally { console.log = orig; }
+  return logs;
+};
+
+test("Protokoll: zwei Läufe desselben Issues ergeben zwei Kopien in data/runs (0600), die erste bleibt unverändert", async () => {
+  const config = cfg();
+  await quiet(() => finishIn(config, "check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ result: "Prüfung fertig" }) }));
+  const [first] = protocols(config.dataDir);
+  assert.ok(first, "Kopie nach dem ersten Lauf");
+  const firstContent = readFileSync(first, "utf8");
+  assert.match(firstContent, /Prüfung fertig/);
+  assert.equal(statSync(first).mode & 0o777, 0o600);
+  await new Promise((r) => setTimeout(r, 5));
+  await quiet(() => finishIn(config, "check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ result: "zweite Prüfung" }) }));
+  const both = protocols(config.dataDir);
+  assert.equal(both.length, 2);
+  assert.equal(readFileSync(first, "utf8"), firstContent);
+  assert.match(readFileSync(both.find((f) => f !== first)!, "utf8"), /zweite Prüfung/);
+  for (const f of both) assert.equal(statSync(f).mode & 0o777, 0o600);
+  // Laufberichte bleiben daneben bestehen
+  assert.equal(readdirSync(join(config.dataDir, "runs")).filter((f) => /__a__b__7__check\.json$/.test(f)).length, 2);
+});
+
+test("Protokoll: bekannte Zugangswerte des Runners (Umgebung, gh, OpenAI-Datei, Kaskade) und Token-Muster sind geschwärzt", async (t) => {
+  const fake = { oauth: "FAKE-oauth-0123456789", gh: "FAKE-gh-auth-0123456789", openai: "FAKE-openai-0123456789", cascade: 'FAKE-kaskade-"zitat"-0123' };
+  const dataDir = tmp();
+  const file = (name: string, v: string) => { const f = join(dataDir, name); writeFileSync(f, v + "\n", { mode: 0o600 }); return f; };
+  const config = cfg({ dataDir, openaiKeyFile: file("openai.key", fake.openai),
+    access: { cascade: [{ id: "k1", provider: "claude", keyFile: file("k1.key", fake.cascade) }] } });
+  const prev = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = fake.oauth;
+  respond = (cmd) => cmd[0] === "gh" && cmd[1] === "auth" ? { out: fake.gh + "\n" } : undefined;
+  t.after(() => { respond = null; if (prev === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = prev; });
+  const jsonl = [
+    JSON.stringify({ type: "assistant", text: `${fake.oauth} ${fake.gh} ${fake.openai} ${fake.cascade}` }),
+    JSON.stringify({ type: "tool", text: "ghp_FAKEFAKEFAKEFAKEFAKE12345 sk-ant-api03-FAKEFAKE sk-proj-FAKEFAKEFAKE" }),
+    result({ result: "fertig" }),
+  ].join("\n");
+  await quiet(() => finishIn(config, "check", { "status.json": '{"status":"approved"}', "claude.jsonl": jsonl }, { accessId: "k1" }));
+  const [copy] = protocols(dataDir);
+  assert.ok(copy);
+  const text = readFileSync(copy, "utf8");
+  assert.ok(text.includes(JSON.stringify(fake.cascade).slice(1, -1)) === false, "JSON-maskierter Kaskadenwert");
+  for (const v of [...Object.values(fake), "FAKEFAKE"]) assert.ok(!text.includes(v), `Wert in der Kopie: ${v}`);
+  assert.match(text, /Zugangsdaten entfernt/);
+});
+
+test("Protokoll: fehlt claude.jsonl oder ist es ein OpenAI-Lauf, gibt es keine Kopie und die Auswertung bleibt gleich", async () => {
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}' });
+  assert.equal(r.metric.status, "approved");
+  assert.deepEqual(protocols(join(r.dir, "..", "..")), []);
+  const o = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": result(), "openai-result.json": JSON.stringify({ isError: false, resultText: "ok" }) },
+    0, undefined, { container: { provider: "openai", model: "m1" }, config: { openai: { models: ["m1"], defaultModel: "m1" } } });
+  assert.equal(o.metric.provider, "openai");
+  assert.deepEqual(protocols(join(o.dir, "..", "..")), [], "kein veraltetes Claude-Protokoll aus einem OpenAI-Lauf");
+});
+
+test("Protokoll: schlägt das Ablegen fehl, läuft die Auswertung unverändert weiter", async () => {
+  const config = cfg();
+  Object.defineProperty(config, "protocolRetention", { get() { throw new Error("Ablage kaputt (Test)"); } });
+  const logs = await quiet(() => finishIn(config, "check", { "status.json": '{"status":"approved"}', "claude.jsonl": result() }));
+  assert.ok(logs.some((l) => JSON.parse(l).event === "protocol:error"));
+  const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
+  assert.equal(metric.status, "approved");
+  assert.equal(readdirSync(join(config.dataDir, "runs")).filter((f) => f.endsWith(".json")).length, 1);
+  assert.deepEqual(protocols(config.dataDir), []);
+});
+
+test("Protokoll: Begrenzung aus der Config entfernt nur alte Protokollkopien, keine Laufberichte", async () => {
+  const config = cfg({ protocolRetention: { maxCount: 1 } });
+  for (let i = 0; i < 3; i++) {
+    await quiet(() => finishIn(config, "build", { "status.json": '{"status":"failed"}', "claude.jsonl": result({ result: `Lauf ${i}` }) }));
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const kept = protocols(config.dataDir);
+  assert.equal(kept.length, 1);
+  assert.match(readFileSync(kept[0], "utf8"), /Lauf 2/);
+  assert.equal(readdirSync(join(config.dataDir, "runs")).filter((f) => f.endsWith(".json")).length, 3);
 });
 
 // ---------- Netz-Vorabprüfung (Docker und GitHub simuliert) ----------
@@ -2210,6 +2311,356 @@ test("Integration: Anbieterwahl läuft am Startpunkt des Planers; eine abgelehnt
   // Board bleibt auf „Fehlgeschlagen“ und wird nicht auf die alte Spalte zurückgesetzt
   const board = boardCalls(calls, "a/b", 7).filter((o) => o.startsWith("S:"));
   assert.equal(board.at(-1), "S:Fehlgeschlagen", String(board));
+});
+
+// ---------- #53: Verbrauch je Bau-Schritt (Workflow pocock) ----------
+
+const stepUsage = (input: number, output: number) =>
+  ({ input_tokens: input, output_tokens: output, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 });
+/** modelUsage einer Ergebniszeile (kumuliert je Aufruf) mit einem Modell, Cache-Werte wie stepUsage */
+const modelUsage = (input: number, output: number, model = "test-claude") =>
+  ({ [model]: { inputTokens: input, outputTokens: output, cacheReadInputTokens: 10, cacheCreationInputTokens: 5, costUSD: 0 } });
+
+/** Echter Entrypoint, Workflow pocock, Bau eines neuen Auftrags: je Claude-Aufruf die Ergebniszeile(n) aus `steps`. */
+function pocockBuild(steps: (object | object[])[]) {
+  const work = tmp();
+  const bin = join(work, "bin");
+  mkdirSync(bin);
+  mkdirSync(join(work, "repo", ".git"), { recursive: true });
+  writeFileSync(join(work, "prompt.md"), "Testauftrag");
+  steps.forEach((s, i) => writeFileSync(join(work, `stream-${i + 1}`), [s].flat().map((l) => JSON.stringify(l) + "\n").join("")));
+  for (const [name, body] of Object.entries({
+    gh: 'case "$1" in api) echo test ;; repo) echo main ;; esac',
+    git: "exit 0",
+    "factory-report": "exit 0",
+    claude: 'n=$(( $(cat "$FACTORY_WORK/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/count"; cat "$FACTORY_WORK/stream-$n" 2>/dev/null; exit 0',
+  })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
+    PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
+    WORKFLOW: "pocock", PHASE: "build", MODE: "new", MODEL: "opus",
+  } });
+  assert.equal(r.status, 0, r.stderr);
+  return readFileSync(join(work, "claude.jsonl"), "utf8");
+}
+
+const secretResult = "Ergebnistext-mit-Inhalt-GEHEIM";
+
+test("#53 Pocock-Bau: ein Schritt ohne Verbrauch → usage unbekannt, usageComplete false, Laufbericht nennt Schritt und Feldnamen", async () => {
+  const stream = pocockBuild([
+    { type: "result", result: secretResult, num_turns: 2, total_cost_usd: 0.5, usage: stepUsage(100, 20), modelUsage: modelUsage(100, 20) },
+    { type: "result", result: secretResult, num_turns: 3, total_cost_usd: 0.25 },
+    { type: "result", result: "fertig", num_turns: 1, total_cost_usd: 0.25, usage: stepUsage(50, 10), modelUsage: modelUsage(50, 10) },
+  ]);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+  assert.equal(r.metric.usage, null);
+  assert.equal(r.metric.usageComplete, false);
+  assert.equal(r.metric.costUsd, 1);
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.equal(report.usageComplete, false);
+  assert.deepEqual(report.usageGaps, [{ step: "implement-spec", missing: ["modelUsage"] }]);
+});
+
+test("#53 Pocock-Bau: alle Schritte melden Verbrauch → usage summiert, Modell gesetzt, usageComplete true, keine Lückenangabe", async () => {
+  const stream = pocockBuild([
+    { type: "result", result: "a", num_turns: 2, total_cost_usd: 0.5, usage: stepUsage(100, 20), modelUsage: modelUsage(100, 20) },
+    { type: "result", result: "b", num_turns: 3, total_cost_usd: 0.25, usage: stepUsage(200, 30), modelUsage: modelUsage(200, 30) },
+    { type: "result", result: "fertig", num_turns: 1, total_cost_usd: 0.25, usage: stepUsage(50, 10), modelUsage: modelUsage(50, 10) },
+  ]);
+  const total = JSON.parse(stream.trim().split("\n").at(-1)!);
+  assert.deepEqual(total.usageGaps, []);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+  // Eingabe je Schritt = input + Cache-Lesen (10) + Cache-Schreiben (5)
+  assert.deepEqual(r.metric.usage, { inputTokens: 395, cachedInputTokens: 30, cacheWriteTokens: 15, outputTokens: 60, reasoningTokens: null, totalTokens: 455 });
+  assert.equal(r.metric.reportedModel, "test-claude");
+  assert.equal(r.metric.usageComplete, true);
+  assert.equal(r.metric.costUsd, 1);
+  assert.equal("usageGaps" in r.metric, false);
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.equal(report.usageComplete, true);
+  assert.equal("usageGaps" in report, false);
+});
+
+test("#53 Ursache #50 nachgestellt: alte Gesamtzeile ohne usage/modelUsage → usage und Modell unbekannt, usageComplete false, Kosten vorhanden", async () => {
+  // Format der factory-total-Zeile im alten Basis-Image (Befund vom 11.12.): nur is_error, num_turns, duration_ms, total_cost_usd, result
+  const old = JSON.stringify({ type: "result", subtype: "factory-total", is_error: false, num_turns: 42, duration_ms: 900000, total_cost_usd: 3.5, result: "fertig" }) + "\n";
+  const read = getProvider("claude").readResult;
+  const dir = tmp();
+  writeFileSync(join(dir, "claude.jsonl"), old);
+  const res = read(dir);
+  assert.equal(res.usage, null);
+  assert.equal(res.reportedModel, null);
+  assert.equal(res.costUsd, 3.5);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": old });
+  assert.equal(r.metric.usage, null);
+  assert.equal(r.metric.reportedModel, null);
+  assert.equal(r.metric.usageComplete, false);
+  assert.equal(r.metric.costUsd, 3.5);
+});
+
+test("#53 Lückenangabe enthält nur Schritt- und Feldnamen, nie Ergebnistexte oder andere Inhalte", async () => {
+  const stream = pocockBuild([
+    { type: "result", result: secretResult, num_turns: 2, total_cost_usd: 0.5, modelUsage: { "test-claude": { inputTokens: 1, outputTokens: secretResult } } },
+    { type: "result", result: secretResult, num_turns: 3, usage: stepUsage(1, 1) },
+  ]);
+  const total = JSON.parse(stream.trim().split("\n").at(-1)!);
+  assert.deepEqual(total.usageGaps, [
+    { step: "to-tickets", missing: ["modelUsage.outputTokens", "modelUsage.cacheReadInputTokens", "modelUsage.cacheCreationInputTokens"] },
+    { step: "implement-spec", missing: ["modelUsage"] },
+    { step: "finish", missing: ["result"] },
+  ]);
+  assert.ok(!JSON.stringify(total.usageGaps).includes(secretResult));
+  // Auch eine manipulierte Gesamtzeile bringt keine Inhalte in den Laufbericht
+  const forged = JSON.stringify({ ...total, usageGaps: [{ step: secretResult, missing: ["usage", secretResult], extra: secretResult }, "x"] }) + "\n";
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": forged });
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
+  assert.deepEqual(report.usageGaps, [{ step: "unbekannt", missing: ["usage", "unbekannt"] }, { step: "unbekannt", missing: ["unbekannt"] }]);
+  assert.equal(report.usageComplete, false);
+  assert.equal(r.metric.usageComplete, false);
+  assert.ok(!JSON.stringify(report.usageGaps).includes(secretResult));
+  assert.ok(!JSON.stringify(r.metric).includes(secretResult));
+});
+
+test("Änderungswunsch #50: mehrere kumulierte Ergebniszeilen je Aufruf → Kosten und Tokens aus der letzten Zeile je Schritt, keine Doppelzählung", async () => {
+  // Nachbildung (ohne echte Inhalte): Laufen Hintergrund-Agenten nach, schreibt ein Aufruf mehrere Ergebniszeilen.
+  // total_cost_usd und modelUsage sind kumuliert, usage gilt nur für die letzte Runde.
+  const round = (cost: number, cacheRead: number, cumulative: number, extra: Record<string, unknown> = {}) => ({
+    type: "result", subtype: "success", result: "Zwischenstand", num_turns: 3, duration_ms: 60000, total_cost_usd: cost,
+    usage: { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 3 },
+    modelUsage: { "test-claude": { inputTokens: 100, outputTokens: 50, cacheReadInputTokens: cumulative, cacheCreationInputTokens: 20, costUSD: cost } },
+    ...extra });
+  const stream = pocockBuild([
+    // to-tickets: eine Zeile
+    round(1, 500, 500, { duration_ms: 30000 }),
+    // implement-spec: drei kumulierte Zeilen; die letzte gilt (zwei Modelle, Summe über beide)
+    [round(2, 700, 700), round(2, 400, 1100),
+      round(2.5, 300, 1400, { duration_ms: 120000, modelUsage: {
+        "test-claude": { inputTokens: 100, outputTokens: 50, cacheReadInputTokens: 1400, cacheCreationInputTokens: 20, costUSD: 2 },
+        "test-haiku": { inputTokens: 7, outputTokens: 3, cacheReadInputTokens: 0, cacheCreationInputTokens: 1, costUSD: 0.5 } } })],
+    // finish: zwei kumulierte Zeilen
+    [round(0.25, 100, 100), round(0.5, 200, 300, { duration_ms: 90000 })],
+  ]);
+  const total = JSON.parse(stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  // Kosten = letzte Zeile je Schritt (1 + 2,5 + 0,5), nicht die Summe aller Zeilen (1 + 6,5 + 0,75)
+  assert.equal(total.total_cost_usd, 4);
+  // Tokens = modelUsage der letzten Zeile je Schritt, über alle Modelle summiert; usage der letzten Runde zählt nicht
+  assert.deepEqual(total.usage, { input_tokens: 100 + 107 + 100, output_tokens: 50 + 53 + 50,
+    cache_read_input_tokens: 500 + 1400 + 300, cache_creation_input_tokens: 20 + 21 + 20 });
+  assert.deepEqual(Object.keys(total.modelUsage).sort(), ["test-claude", "test-haiku"]);
+  assert.deepEqual(total.usageGaps, []);
+  assert.equal(total.duration_ms, 30000 + 120000 + 90000);
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+  assert.equal(r.metric.costUsd, 4);
+  assert.equal(r.metric.usageComplete, true);
+  assert.deepEqual(r.metric.usage, { inputTokens: 307 + 2200 + 61, cachedInputTokens: 2200, cacheWriteTokens: 61, outputTokens: 153,
+    reasoningTokens: null, totalTokens: 307 + 2200 + 61 + 153 });
+});
+
+test("Änderungswunsch #50: Kostengrenze rechnet mit den echten Kosten je Schritt (letzte von mehreren kumulierten Zeilen)", () => {
+  const line = (cost: number) => ({ type: "result", subtype: "success", result: "ok", num_turns: 1, total_cost_usd: cost, modelUsage: modelUsage(10, 1) });
+  const r = budgetRun([{ line: line(0.5), more: [line(1), line(1.5)] }, { line: line(0.25) }, { line: line(0.25) }], { FACTORY_MAX_RUN_COST_USD: "10" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  // 10 − 1,5 (letzte Zeile, nicht 0,5 + 1 + 1,5) − 0,25
+  assert.deepEqual(r.args.map((a) => a[a.indexOf("--max-budget-usd") + 1]), ["10", "8.5", "8.25"]);
+  assert.equal(JSON.parse(r.stream.trim().split("\n").at(-1)!).total_cost_usd, 2);
+});
+
+test("Änderungswunsch #50: usage ohne modelUsage ist kein Ersatz → Lücke sichtbar, usageComplete false", async () => {
+  const stream = pocockBuild([
+    { type: "result", result: "a", num_turns: 2, total_cost_usd: 0.5, modelUsage: modelUsage(100, 20) },
+    { type: "result", result: "b", num_turns: 3, total_cost_usd: 0.25, usage: stepUsage(200, 30) },
+    { type: "result", result: "c", num_turns: 1, total_cost_usd: 0.25, modelUsage: modelUsage(50, 10) },
+  ]);
+  const total = JSON.parse(stream.trim().split("\n").at(-1)!);
+  assert.deepEqual(total.usageGaps, [{ step: "implement-spec", missing: ["modelUsage"] }]);
+  assert.equal(total.usage.input_tokens, null);
+  assert.equal(total.duration_ms, null, "Schritte ohne duration_ms: Dauer unbekannt, nicht 0");
+  const r = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+  assert.equal(r.metric.usageComplete, false);
+  assert.equal(r.metric.usage, null);
+  const runsDir = join(r.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir).find((f) => f.endsWith(".json"))!), "utf8"));
+  assert.deepEqual(report.usageGaps, [{ step: "implement-spec", missing: ["modelUsage"] }]);
+});
+
+// ---------- #55: Kostengrenze maxRunCostUsd je Lauf ----------
+
+import { loadConfig, runCostLimit } from "./main.ts";
+
+const runArgsWith = (extra: Partial<Config>, sel?: { provider: "claude" | "openai"; model?: string }) =>
+  dockerRunArgs(cfg({ model: "opus", workflow: "pocock", containerMemory: "3g", ...extra }), {
+    name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", dir: "/data/jobs/a__b__7", scen: "/data/scenarios/a__b__7", image: "img:1",
+  }, sel as any, { CLAUDE_CODE_OAUTH_TOKEN: "t" }).args;
+
+test("#55 aus: ohne maxRunCostUsd bekommt der Container keine Grenze (docker-Argumente unverändert)", () => {
+  const args = runArgsWith({});
+  assert.ok(!args.some((a) => a.includes("FACTORY_MAX_RUN_COST_USD")), args.join(" "));
+  assert.deepEqual(args, runArgs("build", { CLAUDE_CODE_OAUTH_TOKEN: "t" }).args);
+  assert.deepEqual(runCostLimit(cfg()), { limit: null, warning: null });
+});
+
+test("#55 gesetzt: gültige Grenze geht als FACTORY_MAX_RUN_COST_USD an den Claude-Job", () => {
+  const args = runArgsWith({ maxRunCostUsd: 2.5 });
+  const i = args.indexOf("FACTORY_MAX_RUN_COST_USD=2.5");
+  assert.ok(i > 0 && args[i - 1] === "-e", args.join(" "));
+  assert.ok(i < args.indexOf("img:1"));
+});
+
+test("#55 ungültiger Wert: nie als Grenze verwendet, sondern gemeldet", () => {
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "5", null, true, {}, []] as unknown[]) {
+    const c = cfg({ maxRunCostUsd: bad as number });
+    const r = runCostLimit(c);
+    assert.equal(r.limit, null, String(bad));
+    assert.match(r.warning ?? "", /maxRunCostUsd/);
+    assert.ok(!runArgsWith({ maxRunCostUsd: bad as number }).some((a) => a.includes("FACTORY_MAX_RUN_COST_USD")), String(bad));
+  }
+  // loadConfig meldet den ungültigen Wert im Protokoll und lässt die Grenze aus
+  const dir = tmp();
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ repos: [], maxRunCostUsd: "viel" }));
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  try { loadConfig(join(dir, "config.json")); } finally { console.log = orig; }
+  const warn = logs.map((l) => JSON.parse(l)).find((l) => l.event === "config:warning");
+  assert.match(warn?.message ?? "", /maxRunCostUsd/);
+});
+
+/** Echter Entrypoint mit gefälschtem claude (protokolliert Argumente je Aufruf) und factory-report (schreibt status.json). */
+function budgetRun(results: { line: object; more?: object[]; code?: number }[], env: Record<string, string> = {}) {
+  const work = tmp();
+  const bin = join(work, "bin");
+  mkdirSync(bin);
+  mkdirSync(join(work, "repo", ".git"), { recursive: true });
+  writeFileSync(join(work, "prompt.md"), "Testauftrag");
+  results.forEach((s, i) => {
+    writeFileSync(join(work, `stream-${i + 1}`), [s.line, ...(s.more ?? [])].map((l) => JSON.stringify(l) + "\n").join(""));
+    writeFileSync(join(work, `code-${i + 1}`), String(s.code ?? 0));
+  });
+  for (const [name, body] of Object.entries({
+    gh: 'case "$1" in api) echo test ;; repo) echo main ;; esac',
+    git: "exit 0",
+    "factory-report": 'printf "%s\\0" "$@" >> "$FACTORY_WORK/reports"; printf "\\n" >> "$FACTORY_WORK/reports"\n' +
+      'case "$1" in question) s=question ;; *) s=working ;; esac; printf \'{"status":"%s"}\' "$s" > "$FACTORY_WORK/status.json"',
+    claude: 'n=$(( $(cat "$FACTORY_WORK/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/count"\n' +
+      'printf "%s\\n" "$@" > "$FACTORY_WORK/args-$n"; cat "$FACTORY_WORK/stream-$n" 2>/dev/null; exit $(cat "$FACTORY_WORK/code-$n" 2>/dev/null || echo 0)',
+  })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+  const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
+    PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
+    WORKFLOW: "pocock", PHASE: "build", MODE: "new", MODEL: "opus", ...env,
+  } });
+  const read = (f: string) => { try { return readFileSync(join(work, f), "utf8"); } catch { return ""; } };
+  const calls = Number(read("count") || 0);
+  return {
+    code: r.status, out: r.stdout + r.stderr, calls,
+    args: Array.from({ length: calls }, (_, i) => read(`args-${i + 1}`).replace(/\n$/, "").split("\n")),
+    reports: read("reports").split("\n").filter(Boolean).map((l) => l.split("\0").filter((x) => x !== "")),
+    status: read("status.json"), stream: read("claude.jsonl"),
+  };
+}
+const ok = (cost: number) => ({ line: { type: "result", subtype: "success", result: "ok", num_turns: 1, total_cost_usd: cost,
+  usage: stepUsage(10, 1), modelUsage: modelUsage(10, 1) } });
+const cut = (cost: number) => ({ code: 1, line: { type: "result", subtype: "error_max_budget_usd", is_error: true, num_turns: 4, total_cost_usd: cost,
+  usage: stepUsage(10, 1), modelUsage: modelUsage(10, 1) } });
+/** claude-Argumente ohne Prompt (der steht direkt hinter -p und kann mehrzeilig sein) */
+const flags = (a: string[]) => a.slice(a.indexOf("--append-system-prompt-file"));
+
+test("#55 aus: ohne Grenze startet der Entrypoint jeden Claude-Aufruf mit genau den bisherigen Argumenten", () => {
+  // Playbook wie im Entrypoint: eigenes des Workflows, falls vorhanden, sonst das allgemeine
+  const base = (wf: string) => ["--append-system-prompt-file",
+    existsSync(`/factory/workflows/${wf}/playbook.md`) ? `/factory/workflows/${wf}/playbook.md` : "/factory/playbook.md",
+    "--add-dir", "/factory/workflows", "--model", "opus", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"];
+  const r = budgetRun([ok(5), ok(5), ok(5)]);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  for (const a of r.args) assert.deepEqual(flags(a), base("pocock"));
+  assert.ok(!r.reports.some((x) => x[0] === "question"));
+  const single = budgetRun([ok(5)], { WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.deepEqual(flags(single.args[0]), base("starter-kit"));
+  assert.equal(single.stream, JSON.stringify(ok(5).line) + "\n", "Ausgabe unverändert, keine Zusatzzeile");
+});
+
+test("#55 nicht erreicht: jeder Schritt bekommt nur das Restbudget, normaler Ablauf ohne Rückfrage", () => {
+  const r = budgetRun([ok(0.5), ok(0.25), ok(0.25)], { FACTORY_MAX_RUN_COST_USD: "10" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  assert.deepEqual(r.args.map((a) => a[a.indexOf("--max-budget-usd") + 1]), ["10", "9.5", "9.25"]);
+  assert.ok(!r.reports.some((x) => x[0] === "question"));
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  assert.equal(total.is_error, false);
+  assert.equal(total.total_cost_usd, 1);
+});
+
+test("#55 erreicht im Schritt: kein weiterer Schritt, Rückfrage mit Kosten und Schritt, kein Fehler", async () => {
+  const r = budgetRun([ok(0.5), cut(0.75), ok(0.1)], { FACTORY_MAX_RUN_COST_USD: "1" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 2, "finish startet nicht mehr");
+  assert.equal(r.args[1][r.args[1].indexOf("--max-budget-usd") + 1], "0.5");
+  const q = r.reports.filter((x) => x[0] === "question");
+  assert.equal(q.length, 1);
+  const text = q[0].join(" ");
+  assert.match(text, /1\.25 USD/);
+  assert.match(text, /implement-spec/);
+  assert.match(text, /Bau/);
+  assert.ok(q[0].includes("--question"));
+  assert.match(r.status, /"question"/);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.is_error, false);
+  assert.equal(total.total_cost_usd, 1.25);
+  // Runner: Rückfrage statt failed, Kosten und Verbrauch wie gewohnt in Laufbericht und Metriken
+  const f = await finishRun("build", { "status.json": r.status, "claude.jsonl": r.stream });
+  assert.equal(f.metric.status, "question");
+  assert.equal(f.metric.costUsd, 1.25);
+  assert.equal(f.metric.usageComplete, true);
+  assert.equal(f.failedComment, "");
+  assert.ok(!calls.some((x) => x.cmd.join(" ").includes("factory:failed")));
+  const runsDir = join(f.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir).find((f) => f.endsWith(".json"))!), "utf8"));
+  assert.equal(report.status, "question");
+  assert.equal(report.costUsd, 1.25);
+  assert.ok(report.usage);
+});
+
+test("#55 erreicht vor dem Schritt: aufgebrauchtes Budget startet keinen weiteren Schritt", () => {
+  const r = budgetRun([ok(1.5), ok(0.1), ok(0.1)], { FACTORY_MAX_RUN_COST_USD: "1" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 1);
+  const q = r.reports.filter((x) => x[0] === "question");
+  assert.equal(q.length, 1);
+  assert.match(q[0].join(" "), /1\.5 USD/);
+  assert.match(q[0].join(" "), /implement-spec/);
+  assert.ok(!r.reports.some((x) => x[0] === "implementing"), "Schritt 2 wird nicht einmal angekündigt");
+});
+
+test("#55 erreicht im Einzelaufruf (Prüfung): Rückfrage mit Phase, letzte Zeile ohne Fehler, Kosten bleiben", async () => {
+  const r = budgetRun([cut(0.8)], { FACTORY_MAX_RUN_COST_USD: "0.5", WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.args[0][r.args[0].indexOf("--max-budget-usd") + 1], "0.5");
+  const q = r.reports.filter((x) => x[0] === "question");
+  assert.equal(q.length, 1);
+  assert.match(q[0].join(" "), /0\.8 USD/);
+  assert.match(q[0].join(" "), /Prüfung/);
+  const last = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(last.is_error, false);
+  assert.equal(last.total_cost_usd, 0.8);
+  const f = await finishRun("check", { "status.json": r.status, "claude.jsonl": r.stream });
+  assert.equal(f.metric.status, "question");
+  assert.equal(f.metric.costUsd, 0.8);
+  assert.equal(f.metric.usageComplete, true);
+});
+
+test("#55 ungültiger Wert im Job: keine Grenze an Claude, Warnung im Protokoll", () => {
+  for (const bad of ["abc", "0", "-2", "nan", "inf", "1e999", ""]) {
+    const r = budgetRun([ok(5), ok(5), ok(5)], { FACTORY_MAX_RUN_COST_USD: bad });
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.calls, 3, bad);
+    assert.ok(!r.args.flat().includes("--max-budget-usd"), bad);
+    if (bad !== "") assert.match(r.out, /Kostengrenze.*ungültig/, bad);
+  }
 });
 
 // ---------- Board-Abgleich: Karten geschlossener oder entlabelter Tickets archivieren (#65) ----------

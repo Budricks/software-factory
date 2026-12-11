@@ -62,6 +62,18 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
   eine zusätzliche Ergebniszeile den Verbrauch der Schritte und übernimmt ihre gemeldeten Fehler (`errors[]`).
 - **Ergebnis:** letzte Zeile von `/work/claude.jsonl` (Ergebniszeile von Claude Code: `is_error`, `result`, `num_turns`, `duration_ms`,
   `total_cost_usd`, `usage`, `modelUsage`), Fehlerausgabe aus `/work/claude.err`. Ohne Kaskade hat ein gemeldeter Fehler wie bisher die Fehlerart `other`.
+- **Protokoll je Lauf** (`runner/protocol.ts`): Nach jedem Claude-Lauf legt der Runner eine Kopie von `/work/claude.jsonl` neben dem
+  Laufbericht ab: `runs/<Laufbericht-Name>.protokoll.jsonl`. Jeder Lauf bekommt eine eigene Datei, eine vorhandene wird nie überschrieben.
+  - Rechte 0600. Vor dem Schreiben geschwärzt werden alle Zugangswerte, die der Runner kennt (GitHub-Token aus `gh auth token` und
+    `GH_TOKEN`/`GITHUB_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, Inhalt von `openaiKeyFile`, Dateien der
+    Zugangs-Kaskade), roh und JSON-maskiert, dazu typische Token-Muster (`sk-ant-…`, `sk-…`, `ghp_…`/`gho_…`/`ghs_…`, `github_pat_…`,
+    `NAME=Wert` der Zugangsvariablen, `Bearer …`). Werte unter 8 Zeichen gelten nicht als Zugangswert.
+  - Begrenzt über `protocolRetention` in der Config: `maxCount` (Vorgabe 200 Kopien) und `maxAgeDays` (Vorgabe 30 Tage), beide gelten
+    zusammen. Fehlt ein Wert oder ist er keine positive Zahl, gilt die Vorgabe. Beim Ablegen einer neuen Kopie werden die ältesten bzw.
+    zu alten Kopien entfernt, nur Dateien `*.protokoll.jsonl`; Laufberichte und andere Dateien bleiben unberührt.
+  - Größer als 50 MB: Nur das Ende wird aufbewahrt (ab der ersten vollständigen Zeile).
+  - Keine Kopie gibt es bei OpenAI-Läufen, ohne `claude.jsonl` und bei gescheiterten Kaskadenläufen (deren Fehlertexte bleiben wie bisher
+    nur im Job). Schlägt das Ablegen fehl, steht `protocol:error` im Log; die Auswertung des Laufs läuft unverändert weiter.
 
 ## Zugangs-Kaskade
 
@@ -270,7 +282,29 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   `output_tokens` das Reasoning (`output_tokens_details.reasoning_tokens`). Cache-Schreiben meldet OpenAI nicht → `null`.
 - Claude: `input_tokens` enthält den Cache **nicht**; die Eingabe ist `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
   (fehlt ein Anteil, ist die Eingabe unbekannt). Reasoning meldet Claude nicht getrennt → `null`. Bei mehreren Claude-Aufrufen
-  (Workflow `pocock`) summiert die Gesamtzeile in `image/entrypoint.sh` die `usage`-Felder; fehlt ein Feld bei einem Aufruf, ist es `null`.
+  (Workflow `pocock`) schreibt `image/entrypoint.sh` nach jedem Bau-Schritt (`to-tickets`, `implement-spec`, `implement`, `finish`)
+  eine Schrittzeile (`factory-step`, Funktion `run_step`) und am Ende die Gesamtzeile (`factory-total`).
+  - **Je Schritt zählt nur die letzte Ergebniszeile des Aufrufs.** Laufen Hintergrund-Agenten nach, schreibt ein `claude -p`-Aufruf
+    mehrere Ergebniszeilen; `total_cost_usd` und `modelUsage` sind darin kumuliert, `usage` gilt nur für die letzte Runde.
+    Die Summe aller Zeilen wäre eine Mehrfachzählung (Befund an entscheidungs-eingang#165: 123,00 statt 21,30 USD).
+  - **Kosten:** `total_cost_usd` der letzten Zeile je Schritt, summiert über die Schritte. Damit rechnet auch die Kostengrenze.
+  - **Tokens:** je Schritt aus `modelUsage` der letzten Zeile, summiert über alle Modelle (`inputTokens`, `outputTokens`,
+    `cacheReadInputTokens`, `cacheCreationInputTokens`), in der Gesamtzeile als `usage` (`input_tokens` …). `usage` einer Ergebniszeile
+    ist kein Ersatz. Fehlt ein Feld bei einem Schritt, ist es in der Summe `null`.
+  - **`duration_ms`:** Summe der CLI-Angaben je Schritt, also nicht die Wanduhr (siehe Laufbericht unten); `null`, sobald ein Schritt
+    keine Dauer meldet.
+  - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
+    (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
+    Ist die Liste nicht leer, ist `usageComplete` `false`, und der Laufbericht (`runs/*.json`) enthält das Feld **`usageGaps`**, z. B.
+    `[{"step": "implement-spec", "missing": ["modelUsage"]}]`. Inhalte (Ergebnistexte, Prompts) stehen dort nie: Der Runner
+  übernimmt nur bekannte Schritt- und Feldnamen, alles andere wird zu `unbekannt`. In `metrics.jsonl` steht nur `usageComplete`.
+  Eine Gesamtzeile ohne `usage` und `modelUsage` (Format älterer Basis-Images, Ursache von #50) ergibt `usage` und `reportedModel` `null`
+  und `usageComplete: false`; die gemeldeten Kosten (`costUsd`) bleiben erhalten.
+
+**Dauer.** Der Laufbericht (`runs/*.json`) trennt zwei Werte: `cliDurationMs` ist die vom Anbieter gemeldete Laufzeit (bei Claude
+`duration_ms`, im Pocock-Bau die Summe über die Schritte; ohne Container-Start, Setup und Wartezeit zwischen den Schritten),
+`wallSeconds` ist die Wanduhr des Containers von Start bis Ende (wie `seconds` in `metrics.jsonl`). Die Log-Zeile `job:finished`
+nennt beides gerundet als `cliMinutes` und `wallMinutes`.
 
 **Unbekannt bleibt unbekannt.** Fehlende Werte sind `null`, nie 0. Summen über mehrere Aufrufe oder Läufe eines Auftrags (Wiederaufnahmen)
 bilden die Summe der bekannten Werte und sind mit `complete: false` gekennzeichnet, sobald ein Teil fehlt (dann ist die Summe eine Untergrenze).

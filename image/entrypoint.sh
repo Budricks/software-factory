@@ -184,6 +184,59 @@ MODE="${MODE:-new}"
 PLAYBOOK="/factory/workflows/$WORKFLOW/playbook.md"
 [ -f "$PLAYBOOK" ] || PLAYBOOK=/factory/playbook.md
 
+# Kostengrenze je Lauf in USD (#55, Config maxRunCostUsd, vom Runner als FACTORY_MAX_RUN_COST_USD). Nicht gesetzt = aus:
+# Dann bekommt kein Aufruf eine Grenze und der Ablauf ist wie bisher. Nur eine positive, endliche Zahl gilt als Grenze;
+# alles andere wird gemeldet und nie als Grenze verwendet.
+BUDGET=""
+BUDGET_ARGS=()   # --max-budget-usd <Restbudget> für den nächsten Aufruf (leer ohne Grenze)
+BUDGET_STOP=""   # Schritt bzw. Phase, in dem oder vor dem die Grenze erreicht wurde
+if [ -n "${FACTORY_MAX_RUN_COST_USD+x}" ]; then
+  BUDGET=$(jq -rn --arg v "$FACTORY_MAX_RUN_COST_USD" \
+    '$v | select(test("^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$")) | tonumber | select(isinfinite | not) | select(. > 0 and . < 1e300)' 2>/dev/null || true)
+  [ -n "$BUDGET" ] || log "Warnung: Kostengrenze (FACTORY_MAX_RUN_COST_USD) ist ungültig und wird ignoriert; der Lauf hat keine Kostengrenze." >&2
+fi
+
+# Bisherige Kosten dieses Laufs: Summe der Schrittzeilen (Bau im Workflow pocock), sonst die letzte Ergebniszeile
+spent_usd() {
+  jq -s '[.[] | select(.type == "factory-step") | .reported.total_cost_usd | numbers] as $s
+    | if ($s | length) > 0 then $s | add else ([.[] | select(.type == "result") | .total_cost_usd | numbers] | last // 0) end' \
+    "$WORK_DIR/claude.jsonl" 2>/dev/null || echo 0
+}
+
+# Vor einem Aufruf: Restbudget als --max-budget-usd setzen. Rückgabe 1 = Budget aufgebraucht, der Aufruf startet nicht.
+budget_before() {
+  BUDGET_ARGS=()
+  [ -n "$BUDGET" ] || return 0
+  local left
+  left=$(jq -rn --argjson limit "$BUDGET" --argjson spent "$(spent_usd)" \
+    '($limit - $spent) * 1000000 | floor / 1000000 | select(. > 0)' 2>/dev/null || true)
+  if [ -z "$left" ]; then BUDGET_STOP="$1"; return 1; fi
+  BUDGET_ARGS=(--max-budget-usd "$left")
+}
+
+# Nach einem Aufruf: Hat Claude wegen der Grenze abgebrochen? Rückgabe 0 = ja (Schritt bzw. Phase gemerkt).
+budget_cut() {
+  [ -n "$BUDGET" ] || return 1
+  local sub
+  sub=$(jq -rs '[.[] | select(.type == "result")] | last | .subtype // empty' "$WORK_DIR/claude.jsonl" 2>/dev/null || true)
+  [ "$sub" = error_max_budget_usd ] || return 1
+  BUDGET_STOP="$1"
+}
+
+# Grenze erreicht: Rückfrage mit Kosten bis hier und Phase bzw. Schritt, außer der Agent hat schon einen Endstand gemeldet.
+# Kein Fehlschlag und kein automatischer Neustart: weiter geht es erst mit der Antwort des Menschen.
+budget_question() {
+  [ -n "$BUDGET_STOP" ] || return 0
+  reported_end && return 0
+  local spent phase_name
+  spent=$(jq -rn --argjson s "$(spent_usd)" '$s * 10000 | round / 10000')
+  case "$PHASE" in check) phase_name="Prüfung" ;; accept) phase_name="Abnahme" ;; *) phase_name="Bau" ;; esac
+  log "Kostengrenze erreicht ($spent USD, Phase $phase_name, Schritt $BUDGET_STOP)"
+  factory-report question "Die Kostengrenze dieses Laufs (maxRunCostUsd: $BUDGET USD) ist erreicht. Kosten bis hier: $spent USD. Phase: $phase_name, Schritt: $BUDGET_STOP. Der Lauf wurde kontrolliert angehalten, es startet kein weiterer Schritt." \
+    --question "Wie soll es weitergehen? Antworte hier im Issue, z. B. ob die Factory mit dem bisherigen Stand weitermachen soll (die Grenze gilt dann für den neuen Lauf erneut) oder ob du den Auftrag anpasst." >/dev/null \
+    || log "Rückfrage zur Kostengrenze konnte nicht gemeldet werden" >&2
+}
+
 # Ein Claude-Code-Aufruf. Alle Aufrufe eines Laufs landen hintereinander in $WORK_DIR/claude.jsonl.
 run_claude() {
   local cmd=(claude)
@@ -194,7 +247,22 @@ run_claude() {
     --model "$MODEL" \
     --dangerously-skip-permissions \
     --output-format stream-json --verbose \
+    ${BUDGET_ARGS[@]+"${BUDGET_ARGS[@]}"} \
     >> "$WORK_DIR/claude.jsonl" 2>> "$WORK_DIR/claude.err" < /dev/null
+}
+
+# Ein Bau-Schritt (Workflow pocock): ein Claude-Aufruf plus eine Schrittzeile in claude.jsonl.
+# Die Schrittzeile {"type":"factory-step","step":…,"reported":…} trägt die letzte Ergebniszeile dieses Aufrufs
+# (null, wenn der Aufruf keine geliefert hat). Daraus bildet die Gesamtzeile Summen und die Lückenangabe je Schritt.
+run_step() {
+  local step="$1" from code
+  from=$(wc -l < "$WORK_DIR/claude.jsonl")
+  run_claude "$2"; code=$?
+  tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jq -s -c --arg step "$step" \
+    '{type: "factory-step", step: $step, reported: ([.[] | select(.type == "result")] | last)}' \
+    >> "$WORK_DIR/claude.jsonl" 2>/dev/null \
+    || jq -n -c --arg step "$step" '{type: "factory-step", step: $step, reported: null}' >> "$WORK_DIR/claude.jsonl"
+  return $code
 }
 
 # Hat der Agent schon einen Endstand gemeldet (Rückfrage, Fehlschlag …)? Dann keinen weiteren Schritt starten.
@@ -215,53 +283,84 @@ if [ "$WORKFLOW" = "pocock" ] && [ "$PHASE" = "build" ]; then
   CODE=0
   if [ "$MODE" = "new" ] || [ "$MODE" = "retry" ]; then
     SUBS=$(gh issue view "$ISSUE" -R "$REPO" --json subIssues --jq '.subIssues.totalCount' 2>/dev/null || echo 0)
-    if [ "${SUBS:-0}" = "0" ]; then
+    if [ "${SUBS:-0}" = "0" ] && budget_before to-tickets; then
       log "Schritt 1: /to-tickets"
       factory-report architecture "Spec wird in Tickets zerlegt (/to-tickets)" >/dev/null
-      run_claude "/to-tickets $ISSUE_URL
+      run_step to-tickets "/to-tickets $ISSUE_URL
 
 $(step_text to-tickets)
 
 $(cat "$WORK_DIR/prompt.md")"; CODE=$?
+      budget_cut to-tickets && CODE=0
     fi
-    if [ $CODE -eq 0 ] && ! reported_end; then
+    if [ $CODE -eq 0 ] && [ -z "$BUDGET_STOP" ] && ! reported_end && budget_before implement-spec; then
       log "Schritt 2: /implement-spec"
       factory-report implementing "Tickets werden umgesetzt (/implement-spec)" >/dev/null
-      run_claude "/implement-spec $ISSUE_URL
+      run_step implement-spec "/implement-spec $ISSUE_URL
 
 $(step_text implement-spec)
 
 $(cat "$WORK_DIR/prompt.md")"; CODE=$?
+      budget_cut implement-spec && CODE=0
     fi
-  else
+  elif budget_before implement; then
     log "Schritt 2: /implement ($MODE)"
     factory-report implementing "Befunde bzw. Änderungswunsch werden umgesetzt (/implement)" >/dev/null
-    run_claude "/implement $ISSUE_URL
+    run_step implement "/implement $ISSUE_URL
 
 $(step_text implement)
 
 $(cat "$WORK_DIR/prompt.md")"; CODE=$?
+    budget_cut implement && CODE=0
   fi
-  if [ $CODE -eq 0 ] && ! reported_end; then
+  if [ $CODE -eq 0 ] && [ -z "$BUDGET_STOP" ] && ! reported_end && budget_before finish; then
     log "Schritt 3: Abschluss"
-    run_claude "$(cat "$WORK_DIR/prompt.md")
+    run_step finish "$(cat "$WORK_DIR/prompt.md")
 
 $(step_text finish)"; CODE=$?
+    budget_cut finish && CODE=0
   fi
-  # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen.
-  # Tokens (usage) nur, wenn jeder Aufruf sie meldet, sonst null (unbekannt, nie 0); modelUsage: gemeldete Modelle.
-  jq -s -c 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
-    [.[] | select(.type == "result")] | {type: "result", subtype: "factory-total",
+  budget_question
+  # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen, aus den Schrittzeilen (run_step).
+  # Je Schritt zählt nur die letzte Ergebniszeile: Laufen Hintergrund-Agenten nach, schreibt ein Aufruf mehrere Ergebniszeilen,
+  # und total_cost_usd und modelUsage sind darin kumuliert (Summe über alle Zeilen = Mehrfachzählung). usage gilt dagegen nur
+  # für die letzte Runde und ist deshalb kein Ersatz: Tokens kommen je Schritt aus modelUsage der letzten Zeile, über alle Modelle
+  # summiert. Ein Feld ist in der Summe nur gesetzt, wenn jeder Schritt es meldet, sonst null (unbekannt, nie 0).
+  # usageGaps: je Schritt ohne vollständige Verbrauchsangabe nur Schrittname und fehlende Feldnamen, nie Inhalte.
+  # duration_ms ist die Summe der CLI-Angaben je Schritt (nicht die Wanduhr; die misst der Runner am Container),
+  # null, sobald ein Schritt keine Dauer meldet.
+  # Ein Abbruch wegen der Kostengrenze (#55) ist kein Fehler des Laufs: Er endet mit der Rückfrage.
+  jq -s -c --arg cut "$BUDGET_STOP" 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
+    def models: if (.modelUsage | type) == "object" and (.modelUsage | length) > 0 then [.modelUsage[]] else null end;
+    def tokens($k): models as $m | if $m != null and all($m[]; type == "object" and (.[$k] | type) == "number")
+      then $m | map(.[$k]) | add else null end;
+    def missing: if . == null then ["result"] elif models == null then ["modelUsage"]
+      else ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"] as $f
+        | [$f[] as $k | select(tokens($k) == null) | "modelUsage." + $k] end;
+    [.[] | select(.type == "factory-step")] as $steps | [$steps[].reported] as $all
+    | [$all[] | select(. != null) | if $cut != "" and .subtype == "error_max_budget_usd" then .is_error = false else . end]
+    | {type: "result", subtype: "factory-total",
       is_error: (map(.is_error // false) | any), num_turns: (map(.num_turns // 0) | add // 0),
-      duration_ms: (map(.duration_ms // 0) | add // 0), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
+      duration_ms: total(.duration_ms | numbers // null), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
       result: (last.result // ""),
       errors: [ .[] | select(.is_error == true) | .result, (if (.errors | type) == "array" then .errors[] else empty end) | strings ],
-      usage: {input_tokens: total(.usage.input_tokens), output_tokens: total(.usage.output_tokens),
-        cache_read_input_tokens: total(.usage.cache_read_input_tokens), cache_creation_input_tokens: total(.usage.cache_creation_input_tokens)},
-      modelUsage: (reduce (map(.modelUsage // {} | keys_unsorted) | add // [])[] as $m ({}; .[$m] = {}))}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
+      usage: ($all | {input_tokens: total(tokens("inputTokens")), output_tokens: total(tokens("outputTokens")),
+        cache_read_input_tokens: total(tokens("cacheReadInputTokens")), cache_creation_input_tokens: total(tokens("cacheCreationInputTokens"))}),
+      modelUsage: (reduce (map(if (.modelUsage | type) == "object" then .modelUsage | keys_unsorted else [] end) | add // [])[] as $m ({}; .[$m] = {})),
+      usageGaps: [$steps[] | {step, missing: (.reported | missing)} | select(.missing | length > 0)]}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 else
   log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
-  run_claude "$(cat "$WORK_DIR/prompt.md")"; CODE=$?
+  CODE=0
+  # Wie im Workflow pocock: Ist das Budget schon aufgebraucht, startet der Aufruf nicht (Rückfrage statt Lauf).
+  if budget_before "$PHASE"; then
+    run_claude "$(cat "$WORK_DIR/prompt.md")"; CODE=$?
+    # Abbruch wegen der Kostengrenze: Ergebniszeile ohne Fehler wiederholen (Kosten und Verbrauch bleiben), dann Rückfrage
+    if budget_cut "$PHASE"; then
+      CODE=0
+      jq -s -c '[.[] | select(.type == "result")] | last | .is_error = false' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null || true
+    fi
+  fi
+  budget_question
 fi
 set -e
 log "Claude Code beendet mit Exit-Code $CODE"

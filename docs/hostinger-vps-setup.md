@@ -295,10 +295,13 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `model` | `opus` | Modell für alle Agents |
 | `jobTimeoutMinutes` | `90` | Danach wird ein Lauf abgebrochen |
 | `containerMemory` | `3g` | Arbeitsspeicher pro Agent-Container |
+| `maxRunCostUsd` | nicht gesetzt (aus) | Optionale Kostengrenze je Lauf eines Claude-Jobs in USD (positive Zahl, eigener Wert, die Factory schlägt keinen vor). Sie gilt für den ganzen Lauf, beim Bau im Workflow `pocock` für alle Schritte zusammen: Jeder Claude-Aufruf bekommt nur das restliche Budget (`--max-budget-usd`), und ist es aufgebraucht, startet kein weiterer Schritt. Der Lauf hält dann an und stellt eine Rückfrage mit den Kosten bis dahin und Phase bzw. Schritt, nicht „Fehlgeschlagen“ und ohne automatischen Neustart. Verbrauch und Kosten stehen wie sonst in Laufbericht und Metriken. Nicht gesetzt: keine Grenze, Läufe wie bisher. Ein ungültiger Wert (keine positive Zahl) wird nie als Grenze verwendet; der Runner meldet ihn beim Start im Log (`config:warning`), die Läufe haben dann keine Grenze. Die Claude-CLI prüft die Grenze erst nach einem Arbeitsschritt, die Kosten können sie also etwas überschreiten. Wirkt nur mit einem Job-Image, das auf dem aktuellen Basis-Image (`image`) aufbaut |
 | `preview.max` | `1` | Gleichzeitige Vorschauen |
 | `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
 | `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
 | `improve.everyDays` | `0` (aus) | Automatischer Verbesserungs-Lauf alle X Tage. Sonst nur mit `factory-improve` |
+| `protocolRetention.maxCount` | `200` | Höchstens so viele Claude-Protokollkopien (`runs/*.protokoll.jsonl`) bleiben erhalten; beim Ablegen einer neuen Kopie werden die ältesten entfernt. Laufberichte (`runs/*.json`) bleiben unberührt. Fehlt der Wert oder ist er keine positive Zahl, gilt die Vorgabe |
+| `protocolRetention.maxAgeDays` | `30` | Protokollkopien, die älter sind, werden beim Ablegen einer neuen Kopie entfernt. Beide Grenzen gelten zusammen |
 | `netCheck.enabled` | `true` | Vor jedem Job-Start prüft ein kurzer Container aus dem Job-Image, ob `api.anthropic.com` und `api.github.com` erreichbar sind. Ohne Netz startet kein Job, die Issues bleiben in der Warteschlange und im Log steht `net:down` |
 | `netCheck.restartCommand` | – (aus) | Optional: Befehl für einen einmaligen Neustart der Docker-VM pro Ausfall, z. B. `["colima", "restart", "factory"]`. Läuft nur, wenn gerade kein Job aktiv ist. Vorschau-Container werden dabei mit beendet und im nächsten Durchlauf neu aufgebaut |
 

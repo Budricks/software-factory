@@ -11,13 +11,14 @@ import { join } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { projectImage } from "./image.ts";
-import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
+import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
+import { isPositiveNumber, keepProtocol, MASK, protocolRetention, secretAssignment, TOKEN_PATTERNS } from "./protocol.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
@@ -71,6 +72,16 @@ export type Config = {
    * Fehlt sie oder das Modell, bleibt die Schätzung unbekannt. Beschreibung: docs/providers.md (Verbrauchsausweis)
    */
   pricing?: Pricing;
+  /**
+   * Kostengrenze je Lauf eines Claude-Jobs in USD, über alle Claude-Aufrufe des Laufs zusammen (Bau im Workflow pocock: alle Schritte).
+   * Nicht gesetzt = aus (bisheriges Verhalten). Beim Erreichen hält der Lauf an und stellt eine Rückfrage. Beschreibung: docs/hostinger-vps-setup.md
+   */
+  maxRunCostUsd?: number;
+  /**
+   * Aufbewahrung der Claude-Protokollkopien in data/runs (runner/protocol.ts): höchstens `maxCount` Kopien, keine älter als
+   * `maxAgeDays` Tage. Fehlt ein Wert oder ist er keine positive Zahl: 200 Kopien bzw. 30 Tage.
+   */
+  protocolRetention?: { maxCount?: number; maxAgeDays?: number };
 };
 
 /** Stellung des Board-Abgleichs (siehe Config.project.archive) */
@@ -130,7 +141,20 @@ export function loadConfig(path = CONFIG_PATH): Config {
     containerMemory: "3g", maxReworks: 2, ...c,
   };
   accessCascade(cfg);
+  const { warning } = runCostLimit(cfg);
+  if (warning) log("config:warning", { message: warning });
   return cfg;
+}
+
+/**
+ * Kostengrenze je Lauf aus der Config (#55). Nicht gesetzt: keine Grenze, keine Warnung.
+ * Alles außer einer positiven, endlichen Zahl wird nie als Grenze verwendet, sondern als Warnung gemeldet (Grenze aus).
+ */
+export function runCostLimit(cfg: Config): { limit: number | null; warning: string | null } {
+  const v: unknown = cfg.maxRunCostUsd;
+  if (v === undefined) return { limit: null, warning: null };
+  if (isPositiveNumber(v)) return { limit: v, warning: null };
+  return { limit: null, warning: "`maxRunCostUsd` ist keine positive Zahl und wird ignoriert: Die Läufe haben keine Kostengrenze." };
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -167,14 +191,16 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
   try { return JSON.parse(readJobFile(path, maxBytes) ?? ""); } catch { return null; }
 };
 
+const PUBLIC_ASSIGNMENT = secretAssignment(String.raw`\S+`);
+
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
 export function redact(text: string): string {
   return text
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]")
-    // OpenAI-Schlüssel (sk-…, sk-proj-…, sk-svcacct-…), z. B. vom Server in Fehlermeldungen zurückgespiegelt
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[Zugangsdaten entfernt]");
+    .replace(TOKEN_PATTERNS.anthropic, MASK)
+    .replace(TOKEN_PATTERNS.github, MASK)
+    .replace(PUBLIC_ASSIGNMENT, "$1=[entfernt]")
+    // OpenAI-Schlüssel, z. B. vom Server in Fehlermeldungen zurückgespiegelt
+    .replace(TOKEN_PATTERNS.openai, MASK);
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
@@ -787,6 +813,9 @@ export function dockerRunArgs(
   const providerLabel = sel.provider === "claude" ? [] : ["--label", `sf.provider=${sel.provider}`];
   // Der Job erfährt den Anbieter über PROVIDER; fehlt die Variable, ist es Claude (wie bisher)
   const providerEnv = sel.provider === "claude" ? [] : ["-e", `PROVIDER=${sel.provider}`];
+  // Kostengrenze je Lauf (#55), nur für Claude-Läufe; ohne gültige Grenze kein Argument (Lauf wie bisher)
+  const costLimit = runCostLimit(cfg).limit;
+  const costEnv = sel.provider === "claude" && costLimit !== null ? ["-e", `FACTORY_MAX_RUN_COST_USD=${costLimit}`] : [];
   return {
     args: [
       "run", "-d", "--name", name,
@@ -796,7 +825,7 @@ export function dockerRunArgs(
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
-      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv,
+      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv, ...costEnv,
       "-e", "GH_TOKEN", ...p.env.flatMap((e) => ["-e", e]), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
       "-v", `${dir}:/work`, ...scenarioMount,
       job.image,
@@ -841,6 +870,19 @@ async function checkGuardsAfterRun(cfg: Config, c: Container): Promise<string | 
   } catch (e) {
     return `Prüftor nicht auswertbar (OpenAI-Lauf): ${String((e as Error)?.message ?? e).slice(0, 200)}. Bitte Issue, Standardzweig und Pull Request prüfen.`;
   }
+}
+
+/** Zugangswerte, die der Runner kennt (GitHub-Token, Claude-Zugang, OpenAI-Schlüssel, Kaskadenzugänge): werden in Protokollkopien geschwärzt. */
+async function knownSecrets(cfg: Config): Promise<string[]> {
+  const values = ["GH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+    .map((k) => process.env[k] ?? "");
+  try { values.push((await gh(["auth", "token"])).trim()); } catch {}
+  const openaiKey = readOpenaiKey(cfg);
+  if ("key" in openaiKey) values.push(openaiKey.key);
+  let cascade: AccessEntry[] | undefined;
+  try { cascade = accessCascade(cfg); } catch {}
+  for (const e of cascade ?? []) values.push((readJobFile(e.keyFile ?? e.oauthTokenFile, 64_000) ?? "").split(/\r?\n/)[0]);
+  return values.filter((v) => v.trim());
 }
 
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
@@ -898,9 +940,14 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     ...(result.errorKind ? { errorKind: result.errorKind } : {}),
   };
 
+  // Dauer klar getrennt: cli = Summe der vom Anbieter gemeldeten duration_ms (ohne Start, Setup, Wartezeit zwischen Schritten),
+  // wall = Wanduhr des Containers von Start bis Ende
+  const wallSecs = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
+  const wallSeconds = Number.isFinite(wallSecs) ? wallSecs : null;
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
-    minutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
+    cliMinutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
+    wallMinutes: wallSeconds === null ? null : Math.round(wallSeconds / 60),
     turns: result.turns, costUsd: result.costUsd,
   });
   // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
@@ -908,21 +955,32 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const privateFailure = !!c.accessId && !ended;
   const errTail = privateFailure ? "" : redact(result.errTail);
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
+  const runsDir = join(cfg.dataDir, "runs");
+  const runBase = `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}`;
   try {
-    const runsDir = join(cfg.dataDir, "runs");
     mkdirSync(runsDir, { recursive: true });
-    writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
+    writeFileSync(join(runsDir, `${runBase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
-      turns: result.turns, costUsd: result.costUsd, errTail, ...usageReport,
+      turns: result.turns, costUsd: result.costUsd, errTail,
+      cliDurationMs: result.durationMs, wallSeconds, ...usageReport,
+      // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
+      ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
+  // Claude-Protokoll neben dem Laufbericht aufbewahren (geschwärzt, 0600, begrenzt). Fehler hier ändern die Auswertung nicht.
+  // Wie die Fehlertexte bleibt das Protokoll eines gescheiterten Kaskadenlaufs nur im Job (kann fremde Zugangswerte spiegeln).
+  if (provider.id === "claude" && !privateFailure) {
+    try {
+      const copy = keepProtocol({ jobDir: dir, runsDir, base: runBase, secrets: await knownSecrets(cfg), retention: protocolRetention(cfg.protocolRetention) });
+      if (copy) log("protocol:kept", { repo: c.repo, issue: c.issue, phase: c.phase });
+    } catch (e) { log("protocol:error", { error: redact(String(e)) }); }
+  }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
-  const seconds = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
-    status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
+    status: metricStatus, exitCode: c.exitCode, seconds: wallSeconds,
     // model: das Modell, mit dem der Lauf gestartet wurde (bei Claude festgehalten bzw. bei Altaufträgen das Config-Modell)
     turns: result.turns, costUsd: result.costUsd, model: requestedModel, ...usageReport,
   }) + "\n");
