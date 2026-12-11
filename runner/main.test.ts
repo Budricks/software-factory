@@ -2068,6 +2068,7 @@ import { initBoard, resetBoardCache } from "./main.ts";
 // Board mit allen Spalten und Schritten; Options-IDs sind lesbar: "S:<Spalte>", "T:<Schritt>". Item-ID = "item:<url>".
 const boardRespond = (cmd: string[]): { out: string; code?: number } | undefined => {
   if (isBoardItems(cmd)) return boardItemsPage([]);
+  if (isItemArchivedQuery(cmd)) return { out: JSON.stringify({ data: { node: { isArchived: false } } }) };
   if (cmd[0] !== "gh" || cmd[1] !== "project") return undefined;
   if (cmd[2] === "view") return { out: JSON.stringify({ id: "P", title: "Board" }) };
   if (cmd[2] === "field-list") {
@@ -2229,7 +2230,7 @@ function boardItemsPage(cards: BoardCard[], endCursor: string | null = null) {
     pageInfo: { hasNextPage: endCursor !== null, endCursor },
   } } } }) };
 }
-const isArchive = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.includes("archiveProjectV2Item"));
+const isArchive = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => /\barchiveProjectV2Item/.test(a));
 const archivedIds = (cs: Call[]) => cs.filter((x) => isArchive(x.cmd)).map((x) => ghField(x.cmd, "item"));
 /** Alle Aufrufe, die GitHub verändern (Issues, Labels, Kommentare, Board, Container-Starts). */
 const writes = (cs: Call[]) => cs.filter((x) => (x.cmd[0] === "gh" && (x.cmd[1] === "issue" && ["edit", "comment", "close", "reopen"].includes(x.cmd[2]) ||
@@ -2393,4 +2394,108 @@ test("Board-Abgleich: Zwischenspeicher und gemerkter Wartegrund der archivierten
   // Taucht das Ticket wieder auf, wird es sauber neu synchronisiert: item-add, Spalte und Wartegrund
   await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, handler);
   assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: globales Limit"]);
+});
+
+// ---------- Board: archivierte Karte eines wieder gelabelten Tickets wiederherstellen (#66) ----------
+
+const isUnarchive = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.includes("unarchiveProjectV2Item"));
+const unarchivedIds = (cs: Call[]) => cs.filter((x) => isUnarchive(x.cmd)).map((x) => ghField(x.cmd, "item"));
+const isItemArchivedQuery = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryItemArchived"));
+
+/**
+ * Simuliertes Board für a/b#7, das wartet (Platz durch c/d#8 belegt): Spalte „Freigegeben“, Schritt „Wartet: globales Limit“.
+ * item-add liefert wie GitHub die bestehende Item-ID, auch wenn die Karte archiviert ist (sie bleibt dabei archiviert).
+ */
+function restoreWorld(card: BoardCard, opts: { failUnarchive?: boolean } = {}) {
+  const handler = (cmd: string[]) => {
+    if (isBoardItems(cmd)) return boardItemsPage([card]);
+    if (isItemArchivedQuery(cmd)) {
+      return { out: JSON.stringify({ data: { node: { isArchived: ghField(cmd, "item") === card.id && !!card.archived } } }) };
+    }
+    if (isUnarchive(cmd)) {
+      if (opts.failUnarchive) return { out: "wiederherstellen fehlgeschlagen", code: 1 };
+      if (ghField(cmd, "item") === card.id) card.archived = false;
+      return { out: JSON.stringify({ data: { unarchiveProjectV2Item: { item: { id: card.id } } } }) };
+    }
+    if (isArchive(cmd)) {
+      if (ghField(cmd, "item") === card.id) card.archived = true;
+      return { out: "{}" };
+    }
+    return boardRespond(cmd);
+  };
+  const dataDir = tmp();
+  const run = () => tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }],
+    { project, dataDir, maxParallel: 1 }, handler);
+  return { card, run };
+}
+const card7 = (over: Partial<BoardCard> = {}): BoardCard =>
+  ({ id: `item:${issueUrl("a/b", 7)}`, repo: "a/b", number: 7, labels: ["factory", "factory:approved"], column: "Freigegeben", ...over });
+/** Reihenfolge der Board-Schreibaufrufe für a/b#7, mit „unarchive“ für das Wiederherstellen. */
+const restoreCalls = (cs: Call[]) => cs.filter((x) => isUnarchive(x.cmd) || boardCalls([x], "a/b", 7).length)
+  .map((x) => isUnarchive(x.cmd) ? "unarchive" : boardCalls([x], "a/b", 7)[0]);
+
+test("Board-Wiederherstellen: archivierte Karte eines wieder gelabelten Tickets wird wiederhergestellt und steht in der richtigen Spalte", async () => {
+  await freshBoard();
+  const w = restoreWorld(card7({ labels: ["factory:approved"] }));
+  // Erster Takt: Label fehlt auf dem Board-Stand, der Abgleich archiviert die Karte und vergisst sie
+  resetBoardCache();
+  await w.run();
+  assert.equal(w.card.archived, true);
+  // Ticket bekommt wieder das Label factory; nächster Takt (gleiche Stunde, kein Abgleich)
+  w.card.labels = ["factory", "factory:approved"];
+  calls.length = 0;
+  const r = await w.run();
+  assert.equal(w.card.archived, false, "Karte wieder sichtbar");
+  assert.deepEqual(unarchivedIds(calls), [w.card.id]);
+  assert.deepEqual(restoreCalls(calls), ["add", "unarchive", "S:Freigegeben", "T:Wartet: globales Limit"], "erst wiederherstellen, dann Spalte und Schritt");
+  const log = r.logs.find((l) => l.event === "board:unarchived");
+  assert.deepEqual({ repo: log.repo, issue: log.issue }, { repo: "a/b", issue: 7 });
+  // Keine Nebenwirkung auf das Issue, keine zweite Karte
+  assert.deepEqual(writes(calls).filter((x) => x.cmd[1] === "issue"), []);
+  assert.equal(calls.filter((x) => x.cmd[1] === "project" && x.cmd[2] === "item-add").length, 1);
+});
+
+test("Board-Wiederherstellen: auch nach einem Neustart (leerer Zwischenspeicher) wird die archivierte Karte wiederhergestellt", async () => {
+  await freshBoard();
+  const w = restoreWorld(card7({ labels: ["factory:approved"] }));
+  resetBoardCache();
+  await w.run();
+  assert.equal(w.card.archived, true, "Karte archiviert");
+  // Neustart des Runners (Zwischenspeicher leer, Abgleich wieder fällig), dann bekommt das Ticket wieder das Label
+  resetBoardCache();
+  w.card.labels = ["factory", "factory:approved"];
+  const r = await w.run();
+  assert.equal(w.card.archived, false);
+  assert.deepEqual(restoreCalls(calls), ["add", "unarchive", "S:Freigegeben", "T:Wartet: globales Limit"]);
+  assert.ok(r.logs.some((l) => l.event === "board:unarchived"));
+  assert.deepEqual(archivedIds(calls), [], "der Abgleich im selben Takt archiviert sie nicht erneut");
+});
+
+test("Board-Wiederherstellen: nicht archivierte Karten lösen keinen Wiederherstellungs-Aufruf aus", async () => {
+  await freshBoard();
+  const w = restoreWorld(card7());
+  await w.run();
+  const all = [...calls];
+  await w.run();
+  all.push(...calls);
+  assert.deepEqual(unarchivedIds(all), []);
+  assert.deepEqual(restoreCalls(all), ["add", "S:Freigegeben", "T:Wartet: globales Limit"], "keine zusätzlichen Schreibaufrufe");
+  assert.deepEqual(writes(all).filter((x) => x.cmd[1] === "api"), []);
+  // Die Lese-Abfrage nach dem Archiv-Zustand läuft nur beim ersten Holen der Item-ID (je Karte einmal)
+  assert.equal(all.filter((x) => isItemArchivedQuery(x.cmd) && ghField(x.cmd, "item") === w.card.id).length, 1);
+});
+
+test("Board-Wiederherstellen: Fehler werden als board:unarchive-error protokolliert, der Takt läuft weiter, der nächste Takt versucht es erneut", async () => {
+  await freshBoard();
+  const w = restoreWorld(card7({ archived: true }), { failUnarchive: true });
+  resetBoardCache();
+  const r = await w.run();
+  const err = r.logs.find((l) => l.event === "board:unarchive-error");
+  assert.deepEqual({ repo: err.repo, issue: err.issue }, { repo: "a/b", issue: 7 });
+  assert.ok(!r.logs.some((l) => l.event === "board:unarchived"));
+  assert.ok(r.logs.some((l) => l.event === "plan:result"), "Takt lief weiter");
+  assert.deepEqual(restoreCalls(calls), ["add", "unarchive", "S:Freigegeben", "T:Wartet: globales Limit"], "Spalte trotzdem gesetzt");
+  calls.length = 0;
+  await w.run();
+  assert.deepEqual(unarchivedIds(calls), [w.card.id], "nächster Takt versucht es erneut");
 });

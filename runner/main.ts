@@ -407,22 +407,60 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
   const key = `${status}:${wait ? `wait:${wait}` : step ?? ""}`;
   let entry = boardItems.get(url);
   if (entry?.key === key) return true;
+  let restored = true;
   try {
     if (!entry) {
       const item = JSON.parse(await gh(["project", "item-add", String(cfg.project.number), "--owner", cfg.project.owner, "--url", url, "--format", "json"]));
       entry = { itemId: item.id };
       boardItems.set(url, entry);
+      restored = await restoreArchivedItem(url, entry.itemId);
     }
     await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
     const stepId = wait ? board.step.options[WAIT_STEPS[wait]] : status === "working" && step ? board.step.options[STEPS[step]] : undefined;
     if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
     else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
+    // Wiederherstellen gescheitert: Spalte steht trotzdem, aber nichts merken, damit der nächste Takt es erneut versucht
+    if (!restored) {
+      boardItems.delete(url);
+      return false;
+    }
     entry.key = key;
     return true;
   } catch (e) {
     log("board:sync-error", { url, error: String(e) });
     return false;
   }
+}
+/**
+ * Holt eine archivierte Karte zurück aufs Board, bevor Spalte und Schritt gesetzt werden. Nicht belegt ist, dass
+ * `gh project item-add` eine archivierte Karte zurückholt: Es liefert die bestehende Item-ID, die Karte kann archiviert
+ * bleiben. Darum prüft der Runner nach jedem item-add (nur wenn die Item-ID nicht im Zwischenspeicher lag, also beim ersten
+ * Abgleich des Issues, nach einem Neustart und nach dem Archivieren) per Lese-Abfrage `isArchived` und stellt nur dann
+ * per `unarchiveProjectV2Item` wieder her. Nicht archivierte Karten kosten so keinen zusätzlichen Schreibaufruf, und für
+ * Karten im Zwischenspeicher fällt gar kein Aufruf an. Ändert nichts am Issue. Fehler landen als `board:unarchive-error`
+ * im Protokoll und brechen den Abgleich nicht ab; dann false (syncBoard merkt sich nichts, der nächste Takt versucht es erneut).
+ */
+async function restoreArchivedItem(url: string, itemId: string): Promise<boolean> {
+  const ref = issueRef(url);
+  try {
+    const response = JSON.parse(await gh(["api", "graphql", "-f",
+      "query=query FactoryItemArchived($item: ID!) { node(id: $item) { ... on ProjectV2Item { isArchived } } }", "-f", `item=${itemId}`]));
+    const archived = response.data?.node?.isArchived;
+    if (response.errors?.length || typeof archived !== "boolean") throw new Error("Archiv-Zustand der Karte nicht lesbar");
+    if (!archived) return true;
+    await gh(["api", "graphql", "-f", "query=mutation($project: ID!, $item: ID!) { unarchiveProjectV2Item(input: {projectId: $project, itemId: $item}) { item { id } } }",
+      "-f", `project=${board!.id}`, "-f", `item=${itemId}`]);
+    log("board:unarchived", ref);
+    return true;
+  } catch (e) {
+    log("board:unarchive-error", { ...ref, error: redact(String(e)) });
+    return false;
+  }
+}
+/** repo und issue aus einer Issue-URL fürs Protokoll. */
+function issueRef(url: string) {
+  const m = url.match(/github\.com\/([^/]+\/[^/]+)\/issues\/(\d+)/);
+  return m ? { repo: m[1], issue: Number(m[2]) } : { url };
 }
 /** Nur für Tests: vergisst die im Speicher gemerkten Board-Items und den letzten Board-Abgleich (wie ein Neustart des Runners). */
 const resetBoardCache = () => { boardItems.clear(); boardReconciledAt = undefined; };

@@ -149,7 +149,17 @@ Karten aus anderen Repos, Entwürfe und PR-Karten bleiben unberührt; bereits ar
 - **Vergessen.** Nach dem Archivieren verwirft der Runner die Karte im Board-Zwischenspeicher und den gemerkten
   Wartegrund in `wait-reasons.json`. Taucht das Ticket wieder auf, wird seine Karte neu synchronisiert.
 
-**Karte wiederherstellen:** Im Projekt oben rechts im Menü (`…`) „Archived items“ öffnen, die Karte suchen und
+**Automatisch wiederherstellen.** Bekommt ein Ticket mit archivierter Karte wieder das Label `factory` und ist offen,
+holt der Runner die Karte beim nächsten Board-Abgleich des Issues zurück, bevor er Spalte und Schritt setzt; sie steht dann
+in der Spalte, die zum aktuellen Status passt. Weil nicht belegt ist, dass `gh project item-add` eine archivierte Karte
+zurückholt (es liefert die bestehende Item-ID), fragt der Runner nach jedem `item-add` den Archiv-Zustand der Karte per
+Lese-Abfrage ab und ruft nur bei einer archivierten Karte `unarchiveProjectV2Item` auf. `item-add` läuft nur, wenn die Karte
+nicht im Board-Zwischenspeicher liegt (erster Abgleich, nach einem Neustart, nach dem Archivieren); nicht archivierte
+Karten kosten keinen zusätzlichen Schreibaufruf. Es entsteht keine zweite Karte, am Issue ändert sich nichts.
+Protokoll: `board:unarchived` mit `repo` und `issue`; Fehler als `board:unarchive-error`. Der Durchlauf läuft dann weiter,
+die Spalte wird trotzdem gesetzt, und der nächste Durchlauf versucht es erneut.
+
+**Karte von Hand wiederherstellen:** Im Projekt oben rechts im Menü (`…`) „Archived items“ öffnen, die Karte suchen und
 „Restore“ wählen. Per CLI: `gh api graphql -f query='mutation { unarchiveProjectV2Item(input: {projectId: "<Projekt-ID>",
 itemId: "<Item-ID>"}) { item { id } } }'`. Ein geschlossenes oder entlabeltes Ticket archiviert der nächste Abgleich
 wieder; erst das Issue öffnen bzw. das Label `factory` setzen.
