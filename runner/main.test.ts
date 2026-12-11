@@ -2214,7 +2214,7 @@ test("Integration: Anbieterwahl läuft am Startpunkt des Planers; eine abgelehnt
 /** Karte auf dem simulierten Board. Ohne `type`: Issue. `column`: Spalte (Status-Feld). */
 type BoardCard = {
   id: string; type?: "ISSUE" | "PULL_REQUEST" | "DRAFT_ISSUE"; archived?: boolean; column?: string;
-  repo?: string; number?: number; state?: "OPEN" | "CLOSED"; labels?: string[];
+  repo?: string; number?: number; state?: "OPEN" | "CLOSED"; labels?: string[]; subIssue?: boolean;
 };
 function boardItemsPage(cards: BoardCard[], endCursor: string | null = null) {
   return { out: JSON.stringify({ data: { node: { items: {
@@ -2222,7 +2222,7 @@ function boardItemsPage(cards: BoardCard[], endCursor: string | null = null) {
       id: k.id, type: k.type ?? "ISSUE", isArchived: !!k.archived,
       fieldValueByName: k.column ? { name: k.column } : null,
       content: (k.type ?? "ISSUE") === "DRAFT_ISSUE" ? { title: "Entwurf" } : {
-        number: k.number, state: k.state ?? "OPEN", url: issueUrl(k.repo!, k.number!),
+        number: k.number, state: k.state ?? "OPEN", url: issueUrl(k.repo!, k.number!), parent: k.subIssue ? { id: "PARENT" } : null,
         repository: { nameWithOwner: k.repo },
         labels: { totalCount: (k.labels ?? []).length, nodes: (k.labels ?? []).map((name) => ({ name })) },
       },
@@ -2241,7 +2241,11 @@ const writes = (cs: Call[]) => cs.filter((x) => (x.cmd[0] === "gh" && (x.cmd[1] 
  * Ein Durchlauf mit Board. `cards` liegen auf dem Board; archivierte Karten werden im simulierten Board als archiviert
  * markiert (wie bei GitHub). `failArchive`: diese Item-IDs lassen sich nicht archivieren.
  */
-function boardWorld(cards: BoardCard[], opts: { repos?: string[]; merged?: number[]; closedReview?: number[]; failArchive?: string[]; failList?: boolean } = {}) {
+function boardWorld(cards: BoardCard[], opts: {
+  repos?: string[]; merged?: number[]; closedReview?: number[]; failArchive?: string[]; failList?: boolean;
+  /** Stellung des Abgleichs; Standard hier "on", `null`: nicht gesetzt (Vorgabe des Runners) */
+  archive?: "off" | "dry-run" | "on" | null; failMessage?: string;
+} = {}) {
   const lists: string[] = [];
   const handler = (cmd: string[]) => {
     if (isBoardItems(cmd)) {
@@ -2251,7 +2255,7 @@ function boardWorld(cards: BoardCard[], opts: { repos?: string[]; merged?: numbe
     }
     if (isArchive(cmd)) {
       const id = ghField(cmd, "item");
-      if (opts.failArchive?.includes(id!)) return { out: "archivieren fehlgeschlagen", code: 1 };
+      if (opts.failArchive?.includes(id!)) return { out: opts.failMessage ?? "archivieren fehlgeschlagen", code: 1 };
       const k = cards.find((x) => x.id === id);
       if (k) k.archived = true;
       return { out: JSON.stringify({ data: { archiveProjectV2Item: { item: { id } } } }) };
@@ -2268,7 +2272,9 @@ function boardWorld(cards: BoardCard[], opts: { repos?: string[]; merged?: numbe
     return boardRespond(cmd);
   };
   const repos = opts.repos ?? ["a/b"];
-  const run = (dataDir = tmp()) => tickRepos(Object.fromEntries(repos.map((r) => [r, []])), [], { project, dataDir, maxParallel: 2 }, handler);
+  const archive = opts.archive === undefined ? "on" : opts.archive;
+  const proj = archive === null ? project : { ...project, archive };
+  const run = (dataDir = tmp()) => tickRepos(Object.fromEntries(repos.map((r) => [r, []])), [], { project: proj, dataDir, maxParallel: 2 }, handler);
   return { cards, lists, run };
 }
 
@@ -2324,7 +2330,7 @@ test("Board-Abgleich: fremde Repos, Entwürfe und PR-Karten bleiben unberührt",
 test("Board-Abgleich: Repo-Name aus repos gilt unabhängig von Groß-/Kleinschreibung", async () => {
   await freshBoard();
   // GitHub liefert nameWithOwner in der echten Schreibweise, die Konfiguration kann anders geschrieben sein
-  const b = boardWorld([{ id: "I1", repo: "Org/Repo", number: 7, state: "CLOSED", labels: ["factory", "factory:failed"] }], { repos: ["org/repo"] });
+  const b = boardWorld([{ id: "I1", repo: "Org/Repo", number: 7, state: "CLOSED", labels: ["factory", "factory:failed"], column: "Fehlgeschlagen" }], { repos: ["org/repo"] });
   await b.run();
   assert.deepEqual(archivedIds(calls), ["I1"]);
 });
@@ -2332,8 +2338,8 @@ test("Board-Abgleich: Repo-Name aus repos gilt unabhängig von Groß-/Kleinschre
 test("Board-Abgleich: bereits archivierte Karten werden nicht erneut angefasst, ein zweiter Abgleich schreibt nichts", async (t) => {
   await freshBoard();
   const b = boardWorld([
-    { id: "A0", repo: "a/b", number: 1, state: "CLOSED", labels: [], archived: true },
-    { id: "I2", repo: "a/b", number: 2, state: "CLOSED", labels: ["factory", "factory:failed"] },
+    { id: "A0", repo: "a/b", number: 1, state: "CLOSED", labels: [], archived: true, column: "Fehlgeschlagen" },
+    { id: "I2", repo: "a/b", number: 2, state: "CLOSED", labels: ["factory", "factory:failed"], column: "Fehlgeschlagen" },
   ]);
   await b.run();
   assert.deepEqual(archivedIds(calls), ["I2"]);
@@ -2368,8 +2374,8 @@ test("Board-Abgleich: beim Start und danach höchstens stündlich, nicht in jede
 test("Board-Abgleich: API-Fehler stehen als board:archive-error im Protokoll, der Takt läuft weiter", async () => {
   await freshBoard();
   const b = boardWorld([
-    { id: "I1", repo: "a/b", number: 1, state: "CLOSED", labels: [] },
-    { id: "I2", repo: "a/b", number: 2, state: "CLOSED", labels: [] },
+    { id: "I1", repo: "a/b", number: 1, state: "CLOSED", labels: [], column: "Fehlgeschlagen" },
+    { id: "I2", repo: "a/b", number: 2, state: "CLOSED", labels: [], column: "Fehlgeschlagen" },
   ], { failArchive: ["I1"] });
   const r = await b.run();
   assert.deepEqual(archivedIds(calls), ["I1", "I2"], "nach dem Fehler geht es mit der nächsten Karte weiter");
@@ -2388,7 +2394,7 @@ test("Board-Abgleich: API-Fehler stehen als board:archive-error im Protokoll, de
 test("Board-Abgleich: Zwischenspeicher und gemerkter Wartegrund der archivierten Karte werden verworfen", async () => {
   await freshBoard();
   const dataDir = tmp();
-  const conf = { project, dataDir, maxParallel: 1 };
+  const conf = { project: { ...project, archive: "on" as const }, dataDir, maxParallel: 1 };
   // a/b#7 wartet (Platz durch c/d#8 belegt): Karte im Zwischenspeicher, Wartegrund gemerkt
   await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, boardRespond);
   assert.ok("a/b#7" in JSON.parse(readFileSync(join(dataDir, "wait-reasons.json"), "utf8")));
@@ -2402,6 +2408,104 @@ test("Board-Abgleich: Zwischenspeicher und gemerkter Wartegrund der archivierten
   // Taucht das Ticket wieder auf, wird es sauber neu synchronisiert: item-add, Spalte und Wartegrund
   await tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }], conf, handler);
   assert.deepEqual(boardCalls(calls, "a/b", 7), ["add", "S:Freigegeben", "T:Wartet: globales Limit"]);
+});
+
+// ---------- Board-Abgleich: enge Auswahlregel, Schalter, Obergrenze (Änderungswunsch zu #48) ----------
+
+test("Board-Abgleich: Sub-Issue-Karten bleiben unberührt, offen ohne Status wie geschlossen", async () => {
+  await freshBoard();
+  const b = boardWorld([
+    // Offenes Sub-Issue ohne Status (GitHub legt es automatisch aufs Board, es trägt nie factory)
+    { id: "S1", repo: "a/b", number: 65, labels: [], subIssue: true },
+    // Geschlossenes Sub-Issue, ohne und sogar mit Spalte und factory:*-Label
+    { id: "S2", repo: "a/b", number: 66, state: "CLOSED", labels: [], subIssue: true },
+    { id: "S3", repo: "a/b", number: 67, state: "CLOSED", labels: ["factory:failed"], column: "Fehlgeschlagen", subIssue: true },
+  ]);
+  const r = await b.run();
+  assert.equal(b.lists.length, 1, "Abgleich hat stattgefunden");
+  assert.deepEqual(writes(calls), []);
+  assert.ok(!r.logs.some((l) => String(l.event).startsWith("board:archive")));
+});
+
+test("Board-Abgleich: Karten ohne Status und von Hand angelegte Karten ohne factory-Vorgeschichte bleiben", async () => {
+  await freshBoard();
+  const b = boardWorld([
+    // Ohne Status, auch geschlossen mit factory:*-Label
+    { id: "N1", repo: "a/b", number: 1, labels: [] },
+    { id: "N2", repo: "a/b", number: 2, state: "CLOSED", labels: ["factory:failed"] },
+    // Von Hand vorgemerkt (keine Factory-Spalte, kein factory:*), offen wie geschlossen
+    { id: "H1", repo: "a/b", number: 128, labels: ["idee"], column: "Vorgemerkt" },
+    { id: "H2", repo: "a/b", number: 129, state: "CLOSED", labels: [], column: "Vorgemerkt" },
+    // Von der Factory geführt (factory:* am Ticket), steht aber in einer eigenen Spalte: wird archiviert
+    { id: "F1", repo: "a/b", number: 130, state: "CLOSED", labels: ["factory:rejected"], column: "Vorgemerkt" },
+  ]);
+  await b.run();
+  assert.deepEqual(archivedIds(calls), ["F1"]);
+});
+
+test("Board-Abgleich: Probelauf (Vorgabe) protokolliert nur board:would-archive mit Item-ID und mutiert nicht", async () => {
+  for (const archive of [null, "dry-run"] as const) {
+    await freshBoard();
+    const b = boardWorld([
+      { id: "I1", repo: "a/b", number: 7, state: "CLOSED", labels: ["factory", "factory:failed"], column: "Fehlgeschlagen" },
+      { id: "I2", repo: "a/b", number: 8, labels: ["factory:approved"], column: "Freigegeben" },
+    ], { archive });
+    const r = await b.run();
+    assert.equal(b.lists.length, 1, `${archive}: Board gelesen`);
+    assert.deepEqual(writes(calls), [], `${archive}: keine Mutation`);
+    assert.ok(!r.logs.some((l) => l.event === "board:archived"));
+    assert.deepEqual(r.logs.filter((l) => l.event === "board:would-archive").map((l) => ({ repo: l.repo, issue: l.issue, itemId: l.itemId, column: l.column })), [
+      { repo: "a/b", issue: 7, itemId: "I1", column: "Fehlgeschlagen" },
+      { repo: "a/b", issue: 8, itemId: "I2", column: "Freigegeben" },
+    ]);
+    assert.equal(b.cards.filter((k) => k.archived).length, 0);
+  }
+});
+
+test("Board-Abgleich: „off“ liest das Board für den Abgleich nicht", async () => {
+  await freshBoard();
+  const b = boardWorld([{ id: "I1", repo: "a/b", number: 7, state: "CLOSED", labels: ["factory:failed"], column: "Fehlgeschlagen" }], { archive: "off" });
+  const r = await b.run();
+  assert.equal(b.lists.length, 0);
+  assert.deepEqual(writes(calls), []);
+  assert.ok(!r.logs.some((l) => String(l.event).startsWith("board:archive") || l.event === "board:would-archive"));
+});
+
+test("Board-Abgleich: höchstens 10 Archivierungen je Abgleich, der Rest folgt im nächsten Abgleich; Item-ID im Protokoll", async (t) => {
+  await freshBoard();
+  const cards: BoardCard[] = Array.from({ length: 12 }, (_, i) =>
+    ({ id: `I${i + 1}`, repo: "a/b", number: i + 1, state: "CLOSED", labels: ["factory:failed"], column: "Fehlgeschlagen" }));
+  const b = boardWorld(cards);
+  const r = await b.run();
+  assert.deepEqual(archivedIds(calls), cards.slice(0, 10).map((k) => k.id));
+  assert.ok(r.logs.some((l) => l.event === "board:archive-limit" && l.limit === 10));
+  assert.equal(r.logs.find((l) => l.event === "board:archived").itemId, "I1");
+  // Nächste Stunde: die restlichen zwei
+  const later = Date.now() + 60 * 60 * 1000 + 1;
+  t.mock.method(Date, "now", () => later);
+  const r2 = await b.run();
+  assert.deepEqual(archivedIds(calls), ["I11", "I12"]);
+  assert.ok(!r2.logs.some((l) => l.event === "board:archive-limit"));
+});
+
+test("Board-Abgleich: Drosselung bzw. Rate-Limit bricht die Schleife ab, der nächste Versuch folgt im nächsten Abgleich", async (t) => {
+  await freshBoard();
+  const cards: BoardCard[] = [1, 2, 3].map((n) =>
+    ({ id: `I${n}`, repo: "a/b", number: n, state: "CLOSED", labels: ["factory:failed"], column: "Fehlgeschlagen" }));
+  const opts = { failArchive: ["I2"], failMessage: "gh: You have exceeded a secondary rate limit. (HTTP 403)" };
+  const b = boardWorld(cards, opts);
+  const r = await b.run();
+  assert.deepEqual(archivedIds(calls), ["I1", "I2"], "nach der Drosselung kein weiterer Aufruf");
+  const err = r.logs.find((l) => l.event === "board:archive-error");
+  assert.deepEqual({ issue: err.issue, itemId: err.itemId, throttled: err.throttled }, { issue: 2, itemId: "I2", throttled: true });
+  // Gleiche Stunde: kein neuer Versuch; nächste Stunde: wieder ab I2
+  await b.run();
+  assert.deepEqual(archivedIds(calls), []);
+  const later = Date.now() + 60 * 60 * 1000 + 1;
+  t.mock.method(Date, "now", () => later);
+  opts.failArchive = [];
+  await b.run();
+  assert.deepEqual(archivedIds(calls), ["I2", "I3"], "es geht bei der gedrosselten Karte weiter");
 });
 
 // ---------- Board: archivierte Karte eines wieder gelabelten Tickets wiederherstellen (#66) ----------
@@ -2433,7 +2537,7 @@ function restoreWorld(card: BoardCard, opts: { failUnarchive?: boolean } = {}) {
   };
   const dataDir = tmp();
   const run = () => tickRepos({ "a/b": [{ number: 7 }], "c/d": [{ number: 8, status: "working" }] }, [{ repo: "c/d", issue: 8 }],
-    { project, dataDir, maxParallel: 1 }, handler);
+    { project: { ...project, archive: "on" }, dataDir, maxParallel: 1 }, handler);
   return { card, run };
 }
 const card7 = (over: Partial<BoardCard> = {}): BoardCard =>

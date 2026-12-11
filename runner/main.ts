@@ -42,7 +42,12 @@ export type Config = {
   maxReworks: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
   allowedUsers?: string[];
-  project?: { owner: string; number: number };
+  /**
+   * Board (GitHub Project). `archive`: stündlicher Board-Abgleich, der Karten geschlossener bzw. entlabelter Tickets
+   * archiviert. "off": aus, "dry-run" (Standard): nur protokollieren (`board:would-archive`), "on": archivieren.
+   * Beschreibung: docs/scheduler.md, „Board aufräumen“.
+   */
+  project?: { owner: string; number: number; archive?: ArchiveMode };
   /** Factory-Repo, in dem der Verbesserungs-Lauf Vorschläge als Pull Request öffnet */
   factoryRepo?: string;
   /** Verbesserungs-Lauf automatisch alle X Tage (zusätzlich zu `factory-improve`). Standard: aus */
@@ -66,6 +71,9 @@ export type Config = {
    */
   pricing?: Pricing;
 };
+
+/** Stellung des Board-Abgleichs (siehe Config.project.archive) */
+export type ArchiveMode = "off" | "dry-run" | "on";
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = {
@@ -476,6 +484,12 @@ const resetBoardCache = () => { boardItems.clear(); boardReconciledAt = undefine
 // Issue (kein Kommentar, kein Label, keine Spalte) und zählt nie als Antwort oder Anstoß. Beschreibung: docs/scheduler.md.
 
 const BOARD_RECONCILE_MS = 60 * 60 * 1000;
+/** Höchstens so viele Archivierungen je Abgleich; der Rest folgt im nächsten Abgleich (eine Stunde später). */
+const BOARD_ARCHIVE_LIMIT = 10;
+/** Stellung des Abgleichs. Fehlt der Wert oder ist er unbekannt: Probelauf, damit nie unbeabsichtigt archiviert wird. */
+const archiveMode = (cfg: Config): ArchiveMode => cfg.project?.archive === "on" || cfg.project?.archive === "off" ? cfg.project.archive : "dry-run";
+/** Drosselung bzw. Rate-Limit von GitHub (primär oder sekundär) */
+const isRateLimited = (e: unknown) => /rate limit|abuse detection|submitted too quickly|\b429\b/i.test(String(e));
 /** Zeitpunkt des letzten Abgleichs (nur im Speicher: nach einem Neustart gleicht der erste Durchlauf sofort ab). */
 let boardReconciledAt: number | undefined;
 
@@ -486,7 +500,7 @@ const BOARD_ITEMS_QUERY = `query FactoryBoardItems($project: ID!, $endCursor: St
         nodes {
           id type isArchived
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-          content { ... on Issue { number state url repository { nameWithOwner } labels(first: 100) { totalCount nodes { name } } } }
+          content { ... on Issue { number state url parent { id } repository { nameWithOwner } labels(first: 100) { totalCount nodes { name } } } }
         }
         pageInfo { hasNextPage endCursor }
       }
@@ -494,9 +508,9 @@ const BOARD_ITEMS_QUERY = `query FactoryBoardItems($project: ID!, $endCursor: St
   }
 }`;
 
-/** Issue-Karte des Boards, wie sie der Abgleich braucht. `labels`: null, wenn die Liste abgeschnitten ist. */
+/** Issue-Karte des Boards, wie sie der Abgleich braucht. `labels`: null, wenn die Liste abgeschnitten ist. `subIssue`: hat ein Eltern-Issue. */
 type BoardCard = {
-  itemId: string; archived: boolean; column?: string;
+  itemId: string; archived: boolean; column?: string; subIssue: boolean;
   repo: string; number: number; url: string; state: string; labels: string[] | null;
 };
 
@@ -518,7 +532,7 @@ async function listBoardCards(projectId: string): Promise<BoardCard[]> {
       const nodes = c.labels?.nodes;
       const complete = Array.isArray(nodes) && c.labels.totalCount === nodes.length;
       cards.push({
-        itemId: item.id, archived: item.isArchived === true, column: item.fieldValueByName?.name ?? undefined,
+        itemId: item.id, archived: item.isArchived === true, column: item.fieldValueByName?.name || undefined, subIssue: !!c.parent,
         repo: c.repository.nameWithOwner, number: c.number, url: c.url, state: c.state,
         labels: complete ? nodes.map((l: any) => String(l?.name)) : null,
       });
@@ -531,15 +545,22 @@ async function listBoardCards(projectId: string): Promise<BoardCard[]> {
 }
 
 /**
- * Warum die Karte archiviert werden soll, oder undefined. Nur Issues aus cfg.repos. Geschlossen zählt nicht, wenn der
- * Fertig-Pfad greift (Spalte „Fertig“, factory:done oder factory:review mit gemergtem PR). Offen ohne Label `cfg.label`
- * zählt nur, wenn die Label-Liste vollständig ist.
+ * Warum die Karte archiviert werden soll, oder undefined. Nur Issues aus cfg.repos, und nur Karten, die die Factory selbst
+ * geführt hat: Die Karte hat eine Spalte (Status nicht leer), ist kein Sub-Issue, und die Spalte ist eine Factory-Spalte
+ * oder das Ticket trägt ein Label `factory:*`. Sub-Issues, Karten ohne Status und von Hand angelegte Karten (z. B.
+ * „Vorgemerkt“ ohne `factory:*`) bleiben immer unberührt. Geschlossen zählt nicht, wenn der Fertig-Pfad greift (Spalte
+ * „Fertig“, factory:done oder factory:review mit gemergtem PR). Offen ohne Label `cfg.label` zählt nur, wenn die
+ * Label-Liste vollständig ist.
  */
 async function archiveReason(cfg: Config, card: BoardCard): Promise<string | undefined> {
   // GitHub liefert nameWithOwner in der echten Schreibweise; repos kann anders geschrieben sein
   const repo = card.repo.toLowerCase();
   if (card.archived || !cfg.repos.some((r) => r.toLowerCase() === repo)) return undefined;
+  if (card.subIssue || !card.column) return undefined;
   const has = (name: string) => !!card.labels?.some((l) => l.toLowerCase() === name.toLowerCase());
+  const prefix = `${cfg.label.toLowerCase()}:`;
+  const factoryColumn = Object.values(STATUS).some((s) => s.name === card.column);
+  if (!factoryColumn && !card.labels?.some((l) => l.toLowerCase().startsWith(prefix))) return undefined;
   if (card.state === "CLOSED") {
     if (card.column === STATUS.done.name || has(`${cfg.label}:done`)) return undefined;
     if (has(`${cfg.label}:review`) && await findPr(card.repo, card.number, "merged")) return undefined;
@@ -557,9 +578,15 @@ function forgetWaitReason(cfg: Config, repo: string, issue: number) {
   writeStateJson(cfg, WAIT_REASONS_FILE, reasons);
 }
 
-/** Board-Abgleich, beim Start und danach höchstens stündlich. Fehler landen im Protokoll, der Durchlauf läuft weiter. */
+/**
+ * Board-Abgleich, beim Start und danach höchstens stündlich. Fehler landen im Protokoll, der Durchlauf läuft weiter.
+ * "off": liest das Board dafür nicht. "dry-run": protokolliert nur (`board:would-archive`). "on": archiviert höchstens
+ * BOARD_ARCHIVE_LIMIT Karten; bei Drosselung bricht die Schleife ab, der Rest folgt im nächsten Abgleich.
+ */
 async function reconcileBoard(cfg: Config) {
   if (!board || !cfg.project) return;
+  const mode = archiveMode(cfg);
+  if (mode === "off") return;
   const now = Date.now();
   if (boardReconciledAt !== undefined && now - boardReconciledAt < BOARD_RECONCILE_MS) return;
   boardReconciledAt = now;
@@ -568,16 +595,31 @@ async function reconcileBoard(cfg: Config) {
     log("board:archive-error", { error: redact(String(e)) });
     return;
   }
+  let archived = 0;
   for (const card of cards) {
+    const ref = { repo: card.repo, issue: card.number, itemId: card.itemId };
     try {
       const reason = await archiveReason(cfg, card);
       if (!reason) continue;
+      const entry = { ...ref, column: card.column ?? null, reason };
+      if (mode === "dry-run") {
+        log("board:would-archive", entry);
+        continue;
+      }
+      if (archived >= BOARD_ARCHIVE_LIMIT) {
+        log("board:archive-limit", { limit: BOARD_ARCHIVE_LIMIT });
+        break;
+      }
       await setItemArchived(card.itemId, true);
+      archived++;
       boardItems.delete(card.url);
       forgetWaitReason(cfg, card.repo, card.number);
-      log("board:archived", { repo: card.repo, issue: card.number, column: card.column ?? null, reason });
+      log("board:archived", entry);
     } catch (e) {
-      log("board:archive-error", { repo: card.repo, issue: card.number, error: redact(String(e)) });
+      const throttled = isRateLimited(e);
+      log("board:archive-error", { ...ref, error: redact(String(e)), ...(throttled ? { throttled } : {}) });
+      // Drosselung: keine weiteren Aufrufe in diesem Abgleich, der nächste Versuch folgt im nächsten Abgleich
+      if (throttled) break;
     }
   }
 }
