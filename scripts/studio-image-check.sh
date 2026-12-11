@@ -19,6 +19,8 @@ root_caps=(SETUID SETGID KILL)
 # Wo der OpenAI-Pfad einen Schlüssel erwartet, steht nur dieser feste Platzhalter (nie ein Wert aus der Umgebung des
 # Betreibers, daher immer NAME=Wert und nie "-e NAME"). Er erreicht keinen Anbieter: Der Lauf hat kein Netz.
 key_placeholder=OPENAI_API_KEY=PLATZHALTER-studio-image-check-kein-schluessel
+# UID von pwuser im Playwright-Basisimage (wie CONTAINER_UID in runner/main.ts und docs/stack.md).
+pwuser_uid=1001
 output_limit=4000
 # tmpfs unter /tmp. Befehls-Checks: noexec. Testreihen (Entscheidung A in #49, 11.12.2026): ohne noexec, weil die Tests
 # in ihren Temp-Ordnern ausführbare Fälschungen (z. B. gh, git, docker) anlegen und starten. nosuid, nodev und Größe
@@ -73,8 +75,10 @@ work=$(mktemp -d)
 cp -- "$checks" "$work/checks.json"
 spec="$work/checks.json"
 # Format 1: {"version":1,"checks":[Check, …]} mit drei Arten von Checks:
-#   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?, profile?}
-#     profile: "nonroot" (Standard, UID 65532:65532) oder "root" (root-Profil, nur mit Schalter --root-profile)
+#   Befehl im Container: {name, argv, expect?: "pass"|"fail", exit_code?, output_contains?, timeout_seconds?, profile?, user?}
+#     profile: "nonroot" (Standard) oder "root" (root-Profil, nur mit Schalter --root-profile)
+#     user (nur im Nicht-root-Profil): "65532:65532" (Standard) oder "pwuser" (Lesbarkeit wie im Job, #62), sonst abgelehnt.
+#       Die Wahl steht in der Prüfdatei und damit über deren sha256 im Beleg. Zusammen mit "profile": "root" abgelehnt.
 #   Testreihe im Container (#70): {name, test_suite: "/absoluter/Ordner/im/Abbild", test_files?: [Datei, …],
 #     timeout_seconds?, profile?}. Führt alle Testdateien des Ordners im Abbild mit node --test aus; test_files sind
 #     Dateien, die dort liegen müssen (fehlt eine, ist der Check rot). Siehe suite_script und suite_verdict.
@@ -87,7 +91,7 @@ problem=$(jq -r '
   def check_problems:
     (if has("builtin") then ["name", "builtin", "expect"]
      elif has("test_suite") then ["name", "test_suite", "test_files", "timeout_seconds", "profile"]
-     else ["name", "argv", "expect", "exit_code", "output_contains", "timeout_seconds", "profile"] end) as $allowed
+     else ["name", "argv", "expect", "exit_code", "output_contains", "timeout_seconds", "profile", "user"] end) as $allowed
     | (keys - $allowed) as $extra
     | if ($extra | length) > 0 then "unbekannte Felder \($extra | join(", "))"
       elif (.name | type) != "string" or (.name | test("^[A-Za-z0-9._-]{1,64}$") | not) then "name fehlt oder ist ungültig ([A-Za-z0-9._-], 1–64 Zeichen)"
@@ -105,6 +109,8 @@ problem=$(jq -r '
       elif has("output_contains") and ((.output_contains | type) != "string" or .output_contains == "") then "output_contains muss eine nicht leere Zeichenkette sein"
       elif has("profile") and .profile != "root" and .profile != "nonroot" then "profile muss \"root\" oder \"nonroot\" sein"
       elif has("timeout_seconds") and ((.timeout_seconds | type) != "number" or .timeout_seconds != (.timeout_seconds | floor) or .timeout_seconds < 1 or .timeout_seconds > 600) then "timeout_seconds muss eine ganze Zahl 1–600 sein"
+      elif has("user") and .user != "65532:65532" and .user != "pwuser" then "user muss \"65532:65532\" oder \"pwuser\" sein"
+      elif has("user") and .profile == "root" then "user gibt es nur im Nicht-root-Profil; im root-Profil wechselt der Entrypoint selbst zu pwuser"
       else empty end;
   if type != "object" then "kein JSON-Objekt"
   elif (keys - ["version", "notes", "checks"]) != [] then "unbekannte Felder \(keys - ["version", "notes", "checks"] | join(", "))"
@@ -123,6 +129,10 @@ problem=$(jq -r '
 root_names=$(jq -r '[.checks[] | select(.profile == "root") | .name] | join(", ")' "$spec")
 "$root_profile" || [[ -z "$root_names" ]] ||
   fail "Prüfdatei verlangt das root-Profil für: $root_names. Abbruch vor jedem Containerlauf; nur ein Betreiber schaltet es ausdrücklich mit --root-profile ein (docs/studio-image-check.md)."
+# Läuft ein Check als pwuser, darf der Betreiber auch nicht dessen UID haben (UID-Trennung wie bei 65532).
+if jq -e 'any(.checks[]; .user == "pwuser")' "$spec" >/dev/null; then
+  [[ "$(id -u)" != "$pwuser_uid" ]] || fail "Betreiber-UID gleicht der pwuser-UID $pwuser_uid eines Checks; UID-Trennung verletzt."
+fi
 [[ ! -e "$out" && ! -L "$out" ]] || fail "Ergebnisordner existiert bereits; er muss frisch sein: $out"
 [[ -d "$(dirname -- "$out")" ]] || fail "Elternordner des Ergebnisordners fehlt: $out"
 
@@ -158,10 +168,11 @@ gate_message=$(image_gate "$ref" "$name" "$digest" 2>&1) || fail "$gate_message 
 # Redigiert: Zuweisungen an Umgebungsvariablen (NAME=…), Schlüssel-/Token-/Passwort-Felder jeder Schreibweise (auch
 # JSON/YAML wie "api_key": "…" oder token: …, und Schlüsselwort mit Leerraum wie TOKEN …) und
 # typische Geheimnisformen (GitHub-, OpenAI-/Anthropic-, AWS-, Slack-Token, Bearer/Basic, JWT, private Schlüssel).
-record() { # name expect builtin exit_code passed timed_out profile [test_suite-JSON]
+record() { # name expect builtin exit_code passed timed_out profile [test_suite-JSON] [user]
   head -c 1048576 "$work/output" > "$work/head"
   jq -cn --arg name "$1" --arg expect "$2" --arg builtin "$3" --argjson code "$4" --argjson passed "$5" \
-    --argjson timed_out "$6" --arg profile "$7" --argjson suite "${8:-null}" --rawfile output "$work/head" --argjson limit "$output_limit" '
+    --argjson timed_out "$6" --arg profile "$7" --argjson suite "${8:-null}" --arg user "${9:-}" \
+    --rawfile output "$work/head" --argjson limit "$output_limit" '
     def r: "[REDIGIERT]";
     ($output
       | gsub("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"; r)
@@ -172,7 +183,8 @@ record() { # name expect builtin exit_code passed timed_out profile [test_suite-
       | gsub("(?<k>\\b(?i:[A-Za-z0-9_.-]*(key|token|secret|passw(or)?d|pwd|credential|auth)[A-Za-z0-9_.-]*)[ \\t]+)(?!\\[REDIGIERT\\])[^\\s]+"; "\(.k)" + r)
     ) as $clean
     | {name: $name, expect: $expect} + (if $builtin != "" then {builtin: $builtin} else {} end)
-      + {profile: $profile} + (if $suite != null then {test_suite: $suite} else {} end) + {exit_code: $code, result: (if $passed then "pass" else "fail" end),
+      + {profile: $profile} + (if $user != "" then {user: $user} else {} end)
+      + (if $suite != null then {test_suite: $suite} else {} end) + {exit_code: $code, result: (if $passed then "pass" else "fail" end),
          output: $clean[:$limit], output_truncated: (($clean | length) > $limit)}
       + (if $timed_out then {timed_out: true} else {} end)' >> "$work/results.jsonl"
 }
@@ -235,12 +247,15 @@ for ((i = 0; i < count; i++)); do
   want_output=$(jq -r ".checks[$i].output_contains // \"\"" "$spec")
   timeout=$(jq -r ".checks[$i].timeout_seconds // 60" "$spec")
   profile=$(jq -r ".checks[$i].profile // \"nonroot\"" "$spec")
+  # Nutzer im Nicht-root-Profil (#62): Standard 65532:65532 oder pwuser; im root-Profil leer (es gilt profile).
+  user=""
+  [[ "$profile" == root ]] || user=$(jq -r --arg default "$uid_gid" ".checks[$i].user // \$default" "$spec")
   if [[ "$profile" == root ]]; then
     user_args=(--user "$root_uid_gid" --cap-drop ALL)
     for cap in "${root_caps[@]}"; do user_args+=(--cap-add "$cap"); done
     user_args+=(--env "$key_placeholder")
   else
-    user_args=(--user "$uid_gid" --cap-drop ALL)
+    user_args=(--user "$user" --cap-drop ALL)
   fi
   tmpfs=$tmpfs_cmd
   [[ -z "$suite" ]] || tmpfs=$tmpfs_suite
@@ -252,14 +267,14 @@ for ((i = 0; i < count; i++)); do
     --security-opt no-new-privileges \
     --memory 512m --memory-swap 512m --pids-limit 256 --cpus 1 \
     --entrypoint "${argv[0]}" "$ref" "${argv[@]:1}" 2> "$work/output"); then
-    record "$check_name" "$expect" "" null false false "$profile" "$(suite_json null)"
+    record "$check_name" "$expect" "" null false false "$profile" "$(suite_json null)" "$user"
     continue
   fi
   ids+=("$id")
   if ! d start "$id" > /dev/null 2> "$work/output"; then
     d rm -f -v "$id" >/dev/null
     ids=("${ids[@]:0:${#ids[@]}-1}")
-    record "$check_name" "$expect" "" null false false "$profile" "$(suite_json null)"
+    record "$check_name" "$expect" "" null false false "$profile" "$(suite_json null)" "$user"
     continue
   fi
   deadline=$((SECONDS + timeout)) timed_out=false
@@ -291,7 +306,7 @@ for ((i = 0; i < count; i++)); do
       if [[ -z "$want_output" ]] || grep -Fq -- "$want_output" "$work/output"; then passed=true; fi
     fi
   fi
-  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out" "$profile" "$counts"
+  record "$check_name" "$expect" "" "$code" "$passed" "$timed_out" "$profile" "${counts:-null}" "$user"
 done
 
 jq -s --arg image "$ref" --arg digest "$digest" --arg platform "$platform" \

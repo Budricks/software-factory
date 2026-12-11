@@ -10,6 +10,7 @@ import {
 import { join } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
+import { projectImage } from "./image.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
@@ -42,7 +43,12 @@ export type Config = {
   maxReworks: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
   allowedUsers?: string[];
-  project?: { owner: string; number: number };
+  /**
+   * Board (GitHub Project). `archive`: stündlicher Board-Abgleich, der Karten geschlossener bzw. entlabelter Tickets
+   * archiviert. "off": aus, "dry-run" (Standard): nur protokollieren (`board:would-archive`), "on": archivieren.
+   * Beschreibung: docs/scheduler.md, „Board aufräumen“.
+   */
+  project?: { owner: string; number: number; archive?: ArchiveMode };
   /** Factory-Repo, in dem der Verbesserungs-Lauf Vorschläge als Pull Request öffnet */
   factoryRepo?: string;
   /** Verbesserungs-Lauf automatisch alle X Tage (zusätzlich zu `factory-improve`). Standard: aus */
@@ -66,6 +72,9 @@ export type Config = {
    */
   pricing?: Pricing;
 };
+
+/** Stellung des Board-Abgleichs (siehe Config.project.archive) */
+export type ArchiveMode = "off" | "dry-run" | "on";
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = {
@@ -407,16 +416,24 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
   const key = `${status}:${wait ? `wait:${wait}` : step ?? ""}`;
   let entry = boardItems.get(url);
   if (entry?.key === key) return true;
+  // true, wenn die Karte archiviert war und sich nicht zurückholen ließ
+  let unarchiveFailed = false;
   try {
     if (!entry) {
       const item = JSON.parse(await gh(["project", "item-add", String(cfg.project.number), "--owner", cfg.project.owner, "--url", url, "--format", "json"]));
       entry = { itemId: item.id };
       boardItems.set(url, entry);
+      unarchiveFailed = !(await restoreArchivedItem(url, entry.itemId));
     }
     await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
     const stepId = wait ? board.step.options[WAIT_STEPS[wait]] : status === "working" && step ? board.step.options[STEPS[step]] : undefined;
     if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
     else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
+    // Wiederherstellen gescheitert: Spalte steht trotzdem, aber nichts merken, damit der nächste Takt es erneut versucht
+    if (unarchiveFailed) {
+      boardItems.delete(url);
+      return false;
+    }
     entry.key = key;
     return true;
   } catch (e) {
@@ -424,8 +441,193 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
     return false;
   }
 }
-/** Nur für Tests: vergisst die im Speicher gemerkten Board-Items (wie ein Neustart des Runners). */
-const resetBoardCache = () => boardItems.clear();
+/**
+ * Holt eine archivierte Karte zurück aufs Board, bevor Spalte und Schritt gesetzt werden. Nicht belegt ist, dass
+ * `gh project item-add` eine archivierte Karte zurückholt: Es liefert die bestehende Item-ID, die Karte kann archiviert
+ * bleiben. Darum prüft der Runner nach jedem item-add (nur wenn die Item-ID nicht im Zwischenspeicher lag, also beim ersten
+ * Abgleich des Issues, nach einem Neustart und nach dem Archivieren) per Lese-Abfrage `isArchived` und stellt nur dann
+ * per `unarchiveProjectV2Item` wieder her. Nicht archivierte Karten kosten so keinen zusätzlichen Schreibaufruf, und für
+ * Karten im Zwischenspeicher fällt gar kein Aufruf an. Ändert nichts am Issue. Fehler landen als `board:unarchive-error`
+ * im Protokoll und brechen den Abgleich nicht ab; dann false (syncBoard merkt sich nichts, der nächste Takt versucht es erneut).
+ */
+async function restoreArchivedItem(url: string, itemId: string): Promise<boolean> {
+  const ref = issueRef(url);
+  try {
+    const response = JSON.parse(await gh(["api", "graphql", "-f",
+      "query=query FactoryItemArchived($item: ID!) { node(id: $item) { ... on ProjectV2Item { isArchived } } }", "-f", `item=${itemId}`]));
+    const archived = response.data?.node?.isArchived;
+    if (response.errors?.length || typeof archived !== "boolean") throw new Error("Archiv-Zustand der Karte nicht lesbar");
+    if (!archived) return true;
+    await setItemArchived(itemId, false);
+    log("board:unarchived", ref);
+    return true;
+  } catch (e) {
+    log("board:unarchive-error", { ...ref, error: redact(String(e)) });
+    return false;
+  }
+}
+/** Archiviert eine Board-Karte (true) oder holt sie aus dem Archiv zurück (false). Wirft bei Fehler. */
+async function setItemArchived(itemId: string, archived: boolean) {
+  const mutation = archived ? "archiveProjectV2Item" : "unarchiveProjectV2Item";
+  await gh(["api", "graphql", "-f", `query=mutation($project: ID!, $item: ID!) { ${mutation}(input: {projectId: $project, itemId: $item}) { item { id } } }`,
+    "-f", `project=${board!.id}`, "-f", `item=${itemId}`]);
+}
+/** repo und issue aus einer Issue-URL fürs Protokoll. */
+function issueRef(url: string) {
+  const m = url.match(/github\.com\/([^/]+\/[^/]+)\/issues\/(\d+)/);
+  return m ? { repo: m[1], issue: Number(m[2]) } : { url };
+}
+/** Nur für Tests: vergisst die im Speicher gemerkten Board-Items und den letzten Board-Abgleich (wie ein Neustart des Runners). */
+const resetBoardCache = () => { boardItems.clear(); boardReconciledAt = undefined; };
+
+// ---------- Board-Abgleich: Karten geschlossener oder entlabelter Tickets archivieren ----------
+// Läuft beim Start (erster Durchlauf) und danach höchstens einmal je Stunde. Archiviert nur Board-Karten, ändert nie ein
+// Issue (kein Kommentar, kein Label, keine Spalte) und zählt nie als Antwort oder Anstoß. Beschreibung: docs/scheduler.md.
+
+const BOARD_RECONCILE_MS = 60 * 60 * 1000;
+/** Höchstens so viele Archivierungen je Abgleich; der Rest folgt im nächsten Abgleich (eine Stunde später). */
+const BOARD_ARCHIVE_LIMIT = 10;
+/** Stellung des Abgleichs. Fehlt der Wert oder ist er unbekannt: Probelauf, damit nie unbeabsichtigt archiviert wird. */
+const archiveMode = (cfg: Config): ArchiveMode => {
+  const mode = cfg.project?.archive;
+  return mode === "on" || mode === "off" ? mode : "dry-run";
+};
+/** Drosselung bzw. Rate-Limit von GitHub (primär oder sekundär) */
+const isThrottled = (e: unknown) => /rate limit|abuse detection|submitted too quickly|\b429\b/i.test(String(e));
+/** Zeitpunkt des letzten Abgleichs (nur im Speicher: nach einem Neustart gleicht der erste Durchlauf sofort ab). */
+let boardReconciledAt: number | undefined;
+
+const BOARD_ITEMS_QUERY = `query FactoryBoardItems($project: ID!, $endCursor: String) {
+  node(id: $project) {
+    ... on ProjectV2 {
+      items(first: 100, after: $endCursor) {
+        nodes {
+          id type isArchived
+          fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          content { ... on Issue { number state url parent { id } repository { nameWithOwner } labels(first: 100) { totalCount nodes { name } } } }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}`;
+
+/** Issue-Karte des Boards, wie sie der Abgleich braucht. `labels`: null, wenn die Liste abgeschnitten ist. `subIssue`: hat ein Eltern-Issue. */
+type BoardCard = {
+  itemId: string; archived: boolean; column?: string; subIssue: boolean;
+  repo: string; number: number; url: string; state: string; labels: string[] | null;
+};
+
+/** Alle Issue-Karten des Boards (Entwürfe und PR-Karten fallen weg). Wirft bei unvollständiger Antwort. */
+async function listBoardCards(projectId: string): Promise<BoardCard[]> {
+  const cards: BoardCard[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  for (;;) {
+    const response = JSON.parse(await gh(["api", "graphql", "-f", `query=${BOARD_ITEMS_QUERY}`, "-f", `project=${projectId}`,
+      ...(cursor ? ["-f", `endCursor=${cursor}`] : [])]));
+    const page = response.data?.node?.items;
+    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+      throw new Error("Unvollständige Board-Seite");
+    }
+    for (const item of page.nodes) {
+      const c = item?.content;
+      if (item?.type !== "ISSUE" || typeof c?.number !== "number" || typeof c.repository?.nameWithOwner !== "string") continue;
+      const nodes = c.labels?.nodes;
+      const complete = Array.isArray(nodes) && c.labels.totalCount === nodes.length;
+      cards.push({
+        itemId: item.id, archived: item.isArchived === true, column: item.fieldValueByName?.name || undefined, subIssue: !!c.parent,
+        repo: c.repository.nameWithOwner, number: c.number, url: c.url, state: c.state,
+        labels: complete ? nodes.map((l: any) => String(l?.name)) : null,
+      });
+    }
+    if (!page.pageInfo.hasNextPage) return cards;
+    cursor = page.pageInfo.endCursor;
+    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Ungültiger Board-Cursor");
+    cursors.add(cursor);
+  }
+}
+
+/**
+ * Warum die Karte archiviert werden soll, oder undefined. Nur Issues aus cfg.repos, und nur Karten, die die Factory selbst
+ * geführt hat: Die Karte hat eine Spalte (Status nicht leer), ist kein Sub-Issue, und die Spalte ist eine Factory-Spalte
+ * oder das Ticket trägt ein Label `factory:*`. Sub-Issues, Karten ohne Status und von Hand angelegte Karten (z. B.
+ * „Vorgemerkt“ ohne `factory:*`) bleiben immer unberührt. Geschlossen zählt nicht, wenn der Fertig-Pfad greift (Spalte
+ * „Fertig“, factory:done oder factory:review mit gemergtem PR). Offen ohne Label `cfg.label` zählt nur, wenn die
+ * Label-Liste vollständig ist.
+ */
+async function archiveReason(cfg: Config, card: BoardCard): Promise<string | undefined> {
+  // GitHub liefert nameWithOwner in der echten Schreibweise; repos kann anders geschrieben sein
+  const repo = card.repo.toLowerCase();
+  if (card.archived || !cfg.repos.some((r) => r.toLowerCase() === repo)) return undefined;
+  if (card.subIssue || !card.column) return undefined;
+  const matches = (test: (label: string) => boolean) => !!card.labels?.some((l) => test(l.toLowerCase()));
+  const has = (name: string) => matches((l) => l === name.toLowerCase());
+  const factoryColumn = Object.values(STATUS).some((s) => s.name === card.column);
+  if (!factoryColumn && !matches((l) => l.startsWith(`${cfg.label.toLowerCase()}:`))) return undefined;
+  if (card.state === "CLOSED") {
+    if (card.column === STATUS.done.name || has(`${cfg.label}:done`)) return undefined;
+    if (has(`${cfg.label}:review`) && await findPr(card.repo, card.number, "merged")) return undefined;
+    return "Issue geschlossen";
+  }
+  if (card.state === "OPEN" && card.labels && !has(cfg.label)) return "Label entfernt";
+}
+
+/** Vergisst den gemerkten Wartegrund eines Auftrags, damit ein Wiederauftauchen ihn neu aufs Board schreibt. */
+function forgetWaitReason(cfg: Config, repo: string, issue: number) {
+  const reasons = readStateJson<Record<string, string>>(cfg, WAIT_REASONS_FILE);
+  const key = jobKey({ repo, issue });
+  if (!(key in reasons)) return;
+  delete reasons[key];
+  writeStateJson(cfg, WAIT_REASONS_FILE, reasons);
+}
+
+/**
+ * Board-Abgleich, beim Start und danach höchstens stündlich. Fehler landen im Protokoll, der Durchlauf läuft weiter.
+ * "off": liest das Board dafür nicht. "dry-run": protokolliert nur (`board:would-archive`). "on": archiviert höchstens
+ * BOARD_ARCHIVE_LIMIT Karten; bei Drosselung bricht die Schleife ab, der Rest folgt im nächsten Abgleich.
+ */
+async function reconcileBoard(cfg: Config) {
+  if (!board || !cfg.project) return;
+  const mode = archiveMode(cfg);
+  if (mode === "off") return;
+  const now = Date.now();
+  if (boardReconciledAt !== undefined && now - boardReconciledAt < BOARD_RECONCILE_MS) return;
+  boardReconciledAt = now;
+  let cards: BoardCard[];
+  try { cards = await listBoardCards(board.id); } catch (e) {
+    log("board:archive-error", { error: redact(String(e)), ...(isThrottled(e) ? { throttled: true } : {}) });
+    return;
+  }
+  let archived = 0;
+  for (const card of cards) {
+    const ref = { repo: card.repo, issue: card.number, itemId: card.itemId };
+    // Obergrenze erreicht: abbrechen, bevor archiveReason weitere Lese-Aufrufe (findPr) auslöst
+    if (mode === "on" && archived >= BOARD_ARCHIVE_LIMIT) {
+      log("board:archive-limit", { limit: BOARD_ARCHIVE_LIMIT });
+      break;
+    }
+    try {
+      const reason = await archiveReason(cfg, card);
+      if (!reason) continue;
+      const entry = { ...ref, column: card.column ?? null, reason };
+      if (mode === "dry-run") {
+        log("board:would-archive", entry);
+        continue;
+      }
+      await setItemArchived(card.itemId, true);
+      archived++;
+      boardItems.delete(card.url);
+      forgetWaitReason(cfg, card.repo, card.number);
+      log("board:archived", entry);
+    } catch (e) {
+      const throttled = isThrottled(e);
+      log("board:archive-error", { ...ref, error: redact(String(e)), ...(throttled ? { throttled } : {}) });
+      // Drosselung: keine weiteren Aufrufe in diesem Abgleich, der nächste Versuch folgt im nächsten Abgleich
+      if (throttled) break;
+    }
+  }
+}
 
 // ---------- Jobs ----------
 
@@ -493,23 +695,11 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
   ].join("\n");
 }
 
-/** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes. */
-async function imageFor(cfg: Config, repo: string): Promise<string> {
-  let file: { sha: string; content: string };
-  try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); } catch { return cfg.image; }
-  const base = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim().replace("sha256:", "").slice(0, 12);
-  const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${file.sha.slice(0, 12)}-${base}`;
-  const exists = await docker(["image", "inspect", tag]).then(() => true).catch(() => false);
-  if (!exists) {
-    const dir = join(cfg.dataDir, "images", repo.replace("/", "__"));
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "Dockerfile"), Buffer.from(file.content, "base64").toString("utf8"));
-    log("image:building", { repo, tag });
-    await docker(["build", "-q", "-t", tag, dir], undefined, 45 * 60_000);
-    log("image:built", { repo, tag });
-  }
-  return tag;
-}
+/**
+ * Job-Image für ein Repo (runner/image.ts), mit den echten Docker- und GitHub-Aufrufen. `gh` ist umhüllt, damit nur die
+ * Argumente durchgehen (kein stdin). Eine fehlende Datei meldet `run` als Fehler mit "(HTTP 404)".
+ */
+const imageFor = (cfg: Config, repo: string) => projectImage(cfg, repo, { gh: (args) => gh(args), docker, log });
 
 /**
  * Alle Prüfungen des gewählten Anbieters, bevor irgendetwas sichtbar passiert (Status, Board, Kommentare):
@@ -1465,6 +1655,8 @@ async function tickOnce(cfg: Config) {
     log("plan:result", { waiting: waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason })) });
   }
   await showWaitReasons(cfg, waiting, seenRepos);
+  // Board aufräumen (beim Start, danach höchstens stündlich); ändert keine Issues und startet nichts
+  await reconcileBoard(cfg);
 
   // Improve belegt keinen Platz, den ein regulärer Auftrag im nächsten Durchlauf brauchen könnte.
   await maybeImprove(cfg, improving || startFailed || regularWaiting ? 0 : free, net).catch((e) => log("improve:error", { error: String(e) }));

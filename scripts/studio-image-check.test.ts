@@ -130,8 +130,8 @@ test('gültiger Lauf schreibt result.json mit passender sha256 und ohne Umgebung
   assert.equal(json.result, 'pass');
   assert.equal(json.root_profile, false);
   assert.deepEqual(json.checks, [
-    { name: 'node-version', expect: 'pass', profile: 'nonroot', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
-    { name: 'kein-schreibzugriff', expect: 'fail', profile: 'nonroot', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
+    { name: 'node-version', expect: 'pass', profile: 'nonroot', user: '65532:65532', exit_code: 0, result: 'pass', output: 'v22.1.0', output_truncated: false },
+    { name: 'kein-schreibzugriff', expect: 'fail', profile: 'nonroot', user: '65532:65532', exit_code: 1, result: 'pass', output: 'touch: /etc/x: Read-only file system', output_truncated: false },
     { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', profile: 'none', exit_code: 1, result: 'pass',
       output: json.checks[2].output, output_truncated: false },
   ]);
@@ -163,6 +163,54 @@ test('jeder Containerlauf ist abgeschottet, ohne Socket- oder Host-Mounts', (t) 
   assert.match(result.trace, /docker rm -f -v ctr-2\n/);
   assert.doesNotMatch(result.trace, /docker rm -f (?!-v )/);
   assert.doesNotMatch(result.trace, /prune/);
+});
+
+test('Check als pwuser läuft mit denselben Abschottungs-Flags, nur mit anderem --user; result.json nennt den Nutzer', (t) => {
+  const f = fixture(t, { EXIT_3: '1', OUT_3: 'Read-only file system' });
+  f.writeChecks({ version: 1, checks: [
+    { name: 'standard', argv: ['node', '--version'] },
+    { name: 'als-pwuser', argv: ['node', '--version'], user: 'pwuser' },
+    { name: 'standard-ausdruecklich', argv: ['touch', '/etc/x'], expect: 'fail', exit_code: 1, user: '65532:65532' },
+  ] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const creates = result.trace.split('\n').filter((line) => line.startsWith('docker create '));
+  assert.equal(creates.length, 3);
+  // Bis auf Name/Lauf-ID und --user sind die Aufrufe gleich.
+  const normalize = (line: string) => line.replace(/sf-image-check-[0-9a-f]{16}-\d+/, 'NAME').replace(/=[0-9a-f]{16} /, '=ID ');
+  assert.equal(normalize(creates[1]), normalize(creates[0]).replace('--user 65532:65532', '--user pwuser'));
+  assert.ok(creates[1].includes(' --network none --user pwuser --cap-drop ALL --read-only '), creates[1]);
+  assert.ok(creates[2].includes(' --user 65532:65532 '), creates[2]);
+  assert.equal([...result.trace.matchAll(/--user /g)].length, 3);
+  const json = readChecks(f.out);
+  assert.deepEqual(json.checks.map((c) => [c.name, c.user, c.result]),
+    [['standard', '65532:65532', 'pass'], ['als-pwuser', 'pwuser', 'pass'], ['standard-ausdruecklich', '65532:65532', 'pass']]);
+});
+
+test('Betreiber-UID-Trennung bleibt auch mit pwuser-Checks bestehen', (t) => {
+  const f = fixture(t, { OPERATOR_UID: '65532' });
+  f.writeChecks({ version: 1, checks: [{ name: 'als-pwuser', argv: ['true'], user: 'pwuser' }, negativeInContainer] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /UID/);
+  assert.doesNotMatch(result.trace, /docker/);
+});
+
+test('mit pwuser-Check wird eine Betreiber-UID gleich der pwuser-UID 1001 vor jedem Containerlauf abgelehnt', (t) => {
+  const f = fixture(t, { OPERATOR_UID: '1001' });
+  f.writeChecks({ version: 1, checks: [{ name: 'als-pwuser', argv: ['true'], user: 'pwuser' }, negativeInContainer] });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Betreiber-UID gleicht der pwuser-UID 1001/);
+  assert.doesNotMatch(result.trace, /docker/);
+  assert.equal(existsSync(f.out), false);
+});
+
+test('ohne pwuser-Check bleibt die Betreiber-UID 1001 erlaubt', (t) => {
+  const f = fixture(t, { OPERATOR_UID: '1001', EXIT_2: '1', OUT_2: 'touch: /etc/x: Read-only file system' });
+  const result = f.run([ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.trace, /docker create /);
 });
 
 function assertNoContainer(result: { status: number | null; trace: string }, out: string) {
@@ -221,6 +269,15 @@ test('ungültige Prüfdatei bricht vor jedem Docker-Aufruf ab', (t) => {
     { version: 1, checks: [{ name: 'x', argv: ['true'], timeout_seconds: 0 }, neg] },
     { version: 1, checks: [{ name: 'x', argv: ['true'], timeout_seconds: 601 }, neg] },
     { version: 1, checks: [{ name: 'x', argv: ['true'], unbekannt: true }, neg] },
+    // Nutzerwahl: nur der Standard 65532:65532 und pwuser.
+    { version: 1, checks: [{ name: 'x', argv: ['true'], user: 'root' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], user: '0:0' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], user: '1001' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], user: 'pwuser:root' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], user: '' }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], user: 65532 }, neg] },
+    { version: 1, checks: [{ name: 'x', argv: ['true'], user: ['pwuser'] }, neg] },
+    { version: 1, checks: [check, { name: 'y', builtin: 'wrong-digest', user: 'pwuser' }, neg] },
     // Pflicht-Negativfall und eingebaute Fälle
     { version: 1, checks: [check] },
     { version: 1, checks: [check, { name: 'y', argv: ['true'], expect: 'pass' }] },
@@ -371,7 +428,7 @@ test('Prüfdatei ohne Negativfall wird vor jedem Docker-Aufruf abgelehnt', (t) =
   assert.equal(existsSync(f.out), false);
 });
 
-type CheckResult = { name: string; expect: string; result: string; exit_code: number | null; output: string; output_truncated: boolean; builtin?: string };
+type CheckResult = { name: string; expect: string; user?: string; result: string; exit_code: number | null; output: string; output_truncated: boolean; builtin?: string };
 const readChecks = (out: string): { result: string; checks: CheckResult[] } => JSON.parse(readFileSync(join(out, 'result.json'), 'utf8'));
 
 test('Negativfall: erwartetes Scheitern ist grün, Nicht-Scheitern macht Check und Gesamtergebnis rot', (t) => {
@@ -504,6 +561,27 @@ test('profile ist nur "root" oder "nonroot" und nur bei Befehls-Checks erlaubt',
     assert.notEqual(result.status, 0, JSON.stringify(content));
     assert.match(result.stderr, /Prüfdatei ungültig.*profile/, JSON.stringify(content));
     assert.doesNotMatch(result.trace, /docker/);
+  }
+});
+
+test('user (#62) gibt es nur im Nicht-root-Profil: zusammen mit profile root abgelehnt, root-Checks ohne user im Beleg', (t) => {
+  for (const user of ['pwuser', '65532:65532']) {
+    const f = fixture(t);
+    const content = { version: 1, checks: [{ name: 'x', argv: ['true'], profile: 'root', user }, negativeInContainer] };
+    f.writeChecks(content);
+    const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+    assert.notEqual(result.status, 0, user);
+    assert.match(result.stderr, /Prüfdatei ungültig.*user gibt es nur im Nicht-root-Profil/, user);
+    assert.doesNotMatch(result.trace, /docker/);
+  }
+  const f = fixture(t, { OUT_1: '65532', OUT_2: '0', EXIT_3: '1' });
+  f.writeChecks(rootChecks);
+  const result = f.run(['--root-profile', ref, f.checksFile, f.out]);
+  assert.equal(result.status, 0, result.stderr);
+  const json = readChecks(f.out);
+  for (const c of json.checks) {
+    if (c.profile === 'root') assert.ok(!('user' in c), c.name);
+    if (c.profile === 'nonroot') assert.equal(c.user, '65532:65532', c.name);
   }
 });
 
@@ -950,4 +1028,107 @@ test('checks/30.json: gelingt die Gegenprobe oder scheitert sie aus anderem Grun
     const json = readChecks(f.out);
     assert.deepEqual(json.checks.filter((c) => c.result === 'fail').map((c) => c.name), [counterName], label);
   }
+});
+
+// Lesbarkeits-Prüfdatei (#51/#62): Job-Image als pwuser lesbar, factory-report aufrufbar.
+const readabilityFile = new URL('../checks/51.json', import.meta.url).pathname;
+type ReadabilityCheck = { name: string; argv?: string[]; expect?: string; exit_code?: number; output_contains?: string; user?: string; builtin?: string };
+const readability = (): { version: number; checks: ReadabilityCheck[] } => JSON.parse(readFileSync(readabilityFile, 'utf8'));
+const byName = (name: string) => readability().checks.find((c) => c.name === name)!;
+
+test('Lesbarkeits-Prüfdatei prüft als pwuser: nichts unlesbar unter /factory und /usr/local/bin, factory-report → Exit 2, plus Negativfall', () => {
+  const { version, checks } = readability();
+  assert.equal(version, 1);
+  const files = byName('nichts-unlesbar-fuer-pwuser');
+  assert.equal(files.user, 'pwuser');
+  assert.equal(files.expect ?? 'pass', 'pass');
+  assert.deepEqual(files.argv!.slice(-2), ['/factory', '/usr/local/bin']);
+  const report = byName('factory-report-unbekannter-stand');
+  assert.equal(report.user, 'pwuser');
+  assert.equal(report.expect ?? 'pass', 'pass');
+  assert.equal(report.exit_code, 2);
+  assert.equal(report.output_contains, 'Unbekannter Stand');
+  // Ohne Netz (--network none ohnehin) und ohne gh-Zugang: leere Umgebung, direkter Aufruf des Skripts im Image.
+  assert.deepEqual(report.argv!.slice(0, 2), ['/usr/bin/env', '-i']);
+  assert.ok(report.argv!.includes('/usr/local/bin/factory-report'));
+  assert.ok(!report.argv!.some((a) => /GH_|GITHUB|TOKEN/.test(a)));
+  // Negativfall im Container: dieselbe Lesbarkeitsprobe muss eine für pwuser unlesbare Datei melden.
+  const negative = checks.filter((c) => c.argv && c.expect === 'fail');
+  assert.ok(negative.length >= 1);
+  assert.ok(negative.every((c) => c.user === 'pwuser'));
+  assert.ok(checks.some((c) => c.builtin === 'wrong-digest'));
+});
+
+function readabilityRun(t: { after: (fn: () => void) => void }, env: Env) {
+  const f = fixture(t, env);
+  f.writeChecks(readFileSync(readabilityFile, 'utf8'));
+  const result = f.run([ref, f.checksFile, f.out]);
+  return { result, json: existsSync(join(f.out, 'result.json')) ? readChecks(f.out) : undefined };
+}
+// Simulierte Ausgaben eines lesbaren Images: Check 1 Lesbarkeit, 2 factory-report, 3 Negativfall.
+const readableImage: Env = {
+  EXIT_1: '0', OUT_1: 'Alles lesbar für Nutzer pwuser unter: /factory /usr/local/bin',
+  EXIT_2: '2', OUT_2: "Unbekannter Stand 'unbekannt'. Erlaubt: checking approved …",
+  EXIT_3: '1', OUT_3: 'Unlesbar für Nutzer pwuser:\n/etc/shadow',
+};
+
+test('Lesbarkeits-Prüfdatei: lesbares Image ist grün, alle Container laufen als pwuser', (t) => {
+  const { result, json } = readabilityRun(t, readableImage);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(json!.result, 'pass');
+  const creates = result.trace.split('\n').filter((line) => line.startsWith('docker create '));
+  assert.equal(creates.length, 3);
+  for (const line of creates) assert.ok(line.includes(' --network none --user pwuser --cap-drop ALL --read-only '), line);
+  assert.deepEqual(json!.checks.filter((c) => !c.builtin).map((c) => c.user), ['pwuser', 'pwuser', 'pwuser']);
+});
+
+test('Lesbarkeits-Prüfdatei: unlesbare Datei macht das Ergebnis rot und nennt den Pfad', (t) => {
+  const { result, json } = readabilityRun(t, { ...readableImage, EXIT_1: '1',
+    OUT_1: 'Unlesbar für Nutzer pwuser:\n/usr/local/bin/factory-report\n/factory/openai-worker/main.ts' });
+  assert.equal(result.status, 1);
+  assert.equal(json!.result, 'fail');
+  const files = json!.checks.find((c) => c.name === 'nichts-unlesbar-fuer-pwuser')!;
+  assert.equal(files.result, 'fail');
+  assert.match(files.output, /\/usr\/local\/bin\/factory-report/);
+});
+
+test('Lesbarkeits-Prüfdatei: factory-report ohne Exit 2 macht das Ergebnis rot', (t) => {
+  for (const env of [
+    { EXIT_2: '126', OUT_2: 'bash: /usr/local/bin/factory-report: Permission denied' },
+    { EXIT_2: '0', OUT_2: 'Unbekannter Stand' },
+    { EXIT_2: '2', OUT_2: 'Zusammenfassung fehlt' },
+  ]) {
+    const { result, json } = readabilityRun(t, { ...readableImage, ...env });
+    assert.equal(result.status, 1, JSON.stringify(env));
+    assert.equal(json!.checks.find((c) => c.name === 'factory-report-unbekannter-stand')!.result, 'fail', JSON.stringify(env));
+  }
+});
+
+test('Lesbarkeitsprobe der Prüfdatei erkennt echte unlesbare Dateien und Ordner (lokal, ohne Docker)', { skip: process.getuid?.() === 0 && 'als root ist alles lesbar' }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lesbarkeit-'));
+  t.after(() => {
+    spawnSync('chmod', ['-R', 'u+rwx', dir]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  // Probe genau wie in der Prüfdatei, nur mit eigenen Pfaden statt /factory und /usr/local/bin.
+  const argv = byName('nichts-unlesbar-fuer-pwuser').argv!;
+  const probe = (...paths: string[]) => spawnSync(argv[0], [...argv.slice(1, -2), ...paths], { encoding: 'utf8' });
+  const ok = join(dir, 'ok');
+  mkdirSync(join(ok, 'sub'), { recursive: true });
+  writeFileSync(join(ok, 'sub', 'skript'), 'x', { mode: 0o755 });
+  const green = probe(ok);
+  assert.equal(green.status, 0, green.stdout + green.stderr);
+  assert.match(green.stdout, /Alles lesbar für Nutzer /);
+
+  const bad = join(dir, 'bad');
+  mkdirSync(join(bad, 'nur-x'), { recursive: true });
+  // Wie 711 für Fremde: ausführbar, aber nicht lesbar (hier für den Eigentümer nachgestellt).
+  writeFileSync(join(bad, 'factory-report'), 'x', { mode: 0o311 });
+  writeFileSync(join(bad, 'openai.json'), 'x', { mode: 0o200 });
+  spawnSync('chmod', ['311', join(bad, 'nur-x')]);
+  const red = probe(ok, bad);
+  assert.equal(red.status, 1, red.stdout + red.stderr);
+  assert.match(red.stdout, /^Unlesbar für Nutzer /);
+  for (const name of ['factory-report', 'openai.json', 'nur-x']) assert.ok(red.stdout.includes(join(bad, name)), `${name} fehlt: ${red.stdout}`);
+  assert.ok(!red.stdout.includes(join(ok, 'sub', 'skript')));
 });

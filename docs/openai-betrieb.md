@@ -250,6 +250,16 @@ Nicht `factory-rollout` verwenden: Das zieht per `git pull` den jeweils neuesten
    ```bash
    docker build -t software-factory-job:latest -f image/Dockerfile .
    ```
+   Danach **Pflicht: Lesbarkeitsprüfung als pwuser** (Anlass: Plattenrechte 600/700 im Arbeitsbaum, Git zeigt nur das x-Bit). Auf dem Server prüfst du das gebaute Image direkt mit `docker run`: ohne Netz, schreibgeschützt, ohne Capabilities, als `pwuser`. Die Probe ist dieselbe wie im Check `nichts-unlesbar-fuer-pwuser` der Prüfdatei `checks/51.json`, der zweite Aufruf entspricht `factory-report-unbekannter-stand`. Der Studio-Prüfweg (`scripts/studio-image-check.sh`) gilt hier nicht: Er braucht den Docker-Kontext des Mac Studio und ein `linux/arm64`-Abbild und wird auf dem Server nie grün ([Anlass und Einzelheiten](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)).
+   ```bash
+   PROBE=$(cat <<'EOF'
+   bad=$(LC_ALL=C find "$@" \( ! -readable -o -type d ! -executable \) -print 2>&1); rc=$?; if [ "$rc" -ne 0 ] || [ -n "$bad" ]; then printf 'Unlesbar für Nutzer %s:\n%s\n' "$(id -un)" "$bad"; exit 1; fi; echo "Alles lesbar für Nutzer $(id -un) unter: $*"
+   EOF
+   )
+   docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint bash software-factory-job:latest -c "$PROBE" lesbarkeit /factory /usr/local/bin; echo "Exit $?"
+   docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint /usr/bin/env software-factory-job:latest -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LC_ALL=C /usr/local/bin/factory-report unbekannt "Lesbarkeitsprobe ohne Netz und ohne gh-Zugang"; echo "Exit $?"
+   ```
+   Erwartet: Der erste Aufruf gibt „Alles lesbar für Nutzer pwuser unter: /factory /usr/local/bin“ und `Exit 0` aus, der zweite „Unbekannter Stand 'unbekannt'. …“ und `Exit 2`. Alles andere ist Rot, etwa „Unlesbar für Nutzer pwuser:“ mit Pfaden, `Permission denied` oder ein anderer Exit-Code. Bei Rot nicht ausrollen: Runner nicht neu starten, [Rückweg](#2-version-zurück).
 5. Zugangstrennung im echten Image prüfen (als root, synthetischer Schlüssel, lokaler API-Nachbau, kein Netz zu OpenAI):
    ```bash
    image/zugangstrennung-pruefen.sh
@@ -307,6 +317,29 @@ OpenAI-Aufträge** starten keinen weiteren Lauf mehr (die festgehaltene Auswahl 
 3. ```bash
    cd /opt/software-factory && git checkout <VORIGER-COMMIT>
    docker build -t software-factory-job:latest -f image/Dockerfile .
+   ```
+   Auch hier vor dem Neustart **Pflicht: Lesbarkeitsprüfung als pwuser,** mit denselben zwei Aufrufen wie in Schritt A.4. Sie hängen nicht vom ausgecheckten Stand ab: Die Probe steht hier im Text (wie in `checks/51.json` auf `main`), eine Prüfdatei aus `<VORIGER-COMMIT>` braucht es nicht, dort fehlt `checks/51.json` womöglich. Einzelheiten: [Anleitung](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser).
+   ```bash
+   PROBE=$(cat <<'EOF'
+   bad=$(LC_ALL=C find "$@" \( ! -readable -o -type d ! -executable \) -print 2>&1); rc=$?; if [ "$rc" -ne 0 ] || [ -n "$bad" ]; then printf 'Unlesbar für Nutzer %s:\n%s\n' "$(id -un)" "$bad"; exit 1; fi; echo "Alles lesbar für Nutzer $(id -un) unter: $*"
+   EOF
+   )
+   docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint bash software-factory-job:latest -c "$PROBE" lesbarkeit /factory /usr/local/bin; echo "Exit $?"
+   docker run --rm --network none --read-only --cap-drop ALL --user pwuser --entrypoint /usr/bin/env software-factory-job:latest -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp LC_ALL=C /usr/local/bin/factory-report unbekannt "Lesbarkeitsprobe ohne Netz und ohne gh-Zugang"; echo "Exit $?"
+   ```
+   Erwartet: Der erste Aufruf gibt „Alles lesbar für Nutzer pwuser unter: /factory /usr/local/bin“ und `Exit 0` aus, der zweite „Unbekannter Stand 'unbekannt'. …“ und `Exit 2`. Alles andere ist Rot, etwa „Unlesbar für Nutzer pwuser:“ mit Pfaden, `Permission denied` oder ein anderer Exit-Code. Bei Rot nicht ausrollen: Rechte im Arbeitsbaum auf den Git-Stand setzen, neu bauen und erneut prüfen.
+
+   Wer das Image stattdessen auf dem Mac Studio mit dem Studio-Prüfweg prüft (Beleg mit `result.json`): Das Skript nimmt nur eine eingecheckte, unveränderte Prüfdatei aus seinem eigenen Repo an. Eine per `git show main:checks/51.json` herausgeschriebene Kopie lehnt es ab (liegt nicht im Repo bzw. ist nicht von git verfolgt). Deshalb Skript und Prüfdatei aus einem separaten Checkout von `main` nehmen, während der Arbeitsbaum auf `<VORIGER-COMMIT>` steht:
+   ```bash
+   TMP=$(mktemp -d)
+   git worktree add --detach "$TMP/main" main
+   REF="software-factory-job@$(docker --context colima-factory image inspect software-factory-job:latest --format '{{.Id}}')"
+   OUT="$TMP/image-check"
+   bash "$TMP/main/scripts/studio-image-check.sh" "$REF" "$TMP/main/checks/51.json" "$OUT"; echo "Exit $?"
+   git worktree remove "$TMP/main"
+   ```
+   Erwartet: `Exit 0` und `"result": "pass"` in `$OUT/result.json`. Erst wenn die Prüfung grün ist (VPS-Aufrufe oben bzw. Studio-Prüfweg):
+   ```bash
    systemctl restart software-factory
    ```
 4. Danach wieder auf den Branch wechseln, sobald ein neuer Stand freigegeben ist (`git checkout main`); `factory-rollout` braucht einen Branch.

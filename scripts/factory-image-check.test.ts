@@ -197,6 +197,34 @@ test('unlesbares JSON oder fremdes Format → Exit 1', (t) => {
   fails(run(t, { comments: [comment(`${marker}\nnur Text\n`)] }), /fehlt der ```json-Block/);
 });
 
+test('Beleg mit Nutzer je Check (65532:65532 oder pwuser) ist gültig und nennt den Nutzer; ohne Feld bleibt er gültig', (t) => {
+  const withUser = resultJson({ checks: [
+    { name: 'nichts-unlesbar', expect: 'pass', user: 'pwuser', exit_code: 0, result: 'pass', output: '', output_truncated: false },
+    { name: 'kein-netz', expect: 'fail', user: '65532:65532', exit_code: 1, result: 'pass', output: '', output_truncated: false },
+    { name: 'falscher-digest', expect: 'fail', builtin: 'wrong-digest', exit_code: 1, result: 'pass', output: '', output_truncated: false },
+  ] });
+  const r = run(t, { comments: [comment(evidence(withUser))] });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.stdout, /nichts-unlesbar: pass \(als pwuser\)/);
+  assert.match(r.stdout, /kein-netz: pass \(als 65532:65532\)/);
+  assert.match(r.stdout, /falscher-digest: pass\n/);
+  // Älterer Beleg ohne Feld: wie bisher gültig.
+  const old = run(t);
+  assert.equal(old.status, 0, old.out);
+  assert.match(old.stdout, /node-version: pass\n/);
+});
+
+test('Beleg mit unzulässigem Nutzer → Exit 1', (t) => {
+  for (const user of ['root', '0:0', 1001, '']) {
+    const bad = resultJson({ checks: [
+      { name: 'a', expect: 'pass', user, exit_code: 0, result: 'pass', output: '', output_truncated: false },
+    ] });
+    const r = run(t, { comments: [comment(evidence(bad))] });
+    fails(r, /unzulässiger Nutzer im Beleg \(erlaubt: 65532:65532 oder pwuser\): a \(/);
+    assert.doesNotMatch(r.out, /Format 1/);
+  }
+});
+
 test('Aufrufe: --repo statt $REPO, fehlende Issue-Nummer', (t) => {
   assert.equal(run(t, { env: { REPO: '' } }, ['37', '--repo', 'Budricks/software-factory']).status, 0);
   assert.equal(run(t, {}, []).status, 2);
@@ -207,7 +235,7 @@ test('Befehl ist im Job-Image verfügbar wie die übrigen factory-*-Werkzeuge', 
   accessSync(command, constants.X_OK);
   const dockerfile = readFileSync(new URL('../image/Dockerfile', import.meta.url), 'utf8');
   assert.match(dockerfile, /COPY image\/bin\/ \/usr\/local\/bin\//);
-  assert.match(dockerfile, /chmod \+x \/usr\/local\/bin\/factory-\*/);
+  assert.match(dockerfile, /chmod a\+rx \/usr\/local\/bin\/factory-\*/);
   assert.equal(spawnSync('bash', ['-n', command]).status, 0);
 });
 

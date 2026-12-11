@@ -127,6 +127,83 @@ Regeln:
   Schritte fehlen). Die vorhandenen Schritte behalten dabei ihre IDs, gesetzte Werte auf den Items bleiben also stehen;
   nur ihre Farbe wird auf Grau und ihre Beschreibung auf leer gesetzt.
 
+## Board aufräumen: Karten archivieren
+
+Der Runner gleicht das Board (falls `project` konfiguriert ist) beim Start und danach **höchstens einmal je Stunde** ab,
+nicht in jedem Durchlauf. Was dabei passiert, steuert der Schalter `project.archive` in der Config:
+
+| Stellung            | Wirkung |
+|---------------------|---------|
+| `off`               | Kein Abgleich. Der Runner liest das Board dafür nicht. |
+| `dry-run` (Vorgabe) | Probelauf: Der Runner liest das Board und protokolliert je betroffener Karte `board:would-archive`. Er archiviert nichts. Fehlt der Schalter oder hat er einen unbekannten Wert, gilt `dry-run`. |
+| `on`                | Der Runner archiviert die betroffenen Karten, höchstens **10 je Abgleich**. |
+
+```json
+{ "project": { "owner": "DEIN-GITHUB-NAME", "number": 1, "archive": "dry-run" } }
+```
+
+Die Config wird in jedem Durchlauf neu gelesen; eine Änderung wirkt ohne Neustart beim nächsten fälligen Abgleich.
+Empfohlen: erst im Probelauf die `board:would-archive`-Einträge prüfen, dann auf `on` stellen.
+
+**Auswahlregel.** Der Runner fasst nur Karten an, die **die Factory selbst geführt hat**. Eine Karte kommt nur in Frage,
+wenn alles gilt:
+
+1. Sie ist eine Issue-Karte, nicht archiviert, und das Issue stammt aus `repos`.
+2. Das Issue ist **kein Sub-Issue** (hat kein Eltern-Issue). Sub-Issue-Karten bleiben immer stehen, offen wie geschlossen;
+   GitHub legt sie mit „Auto-add sub-issues to project“ automatisch an, sie tragen nie `factory`.
+3. Die Karte **hat einen Status** (Spalte nicht leer). Karten ohne Status bleiben immer stehen.
+4. Die Spalte ist eine **Factory-Spalte** („Neu“, „In Prüfung“, „Rückfrage“, „Abgelehnt“, „Freigegeben“, „In Arbeit“,
+   „Abnahme“, „Review“, „Fertig“, „Fehlgeschlagen“, „Pausiert“) **oder** das Ticket trägt ein Label `factory:*`. Von Hand
+   angelegte Karten in eigenen Spalten (z. B. „Vorgemerkt“) ohne `factory:*` bleiben stehen.
+
+Eine solche Karte wird archiviert, wenn ihr Issue
+
+- **geschlossen** ist, außer auf dem Fertig-Pfad (Spalte „Fertig“, Label `factory:done` oder `factory:review` mit
+  gemergtem PR: diese Karten bleiben in „Fertig“ stehen), oder
+- **offen** ist, aber das Label `label` (`factory`) nicht mehr trägt. Hat das Issue mehr als 100 Labels, gilt das
+  nicht als bewiesen, die Karte bleibt.
+
+Archiviert statt in eine Endspalte verschoben, weil so keine Spalte und kein Feld des Boards geändert wird.
+Karten aus anderen Repos, Entwürfe und PR-Karten bleiben unberührt; bereits archivierte Karten fasst der Runner nicht an.
+
+- **Keine Nebenwirkung.** Der Abgleich schreibt keinen Kommentar, ändert kein Label und keine Spalte, startet keinen Job
+  und zählt nie als Antwort oder Anstoß.
+- **Obergrenze.** Höchstens 10 Archivierungen je Abgleich. Ist sie erreicht, steht `board:archive-limit` im Log; die
+  übrigen Karten folgen im nächsten Abgleich (eine Stunde später). Der Probelauf protokolliert alle betroffenen Karten.
+- **Drosselung.** Meldet GitHub ein Rate-Limit oder eine Drosselung (auch sekundär), bricht der Abgleich sofort ab
+  (`board:archive-error` mit `throttled: true`). Der nächste Versuch folgt im nächsten Abgleich.
+- **Protokoll.** Je archivierter Karte `board:archived`, im Probelauf `board:would-archive`, jeweils mit `repo`, `issue`,
+  `itemId` (Item-ID der Karte, für die Wiederherstellung), `column` (letzte Spalte) und `reason`.
+  Fehler (Board nicht lesbar, Archivieren abgelehnt) stehen als `board:archive-error` im Log; der Durchlauf läuft weiter,
+  der nächste Versuch folgt nach einer Stunde.
+- **Vergessen.** Nach dem Archivieren verwirft der Runner die Karte im Board-Zwischenspeicher und den gemerkten
+  Wartegrund in `wait-reasons.json`. Taucht das Ticket wieder auf, wird seine Karte neu synchronisiert.
+
+**Automatisch wiederherstellen.** Bekommt ein Ticket mit archivierter Karte wieder das Label `factory` und ist offen,
+holt der Runner die Karte beim nächsten Board-Abgleich des Issues zurück, bevor er Spalte und Schritt setzt; sie steht dann
+in der Spalte, die zum aktuellen Status passt. Weil nicht belegt ist, dass `gh project item-add` eine archivierte Karte
+zurückholt (es liefert die bestehende Item-ID), fragt der Runner nach jedem `item-add` den Archiv-Zustand der Karte per
+Lese-Abfrage ab und ruft nur bei einer archivierten Karte `unarchiveProjectV2Item` auf. `item-add` läuft nur, wenn die Karte
+nicht im Board-Zwischenspeicher liegt (erster Abgleich, nach einem Neustart, nach dem Archivieren); nicht archivierte
+Karten kosten keinen zusätzlichen Schreibaufruf. Es entsteht keine zweite Karte, am Issue ändert sich nichts.
+Protokoll: `board:unarchived` mit `repo` und `issue`; Fehler als `board:unarchive-error`. Der Durchlauf läuft dann weiter,
+die Spalte wird trotzdem gesetzt, und der nächste Durchlauf versucht es erneut.
+
+**Grenze: von Hand archivierte Karten.** Archiviert jemand eine Karte von Hand, während sie noch im
+Board-Zwischenspeicher des Runners liegt (das Ticket ist offen und trägt `factory`), bemerkt der Runner das nicht: Er
+prüft den Archiv-Zustand nur nach `item-add`, und das läuft für gemerkte Karten nicht. Er setzt Spalte und Schritt
+weiter auf der archivierten Karte, sie bleibt archiviert. Zurück kommt sie erst nach einem Neustart des Runners (der
+Zwischenspeicher liegt nur im Speicher) oder nachdem der Runner sie selbst archiviert und dabei vergessen hat (Ticket
+schließen oder Label entfernen, nächster stündlicher Abgleich, dann wieder öffnen bzw. labeln). Schneller geht es von
+Hand, siehe unten.
+
+**Karte von Hand wiederherstellen:** Die Item-ID steht im Log beim Eintrag `board:archived` (`itemId`). Per CLI:
+`gh project item-archive <Board-Nummer> --owner <Besitzer> --id <itemId> --undo`, z. B.
+`gh project item-archive 1 --owner DEIN-GITHUB-NAME --id PVTI_… --undo`. Im Browser: im Projekt oben rechts im Menü (`…`)
+„Archived items“ öffnen, die Karte suchen und „Restore“ wählen. Alternativ per GraphQL: `gh api graphql -f query='mutation { unarchiveProjectV2Item(input: {projectId: "<Projekt-ID>",
+itemId: "<Item-ID>"}) { item { id } } }'`. Ein geschlossenes oder entlabeltes Ticket archiviert der nächste Abgleich
+wieder; erst das Issue öffnen bzw. das Label `factory` setzen.
+
 ## Start- und Rückwegkonfiguration
 
 Die Limits stehen in `/etc/software-factory/config.json` (Felder siehe
