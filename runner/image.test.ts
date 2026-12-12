@@ -324,6 +324,16 @@ test("Abnahme B4: ONBUILD RUN << (bei BuildKit ein Heredoc) verdeckt kein zweite
   await assertRejected("ARG BASE\nFROM $BASE\nONBUILD RUN <<A\nRUN <<'#B'\nA\nFROM evil:latest\n#B\n", /mehrstufig/);
 });
 
+test("Abnahme B5: mehrere \\r am Ende der Ende-Markierung beenden den Heredoc wie bei BuildKit, kein verdecktes FROM", async () => {
+  // BuildKit kürzt am Zeilenende alle \r und \n (trimNewline): "EOF\r\r" beendet den Heredoc, FROM evil:latest ist Stufe 2
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN <<EOF\necho hi\nEOF\r\r\nFROM evil:latest\nRUN echo \\\nEOF\n", /mehrstufig/);
+});
+
+test("Gegenprobe zu B5: gültige Datei mit \\r\\n-Zeilenenden und Heredoc ohne weiteres FROM wird angenommen", async () => {
+  const content = "ARG BASE\r\nFROM $BASE\r\nRUN <<EOF\r\necho FROM hallo\r\nEOF\r\nRUN echo fertig\r\n";
+  assert.equal((await buildOf(content)).dockerfile, content);
+});
+
 test("Heredoc nur bei eindeutiger Zeile sicher: sonst zählt auch FROM im Heredoc als zweite Stufe", async () => {
   // Zeichen, bei denen BuildKits Lexer anders zerlegen könnte ($, `, \, Anführungszeichen außerhalb des Namens)
   for (const zeile of ["RUN echo $HOME <<EOF", "RUN echo `x` <<EOF", "RUN echo \"a b\" <<EOF", "RUN <<EOF <<<x", "COPY --chmod=$M <<EOF /a"]) {

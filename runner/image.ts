@@ -212,8 +212,9 @@ export function prepareBuild(repo: string, dockerfile: string, base: string): Bu
   const buildArgs = { BASE: base };
   if (dockerfile.includes("\0")) throw rejectionError(repo, "ist keine lesbare Textdatei");
   const lines = dockerfile.split("\n");
-  // Wie bei BuildKit: \r am Zeilenende und ein BOM am Dateianfang zählen nicht
-  const lineTexts = lines.map((l) => l.replace(/\r$/, ""));
+  // Wie bei BuildKit (trimNewline: alle \r und \n am Ende): \r am Zeilenende, auch mehrere, und ein BOM am
+  // Dateianfang zählen nicht. So endet ein Heredoc auch an "EOF\r\r" wie bei BuildKit.
+  const lineTexts = lines.map((l) => l.replace(/\r+$/, ""));
   lineTexts[0] = lineTexts[0].replace(/^\ufeff/, "");
   const { instructions: parsed, heredocLines, heredocsUnambiguous, fromStarts } = instructions(lineTexts, (reason) => rejectionError(repo, reason));
   const froms = parsed.filter((x) => x.keyword === "FROM");
