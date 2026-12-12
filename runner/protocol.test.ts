@@ -287,3 +287,36 @@ test("Schwärzung bleibt linear: 1 MB lange Läufe ohne Trenner bzw. viele BEGIN
     assert.ok(ms < 1000, `${name}: ${Math.round(ms)} ms`);
   }
 });
+
+// ---------- Weitere Varianten der #85-Muster (Review): je Variante ein Test, nur erfundene Werte ----------
+const VARIANTS: Format[] = [
+  fmt("Stripe sk_test_", j("sk", "_test_", "FAKEEXAMPLE0123456789abcd"), (s) => `stripe test ${s}`),
+  fmt("Stripe rk_test_", j("rk", "_test_", "FAKEEXAMPLE0123456789abcd"), (s) => `restricted test ${s}`),
+  fmt("AWS temporäre Schlüssel-ID ASIA", j("AS", "IA", "FAKEEXAMPLE56789"), (s) => `aws_access_key_id ${s}`),
+  ...["a", "p", "r", "s"].map((t) => fmt(`Slack-Token xox${t}-`, j("xo", "x", t, "-0000-FAKE-EXAMPLE-token"), (s) => `slack ${s}`)),
+  fmt("GH_TOKEN als maskiertes JSON-Feld in einer Protokollzeile", "FAKE-EXAMPLE-maskiert-0123",
+    (s) => JSON.stringify({ GH_TOKEN: s, repo: "app" }), { keep: ['"repo":"app"'] }),
+];
+
+for (const f of VARIANTS) {
+  test(`Schwärzung (Variante) ${f.name}: roh und als Teil einer JSON-Protokollzeile`, () => {
+    const raw = redactProtocol(f.text, []);
+    assert.ok(!raw.includes(f.secret), `roh: ${raw}`);
+    for (const k of f.keep ?? []) assert.ok(raw.includes(k), `lesbar bleiben soll ${k}: ${raw}`);
+    // In der Protokollzeile steht der Text JSON-maskiert, beim JSON-Feld also \"GH_TOKEN\":\"…\"
+    const jsonLine = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: f.text }] } });
+    const out = redactProtocol(jsonLine, []);
+    assert.ok(!out.includes(f.secret), `JSON: ${out}`);
+    assert.match(out, /Zugangsdaten entfernt/);
+    assert.ok(!JSON.parse(out).message.content[0].content.includes(f.secret));
+  });
+}
+
+test("Maskierte JSON-Form mit Leerzeichen \\\"GH_TOKEN\\\": \\\"…\\\" in einer Protokollzeile wird geschwärzt, die Zeile bleibt gültig", () => {
+  const secret = "FAKE-EXAMPLE-escaped-0123";
+  const lineText = JSON.stringify({ type: "user", content: `{"GH_TOKEN": "${secret}", "user": "bot"}` });
+  assert.ok(lineText.includes(String.raw`\"GH_TOKEN\": \"`));
+  const out = redactProtocol(lineText, []);
+  assert.ok(!out.includes(secret), out);
+  assert.equal(JSON.parse(out).content, `{"GH_TOKEN": "[Zugangsdaten entfernt]", "user": "bot"}`);
+});
