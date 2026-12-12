@@ -40,7 +40,8 @@ Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt [Anbieterwahl je A
 | `isError` | Der Anbieter selbst meldet einen Fehler. Zusammen mit dem Exit-Code des Containers entscheidet das über Fehlschlag. |
 | `errorKind` | Nur bei Fehler: `access`, `budget`, `limit`, `model`, `request`, `rate_limit`, `api`, `timeout` oder `other`; `budget` und `limit` können einen Kaskadenwechsel auslösen. |
 | `resultText` | Abschlusstext des Agenten (ungeschwärzt; der Runner schwärzt vor jeder Veröffentlichung) |
-| `turns`, `durationMs` | Anzahl Runden und Laufzeit laut Anbieter |
+| `turns`, `durationMs` | Schrittzahl (Runden) und CLI-Dauer laut Anbieter, nicht die Wanduhr; bei Claude Summen über alle Runden (siehe [Dauer und Schrittzahl](#dauer-und-schrittzahl)) |
+| `cliComplete` | `false`: `turns` bzw. `durationMs` sind nur eine Untergrenze oder unbekannt. Fehlt: vollständig, sofern bekannt |
 | `usage` | Tokens, normalisiert (siehe [Verbrauchsausweis](#verbrauchsausweis)) |
 | `costUsd` | Nur ein **tatsächlich gemeldeter** Betrag, nie geschätzt |
 | `reportedModel` | Modell laut Anbieter |
@@ -58,16 +59,60 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
 
 - **Zugang:** `CLAUDE_CODE_OAUTH_TOKEN` oder `ANTHROPIC_API_KEY` in der Umgebung des Runners. Sind beide gesetzt, bekommt der Container nur das OAuth-Token.
 - **Eingaben:** `-e MODEL=<model>`, `-e CLAUDE_CODE_OAUTH_TOKEN` bzw. `-e ANTHROPIC_API_KEY`. Keine zusätzlichen Container-Argumente; der Container läuft als `pwuser`.
-- **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf. Im Pocock-Bau summiert
-  eine zusätzliche Ergebniszeile den Verbrauch der Schritte und übernimmt ihre gemeldeten Fehler (`errors[]`).
+- **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf. Danach summiert
+  eine zusätzliche Ergebniszeile (Gesamtzeile `factory-total`) den Verbrauch der Schritte und übernimmt ihre gemeldeten Fehler
+  (`errors[]`): im Pocock-Bau über alle Bau-Schritte, bei Einzelaufrufen (Prüfung, Abnahme, Bau anderer Workflows) über den einen
+  Schritt `aufruf`.
 - **Ergebnis:** letzte Zeile von `/work/claude.jsonl` (Ergebniszeile von Claude Code: `is_error`, `result`, `num_turns`, `duration_ms`,
   `total_cost_usd`, `usage`, `modelUsage`), Fehlerausgabe aus `/work/claude.err`. Ohne Kaskade hat ein gemeldeter Fehler wie bisher die Fehlerart `other`.
 - **Protokoll je Lauf** (`runner/protocol.ts`): Nach jedem Claude-Lauf legt der Runner eine Kopie von `/work/claude.jsonl` neben dem
   Laufbericht ab: `runs/<Laufbericht-Name>.protokoll.jsonl`. Jeder Lauf bekommt eine eigene Datei, eine vorhandene wird nie überschrieben.
-  - Rechte 0600. Vor dem Schreiben geschwärzt werden alle Zugangswerte, die der Runner kennt (GitHub-Token aus `gh auth token` und
-    `GH_TOKEN`/`GITHUB_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, Inhalt von `openaiKeyFile`, Dateien der
-    Zugangs-Kaskade), roh und JSON-maskiert, dazu typische Token-Muster (`sk-ant-…`, `sk-…`, `ghp_…`/`gho_…`/`ghs_…`, `github_pat_…`,
-    `NAME=Wert` der Zugangsvariablen, `Bearer …`). Werte unter 8 Zeichen gelten nicht als Zugangswert.
+  - Rechte 0600. Vor dem Schreiben geschwärzt (Ersatz `[Zugangsdaten entfernt]`) werden:
+    - alle Zugangswerte, die der Runner kennt (GitHub-Token aus `gh auth token` und `GH_TOKEN`/`GITHUB_TOKEN`,
+      `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, Inhalt von `openaiKeyFile`, Dateien der Zugangs-Kaskade),
+      roh, JSON-maskiert und `\u`-maskiert. Werte unter 8 Zeichen gelten nicht als Zugangswert;
+    - Anbieterformate: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`/`gho_…`/`ghu_…`/`ghs_…`/`ghr_…`,
+      `github_pat_…`), Stripe (`sk_live_…`, `sk_test_…`, `rk_live_…`, `rk_test_…`), AWS-Zugangsschlüssel (`AKIA…`/`ASIA…`),
+      Slack-Token (`xoxa-`/`xoxb-`/`xoxp-`/`xoxr-`/`xoxs-…`) und Slack-Webhook-URLs (`https://hooks.slack.com/services/…`),
+      Google-API-Schlüssel (`AIza…`);
+    - JWT (drei base64url-Teile `xxx.yyy.zzz`, der erste beginnt mit `eyJ`) und `Bearer …`/`token …` (ab 16 Zeichen);
+    - PEM-Blöcke privater Schlüssel (`-----BEGIN … PRIVATE KEY-----` bis `-----END … PRIVATE KEY-----`, auch mit `\n`-Maskierung
+      in JSON; fehlt die END-Zeile, bis zum Ende des Schlüsselinhalts; der Inhalt umfasst Base64, Leerraum und Kopffelder wie
+      `Proc-Type: 4,ENCRYPTED`);
+    - der Passwortteil in URLs: `postgres://user:[Zugangsdaten entfernt]@host`, auch ohne Benutzer
+      (`redis://:[Zugangsdaten entfernt]@host`), Benutzer und Host bleiben lesbar;
+    - Werte hinter Schlüsselnamen, die `PASS`, `SECRET`, `TOKEN`, `KEY` oder `CREDENTIAL` enthalten (Groß-/Kleinschreibung egal),
+      in `=`-, `:`- und JSON-Form (`PASSWORD=…`, `GH_TOKEN: …`, `"client_secret": "…"`, `aws_secret_access_key = …`), auch innerhalb
+      JSON-maskierter Zeichenketten einer Protokollzeile. Der Wert muss mindestens 6 Zeichen haben und in derselben Zeile stehen.
+      In Anführungszeichen darf er Leerzeichen und Tabs enthalten (`PASSWORD="my secret phrase"`, `DB_PASSWORD='Fake Pw 123'`),
+      wenn der Schlüsselname auf das Stichwort endet (`DB_PASSWORD`, `apiKey`, `passphrase`; nicht `tokenMessage`, `passwordHint`)
+      und der Wert nicht mit Leerraum beginnt oder endet. Hinweistexte hinter solchen Namen (`password: "Please enter a password"`)
+      werden dadurch ebenfalls geschwärzt.
+      Nicht geschwärzt werden Variablenbezüge (`$GH_TOKEN`, `${…}`, `%…%`, `process.env.…`), Versionsangaben (`^4.0.0`), Pfade
+      (`/…`, `./…`, `~/…`), URLs als Wert und in Quelltext-Schreibweise (`token = getToken()`, `token: string`, `apiKey = config.apiKey`)
+      reine Bezeichner. `NAME=Wert` ohne Leerzeichen (Umgebungsvariable) wird immer geschwärzt. Nicht geschwärzt werden reine Zahlen
+      sowie `true`/`false`/`null` ohne Anführungszeichen (`"output_tokens":654321`, `max_tokens: 4096000`): Sonst wären
+      Ergebniszeilen mit `usage`/`modelUsage` kein gültiges JSON mehr und die Verbrauchszahlen verloren. Ausnahme: Steht der
+      Schlüssel ohne Anführungszeichen und enthält `PASS`, `SECRET` oder `CREDENTIAL` (`PASSWORD=12345678`, `db_pass: 98765432`),
+      wird auch eine Zahl geschwärzt.
+    - Die Muster sind linear (Schlüsselname höchstens 64 Zeichen vor und nach dem Stichwort, PEM-Kopf begrenzt, PEM-Inhalt ohne
+      Rückschritt): auch Megabyte-lange Läufe wie `tokentoken…` ohne Trenner dauern nur Millisekunden.
+    - Ersetzt wird nur innerhalb von Zeichenketten-Inhalten: Jede JSON-Zeile bleibt gültiges JSON.
+    - Harmlose Inhalte bleiben stehen: Quellcode (`KEY_FIELDS`, `passwordInput`), Dateipfade, 40-stellige Commit-SHAs, URLs ohne
+      Passwort, `package.json`-Inhalte (`keywords`, `js-tokens`), Schlüsselnamen ohne Wert.
+    - Dieselben Muster (ohne die bekannten Werte und ohne `Bearer`) schwärzt auch `redact` für öffentliche Texte (Issue-Kommentare,
+      Log): `redactPatterns` in `runner/protocol.ts`.
+  - **Restrisiko** (wird nicht erkannt): freie Passwörter oder Schlüssel ohne Schlüsselnamen und ohne bekanntes Format (z. B. ein
+    Passwort allein im Fließtext), unbekannte oder neue Anbieterformate, Werte unter 6 Zeichen hinter Schlüsselnamen, Werte nur aus
+    Buchstaben in Quelltext-Schreibweise (`password: geheimwort`), rein numerische Werte ohne Anführungszeichen hinter JSON-Schlüsseln (`"password": 12345678`) oder hinter Schlüsselnamen nur
+    mit `TOKEN`/`KEY` (`PIN_KEY=12345678`),
+    Schlüsselnamen über 64 Zeichen vor oder nach dem Stichwort, mehrzeilige Werte (außer PEM), Werte mit Leerzeichen ohne
+    Anführungszeichen (`PASSWORD=my secret phrase`: höchstens das erste Wort, ab 6 Zeichen), Werte in Anführungszeichen mit
+    eingebettetem Anführungszeichen oder Backslash (außer `\t`), Werte mit Leerzeichen hinter Namen, die nicht auf das Stichwort
+    enden (`passwordHint: "…"`) oder in Quelltext direkt vor weiterem Code (`"a b c"+x`), Passwörter mit unkodiertem `@` in URLs (`postgres://user:p@ss@host`, ungültige URL:
+    der Teil hinter dem ersten `@` bleibt stehen), Zugangsdaten in Schlüsselnamen
+    ohne `PASS`/`SECRET`/`TOKEN`/`KEY`/`CREDENTIAL` (z. B. `DB_PWD=…`, `auth=…`) und kodierte oder zerlegte Werte (base64, hex).
+    Die Kopie ist deshalb zusätzlich nur für root lesbar (0600) und begrenzt aufbewahrt.
   - Begrenzt über `protocolRetention` in der Config: `maxCount` (Vorgabe 200 Kopien) und `maxAgeDays` (Vorgabe 30 Tage), beide gelten
     zusammen. Fehlt ein Wert oder ist er keine positive Zahl, gilt die Vorgabe. Beim Ablegen einer neuen Kopie werden die ältesten bzw.
     zu alten Kopien entfernt, nur Dateien `*.protokoll.jsonl`; Laufberichte und andere Dateien bleiben unberührt.
@@ -270,6 +315,7 @@ Jeder Lauf weist in der Metrikzeile (`metrics.jsonl`) und in der Runs-Datei (`ru
 | `job`, `runId` | Auftrag (`<repo>#<issue>`) und Lauf (`<container>@<Startzeit>`) |
 | `usage` | normalisierter Verbrauch (unten) oder `null` |
 | `costUsd` | **vom Anbieter gemeldeter** Betrag (nur Claude: `total_cost_usd`, bei Abo-Login ein API-Preis-Gegenwert) |
+| `costComplete` | `false`: `costUsd` ist nur eine **Untergrenze** oder unbekannt (siehe „Kosten als Untergrenze“ unten), sonst `true` |
 | `costEstimateUsd` | **Schätzung** aus der Preistabelle des Betreibers, sonst `null`; dazu `priceModel`, `priceSource`, `priceDate` |
 
 Bisherige Felder (`turns`, `costUsd`, `model`, …) bleiben erhalten. `model` ist das Modell, mit dem der Lauf gestartet wurde; bei Claude ist das
@@ -284,27 +330,75 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   (fehlt ein Anteil, ist die Eingabe unbekannt). Reasoning meldet Claude nicht getrennt → `null`. Bei mehreren Claude-Aufrufen
   (Workflow `pocock`) schreibt `image/entrypoint.sh` nach jedem Bau-Schritt (`to-tickets`, `implement-spec`, `implement`, `finish`)
   eine Schrittzeile (`factory-step`, Funktion `run_step`) und am Ende die Gesamtzeile (`factory-total`).
-  - **Je Schritt zählt nur die letzte Ergebniszeile des Aufrufs.** Laufen Hintergrund-Agenten nach, schreibt ein `claude -p`-Aufruf
+  - **Je Schritt zählt eine Ergebniszeile des Aufrufs, nie die Summe.** Laufen Hintergrund-Agenten nach, schreibt ein `claude -p`-Aufruf
     mehrere Ergebniszeilen; `total_cost_usd` und `modelUsage` sind darin kumuliert, `usage` gilt nur für die letzte Runde.
     Die Summe aller Zeilen wäre eine Mehrfachzählung (Befund an entscheidungs-eingang#165: 123,00 statt 21,30 USD).
-  - **Kosten:** `total_cost_usd` der letzten Zeile je Schritt, summiert über die Schritte. Damit rechnet auch die Kostengrenze.
-  - **Tokens:** je Schritt aus `modelUsage` der letzten Zeile, summiert über alle Modelle (`inputTokens`, `outputTokens`,
+  - **Höchster Wert je Schritt (#87):** Kosten und Tokens (`total_cost_usd`, `modelUsage`, `usage`) kommen aus der Ergebniszeile mit dem
+    höchsten `total_cost_usd`. Warum: In echten Läufen stiegen die kumulierten Werte bisher immer (dann ist die höchste die letzte Zeile,
+    Gegenrechnung ee#165 unverändert 21,2974 USD), die CLI sagt das aber nicht zu. Trüge eine nachlaufende Zeile einen kleineren Wert,
+    zählte sonst der kleinere (Randfall-Test A: 0,30 statt 5,00 USD). Bei gleichem Höchstwert zählt die spätere Zeile; Zeilen ohne
+    `total_cost_usd` zählen nur, wenn keine Zeile einen Wert hat (dann die letzte). Ergebnistext (`result`), Fehlerstatus (`is_error`,
+    `subtype`) und der Abbruch wegen Kostengrenze (`error_max_budget_usd`) kommen weiter aus der letzten Ergebniszeile. Die Auswahl
+    trifft `run_step` beim Schreiben der Schrittzeile; sie gilt damit für Bau und Einzelaufruf.
+  - **Dauer und Runden je Schritt (#90):** `duration_ms` und `num_turns` gelten je Ergebniszeile (Runde), nicht kumuliert. Die
+    Schrittzeile trägt daher ihre **Summe über alle Ergebniszeilen** des Schritts (`run_step`); fehlt das Feld in einer Zeile, ist die
+    Summe des Schritts `null` (unbekannt, nie stillschweigend zu klein).
+  - **Kosten:** `total_cost_usd` dieser Zeile je Schritt, summiert über die Schritte. Damit rechnet auch die Kostengrenze (Restbudget).
+  - **Tokens:** je Schritt aus `modelUsage` derselben Zeile, summiert über alle Modelle (`inputTokens`, `outputTokens`,
     `cacheReadInputTokens`, `cacheCreationInputTokens`), in der Gesamtzeile als `usage` (`input_tokens` …). `usage` einer Ergebniszeile
     ist kein Ersatz. Fehlt ein Feld bei einem Schritt, ist es in der Summe `null`.
-  - **`duration_ms`:** Summe der CLI-Angaben je Schritt, also nicht die Wanduhr (siehe Laufbericht unten); `null`, sobald ein Schritt
-    keine Dauer meldet.
+  - **`duration_ms`, `num_turns`:** Summe der Schrittzeilen, also über alle Runden aller Schritte (nicht die Wanduhr, siehe
+    [Dauer und Schrittzahl](#dauer-und-schrittzahl)); `null`, sobald ein Schritt mit Ergebniszeile das Feld nicht kennt (im Bau zählten
+    fehlende Runden früher als 0). Dazu `cliComplete`: `false`, sobald eine der Summen `null` ist, ein Schritt keine Ergebniszeile hat
+    oder unlesbare Zeilen übersprungen wurden; die Summen sind dann eine Untergrenze bzw. unbekannt.
   - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
-    (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
+    (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`, `unreadableLines` = unlesbare Zeilen übersprungen, siehe
+    unten; `truncated` = nur der Runner: `claude.jsonl` bzw. eine Zeile nur gekürzt gelesen, siehe Zeitlimit-Abbruch; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
     Ist die Liste nicht leer, ist `usageComplete` `false`, und der Laufbericht (`runs/*.json`) enthält das Feld **`usageGaps`**, z. B.
     `[{"step": "implement-spec", "missing": ["modelUsage"]}]`. Inhalte (Ergebnistexte, Prompts) stehen dort nie: Der Runner
   übernimmt nur bekannte Schritt- und Feldnamen, alles andere wird zu `unbekannt`. In `metrics.jsonl` steht nur `usageComplete`.
   Eine Gesamtzeile ohne `usage` und `modelUsage` (Format älterer Basis-Images, Ursache von #50) ergibt `usage` und `reportedModel` `null`
   und `usageComplete: false`; die gemeldeten Kosten (`costUsd`) bleiben erhalten.
+- **Einzelaufrufe** (Prüfung, Abnahme, Läufe außerhalb des Pocock-Baus; #86): Kosten und Tokens kommen genauso aus der Ergebniszeile mit
+  dem höchsten `total_cost_usd` (#87), die Tokens aus deren `modelUsage`, summiert über alle Modelle (Eingabe = `inputTokens` + `cacheReadInputTokens` + `cacheCreationInputTokens`), nie aus
+  `usage` (nur die letzte Runde; Befund hausverwaltung#276: 6.583 statt 12.721 Ausgabe-Tokens). Der Entrypoint behandelt den Aufruf als
+  einen Schritt `aufruf` (`run_step`) und schreibt dieselbe Gesamtzeile wie im Bau (Funktion `write_total`); die Regeln stehen also nur
+  dort, und der Runner liest nur diese kompakte letzte Zeile (er liest `claude.jsonl` nur als Tail von 500 KB; Ausnahme: fehlende
+  Gesamtzeile, siehe Zeitlimit-Abbruch). Liefert der Aufruf keine
+  Ergebniszeile, entsteht keine Gesamtzeile: Kosten und Verbrauch bleiben unbekannt (`null`), nicht 0. Ebenso bleibt ein fehlendes
+  `total_cost_usd` in der Gesamtzeile eines Einzelaufrufs `null` (Aufruf `write_total aufruf`), fehlende Runden (`num_turns`) in jedem Fall.
+  Ist die letzte Zeile eine gewöhnliche Ergebniszeile (z. B. Verbesserungs-Lauf `image/improve.sh`, ältere Images), wendet der Runner
+  dieselbe Regel selbst an (`fromClaudeModelUsage` in `runner/usage.ts`). Fehlt `modelUsage` oder bei einem Modell ein Tokenfeld, ist
+  das Feld unbekannt, `usageComplete` `false` und `usageGaps` nennt den Schritt `aufruf`, z. B. `[{"step": "aufruf", "missing": ["modelUsage"]}]`.
+  `costUsd` (`total_cost_usd`) und `reportedModel` ändern sich dadurch nicht.
+- **Unlesbare Zeilen** (#88): Der Entrypoint liest `claude.jsonl` bei jeder Auswertung (bisherige Kosten für das Restbudget, Erkennung
+  des Budgetabbruchs, Schrittzeile, Gesamtzeile, Ergebniszeile bei Einzelaufrufen) zeilenweise (`jq -R 'fromjson? | objects'`) und
+  überspringt Zeilen, die kein JSON-Objekt sind (z. B. abgeschnittene oder eingestreute Textausgabe). Vorher ließ eine einzige solche
+  Zeile die ganze Auswertung scheitern: Kosten unbekannt, jeder Schritt wieder mit vollem Budget (Randfall K: 1/1/1 statt 1/Rest/Rest).
+  Hat `run_step` in einem Schritt Zeilen übersprungen, trägt die Schrittzeile deren Anzahl als `unreadable` (nie den Inhalt), und
+  `usageGaps` nennt den Schritt mit `unreadableLines`, z. B. `[{"step": "implement-spec", "missing": ["unreadableLines"]}]`;
+  `usageComplete` ist dann `false`. Ohne unlesbare Zeilen bleiben Schritt- und Gesamtzeile unverändert. Der Runner nimmt die letzte
+  lesbare Zeile von `claude.jsonl`; stehen dahinter unlesbare Zeilen, ergänzt er die Lücke `{"step": "protokoll", "missing": ["unreadableLines"]}`.
 
-**Dauer.** Der Laufbericht (`runs/*.json`) trennt zwei Werte: `cliDurationMs` ist die vom Anbieter gemeldete Laufzeit (bei Claude
-`duration_ms`, im Pocock-Bau die Summe über die Schritte; ohne Container-Start, Setup und Wartezeit zwischen den Schritten),
-`wallSeconds` ist die Wanduhr des Containers von Start bis Ende (wie `seconds` in `metrics.jsonl`). Die Log-Zeile `job:finished`
-nennt beides gerundet als `cliMinutes` und `wallMinutes`.
+- **Kosten als Untergrenze** (#89): `costComplete` steht im Laufbericht (`runs/*.json`) und in `metrics.jsonl`. Es ist `false`, sobald
+  ein Schritt keine Kosten geliefert hat (keine Ergebniszeile oder kein `total_cost_usd`; im Bau zählt er dann als 0 USD), unlesbare
+  Zeilen übersprungen wurden, die Gesamtzeile fehlt oder `costUsd` unbekannt ist (`null`, z. B. immer bei OpenAI). Dann ist `costUsd`
+  nur die Summe der bekannten Schritte. Die Gesamtzeile trägt dazu selbst `costComplete` (`write_total`); bei älteren Gesamtzeilen ohne
+  das Feld leitet der Runner es aus `usageGaps` ab (`result` oder `unreadableLines` → `false`).
+- **Zeitlimit-Abbruch** (#89): Stoppt der Runner den Container wegen `jobTimeoutMinutes` (Exit-Code 137), schreibt der Entrypoint keine
+  Gesamtzeile mehr. Der Runner summiert dann die vorhandenen Schrittzeilen (`factory-step`) selbst, nach denselben Regeln wie die
+  Gesamtzeile (je Schritt der von `run_step` gewählte höchste Wert, Tokens aus `modelUsage`), und meldet Kosten und Tokens als
+  Untergrenze: `costComplete: false`, `usageComplete: false`. Der angefangene Schritt (Zeilen hinter der letzten Schrittzeile) steht als
+  Lücke `{"step": "abgebrochen", "missing": ["result"]}` in `usageGaps`; hat er schon eine Ergebniszeile, zählen deren Kosten mit
+  (höchster Wert). Dafür liest der Runner die ganze `claude.jsonl` (höchstens die letzten 256 MB), denn das 500-KB-Ende reicht nach
+  langen Schritten nicht bis zur ersten Schrittzeile. Er liest zeilenweise in Blöcken von 1 MB und dekodiert beim Suchen nur Zeilen mit
+  `"factory-step"`, hält also nie die ganze Datei im Speicher; ohne Schrittzeilen (z. B. `image/improve.sh`) bleibt es bei dieser Suche.
+  Ist die Datei größer als die Grenze, fehlen frühere Schrittzeilen, und `usageGaps` nennt zusätzlich
+  `{"step": "protokoll", "missing": ["truncated"]}` (gekürzt gelesen, nicht unlesbar). Eine Zeile des angefangenen Schritts über 16 MB
+  wird nicht gehalten und ergänzt `truncated` bei `abgebrochen`. Unlesbare Zeilen am Dateiende stehen als `unreadableLines` bei
+  `abgebrochen` (sonst als Lücke `protokoll`).
+  Dasselbe gilt für jeden anderen Lauf ohne Gesamtzeile, der Schrittzeilen hat (z. B. Absturz des Entrypoints). Ohne gemeldeten
+  Betrag bleibt `costUsd` `null` (Einzelaufruf ohne Ergebniszeile). Auswertung des Zeitlimits selbst (Fehlschlag, Kommentar) unverändert.
 
 **Unbekannt bleibt unbekannt.** Fehlende Werte sind `null`, nie 0. Summen über mehrere Aufrufe oder Läufe eines Auftrags (Wiederaufnahmen)
 bilden die Summe der bekannten Werte und sind mit `complete: false` gekennzeichnet, sobald ein Teil fehlt (dann ist die Summe eine Untergrenze).
@@ -330,6 +424,31 @@ Eine Schätzung ist keine Abrechnung und wird nie in `costUsd` geschrieben.
 **Auswertung.** `factory-stats` zeigt Läufe, Modelle, Tokens, gemeldete Kosten und Schätzung **je Anbieter** (`--json`: Feld `anbieter`)
 und **je Auftrag** (Feld `job`, Summe über alle Läufe und Wiederaufnahmen; `--json`: Feld `auftraege`).
 Altzeilen ohne `provider` zählen als Claude, ohne `usage` als „unbekannt“. Teilsummen erscheinen als „mind. …“ bzw. „unvollständig“.
+
+### Dauer und Schrittzahl
+
+Der Laufbericht (`runs/*.json`) trennt zwei Dauerfelder (#90):
+
+| Feld | Bedeutung |
+|---|---|
+| `cliDurationMs` | **CLI-Dauer**: Summe der vom Anbieter gemeldeten Laufzeit. Bei Claude `duration_ms` **aller Ergebniszeilen (Runden)** je Schritt bzw. Einzelaufruf, über alle Schritte summiert; ohne Container-Start, Setup und Wartezeit zwischen den Schritten. Bei OpenAI die Laufzeit des Arbeiters. |
+| `wallSeconds` | **Wanduhr** des Containers von Start bis Ende (wie `seconds` in `metrics.jsonl`), vom Runner gemessen |
+| `turns` | **Schrittzahl**: bei Claude Summe von `num_turns` aller Ergebniszeilen (Runden) aller Schritte; bei OpenAI die API-Aufrufe ohne Wiederholungen |
+| `cliComplete` | `false`: `cliDurationMs` bzw. `turns` sind nur eine **Untergrenze** oder unbekannt (`null`), sonst `true` (auch in `metrics.jsonl`) |
+
+Warum Summen: Laufen Hintergrund-Agenten nach, schreibt ein Claude-Aufruf mehrere Ergebniszeilen; `duration_ms` und `num_turns` gelten
+je Zeile. Früher zählte je Schritt nur die letzte Zeile (Befund ee#165: 52 statt 91 Minuten CLI-Dauer bei rund 157 Minuten Wanduhr,
+29 statt 74 Runden). Kosten und Tokens dagegen sind kumuliert und bleiben beim höchsten Wert je Schritt (nicht summiert).
+Die CLI-Dauer bleibt meist kleiner als die Wanduhr (Start, Setup, Warten auf Hintergrund-Agenten).
+
+`cliComplete` ist `false`, wenn eine Runde Dauer oder Runden nicht meldet (die Summe ist dann `null`), ein Schritt keine Ergebniszeile
+hat, unlesbare Zeilen übersprungen wurden, die Gesamtzeile fehlt (Zeitlimit-Abbruch: der Runner summiert die bekannten Schrittzeilen und
+die Runden des angefangenen Schritts) oder die Gesamtzeile aus einem älteren Image ohne `cliComplete` stammt (dort nur die letzte Runde
+je Schritt). Ohne Gesamtzeile (z. B. `image/improve.sh`) summiert der Runner alle Ergebniszeilen in `claude.jsonl`; reicht das gelesene
+Ende (500 KB) nicht bis zum Anfang, ist die Summe eine Untergrenze.
+
+Die Log-Zeile `job:finished` nennt beides gerundet als `cliDurationMinutes` (bisher `cliMinutes`) und `wallMinutes`, dazu `turns` und
+`cliComplete`.
 
 ## Phasen mit OpenAI (#11)
 

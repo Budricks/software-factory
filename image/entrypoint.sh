@@ -196,11 +196,18 @@ if [ -n "${FACTORY_MAX_RUN_COST_USD+x}" ]; then
   [ -n "$BUDGET" ] || log "Warnung: Kostengrenze (FACTORY_MAX_RUN_COST_USD) ist ungültig und wird ignoriert; der Lauf hat keine Kostengrenze." >&2
 fi
 
-# Bisherige Kosten dieses Laufs: Summe der Schrittzeilen (Bau im Workflow pocock), sonst die letzte Ergebniszeile
+# claude.jsonl zeilenweise lesen (#88): Nur Zeilen mit einem JSON-Objekt zählen. Eine abgeschnittene oder eingestreute
+# Textzeile wird übersprungen, statt die ganze Auswertung (jq -s) scheitern zu lassen; run_step benennt sie als Lücke.
+jsonl() { jq -R -c 'fromjson? | objects' "$@"; }
+# Anzahl unlesbarer Zeilen (weder leer noch ein JSON-Objekt) auf der Standardeingabe
+unreadable_lines() { jq -R -n '[inputs | select(test("\\S")) | [fromjson? | objects] | select(length == 0)] | length'; }
+
+# Bisherige Kosten dieses Laufs: Summe der Schrittzeilen (je Schritt schon der höchste Wert, siehe run_step),
+# ohne Schrittzeilen der höchste Wert der Ergebniszeilen (kumuliert, #87)
 spent_usd() {
-  jq -s '[.[] | select(.type == "factory-step") | .reported.total_cost_usd | numbers] as $s
-    | if ($s | length) > 0 then $s | add else ([.[] | select(.type == "result") | .total_cost_usd | numbers] | last // 0) end' \
-    "$WORK_DIR/claude.jsonl" 2>/dev/null || echo 0
+  jsonl "$WORK_DIR/claude.jsonl" | jq -s '[.[] | select(.type == "factory-step") | .reported.total_cost_usd | numbers] as $s
+    | if ($s | length) > 0 then $s | add else ([.[] | select(.type == "result") | .total_cost_usd | numbers] | max // 0) end' \
+    2>/dev/null || echo 0
 }
 
 # Vor einem Aufruf: Restbudget als --max-budget-usd setzen. Rückgabe 1 = Budget aufgebraucht, der Aufruf startet nicht.
@@ -218,7 +225,7 @@ budget_before() {
 budget_cut() {
   [ -n "$BUDGET" ] || return 1
   local sub
-  sub=$(jq -rs '[.[] | select(.type == "result")] | last | .subtype // empty' "$WORK_DIR/claude.jsonl" 2>/dev/null || true)
+  sub=$(jsonl "$WORK_DIR/claude.jsonl" | jq -rs '[.[] | select(.type == "result")] | last | .subtype // empty' 2>/dev/null || true)
   [ "$sub" = error_max_budget_usd ] || return 1
   BUDGET_STOP="$1"
 }
@@ -251,18 +258,80 @@ run_claude() {
     >> "$WORK_DIR/claude.jsonl" 2>> "$WORK_DIR/claude.err" < /dev/null
 }
 
-# Ein Bau-Schritt (Workflow pocock): ein Claude-Aufruf plus eine Schrittzeile in claude.jsonl.
-# Die Schrittzeile {"type":"factory-step","step":…,"reported":…} trägt die letzte Ergebniszeile dieses Aufrufs
+# Ein Schritt: ein Claude-Aufruf plus eine Schrittzeile in claude.jsonl (Bau im Workflow pocock bzw. Einzelaufruf „aufruf“).
+# Die Schrittzeile {"type":"factory-step","step":…,"reported":…} trägt die Ergebniszeile dieses Aufrufs
 # (null, wenn der Aufruf keine geliefert hat). Daraus bildet die Gesamtzeile Summen und die Lückenangabe je Schritt.
+# Schreibt ein Aufruf mehrere Ergebniszeilen (Hintergrund-Agenten laufen nach, Werte kumuliert), kommen Kosten und Tokens
+# (total_cost_usd, modelUsage, usage) aus der Zeile mit dem höchsten total_cost_usd (#87): Die CLI sagt steigende Werte nicht zu,
+# eine nachlaufende Zeile mit kleinerem Wert darf den Schritt nicht verbilligen. Bei gleichem Höchstwert zählt die spätere Zeile;
+# hat keine Zeile einen Wert, die letzte. Ergebnistext und Fehlerstatus (result, is_error, subtype) bleiben aus der letzten Zeile.
+# Dauer und Runden (duration_ms, num_turns) gelten dagegen je Runde (nicht kumuliert): Die Schrittzeile trägt ihre Summe über alle
+# Ergebniszeilen des Schritts (#90), null, sobald eine Ergebniszeile das Feld nicht als Zahl meldet (nie stillschweigend zu klein).
+# Unlesbare Zeilen (#88) werden übersprungen; ihre Anzahl steht dann als "unreadable" in der Schrittzeile (nie ihr Inhalt),
+# ohne unlesbare Zeilen fehlt das Feld (Schrittzeile wie bisher).
 run_step() {
-  local step="$1" from code
+  local step="$1" from code bad
   from=$(wc -l < "$WORK_DIR/claude.jsonl")
   run_claude "$2"; code=$?
-  tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jq -s -c --arg step "$step" \
-    '{type: "factory-step", step: $step, reported: ([.[] | select(.type == "result")] | last)}' \
+  bad=$(tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | unreadable_lines 2>/dev/null || echo 0)
+  tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jsonl | jq -s -c --arg step "$step" --argjson bad "${bad:-0}" \
+    '[.[] | select(.type == "result")] as $r
+    | def rounds(f): if any($r[]; (f | type) != "number") then null else $r | map(f) | add end;
+    (reduce ($r[] | select(.total_cost_usd | type == "number")) as $x (null;
+        if . == null or $x.total_cost_usd >= .total_cost_usd then $x else . end)) as $top
+    | {type: "factory-step", step: $step, reported: ($r | last
+        | if . == null or $top == null then .
+          else del(.total_cost_usd, .modelUsage, .usage)
+            + ($top | with_entries(select(.key == "total_cost_usd" or .key == "modelUsage" or .key == "usage"))) end
+        | if . == null then . else .duration_ms = rounds(.duration_ms) | .num_turns = rounds(.num_turns) end)}
+      + (if $bad > 0 then {unreadable: $bad} else {} end)' \
     >> "$WORK_DIR/claude.jsonl" 2>/dev/null \
-    || jq -n -c --arg step "$step" '{type: "factory-step", step: $step, reported: null}' >> "$WORK_DIR/claude.jsonl"
+    || jq -n -c --arg step "$step" --argjson bad "${bad:-0}" \
+      '{type: "factory-step", step: $step, reported: null} + (if $bad > 0 then {unreadable: $bad} else {} end)' >> "$WORK_DIR/claude.jsonl"
   return $code
+}
+
+# Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen, aus den Schrittzeilen (run_step).
+# Gilt für den Bau im Workflow pocock (ein Schritt je Skill) und für Einzelaufrufe (ein Schritt „aufruf“, #86): Die Regeln stehen
+# nur hier, und der Runner liest nur diese eine kompakte letzte Zeile (claude.jsonl liest er nur als Tail).
+# Je Schritt zählt eine Ergebniszeile (die von run_step gewählte, höchster Wert #87): Laufen Hintergrund-Agenten nach, schreibt ein
+# Aufruf mehrere Ergebniszeilen, und total_cost_usd und modelUsage sind darin kumuliert (Summe über alle Zeilen = Mehrfachzählung).
+# usage gilt dagegen nur für die letzte Runde und ist deshalb kein Ersatz: Tokens kommen je Schritt aus modelUsage dieser Zeile, über alle Modelle
+# summiert. Ein Feld ist in der Summe nur gesetzt, wenn jeder Schritt es meldet, sonst null (unbekannt, nie 0).
+# usageGaps: je Schritt ohne vollständige Verbrauchsangabe nur Schrittname und fehlende Feldnamen, nie Inhalte;
+# "unreadableLines", wenn run_step im Schritt unlesbare Zeilen übersprungen hat (#88).
+# duration_ms und num_turns sind die Summen der Schrittzeilen, also über alle Runden aller Schritte (#90; nicht die Wanduhr, die
+# misst der Runner am Container), null, sobald ein Schritt mit Ergebniszeile das Feld nicht kennt. cliComplete: false, sobald eine
+# der beiden Summen null ist, ein Schritt keine Ergebniszeile hat oder unlesbare Zeilen übersprungen wurden (dann Untergrenze).
+# Ein Abbruch wegen der Kostengrenze (#55) ist kein Fehler des Laufs: Er endet mit der Rückfrage.
+# Argument „aufruf“ (Einzelaufruf): Fehlen Kosten, sind sie unbekannt (null) statt 0; der Bau zählt sie unverändert als 0
+# (Runden sind seit #90 in beiden Fällen null, wenn sie fehlen). costComplete (#89): false, sobald ein Schritt keine Kosten geliefert hat (keine
+# Ergebniszeile oder kein total_cost_usd) oder unlesbare Zeilen übersprungen wurden; total_cost_usd ist dann nur eine Untergrenze.
+write_total() {
+  jsonl "$WORK_DIR/claude.jsonl" | jq -s -c --arg cut "$BUDGET_STOP" --arg call "${1:-}" 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
+    def models: if (.modelUsage | type) == "object" and (.modelUsage | length) > 0 then [.modelUsage[]] else null end;
+    def tokens($k): models as $m | if $m != null and all($m[]; type == "object" and (.[$k] | type) == "number")
+      then $m | map(.[$k]) | add else null end;
+    def missing: if . == null then ["result"] elif models == null then ["modelUsage"]
+      else ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"] as $f
+        | [$f[] as $k | select(tokens($k) == null) | "modelUsage." + $k] end;
+    [.[] | select(.type == "factory-step")] as $steps | [$steps[].reported] as $all
+    | [$all[] | select(. != null) | if $cut != "" and .subtype == "error_max_budget_usd" then .is_error = false else . end]
+    | {type: "result", subtype: "factory-total",
+      is_error: (map(.is_error // false) | any),
+      num_turns: total(.num_turns | numbers // null),
+      duration_ms: total(.duration_ms | numbers // null),
+      total_cost_usd: (if $call != "" then total(.total_cost_usd | numbers // null) else map(.total_cost_usd // 0) | add // 0 end),
+      result: (last.result // ""),
+      errors: [ .[] | select(.is_error == true) | .result, (if (.errors | type) == "array" then .errors[] else empty end) | strings ],
+      usage: ($all | {input_tokens: total(tokens("inputTokens")), output_tokens: total(tokens("outputTokens")),
+        cache_read_input_tokens: total(tokens("cacheReadInputTokens")), cache_creation_input_tokens: total(tokens("cacheCreationInputTokens"))}),
+      modelUsage: (reduce (map(if (.modelUsage | type) == "object" then .modelUsage | keys_unsorted else [] end) | add // [])[] as $m ({}; .[$m] = {})),
+      usageGaps: [$steps[] | {step, missing: ((.reported | missing) + (if (.unreadable // 0) > 0 then ["unreadableLines"] else [] end))}
+        | select(.missing | length > 0)],
+      costComplete: ($steps | all((.reported.total_cost_usd | type) == "number" and (.unreadable // 0) == 0)),
+      cliComplete: ($steps | all((.reported.duration_ms | type) == "number" and (.reported.num_turns | type) == "number"
+        and (.unreadable // 0) == 0))}' >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 }
 
 # Hat der Agent schon einen Endstand gemeldet (Rückfrage, Fehlschlag …)? Dann keinen weiteren Schritt starten.
@@ -321,44 +390,18 @@ $(step_text finish)"; CODE=$?
     budget_cut finish && CODE=0
   fi
   budget_question
-  # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen, aus den Schrittzeilen (run_step).
-  # Je Schritt zählt nur die letzte Ergebniszeile: Laufen Hintergrund-Agenten nach, schreibt ein Aufruf mehrere Ergebniszeilen,
-  # und total_cost_usd und modelUsage sind darin kumuliert (Summe über alle Zeilen = Mehrfachzählung). usage gilt dagegen nur
-  # für die letzte Runde und ist deshalb kein Ersatz: Tokens kommen je Schritt aus modelUsage der letzten Zeile, über alle Modelle
-  # summiert. Ein Feld ist in der Summe nur gesetzt, wenn jeder Schritt es meldet, sonst null (unbekannt, nie 0).
-  # usageGaps: je Schritt ohne vollständige Verbrauchsangabe nur Schrittname und fehlende Feldnamen, nie Inhalte.
-  # duration_ms ist die Summe der CLI-Angaben je Schritt (nicht die Wanduhr; die misst der Runner am Container),
-  # null, sobald ein Schritt keine Dauer meldet.
-  # Ein Abbruch wegen der Kostengrenze (#55) ist kein Fehler des Laufs: Er endet mit der Rückfrage.
-  jq -s -c --arg cut "$BUDGET_STOP" 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
-    def models: if (.modelUsage | type) == "object" and (.modelUsage | length) > 0 then [.modelUsage[]] else null end;
-    def tokens($k): models as $m | if $m != null and all($m[]; type == "object" and (.[$k] | type) == "number")
-      then $m | map(.[$k]) | add else null end;
-    def missing: if . == null then ["result"] elif models == null then ["modelUsage"]
-      else ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"] as $f
-        | [$f[] as $k | select(tokens($k) == null) | "modelUsage." + $k] end;
-    [.[] | select(.type == "factory-step")] as $steps | [$steps[].reported] as $all
-    | [$all[] | select(. != null) | if $cut != "" and .subtype == "error_max_budget_usd" then .is_error = false else . end]
-    | {type: "result", subtype: "factory-total",
-      is_error: (map(.is_error // false) | any), num_turns: (map(.num_turns // 0) | add // 0),
-      duration_ms: total(.duration_ms | numbers // null), total_cost_usd: (map(.total_cost_usd // 0) | add // 0),
-      result: (last.result // ""),
-      errors: [ .[] | select(.is_error == true) | .result, (if (.errors | type) == "array" then .errors[] else empty end) | strings ],
-      usage: ($all | {input_tokens: total(tokens("inputTokens")), output_tokens: total(tokens("outputTokens")),
-        cache_read_input_tokens: total(tokens("cacheReadInputTokens")), cache_creation_input_tokens: total(tokens("cacheCreationInputTokens"))}),
-      modelUsage: (reduce (map(if (.modelUsage | type) == "object" then .modelUsage | keys_unsorted else [] end) | add // [])[] as $m ({}; .[$m] = {})),
-      usageGaps: [$steps[] | {step, missing: (.reported | missing)} | select(.missing | length > 0)]}' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null
+  write_total
 else
   log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
   CODE=0
   # Wie im Workflow pocock: Ist das Budget schon aufgebraucht, startet der Aufruf nicht (Rückfrage statt Lauf).
   if budget_before "$PHASE"; then
-    run_claude "$(cat "$WORK_DIR/prompt.md")"; CODE=$?
-    # Abbruch wegen der Kostengrenze: Ergebniszeile ohne Fehler wiederholen (Kosten und Verbrauch bleiben), dann Rückfrage
-    if budget_cut "$PHASE"; then
-      CODE=0
-      jq -s -c '[.[] | select(.type == "result")] | last | .is_error = false' "$WORK_DIR/claude.jsonl" >> "$WORK_DIR/claude.jsonl" 2>/dev/null || true
-    fi
+    # Ein Schritt „aufruf“ und dieselbe Gesamtzeile wie im Bau (#86): Tokens aus modelUsage, Lücken in usageGaps.
+    run_step aufruf "$(cat "$WORK_DIR/prompt.md")"; CODE=$?
+    # Abbruch wegen der Kostengrenze: kein Fehler (die Gesamtzeile setzt is_error zurück, Kosten und Verbrauch bleiben), dann Rückfrage
+    budget_cut "$PHASE" && CODE=0
+    # Ohne Ergebniszeile keine Gesamtzeile: Kosten bleiben unbekannt (null) statt 0
+    if tail -n 1 "$WORK_DIR/claude.jsonl" | jq -R -e 'fromjson? | .reported != null' >/dev/null 2>&1; then write_total aufruf; fi
   fi
   budget_question
 fi
@@ -366,6 +409,6 @@ set -e
 log "Claude Code beendet mit Exit-Code $CODE"
 # Kaskadenläufe veröffentlichen keine Anbietertexte über das Container-Log.
 if [ "${FACTORY_ACCESS_CASCADE:-}" != 1 ]; then
-  tail -n 1 "$WORK_DIR/claude.jsonl" | jq -r '"Ergebnis: " + ((.result // "-") | tostring | .[0:500])' 2>/dev/null || true
+  tail -n 1 "$WORK_DIR/claude.jsonl" | jq -R -r 'fromjson? | objects | "Ergebnis: " + ((.result // "-") | tostring | .[0:500])' 2>/dev/null || true
 fi
 exit $CODE

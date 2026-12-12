@@ -157,3 +157,236 @@ test("Vorgabe greift auch ohne retention-Angabe: viele alte Kopien werden begren
   keepProtocol({ jobDir, runsDir, base: "neu", secrets: [] });
   assert.equal(readdirSync(runsDir).length, DEFAULT_PROTOCOL_RETENTION.maxCount);
 });
+
+// ---------- Schwärzung: 21 Formate (#85) ----------
+// Alle Werte sind erfunden (FAKE/EXAMPLE). Anbieterformate werden zur Laufzeit zusammengesetzt, damit kein Scanner
+// (z. B. GitHub-Push-Protection) sie im Quelltext für echte Zugangsdaten hält.
+const j = (...parts: string[]) => parts.join("");
+
+type Format = { name: string; secret: string; text: string; secrets?: string[]; keep?: string[] };
+const fmt = (name: string, secret: string, text: (s: string) => string, extra: Partial<Format> = {}): Format =>
+  ({ name, secret, text: text(secret), ...extra });
+
+const KNOWN = "FAKE-EXAMPLE-bekannt-0123456789";
+const FORMATS: Format[] = [
+  // bisher abgedeckt (7)
+  fmt("Anthropic-Schlüssel", j("sk-", "ant-oat01-FAKE-EXAMPLE-0123456789"), (s) => `Schlüssel ${s} im Text`),
+  fmt("GitHub-Token klassisch", j("gh", "p_FAKEEXAMPLE0123456789abcdefABCDEF"), (s) => `token=${s}`),
+  fmt("GitHub-Token fein granular", j("github", "_pat_11FAKEEXAMPLE0123456789_abcdefghijABCDEF"), (s) => `push mit ${s}`),
+  fmt("OpenAI-Schlüssel", j("sk-", "proj-FAKEEXAMPLE0123456789abcdef"), (s) => `Incorrect API key provided: ${s}.`),
+  fmt("Bearer-Header", "FAKE.EXAMPLE-bearer-0123456789abcdef", (s) => `Authorization: Bearer ${s}`),
+  fmt("GH_TOKEN=Wert", "FAKE-EXAMPLE-ghtoken-0123", (s) => `env GH_TOKEN=${s} gh pr list`),
+  fmt("bekannter Wert ohne Muster", KNOWN, (s) => `Ausgabe: ${s} Ende`, { secrets: [KNOWN] }),
+  // bisher durchgerutscht (14)
+  fmt("Datenbank-URL mit Passwort", "FAKE-EXAMPLE-pw-0123", (s) => `DATABASE_URL=postgres://app:${s}@db.example.com:5432/app`,
+    { keep: ["postgres://app:", "@db.example.com:5432/app"] }),
+  fmt("PASSWORD=Wert", "FAKEEXAMPLEpw0123", (s) => `export PASSWORD=${s}`, { keep: ["PASSWORD="] }),
+  fmt("JWT", j("eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJGQUtFLUVYQU1QTEUifQ.FAKEEXAMPLEsignature0123"), (s) => `jwt ${s} fertig`),
+  fmt("Stripe sk_live_", j("sk", "_live_", "FAKEEXAMPLE0123456789abcd"), (s) => `stripe ${s}`),
+  fmt("Stripe rk_live_", j("rk", "_live_", "FAKEEXAMPLE0123456789abcd"), (s) => `restricted ${s}`),
+  fmt("AWS-Zugangsschlüssel", j("AK", "IA", "FAKEEXAMPLE01234"), (s) => `aws_access_key_id ${s}`),
+  fmt("AWS aws_secret_access_key", "FAKE/EXAMPLE+secret0123456789abcdefghij", (s) => `aws_secret_access_key = ${s}`,
+    { keep: ["aws_secret_access_key = "] }),
+  fmt("Slack-Token", j("xo", "xb-", "0000-FAKE-EXAMPLE-token"), (s) => `slack ${s}`),
+  fmt("Slack-Webhook-URL", "TFAKE0000/BFAKE0000/FAKEEXAMPLE0123456789ab", (s) => `curl ${j("https://hooks.", "slack.com/services/")}${s}`),
+  fmt("Google-API-Schlüssel", j("AI", "za", "FAKE-EXAMPLE_0123456789abcdefghijkl"), (s) => `key ${s}`),
+  fmt("privater Schlüssel (PEM)", "FAKEEXAMPLEpemBODY0123456789",
+    (s) => j("-----BEGIN ", "RSA PRIVATE KEY-----\n", s, "\nFAKEEXAMPLEzweiteZeile\n-----END RSA PRIVATE KEY-----")),
+  fmt("GH_TOKEN als JSON-Feld", "FAKE-EXAMPLE-json-0123", (s) => `{"GH_TOKEN": "${s}"}`, { keep: ['"GH_TOKEN": "'] }),
+  fmt("GH_TOKEN mit Doppelpunkt", "FAKE-EXAMPLE-colon-0123", (s) => `GH_TOKEN: ${s}`, { keep: ["GH_TOKEN: "] }),
+  fmt("client_secret als JSON-Feld", "FAKE-EXAMPLE-client-0123", (s) => `{"client_secret":"${s}","id":"app"}`, { keep: ['"id":"app"'] }),
+];
+
+test("Die Schwärzungsprobe umfasst 21 Formate", () => assert.equal(FORMATS.length, 21));
+
+for (const f of FORMATS) {
+  test(`Schwärzung ${f.name}: roh und als Teil einer JSON-Protokollzeile`, () => {
+    const raw = redactProtocol(f.text, f.secrets ?? []);
+    assert.ok(!raw.includes(f.secret), `roh: ${raw}`);
+    assert.match(raw, /Zugangsdaten entfernt|\[entfernt\]/);
+    for (const k of f.keep ?? []) assert.ok(raw.includes(k), `lesbar bleiben soll ${k}: ${raw}`);
+    const jsonLine = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: f.text }] } });
+    const out = redactProtocol(jsonLine, f.secrets ?? []);
+    assert.ok(!out.includes(f.secret) && !out.includes(JSON.stringify(f.secret).slice(1, -1)), `JSON: ${out}`);
+    const parsed = JSON.parse(out);
+    assert.ok(!parsed.message.content[0].content.includes(f.secret));
+  });
+}
+
+// Echte Ergebniszeile mit Verbrauchszahlen hinter Schlüsseln mit „token“/„key“ (Review-Befund C1): Zahlen bleiben stehen.
+const USAGE_LINE = {
+  type: "result", subtype: "success", total_cost_usd: 12.3456,
+  usage: { input_tokens: 4096000, cache_read_input_tokens: 1234567, cache_creation_input_tokens: 7654321, output_tokens: 654321 },
+  modelUsage: { "claude-opus-4-5": { inputTokens: 1000000, outputTokens: 654321, cacheReadInputTokens: 9876543,
+    cacheCreationInputTokens: 7654321, costUSD: 12.3456 } },
+  request: { max_tokens: 4096000, apiKeySource: "none", tokenized: true, keyFrame: null, passed: false, budget_tokens: -1.5e7 },
+};
+
+test("Schwärzungsprobe: alle 21 Formate in einer Protokolldatei vollständig geschwärzt, jede Zeile gültiges JSON, Rechte 0600", () => {
+  const text = [...FORMATS.map((f, i) => line({ type: i % 2 ? "assistant" : "user", content: f.text })), line(USAGE_LINE)].join("");
+  const { jobDir, runsDir } = setup(text);
+  const file = keepProtocol({ jobDir, runsDir, base: "probe", secrets: [KNOWN] });
+  assert.ok(file);
+  const copy = readFileSync(file, "utf8");
+  for (const f of FORMATS) assert.ok(!copy.includes(f.secret) && !copy.includes(JSON.stringify(f.secret).slice(1, -1)), f.name);
+  assert.ok(!copy.includes("FAKEEXAMPLE0123") && !copy.includes("EXAMPLE-"), copy);
+  const lines = copy.trimEnd().split("\n");
+  assert.equal(lines.length, 22);
+  for (const l of lines) JSON.parse(l);
+  assert.deepEqual(JSON.parse(lines[21]), USAGE_LINE);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
+test("Harmlose Inhalte werden nicht geschwärzt: Code, Pfade, Commit-SHAs, URLs ohne Passwort, package.json, Schlüsselnamen ohne Wert", () => {
+  const harmless = [
+    "const token = getToken();",
+    "const apiKey = config.apiKey;",
+    "function check(token: string, apiKey: ApiKey) {}",
+    "export const KEY_FIELDS = [\"name\", \"id\"];",
+    "<input id=\"passwordInput\" type=\"password\" />",
+    "passwordInput.focus(); bypassCache = true;",
+    "runner/protocol.ts:59 und /work/repo/runner/token-store.ts sowie ~/.config/gh/hosts.yml",
+    "commit 0123456789abcdef0123456789abcdef01234567",
+    "git checkout 89abcdef0123456789abcdef0123456789abcdef",
+    "https://example.com/docs/token?page=2 und https://user@example.com/repo.git und git@github.com:org/repo.git",
+    "http://localhost:3000/api/keys",
+    JSON.stringify({ name: "demo", version: "1.0.0", keywords: ["token", "key"], scripts: { "token:check": "node scripts/token.ts" },
+      dependencies: { "js-tokens": "^4.0.0", keygrip: "~1.1.0", "@types/keyv": "4.2.0" } }, null, 2),
+    "GH_TOKEN= PASSWORD=\n\"password\": \"\"\napiKey:\nsecret: null",
+    "GH_TOKEN=$GH_TOKEN OPENAI_API_KEY=${OPENAI_API_KEY}",
+    "tokenUrl: https://auth.example.com/oauth/token",
+    JSON.stringify(USAGE_LINE),
+    JSON.stringify({ content: JSON.stringify(USAGE_LINE) }),
+    "max_tokens: 4096000\nmax_tokens=4096000\noutput_tokens = 654321, cacheReadInputTokens: 9876543;",
+    "keepAlive: true\nprimary_key: false\ntoken: null\nsort_key: -12345678",
+  ];
+  for (const h of harmless) {
+    assert.equal(redactProtocol(h, []), h);
+    const l = JSON.stringify({ content: h });
+    assert.equal(redactProtocol(l, []), l);
+  }
+});
+
+test("Zahlwerte hinter Passwort-, Secret- und Credential-Namen ohne Anführungszeichen am Schlüssel werden geschwärzt", () => {
+  for (const s of ["PASSWORD=12345678", "db_pass: 98765432", "CLIENT_SECRET=424242424242", "credential = 77665544"]) {
+    const out = redactProtocol(s, []);
+    assert.ok(!/\d{6}/.test(out), out);
+    const l = JSON.stringify({ content: s });
+    const outLine = redactProtocol(l, []);
+    assert.ok(!/\d{6}/.test(outLine), outLine);
+    JSON.parse(outLine);
+  }
+});
+
+// ---------- Laufzeit: Muster ohne quadratisches Backtracking (Review) ----------
+test("Schwärzung bleibt linear: 1 MB lange Läufe ohne Trenner bzw. viele BEGIN ohne END dauern unter 1 s", () => {
+  const MB = 1_000_000;
+  const begin = j("-----BEGIN ", "RSA PRIVATE KEY-----");
+  const inputs = {
+    tokenLauf: "token".repeat(MB / 5),
+    keyLauf: `"${"apikey".repeat(MB / 6)}`,
+    passLauf: "x".repeat(MB / 2) + "password" + "y".repeat(MB / 2),
+    pemOhneEnd: `${begin} -`.repeat(MB / (begin.length + 2)),
+    pemKopf: j("-----BEGIN ", "A".repeat(MB)),
+    backslash: begin + "\\".repeat(MB),
+  };
+  for (const [name, text] of Object.entries(inputs)) {
+    const t0 = performance.now();
+    redactProtocol(text, []);
+    redactProtocol(JSON.stringify({ content: text }), []);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 1000, `${name}: ${Math.round(ms)} ms`);
+  }
+});
+
+// ---------- Weitere Varianten der #85-Muster (Review): je Variante ein Test, nur erfundene Werte ----------
+const VARIANTS: Format[] = [
+  fmt("Stripe sk_test_", j("sk", "_test_", "FAKEEXAMPLE0123456789abcd"), (s) => `stripe test ${s}`),
+  fmt("Stripe rk_test_", j("rk", "_test_", "FAKEEXAMPLE0123456789abcd"), (s) => `restricted test ${s}`),
+  fmt("AWS temporäre Schlüssel-ID ASIA", j("AS", "IA", "FAKEEXAMPLE56789"), (s) => `aws_access_key_id ${s}`),
+  ...["a", "p", "r", "s"].map((t) => fmt(`Slack-Token xox${t}-`, j("xo", "x", t, "-0000-FAKE-EXAMPLE-token"), (s) => `slack ${s}`)),
+  fmt("GH_TOKEN als maskiertes JSON-Feld in einer Protokollzeile", "FAKE-EXAMPLE-maskiert-0123",
+    (s) => JSON.stringify({ GH_TOKEN: s, repo: "app" }), { keep: ['"repo":"app"'] }),
+];
+
+for (const f of VARIANTS) {
+  test(`Schwärzung (Variante) ${f.name}: roh und als Teil einer JSON-Protokollzeile`, () => {
+    const raw = redactProtocol(f.text, []);
+    assert.ok(!raw.includes(f.secret), `roh: ${raw}`);
+    for (const k of f.keep ?? []) assert.ok(raw.includes(k), `lesbar bleiben soll ${k}: ${raw}`);
+    // In der Protokollzeile steht der Text JSON-maskiert, beim JSON-Feld also \"GH_TOKEN\":\"…\"
+    const jsonLine = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: f.text }] } });
+    const out = redactProtocol(jsonLine, []);
+    assert.ok(!out.includes(f.secret), `JSON: ${out}`);
+    assert.match(out, /Zugangsdaten entfernt/);
+    assert.ok(!JSON.parse(out).message.content[0].content.includes(f.secret));
+  });
+}
+
+test("Maskierte JSON-Form mit Leerzeichen \\\"GH_TOKEN\\\": \\\"…\\\" in einer Protokollzeile wird geschwärzt, die Zeile bleibt gültig", () => {
+  const secret = "FAKE-EXAMPLE-escaped-0123";
+  const lineText = JSON.stringify({ type: "user", content: `{"GH_TOKEN": "${secret}", "user": "bot"}` });
+  assert.ok(lineText.includes(String.raw`\"GH_TOKEN\": \"`));
+  const out = redactProtocol(lineText, []);
+  assert.ok(!out.includes(secret), out);
+  assert.equal(JSON.parse(out).content, `{"GH_TOKEN": "[Zugangsdaten entfernt]", "user": "bot"}`);
+});
+
+// ---------- Abnahme Runde 1: URL ohne Benutzer, Werte mit Leerzeichen in Anführungszeichen ----------
+const QUOTED_AND_USERLESS: Format[] = [
+  fmt("Redis-URL ohne Benutzer", "FAKEredisPw99", (s) => `REDIS_URL=redis://:${s}@cache:6379`, { keep: ["redis://:", "@cache:6379"] }),
+  fmt("Postgres-URL ohne Benutzer", "FAKEpgPw12345", (s) => `psql postgres://:${s}@h/db`, { keep: ["postgres://:", "@h/db"] }),
+  fmt("PASSWORD=\"…\" mit Leerzeichen", "my FAKE secret phrase", (s) => `PASSWORD="${s}"`, { keep: ['PASSWORD="'] }),
+  fmt("export DB_PASSWORD='…' mit Leerzeichen", "Fake Pw 123", (s) => `export DB_PASSWORD='${s}'`, { keep: ["DB_PASSWORD='"] }),
+  fmt("db_secret: \"…\" mit Tab und Leerzeichen", "FAKE\tsecret value", (s) => `db_secret: "${s}"`, { keep: ['db_secret: "'] }),
+  fmt("JSON-Feld mit Leerzeichen im Wert", "FAKE example phrase", (s) => `{"apiKey": "${s}", "id": "app"}`, { keep: ['"id": "app"'] }),
+];
+
+for (const f of QUOTED_AND_USERLESS) {
+  test(`Schwärzung (Abnahme) ${f.name}: roh und als Teil einer JSON-Protokollzeile`, () => {
+    const raw = redactProtocol(f.text, []);
+    assert.ok(!raw.includes(f.secret) && !/FAKE|Pw\b|phrase/.test(raw), `roh: ${raw}`);
+    assert.match(raw, /Zugangsdaten entfernt/);
+    for (const k of f.keep ?? []) assert.ok(raw.includes(k), `lesbar bleiben soll ${k}: ${raw}`);
+    const jsonLine = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: f.text }] } });
+    const out = redactProtocol(jsonLine, []);
+    const content = JSON.parse(out).message.content[0].content;
+    assert.ok(!content.includes(f.secret) && !/FAKE|phrase/.test(content), `JSON: ${out}`);
+  });
+}
+
+test("Werte in Anführungszeichen enden am Zeilenende: kein Schwärzen über Zeilen hinweg, lange Läufe ohne Schlussanführung bleiben linear", () => {
+  const text = 'PASSWORD="offen\nnaechste Zeile bleibt lesbar"';
+  assert.ok(redactProtocol(text, []).includes("naechste Zeile bleibt lesbar"));
+  for (const long of [`token: "${"a b ".repeat(250_000)}`, `token: "x `.repeat(100_000), `${"tokentoken".repeat(12)}: "${"a".repeat(1_000_000)}`]) {
+    const t0 = performance.now();
+    redactProtocol(long, []);
+    redactProtocol(JSON.stringify({ content: long }), []);
+    assert.ok(performance.now() - t0 < 1000);
+  }
+});
+
+test("Werte mit Leerzeichen: Quelltext und Hinweistexte bleiben stehen, kein Schwärzen über zwei Zeichenketten hinweg", () => {
+  const harmless = [
+    'console.log("token: ", value, "more text here")',
+    "x='token: ' + y + ' end of text'",
+    'const tokenMessage = "Please enter your token";',
+    'passwordHint: "Mindestens acht Zeichen"',
+    'keyboard: "German layout"',
+    '"keyId": "my key id"',
+    'password: "  /etc/passwd "',
+  ];
+  for (const h of harmless) {
+    assert.equal(redactProtocol(h, []), h);
+    const l = JSON.stringify({ content: h });
+    assert.equal(redactProtocol(l, []), l);
+  }
+});
+
+test("URL-Muster bleibt linear: langer Lauf aus Schema-Zeichen ohne :// dauert unter 1 s", () => {
+  const text = "a-".repeat(200_000);
+  const t0 = performance.now();
+  redactProtocol(text, []);
+  redactProtocol(JSON.stringify({ content: text }), []);
+  assert.ok(performance.now() - t0 < 1000, `${Math.round(performance.now() - t0)} ms`);
+});
