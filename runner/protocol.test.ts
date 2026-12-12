@@ -157,3 +157,98 @@ test("Vorgabe greift auch ohne retention-Angabe: viele alte Kopien werden begren
   keepProtocol({ jobDir, runsDir, base: "neu", secrets: [] });
   assert.equal(readdirSync(runsDir).length, DEFAULT_PROTOCOL_RETENTION.maxCount);
 });
+
+// ---------- Schwärzung: 21 Formate (#85) ----------
+// Alle Werte sind erfunden (FAKE/EXAMPLE). Anbieterformate werden zur Laufzeit zusammengesetzt, damit kein Scanner
+// (z. B. GitHub-Push-Protection) sie im Quelltext für echte Zugangsdaten hält.
+const j = (...parts: string[]) => parts.join("");
+
+type Format = { name: string; secret: string; text: string; secrets?: string[]; keep?: string[] };
+const fmt = (name: string, secret: string, text: (s: string) => string, extra: Partial<Format> = {}): Format =>
+  ({ name, secret, text: text(secret), ...extra });
+
+const KNOWN = "FAKE-EXAMPLE-bekannt-0123456789";
+const FORMATS: Format[] = [
+  // bisher abgedeckt (7)
+  fmt("Anthropic-Schlüssel", j("sk-", "ant-oat01-FAKE-EXAMPLE-0123456789"), (s) => `Schlüssel ${s} im Text`),
+  fmt("GitHub-Token klassisch", j("gh", "p_FAKEEXAMPLE0123456789abcdefABCDEF"), (s) => `token=${s}`),
+  fmt("GitHub-Token fein granular", j("github", "_pat_11FAKEEXAMPLE0123456789_abcdefghijABCDEF"), (s) => `push mit ${s}`),
+  fmt("OpenAI-Schlüssel", j("sk-", "proj-FAKEEXAMPLE0123456789abcdef"), (s) => `Incorrect API key provided: ${s}.`),
+  fmt("Bearer-Header", "FAKE.EXAMPLE-bearer-0123456789abcdef", (s) => `Authorization: Bearer ${s}`),
+  fmt("GH_TOKEN=Wert", "FAKE-EXAMPLE-ghtoken-0123", (s) => `env GH_TOKEN=${s} gh pr list`),
+  fmt("bekannter Wert ohne Muster", KNOWN, (s) => `Ausgabe: ${s} Ende`, { secrets: [KNOWN] }),
+  // bisher durchgerutscht (14)
+  fmt("Datenbank-URL mit Passwort", "FAKE-EXAMPLE-pw-0123", (s) => `DATABASE_URL=postgres://app:${s}@db.example.com:5432/app`,
+    { keep: ["postgres://app:", "@db.example.com:5432/app"] }),
+  fmt("PASSWORD=Wert", "FAKEEXAMPLEpw0123", (s) => `export PASSWORD=${s}`, { keep: ["PASSWORD="] }),
+  fmt("JWT", j("eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJGQUtFLUVYQU1QTEUifQ.FAKEEXAMPLEsignature0123"), (s) => `jwt ${s} fertig`),
+  fmt("Stripe sk_live_", j("sk", "_live_", "FAKEEXAMPLE0123456789abcd"), (s) => `stripe ${s}`),
+  fmt("Stripe rk_live_", j("rk", "_live_", "FAKEEXAMPLE0123456789abcd"), (s) => `restricted ${s}`),
+  fmt("AWS-Zugangsschlüssel", j("AK", "IA", "FAKEEXAMPLE01234"), (s) => `aws_access_key_id ${s}`),
+  fmt("AWS aws_secret_access_key", "FAKE/EXAMPLE+secret0123456789abcdefghij", (s) => `aws_secret_access_key = ${s}`,
+    { keep: ["aws_secret_access_key = "] }),
+  fmt("Slack-Token", j("xo", "xb-", "0000-FAKE-EXAMPLE-token"), (s) => `slack ${s}`),
+  fmt("Slack-Webhook-URL", "TFAKE0000/BFAKE0000/FAKEEXAMPLE0123456789ab", (s) => `curl ${j("https://hooks.", "slack.com/services/")}${s}`),
+  fmt("Google-API-Schlüssel", j("AI", "za", "FAKE-EXAMPLE_0123456789abcdefghijkl"), (s) => `key ${s}`),
+  fmt("privater Schlüssel (PEM)", "FAKEEXAMPLEpemBODY0123456789",
+    (s) => j("-----BEGIN ", "RSA PRIVATE KEY-----\n", s, "\nFAKEEXAMPLEzweiteZeile\n-----END RSA PRIVATE KEY-----")),
+  fmt("GH_TOKEN als JSON-Feld", "FAKE-EXAMPLE-json-0123", (s) => `{"GH_TOKEN": "${s}"}`, { keep: ['"GH_TOKEN": "'] }),
+  fmt("GH_TOKEN mit Doppelpunkt", "FAKE-EXAMPLE-colon-0123", (s) => `GH_TOKEN: ${s}`, { keep: ["GH_TOKEN: "] }),
+  fmt("client_secret als JSON-Feld", "FAKE-EXAMPLE-client-0123", (s) => `{"client_secret":"${s}","id":"app"}`, { keep: ['"id":"app"'] }),
+];
+
+test("Die Schwärzungsprobe umfasst 21 Formate", () => assert.equal(FORMATS.length, 21));
+
+for (const f of FORMATS) {
+  test(`Schwärzung ${f.name}: roh und als Teil einer JSON-Protokollzeile`, () => {
+    const raw = redactProtocol(f.text, f.secrets ?? []);
+    assert.ok(!raw.includes(f.secret), `roh: ${raw}`);
+    assert.match(raw, /Zugangsdaten entfernt|\[entfernt\]/);
+    for (const k of f.keep ?? []) assert.ok(raw.includes(k), `lesbar bleiben soll ${k}: ${raw}`);
+    const jsonLine = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: f.text }] } });
+    const out = redactProtocol(jsonLine, f.secrets ?? []);
+    assert.ok(!out.includes(f.secret) && !out.includes(JSON.stringify(f.secret).slice(1, -1)), `JSON: ${out}`);
+    const parsed = JSON.parse(out);
+    assert.ok(!parsed.message.content[0].content.includes(f.secret));
+  });
+}
+
+test("Schwärzungsprobe: alle 21 Formate in einer Protokolldatei vollständig geschwärzt, jede Zeile gültiges JSON, Rechte 0600", () => {
+  const text = FORMATS.map((f, i) => line({ type: i % 2 ? "assistant" : "user", content: f.text })).join("");
+  const { jobDir, runsDir } = setup(text);
+  const file = keepProtocol({ jobDir, runsDir, base: "probe", secrets: [KNOWN] });
+  assert.ok(file);
+  const copy = readFileSync(file, "utf8");
+  for (const f of FORMATS) assert.ok(!copy.includes(f.secret) && !copy.includes(JSON.stringify(f.secret).slice(1, -1)), f.name);
+  assert.ok(!copy.includes("FAKEEXAMPLE0123") && !copy.includes("EXAMPLE-"), copy);
+  const lines = copy.trimEnd().split("\n");
+  assert.equal(lines.length, 21);
+  for (const l of lines) JSON.parse(l);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
+test("Harmlose Inhalte werden nicht geschwärzt: Code, Pfade, Commit-SHAs, URLs ohne Passwort, package.json, Schlüsselnamen ohne Wert", () => {
+  const harmless = [
+    "const token = getToken();",
+    "const apiKey = config.apiKey;",
+    "function check(token: string, apiKey: ApiKey) {}",
+    "export const KEY_FIELDS = [\"name\", \"id\"];",
+    "<input id=\"passwordInput\" type=\"password\" />",
+    "passwordInput.focus(); bypassCache = true;",
+    "runner/protocol.ts:59 und /work/repo/runner/token-store.ts sowie ~/.config/gh/hosts.yml",
+    "commit 0123456789abcdef0123456789abcdef01234567",
+    "git checkout 89abcdef0123456789abcdef0123456789abcdef",
+    "https://example.com/docs/token?page=2 und https://user@example.com/repo.git und git@github.com:org/repo.git",
+    "http://localhost:3000/api/keys",
+    JSON.stringify({ name: "demo", version: "1.0.0", keywords: ["token", "key"], scripts: { "token:check": "node scripts/token.ts" },
+      dependencies: { "js-tokens": "^4.0.0", keygrip: "~1.1.0", "@types/keyv": "4.2.0" } }, null, 2),
+    "GH_TOKEN= PASSWORD=\n\"password\": \"\"\napiKey:\nsecret: null",
+    "GH_TOKEN=$GH_TOKEN OPENAI_API_KEY=${OPENAI_API_KEY}",
+    "tokenUrl: https://auth.example.com/oauth/token",
+  ];
+  for (const h of harmless) {
+    assert.equal(redactProtocol(h, []), h);
+    const l = JSON.stringify({ content: h });
+    assert.equal(redactProtocol(l, []), l);
+  }
+});

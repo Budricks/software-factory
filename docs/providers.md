@@ -66,10 +66,34 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
   `total_cost_usd`, `usage`, `modelUsage`), Fehlerausgabe aus `/work/claude.err`. Ohne Kaskade hat ein gemeldeter Fehler wie bisher die Fehlerart `other`.
 - **Protokoll je Lauf** (`runner/protocol.ts`): Nach jedem Claude-Lauf legt der Runner eine Kopie von `/work/claude.jsonl` neben dem
   Laufbericht ab: `runs/<Laufbericht-Name>.protokoll.jsonl`. Jeder Lauf bekommt eine eigene Datei, eine vorhandene wird nie überschrieben.
-  - Rechte 0600. Vor dem Schreiben geschwärzt werden alle Zugangswerte, die der Runner kennt (GitHub-Token aus `gh auth token` und
-    `GH_TOKEN`/`GITHUB_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, Inhalt von `openaiKeyFile`, Dateien der
-    Zugangs-Kaskade), roh und JSON-maskiert, dazu typische Token-Muster (`sk-ant-…`, `sk-…`, `ghp_…`/`gho_…`/`ghs_…`, `github_pat_…`,
-    `NAME=Wert` der Zugangsvariablen, `Bearer …`). Werte unter 8 Zeichen gelten nicht als Zugangswert.
+  - Rechte 0600. Vor dem Schreiben geschwärzt (Ersatz `[Zugangsdaten entfernt]`) werden:
+    - alle Zugangswerte, die der Runner kennt (GitHub-Token aus `gh auth token` und `GH_TOKEN`/`GITHUB_TOKEN`,
+      `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, Inhalt von `openaiKeyFile`, Dateien der Zugangs-Kaskade),
+      roh, JSON-maskiert und `\u`-maskiert. Werte unter 8 Zeichen gelten nicht als Zugangswert;
+    - Anbieterformate: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`/`gho_…`/`ghu_…`/`ghs_…`/`ghr_…`,
+      `github_pat_…`), Stripe (`sk_live_…`, `sk_test_…`, `rk_live_…`, `rk_test_…`), AWS-Zugangsschlüssel (`AKIA…`/`ASIA…`),
+      Slack-Token (`xoxa-`/`xoxb-`/`xoxp-`/`xoxr-`/`xoxs-…`) und Slack-Webhook-URLs (`https://hooks.slack.com/services/…`),
+      Google-API-Schlüssel (`AIza…`);
+    - JWT (drei base64url-Teile `xxx.yyy.zzz`, der erste beginnt mit `eyJ`) und `Bearer …`/`token …` (ab 16 Zeichen);
+    - PEM-Blöcke privater Schlüssel (`-----BEGIN … PRIVATE KEY-----` bis `-----END … PRIVATE KEY-----`, auch mit `\n`-Maskierung
+      in JSON; fehlt die END-Zeile, bis zum Ende des Schlüsselinhalts);
+    - der Passwortteil in URLs: `postgres://user:[Zugangsdaten entfernt]@host`, Benutzer und Host bleiben lesbar;
+    - Werte hinter Schlüsselnamen, die `PASS`, `SECRET`, `TOKEN`, `KEY` oder `CREDENTIAL` enthalten (Groß-/Kleinschreibung egal),
+      in `=`-, `:`- und JSON-Form (`PASSWORD=…`, `GH_TOKEN: …`, `"client_secret": "…"`, `aws_secret_access_key = …`), auch innerhalb
+      JSON-maskierter Zeichenketten einer Protokollzeile. Der Wert muss mindestens 6 Zeichen haben und in derselben Zeile stehen.
+      Nicht geschwärzt werden Variablenbezüge (`$GH_TOKEN`, `${…}`, `%…%`, `process.env.…`), Versionsangaben (`^4.0.0`), Pfade
+      (`/…`, `./…`, `~/…`), URLs als Wert und in Quelltext-Schreibweise (`token = getToken()`, `token: string`, `apiKey = config.apiKey`)
+      reine Bezeichner. `NAME=Wert` ohne Leerzeichen (Umgebungsvariable) wird immer geschwärzt.
+    - Ersetzt wird nur innerhalb von Zeichenketten-Inhalten: Jede JSON-Zeile bleibt gültiges JSON.
+    - Harmlose Inhalte bleiben stehen: Quellcode (`KEY_FIELDS`, `passwordInput`), Dateipfade, 40-stellige Commit-SHAs, URLs ohne
+      Passwort, `package.json`-Inhalte (`keywords`, `js-tokens`), Schlüsselnamen ohne Wert.
+    - Dieselben Muster (ohne die bekannten Werte und ohne `Bearer`) schwärzt auch `redact` für öffentliche Texte (Issue-Kommentare,
+      Log): `redactPatterns` in `runner/protocol.ts`.
+  - **Restrisiko** (wird nicht erkannt): freie Passwörter oder Schlüssel ohne Schlüsselnamen und ohne bekanntes Format (z. B. ein
+    Passwort allein im Fließtext), unbekannte oder neue Anbieterformate, Werte unter 6 Zeichen hinter Schlüsselnamen, Werte nur aus
+    Buchstaben in Quelltext-Schreibweise (`password: geheimwort`), mehrzeilige Werte (außer PEM), Zugangsdaten in Schlüsselnamen
+    ohne `PASS`/`SECRET`/`TOKEN`/`KEY`/`CREDENTIAL` (z. B. `DB_PWD=…`, `auth=…`) und kodierte oder zerlegte Werte (base64, hex).
+    Die Kopie ist deshalb zusätzlich nur für root lesbar (0600) und begrenzt aufbewahrt.
   - Begrenzt über `protocolRetention` in der Config: `maxCount` (Vorgabe 200 Kopien) und `maxAgeDays` (Vorgabe 30 Tage), beide gelten
     zusammen. Fehlt ein Wert oder ist er keine positive Zahl, gilt die Vorgabe. Beim Ablegen einer neuen Kopie werden die ältesten bzw.
     zu alten Kopien entfernt, nur Dateien `*.protokoll.jsonl`; Laufberichte und andere Dateien bleiben unberührt.

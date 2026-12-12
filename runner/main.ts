@@ -18,7 +18,7 @@ import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, 
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import type { OpenaiLimits } from "./limits.ts";
-import { isPositiveNumber, keepProtocol, MASK, protocolRetention, secretAssignment, TOKEN_PATTERNS } from "./protocol.ts";
+import { isPositiveNumber, keepProtocol, protocolRetention, redactPatterns, secretAssignment } from "./protocol.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
@@ -195,12 +195,9 @@ const PUBLIC_ASSIGNMENT = secretAssignment(String.raw`\S+`);
 
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
 export function redact(text: string): string {
-  return text
-    .replace(TOKEN_PATTERNS.anthropic, MASK)
-    .replace(TOKEN_PATTERNS.github, MASK)
-    .replace(PUBLIC_ASSIGNMENT, "$1=[entfernt]")
-    // OpenAI-Schlüssel, z. B. vom Server in Fehlermeldungen zurückgespiegelt
-    .replace(TOKEN_PATTERNS.openai, MASK);
+  // Bekannte Zugangsvariablen zuerst, danach die gemeinsamen Muster (Anbieterformate, auch vom Server in Fehlermeldungen
+  // zurückgespiegelte OpenAI-Schlüssel, JWT, PEM, URL-Passwörter, Werte hinter Schlüsselnamen)
+  return redactPatterns(text.replace(PUBLIC_ASSIGNMENT, "$1=[entfernt]"));
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------

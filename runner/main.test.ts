@@ -64,6 +64,33 @@ test("redact entfernt Zugangsdaten aus öffentlichen Texten", () => {
   assert.ok(!out.includes("geheim"));
 });
 
+test("redact nutzt die gemeinsamen Muster: URL-Passwort, JWT, PEM, Anbieterformate, Werte hinter Schlüsselnamen", () => {
+  // Erfundene Werte, zur Laufzeit zusammengesetzt (kein Scanner soll sie für echt halten)
+  const j = (...p: string[]) => p.join("");
+  const values = [
+    "FAKE-EXAMPLE-pw-0123",
+    j("eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJGQUtFIn0.FAKEEXAMPLEsig0123"),
+    "FAKEEXAMPLEpemBODY0123",
+    j("sk", "_live_", "FAKEEXAMPLE0123456789"),
+    j("AK", "IA", "FAKEEXAMPLE01234"),
+    j("xo", "xb-", "0000-FAKE-EXAMPLE"),
+    j("AI", "za", "FAKE-EXAMPLE_0123456789abcdefghijkl"),
+    "FAKE-EXAMPLE-json-0123",
+  ];
+  const text = [
+    `postgres://app:${values[0]}@db.example.com/app`,
+    `jwt ${values[1]}`,
+    j("-----BEGIN ", "PRIVATE KEY-----\n", values[2], "\n-----END PRIVATE KEY-----"),
+    values[3], values[4], values[5], values[6],
+    `{"GH_TOKEN": "${values[7]}"}`,
+  ].join(" | ");
+  const out = redact(text);
+  for (const v of values) assert.ok(!out.includes(v), `${v} in ${out}`);
+  assert.ok(out.includes("postgres://app:") && out.includes("@db.example.com/app"));
+  const code = "const token = getToken(); commit 0123456789abcdef0123456789abcdef01234567 https://example.com/a?page=2";
+  assert.equal(redact(code), code);
+});
+
 // ---------- Wer darf der Factory Anweisungen geben? ----------
 
 setFactoryLogin("alex");
