@@ -266,3 +266,24 @@ test("Harmlose Inhalte werden nicht geschwärzt: Code, Pfade, Commit-SHAs, URLs 
     assert.equal(redactProtocol(l, []), l);
   }
 });
+
+// ---------- Laufzeit: Muster ohne quadratisches Backtracking (Review) ----------
+test("Schwärzung bleibt linear: 1 MB lange Läufe ohne Trenner bzw. viele BEGIN ohne END dauern unter 1 s", () => {
+  const MB = 1_000_000;
+  const begin = j("-----BEGIN ", "RSA PRIVATE KEY-----");
+  const inputs = {
+    tokenLauf: "token".repeat(MB / 5),
+    keyLauf: `"${"apikey".repeat(MB / 6)}`,
+    passLauf: "x".repeat(MB / 2) + "password" + "y".repeat(MB / 2),
+    pemOhneEnd: `${begin} -`.repeat(MB / (begin.length + 2)),
+    pemKopf: j("-----BEGIN ", "A".repeat(MB)),
+    backslash: begin + "\\".repeat(MB),
+  };
+  for (const [name, text] of Object.entries(inputs)) {
+    const t0 = performance.now();
+    redactProtocol(text, []);
+    redactProtocol(JSON.stringify({ content: text }), []);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 1000, `${name}: ${Math.round(ms)} ms`);
+  }
+});

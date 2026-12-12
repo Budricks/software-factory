@@ -49,8 +49,12 @@ export const TOKEN_PATTERNS = {
   google: /\bAIza[0-9A-Za-z_-]{35}/g,
   /** JWT: drei base64url-Teile, der erste beginnt mit eyJ (Kopf `{"…`) */
   jwt: /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g,
-  /** Privater Schlüssel im PEM-Format, auch mit \n-Maskierung (JSON); ohne END-Zeile bis zum Ende des Schlüsselinhalts */
-  pem: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\\[nr]|[A-Za-z0-9+\/=\s])*)/g,
+  /**
+   * Privater Schlüssel im PEM-Format, auch mit \n-Maskierung (JSON, auch mehrfach): Kopfzeile, Inhalt (Base64, Leerraum, Kopffelder
+   * wie `Proc-Type: 4,ENCRYPTED`; kein „--“) und END-Zeile, falls vorhanden. Die Teile sind zeichenweise eindeutig und begrenzt,
+   * damit lange Eingaben (viele BEGIN ohne END) kein quadratisches Backtracking auslösen.
+   */
+  pem: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:\\{1,8}[nrt]|[A-Za-z0-9+\/=\s:,]|-(?!-))*(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----)?/g,
 } as const;
 
 /** Passwortteil einer URL (`scheme://user:passwort@host`); Benutzer und Host bleiben lesbar. */
@@ -59,12 +63,13 @@ const URL_PASSWORD = /\b([a-z][a-z0-9+.-]*:\/\/[^\s:\/@"'\\]+:)[^\s\/@"'\\]+(?=@
 /**
  * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
  * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
- * Zwischen Schlüssel, Trenner und Wert nur Leerzeichen/Tab, kein Zeilenumbruch.
+ * Zwischen Schlüssel, Trenner und Wert nur Leerzeichen/Tab, kein Zeilenumbruch. Vor und nach dem Stichwort höchstens 64 Zeichen
+ * Schlüsselname: Ohne Grenze kostete ein langer Lauf ohne Trenner (`tokentoken…`) quadratisch viel Backtracking.
  * Gruppen: 1 Schlüssel samt Trenner, 2 Anführungszeichen des Schlüssels, 3 Anführungszeichen des Werts,
  * 4 Wert in Anführungszeichen, 5 Wert ohne.
  */
 const KEYED_VALUE =
-  /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]*(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]*\2[ \t]*[:=][ \t]*)(?:(\\?["'])([^\s"'\\]{6,})\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
+  /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)(?:(\\?["'])([^\s"'\\]{6,})\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
 /** Werte, die keine Zugangsdaten sind: Variablenbezüge ($X, %X%, process.env.X), Versionsangaben, Pfade, URLs. */
 const NOT_SECRET = /^(?:\$|%|process\.env\.|[\^~<>=]*\d+(?:\.[\dx*]+)+(?:[-+][\w.]+)?$|\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i;
 /**
