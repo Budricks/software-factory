@@ -24,32 +24,49 @@ type Instruction = { keyword: string; args: string; first: number; last: number 
 const DIRECTIVES = ["syntax", "escape", "check"];
 
 /**
- * Ende-Markierungen der Heredocs (`<<EOF`, `<<-"EOF"`) in den Argumenten einer Anweisung. `<<` in Anführungszeichen
- * und `<<<` (Here-String der Shell) zählen nicht.
+ * Ende-Markierungen der Heredocs in den Argumenten einer Anweisung, erkannt wie bei BuildKit: Die Argumente werden in
+ * Wörter zerlegt (Anführungszeichen und `\` halten ein Wort zusammen), und nur ein Wort der Form `<<EOF`, `<<-"EOF"`
+ * oder `2<<EOF` (am Wortanfang, optional mit Ziffern davor) eröffnet einen Heredoc. `<<` mitten im Wort
+ * (`$((1<<y))`), in Anführungszeichen oder als `<<<` (Here-String der Shell) zählt nicht.
  */
 function heredocWords(args: string): string[] {
   const words: string[] = [];
+  let word = "";
   let quote = "";
-  for (let i = 0; i < args.length; i++) {
+  for (let i = 0; i <= args.length; i++) {
     const c = args[i];
     if (quote) {
-      if (c === "\\" && quote === '"') i++;
+      word += c ?? "";
+      if (c === "\\" && quote === '"' && i + 1 < args.length) word += args[++i];
       else if (c === quote) quote = "";
       continue;
     }
-    if (c === '"' || c === "'") { quote = c; continue; }
-    if (args.startsWith("<<<", i)) { i += 2; continue; }
-    const m = /^<<-?\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(args.slice(i));
-    if (m) { words.push(m[2]); i += m[0].length - 1; }
+    if (c === undefined || /\s/.test(c)) {
+      if (word) words.push(word);
+      word = "";
+      continue;
+    }
+    word += c;
+    if (c === '"' || c === "'") quote = c;
+    else if (c === "\\" && i + 1 < args.length) word += args[++i];
   }
-  return words;
+  const result: string[] = [];
+  for (const w of words) {
+    const m = /^(\d*)<<(-?)([^<]*)$/.exec(w);
+    // Anführungszeichen um den Namen entfallen wie in der Shell: <<"EOF" und <<'EOF' enden an EOF
+    const name = m?.[3].replace(/(["'])(.*?)\1/g, "$2");
+    if (name) result.push(name);
+  }
+  return result;
 }
 
 /**
  * Zerlegt ein Dockerfile in Anweisungen: Parser-Direktiven, Kommentare, Fortsetzungszeilen und Heredocs beachtet.
+ * `heredocLines` sind die Zeilennummern (ab 0) der Heredoc-Inhalte samt Ende-Markierung.
  * Ein Heredoc ohne Ende-Markierung ist unlesbar: `unreadable` liefert dann den Grund.
  */
-function instructions(lines: string[], unreadable: (reason: string) => Error): Instruction[] {
+function instructions(lines: string[], unreadable: (reason: string) => Error):
+  { list: Instruction[]; heredocLines: Set<number> } {
   let escape = "\\";
   let i = 0;
   // Parser-Direktiven (`# syntax=…`, `# escape=…`) stehen nur ganz oben. Wie bei Docker endet der Block an der ersten
@@ -61,6 +78,7 @@ function instructions(lines: string[], unreadable: (reason: string) => Error): I
   }
   const skippable = (line: string) => /^\s*(#|$)/.test(line);
   const result: Instruction[] = [];
+  const heredocLines = new Set<number>();
   while (i < lines.length) {
     if (skippable(lines[i])) { i++; continue; }
     const first = i;
@@ -80,14 +98,14 @@ function instructions(lines: string[], unreadable: (reason: string) => Error): I
     // Heredocs (`RUN <<EOF … EOF`): deren Inhalt ist keine Anweisung, auch wenn dort „FROM“ steht
     if (["RUN", "COPY", "ADD"].includes(keyword)) {
       for (const word of heredocWords(args)) {
-        while (i < lines.length && lines[i].trim() !== word) i++;
+        while (i < lines.length && lines[i].trim() !== word) heredocLines.add(i++);
         if (i >= lines.length) throw unreadable(`hat ein Heredoc ohne Ende-Markierung "${word}" (Zeile ${first + 1})`);
-        i++;
+        heredocLines.add(i++);
       }
     }
     result.push({ keyword, args, first, last: i - 1 });
   }
-  return result;
+  return { list: result, heredocLines };
 }
 
 /** Fehler, wenn das Projekt-Dockerfile nicht eindeutig auf das Basis-Image gebracht werden kann. */
@@ -108,11 +126,17 @@ export function prepareBuild(repo: string, dockerfile: string, base: string): Bu
   const buildArgs = { BASE: base };
   if (dockerfile.includes("\0")) throw rejectionError(repo, "ist keine lesbare Textdatei");
   const lines = dockerfile.split("\n");
-  const all = instructions(lines.map((l) => l.replace(/\r$/, "")), (reason) => rejectionError(repo, reason));
+  const clean = lines.map((l) => l.replace(/\r$/, ""));
+  const { list: all, heredocLines } = instructions(clean, (reason) => rejectionError(repo, reason));
   const froms = all.filter((x) => x.keyword === "FROM");
   if (froms.length === 0) throw rejectionError(repo, "hat keine FROM-Zeile");
   if (froms.length > 1) throw rejectionError(repo, `hat ${froms.length} FROM-Zeilen (mehrstufig)`);
   const from = froms[0];
+  // Sicherung: Jede weitere Zeile, die mit FROM beginnt und nicht in einem erkannten Heredoc steht, gilt als zweite
+  // Stufe, auch wenn die Zerlegung sie nicht als eigene Anweisung zählt (z. B. nach einer Fortsetzungszeile).
+  // So endet ein Projekt-Image nie still auf einem anderen als dem Basis-Image.
+  const extra = clean.findIndex((l, n) => n !== from.first && !heredocLines.has(n) && /^\s*from(\s|$)/i.test(l));
+  if (extra >= 0) throw rejectionError(repo, `hat eine weitere FROM-Zeile (Zeile ${extra + 1}, mehrstufig)`);
   const words = from.args.split(/\s+/).filter((w) => w && !w.startsWith("--"));
   const [image, as, stage] = words;
   const stageOk = words.length === 1 || (words.length === 3 && as.toLowerCase() === "as");
