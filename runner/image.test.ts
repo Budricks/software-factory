@@ -148,9 +148,9 @@ test("Festes FROM auf einen anderen Namen (node:20) wird genauso umgeschrieben u
 });
 
 test("Umschreiben: Kommentare, Parser-Direktiven, kleines from, --platform, Fortsetzungszeile und Stufenname", async () => {
-  const content = "# syntax=docker/dockerfile:1\n# Projekt-Image\nfrom --platform=linux/amd64 \\\n  node:20 AS app\nRUN echo FROM x \\\n  FROM y\n";
+  const content = "# syntax=docker/dockerfile:1\n# Projekt-Image\nfrom --platform=linux/amd64 \\\n  node:20 AS app\nRUN echo FROM x \\\n  echo y\n";
   const { dockerfile, f } = await buildOf(content);
-  assert.equal(dockerfile, "# syntax=docker/dockerfile:1\n# Projekt-Image\nFROM sf-base:aaaaaaaaaaaa AS app\nRUN echo FROM x \\\n  FROM y\n");
+  assert.equal(dockerfile, "# syntax=docker/dockerfile:1\n# Projekt-Image\nFROM sf-base:aaaaaaaaaaaa AS app\nRUN echo FROM x \\\n  echo y\n");
   assert.equal(warnings(f)[0]?.data.alt, "node:20");
 });
 
@@ -242,6 +242,38 @@ test("FROM ${BASE:-…} mit ARG BASE bleibt unverändert", async () => {
 
 test("<< in Anführungszeichen ist kein Heredoc: eine zweite Stufe dahinter wird erkannt", async () => {
   await assertRejected("FROM node:20\nRUN echo \"a<<b\" 'c<<d'\nFROM software-factory-job:latest\nRUN true\n", /mehrstufig/);
+});
+
+test("<< mitten im Wort ($((1<<y))) ist kein Heredoc und verdeckt kein zweites FROM", async () => {
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN echo $((1<<y))\nFROM node:20\ny\n", /2 FROM-Zeilen \(mehrstufig\)/);
+});
+
+test("Echter Heredoc mit FROM-Zeile bei ARG BASE / FROM $BASE: einstufig, unverändert gebaut", async () => {
+  const content = "ARG BASE\nFROM $BASE\nRUN <<EOF\nFROM irgendwas\nEOF\n";
+  const { dockerfile } = await buildOf(content);
+  assert.equal(dockerfile, content);
+});
+
+test("Heredoc-Formen wie bei BuildKit: Ziffern davor, <<-, Anführungszeichen um den Namen", async () => {
+  for (const marke of ["3<<EOF", "<<-EOF", '<<"EOF"', "<<'EOF'", "<<-'EOF'"]) {
+    const { dockerfile } = await buildOf(`FROM node:20\nRUN cat ${marke} > /a\nFROM etwas\nEOF\nRUN true\n`);
+    assert.equal(dockerfile, `FROM sf-base:aaaaaaaaaaaa\nRUN cat ${marke} > /a\nFROM etwas\nEOF\nRUN true\n`, marke);
+  }
+});
+
+test("<<< (Here-String) und << in Anführungszeichen eröffnen keinen Heredoc", async () => {
+  await assertRejected("FROM node:20\nRUN cat <<<EOF\nFROM etwas\nEOF\n", /mehrstufig/);
+  await assertRejected("FROM node:20\nRUN echo \"<<EOF\" '<<EOF'\nFROM etwas\nEOF\n", /mehrstufig/);
+});
+
+test("Sicherung: FROM am Zeilenanfang nach einer Fortsetzungszeile wird als mehrstufig abgelehnt", async () => {
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN echo a \\\n  from node:20\nRUN true\n", /weitere FROM-Zeile \(Zeile 4, mehrstufig\)/);
+  await assertRejected("FROM node:20\nRUN echo a \\\n# Kommentar\nFROM etwas AS x\n", /weitere FROM-Zeile \(Zeile 4, mehrstufig\)/);
+});
+
+test("Sicherung greift nicht bei Wörtern wie from-paket oder FROM als Teil einer Fortsetzung der FROM-Anweisung", async () => {
+  const { dockerfile } = await buildOf("FROM \\\n  node:20\nRUN apt-get install \\\n  from-paket \\\n  fromage\n");
+  assert.equal(dockerfile, "FROM sf-base:aaaaaaaaaaaa\nRUN apt-get install \\\n  from-paket \\\n  fromage\n");
 });
 
 test("Heredoc ohne Ende-Markierung wird als unlesbar abgelehnt", async () => {
