@@ -2559,14 +2559,14 @@ test("#55 ungültiger Wert: nie als Grenze verwendet, sondern gemeldet", () => {
 });
 
 /** Echter Entrypoint mit gefälschtem claude (protokolliert Argumente je Aufruf) und factory-report (schreibt status.json). */
-function budgetRun(results: { line: object; more?: object[]; code?: number }[], env: Record<string, string> = {}) {
+function budgetRun(results: { line: object | string; more?: (object | string)[]; code?: number }[], env: Record<string, string> = {}) {
   const work = tmp();
   const bin = join(work, "bin");
   mkdirSync(bin);
   mkdirSync(join(work, "repo", ".git"), { recursive: true });
   writeFileSync(join(work, "prompt.md"), "Testauftrag");
   results.forEach((s, i) => {
-    writeFileSync(join(work, `stream-${i + 1}`), [s.line, ...(s.more ?? [])].map((l) => JSON.stringify(l) + "\n").join(""));
+    writeFileSync(join(work, `stream-${i + 1}`), [s.line, ...(s.more ?? [])].map((l) => (typeof l === "string" ? l : JSON.stringify(l)) + "\n").join(""));
     writeFileSync(join(work, `code-${i + 1}`), String(s.code ?? 0));
   });
   for (const [name, body] of Object.entries({
@@ -2834,6 +2834,69 @@ test("#87 Normalfall steigende Werte: Gegenrechnung im Stil von ee#165 ergibt un
   assert.equal(total.result, "fertig");
   const f = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
   assert.equal(Math.round(f.metric.costUsd * 10000) / 10000, 21.2974);
+});
+
+// ---------- #88: unlesbare Protokollzeilen überspringen und als Lücke benennen ----------
+
+const BAD = "Warnung: eingestreuter Text {abgeschnitten";
+
+test("#88 Randfall K: unlesbare Zeile im ersten Schritt → Restbudget 3 / 2 / 1 statt jedes Mal das volle Budget, Gesamtkosten 3", async () => {
+  const r = budgetRun([{ line: BAD, more: [cum(1, 100)] }, { line: cum(1, 100) }, { line: cum(1, 100) }], { FACTORY_MAX_RUN_COST_USD: "3" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  assert.deepEqual(r.args.map((a) => a[a.indexOf("--max-budget-usd") + 1]), ["3", "2", "1"]);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  assert.equal(total.total_cost_usd, 3);
+  assert.equal(total.usage.output_tokens, 300);
+});
+
+test("#88 Gesamtzeile trotz unlesbarer Zeile: Lücke in usageGaps (nur Schritt und Hinweis, nie der Inhalt), Laufbericht unvollständig", async () => {
+  const r = budgetRun([{ line: cum(1, 100) }, { line: cum(1, 100), more: [BAD] }, { line: cum(1, 100) }]);
+  assert.equal(r.code, 0, r.out);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  assert.equal(total.total_cost_usd, 3);
+  assert.deepEqual(total.usageGaps, [{ step: "implement-spec", missing: ["unreadableLines"] }]);
+  assert.ok(!r.stream.trim().split("\n").slice(-4).some((l) => l.includes("eingestreuter")), "Inhalt nie in Schritt- oder Gesamtzeile");
+  const f = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.costUsd, 3);
+  assert.equal(f.metric.usageComplete, false);
+  const runsDir = join(f.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir).find((x) => x.endsWith(".json"))!), "utf8"));
+  assert.equal(report.usageComplete, false);
+  assert.deepEqual(report.usageGaps, [{ step: "implement-spec", missing: ["unreadableLines"] }]);
+});
+
+test("#88 Einzelaufruf mit unlesbarer Zeile zwischen Ergebniszeilen liefert trotzdem Kosten (höchster Wert), Lücke „aufruf“", async () => {
+  const r = budgetRun([{ line: cum(2, 200), more: ["{\"type\":\"result\",\"total_cost_us", cum(0.5, 50, { result: "fertig" })] }],
+    { WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(r.code, 0, r.out);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  assert.equal(total.total_cost_usd, 2);
+  assert.equal(total.result, "fertig");
+  assert.deepEqual(total.usageGaps, [{ step: "aufruf", missing: ["unreadableLines"] }]);
+  const f = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.costUsd, 2);
+  assert.equal(f.metric.usage.outputTokens, 200);
+  assert.equal(f.metric.usageComplete, false);
+});
+
+test("#88 Budgetabbruch wird trotz unlesbarer Zeile erkannt", () => {
+  const r = budgetRun([{ line: BAD, more: [cut(0.8).line], code: 1 }], { FACTORY_MAX_RUN_COST_USD: "0.5", WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(r.code, 0, r.out);
+  const q = r.reports.filter((x) => x[0] === "question");
+  assert.equal(q.length, 1);
+  assert.match(q[0].join(" "), /0\.8 USD/);
+  assert.equal(JSON.parse(r.stream.trim().split("\n").at(-1)!).is_error, false);
+});
+
+test("#88 ohne unlesbare Zeilen: Schritt- und Gesamtzeilen bitgleich wie bisher (kein neues Feld, keine Lücke); Leerzeilen zählen nicht", () => {
+  const r = budgetRun([{ line: cum(1, 100), more: [""] }, { line: cum(1, 100) }, { line: cum(1, 100) }]);
+  const lines = r.stream.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  for (const s of lines.filter((l) => l.type === "factory-step")) assert.deepEqual(Object.keys(s), ["type", "step", "reported"]);
+  assert.deepEqual(lines.at(-1).usageGaps, []);
 });
 
 test("#55 ungültiger Wert im Job: keine Grenze an Claude, Warnung im Protokoll", () => {

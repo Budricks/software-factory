@@ -156,6 +156,25 @@ test("Claude: fehlende oder kaputte Ausgabe heißt unbekannt (null), nie 0", () 
   assert.equal(claude.readResult(d).turns, null);
 });
 
+test("#88 unlesbare letzte Zeile: Ergebnis aus der letzten lesbaren Zeile, Lücke „protokoll“ ohne Inhalt, Verbrauch unvollständig", () => {
+  const d = tmp();
+  const total = { type: "result", subtype: "factory-total", is_error: false, result: "fertig", num_turns: 3, total_cost_usd: 2.5,
+    usage: { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3, cache_creation_input_tokens: 4 },
+    modelUsage: { "test-claude": {} }, usageGaps: [{ step: "finish", missing: ["unreadableLines"] }] };
+  writeFileSync(join(d, "claude.jsonl"), '{"type":"system"}\n' + JSON.stringify(total) + "\nGeheimer Text {abgeschnit\n\n");
+  const r = claude.readResult(d);
+  assert.equal(r.costUsd, 2.5);
+  assert.equal(r.turns, 3);
+  assert.equal(r.resultText, "fertig");
+  assert.equal(r.usage?.outputTokens, 2);
+  assert.equal(r.usageComplete, false);
+  assert.deepEqual(r.usageGaps, [{ step: "finish", missing: ["unreadableLines"] }, { step: "protokoll", missing: ["unreadableLines"] }]);
+  assert.ok(!JSON.stringify(r).includes("Geheimer"));
+  // Ohne unlesbare Zeile keine zusätzliche Lücke
+  writeFileSync(join(d, "claude.jsonl"), JSON.stringify({ ...total, usageGaps: [] }) + "\n");
+  assert.equal(claude.readResult(d).usageGaps, undefined);
+});
+
 test("Claude: gemeldeter Fehler wird als Fehler mit Fehlerart ausgewiesen", () => {
   const d = tmp();
   writeFileSync(join(d, "claude.jsonl"), JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: true, num_turns: 3 }) + "\n");

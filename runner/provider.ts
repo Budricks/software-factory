@@ -59,12 +59,14 @@ export type UsageGap = { step: string; missing: string[] };
 
 // Nur bekannte Schritt- und Feldnamen aus der Gesamtzeile des Entrypoints übernehmen: claude.jsonl liegt im Job-Ordner,
 // alles andere (z. B. Ergebnistexte in einer manipulierten Zeile) gelangt so nie in Laufbericht oder Metriken.
-// „aufruf“ = Einzelaufruf (Prüfung, Abnahme, Läufe außerhalb des Bau-Workflows), siehe readResult.
-const GAP_STEPS = ["to-tickets", "implement-spec", "implement", "finish", "aufruf"];
+// „aufruf“ = Einzelaufruf (Prüfung, Abnahme, Läufe außerhalb des Bau-Workflows), „protokoll“ = unlesbare Zeilen am Ende
+// von claude.jsonl, die der Runner selbst übersprungen hat (#88), siehe readResult.
+const GAP_STEPS = ["to-tickets", "implement-spec", "implement", "finish", "aufruf", "protokoll"];
 // Tokens je Schritt kommen aus modelUsage (Änderungswunsch #50); die usage-Namen stammen aus Gesamtzeilen älterer Stände.
+// „unreadableLines“: Im Schritt wurden Zeilen übersprungen, die kein JSON-Objekt waren (#88).
 const GAP_FIELDS = ["result", "modelUsage", "modelUsage.inputTokens", "modelUsage.outputTokens", "modelUsage.cacheReadInputTokens",
   "modelUsage.cacheCreationInputTokens", "usage", "usage.input_tokens", "usage.output_tokens", "usage.cache_read_input_tokens",
-  "usage.cache_creation_input_tokens"];
+  "usage.cache_creation_input_tokens", "unreadableLines"];
 
 function usageGaps(raw: unknown): UsageGap[] | undefined {
   if (!Array.isArray(raw)) return;
@@ -181,10 +183,19 @@ const claude: Provider = {
     return { model: sel.model ?? cfg.model, env: [name], args: [], processEnv: entry ? { [name]: accessValue(entry) } : {} };
   },
   readResult(jobDir, exitCode = 0, detectClaudeExhaustion = true) {
-    // Alle Claude-Aufrufe eines Laufs landen in claude.jsonl, die letzte Zeile ist das Ergebnis
+    // Alle Claude-Aufrufe eines Laufs landen in claude.jsonl, die letzte lesbare Zeile ist das Ergebnis. Unlesbare Zeilen
+    // dahinter (abgeschnitten, eingestreuter Text; #88) werden übersprungen und als Lücke „protokoll“ benannt, nie mit Inhalt.
     let r: any = {};
+    let skipped = 0;
     const tail = readJobFile(join(jobDir, "claude.jsonl"), 500_000) ?? "";
-    try { r = JSON.parse(tail.trim().split("\n").pop() ?? "") ?? {}; } catch {}
+    for (const line of tail.split("\n").reverse()) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) { r = parsed; break; }
+      } catch {}
+      skipped++;
+    }
     const errTail = readJobFile(join(jobDir, "claude.err"), 1500) ?? "";
     const error = detectClaudeExhaustion ? claudeError(r, tail, errTail, exitCode) : r.is_error ? { errorKind: "other" as const } : {};
     const isError = !!r.is_error || error.errorKind === "limit" || error.errorKind === "budget";
@@ -192,7 +203,8 @@ const claude: Provider = {
     // Sonst eine Ergebniszeile eines Einzelaufrufs: Tokens aus modelUsage (#86), nie aus usage (nur die letzte Runde).
     const total = r.subtype === "factory-total";
     const call = !total && r.type === "result" ? fromClaudeModelUsage(r.modelUsage) : undefined;
-    const gaps = total ? usageGaps(r.usageGaps) : call?.missing.length ? [{ step: "aufruf", missing: call.missing }] : undefined;
+    const gaps = [...(total ? usageGaps(r.usageGaps) ?? [] : call?.missing.length ? [{ step: "aufruf", missing: call.missing }] : []),
+      ...(skipped ? [{ step: "protokoll", missing: ["unreadableLines"] }] : [])];
     return {
       isError,
       resultText: typeof r.result === "string" ? r.result : null,

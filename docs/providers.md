@@ -327,7 +327,8 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   - **`duration_ms`:** Summe der CLI-Angaben je Schritt, also nicht die Wanduhr (siehe Laufbericht unten); `null`, sobald ein Schritt
     keine Dauer meldet.
   - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
-    (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
+    (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`, `unreadableLines` = unlesbare Zeilen übersprungen, siehe
+    unten; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
     Ist die Liste nicht leer, ist `usageComplete` `false`, und der Laufbericht (`runs/*.json`) enthält das Feld **`usageGaps`**, z. B.
     `[{"step": "implement-spec", "missing": ["modelUsage"]}]`. Inhalte (Ergebnistexte, Prompts) stehen dort nie: Der Runner
   übernimmt nur bekannte Schritt- und Feldnamen, alles andere wird zu `unbekannt`. In `metrics.jsonl` steht nur `usageComplete`.
@@ -344,6 +345,14 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   dieselbe Regel selbst an (`fromClaudeModelUsage` in `runner/usage.ts`). Fehlt `modelUsage` oder bei einem Modell ein Tokenfeld, ist
   das Feld unbekannt, `usageComplete` `false` und `usageGaps` nennt den Schritt `aufruf`, z. B. `[{"step": "aufruf", "missing": ["modelUsage"]}]`.
   `costUsd` (`total_cost_usd`) und `reportedModel` ändern sich dadurch nicht.
+- **Unlesbare Zeilen** (#88): Der Entrypoint liest `claude.jsonl` bei jeder Auswertung (bisherige Kosten für das Restbudget, Erkennung
+  des Budgetabbruchs, Schrittzeile, Gesamtzeile, Ergebniszeile bei Einzelaufrufen) zeilenweise (`jq -R 'fromjson? | objects'`) und
+  überspringt Zeilen, die kein JSON-Objekt sind (z. B. abgeschnittene oder eingestreute Textausgabe). Vorher ließ eine einzige solche
+  Zeile die ganze Auswertung scheitern: Kosten unbekannt, jeder Schritt wieder mit vollem Budget (Randfall K: 1/1/1 statt 1/Rest/Rest).
+  Hat `run_step` in einem Schritt Zeilen übersprungen, trägt die Schrittzeile deren Anzahl als `unreadable` (nie den Inhalt), und
+  `usageGaps` nennt den Schritt mit `unreadableLines`, z. B. `[{"step": "implement-spec", "missing": ["unreadableLines"]}]`;
+  `usageComplete` ist dann `false`. Ohne unlesbare Zeilen bleiben Schritt- und Gesamtzeile unverändert. Der Runner nimmt die letzte
+  lesbare Zeile von `claude.jsonl`; stehen dahinter unlesbare Zeilen, ergänzt er die Lücke `{"step": "protokoll", "missing": ["unreadableLines"]}`.
 
 **Dauer.** Der Laufbericht (`runs/*.json`) trennt zwei Werte: `cliDurationMs` ist die vom Anbieter gemeldete Laufzeit (bei Claude
 `duration_ms`, im Pocock-Bau die Summe über die Schritte; ohne Container-Start, Setup und Wartezeit zwischen den Schritten),
