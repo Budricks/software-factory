@@ -2692,6 +2692,9 @@ function boardItemsPage(cards: BoardCard[], endCursor: string | null = null) {
 }
 const isArchive = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => /\barchiveProjectV2Item/.test(a));
 const archivedIds = (cs: Call[]) => cs.filter((x) => isArchive(x.cmd)).map((x) => ghField(x.cmd, "item"));
+/** Spalten-Wechsel per item-edit: [Item-ID, gesetzte Option] */
+const movedItems = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "project" && x.cmd[2] === "item-edit")
+  .map((x) => [x.cmd[x.cmd.indexOf("--id") + 1], x.cmd[x.cmd.indexOf("--single-select-option-id") + 1]]);
 /** Alle Aufrufe, die GitHub verändern (Issues, Labels, Kommentare, Board, Container-Starts). */
 const writes = (cs: Call[]) => cs.filter((x) => (x.cmd[0] === "gh" && (x.cmd[1] === "issue" && ["edit", "comment", "close", "reopen"].includes(x.cmd[2]) ||
   x.cmd[1] === "project" && ["item-edit", "item-add", "item-archive"].includes(x.cmd[2]) || isArchive(x.cmd) ||
@@ -2950,10 +2953,6 @@ test("Board-Abgleich: geschlossenes Ticket mit cg wird weiter archiviert („Iss
 });
 
 // ---------- Board-Abgleich: PR-Karten gemergter/geschlossener PRs auf „Fertig“ (#80) ----------
-
-/** Spalten-Wechsel per item-edit: [Item-ID, gesetzte Option] */
-const movedItems = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "project" && x.cmd[2] === "item-edit")
-  .map((x) => [x.cmd[x.cmd.indexOf("--id") + 1], x.cmd[x.cmd.indexOf("--single-select-option-id") + 1]]);
 
 test("Board-Abgleich: PR-Karte MERGED außerhalb „Fertig“ wird im Modus on auf „Fertig“ gesetzt, nie archiviert", async () => {
   await freshBoard();
