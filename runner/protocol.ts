@@ -84,7 +84,9 @@ const IDENTIFIER = /^[A-Za-z_$]+$|^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
 function keyedValue(m: string, key: string, _q: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) {
   const value = quoted ?? bare ?? "";
   if (NOT_SECRET.test(value)) return m;
-  if (bare !== undefined && JSON_LITERAL.test(bare)) return m;
+  // Ausnahme: Ohne Anführungszeichen am Schlüssel (`PASSWORD=12345678`, `db_pass: 98765432`) ist eine Zahl hinter einem
+  // Passwort-, Secret- oder Credential-Namen ein Zugangswert und wird geschwärzt (keine JSON-Zeile, die ungültig würde).
+  if (bare !== undefined && JSON_LITERAL.test(bare) && (_q !== "" || !/pass|secret|credential/i.test(key))) return m;
   // Ohne Anführungszeichen in Quelltext-Schreibweise (`token = getToken`, `token: string`) bleiben Bezeichner stehen;
   // eine Zuweisung ohne Leerzeichen (`NAME=Wert`, Umgebungsvariable) wird immer geschwärzt.
   if (bare !== undefined && !/\S=$/.test(key) && IDENTIFIER.test(bare)) return m;

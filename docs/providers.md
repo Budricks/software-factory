@@ -85,9 +85,11 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
       JSON-maskierter Zeichenketten einer Protokollzeile. Der Wert muss mindestens 6 Zeichen haben und in derselben Zeile stehen.
       Nicht geschwärzt werden Variablenbezüge (`$GH_TOKEN`, `${…}`, `%…%`, `process.env.…`), Versionsangaben (`^4.0.0`), Pfade
       (`/…`, `./…`, `~/…`), URLs als Wert und in Quelltext-Schreibweise (`token = getToken()`, `token: string`, `apiKey = config.apiKey`)
-      reine Bezeichner. `NAME=Wert` ohne Leerzeichen (Umgebungsvariable) wird immer geschwärzt. Nie geschwärzt werden reine Zahlen
+      reine Bezeichner. `NAME=Wert` ohne Leerzeichen (Umgebungsvariable) wird immer geschwärzt. Nicht geschwärzt werden reine Zahlen
       sowie `true`/`false`/`null` ohne Anführungszeichen (`"output_tokens":654321`, `max_tokens: 4096000`): Sonst wären
-      Ergebniszeilen mit `usage`/`modelUsage` kein gültiges JSON mehr und die Verbrauchszahlen verloren.
+      Ergebniszeilen mit `usage`/`modelUsage` kein gültiges JSON mehr und die Verbrauchszahlen verloren. Ausnahme: Steht der
+      Schlüssel ohne Anführungszeichen und enthält `PASS`, `SECRET` oder `CREDENTIAL` (`PASSWORD=12345678`, `db_pass: 98765432`),
+      wird auch eine Zahl geschwärzt.
     - Die Muster sind linear (Schlüsselname höchstens 64 Zeichen vor und nach dem Stichwort, PEM-Kopf begrenzt, PEM-Inhalt ohne
       Rückschritt): auch Megabyte-lange Läufe wie `tokentoken…` ohne Trenner dauern nur Millisekunden.
     - Ersetzt wird nur innerhalb von Zeichenketten-Inhalten: Jede JSON-Zeile bleibt gültiges JSON.
@@ -97,7 +99,8 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
       Log): `redactPatterns` in `runner/protocol.ts`.
   - **Restrisiko** (wird nicht erkannt): freie Passwörter oder Schlüssel ohne Schlüsselnamen und ohne bekanntes Format (z. B. ein
     Passwort allein im Fließtext), unbekannte oder neue Anbieterformate, Werte unter 6 Zeichen hinter Schlüsselnamen, Werte nur aus
-    Buchstaben in Quelltext-Schreibweise (`password: geheimwort`), rein numerische Werte ohne Anführungszeichen (`PIN=12345678`),
+    Buchstaben in Quelltext-Schreibweise (`password: geheimwort`), rein numerische Werte ohne Anführungszeichen hinter JSON-Schlüsseln (`"password": 12345678`) oder hinter Schlüsselnamen nur
+    mit `TOKEN`/`KEY` (`PIN_KEY=12345678`),
     Schlüsselnamen über 64 Zeichen vor oder nach dem Stichwort, mehrzeilige Werte (außer PEM), Zugangsdaten in Schlüsselnamen
     ohne `PASS`/`SECRET`/`TOKEN`/`KEY`/`CREDENTIAL` (z. B. `DB_PWD=…`, `auth=…`) und kodierte oder zerlegte Werte (base64, hex).
     Die Kopie ist deshalb zusätzlich nur für root lesbar (0600) und begrenzt aufbewahrt.

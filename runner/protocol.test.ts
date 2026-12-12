@@ -258,12 +258,23 @@ test("Harmlose Inhalte werden nicht geschwärzt: Code, Pfade, Commit-SHAs, URLs 
     JSON.stringify(USAGE_LINE),
     JSON.stringify({ content: JSON.stringify(USAGE_LINE) }),
     "max_tokens: 4096000\nmax_tokens=4096000\noutput_tokens = 654321, cacheReadInputTokens: 9876543;",
-    "keepAlive: true\nprimary_key: false\ntoken: null\nsecret_key: -12345678",
+    "keepAlive: true\nprimary_key: false\ntoken: null\nsort_key: -12345678",
   ];
   for (const h of harmless) {
     assert.equal(redactProtocol(h, []), h);
     const l = JSON.stringify({ content: h });
     assert.equal(redactProtocol(l, []), l);
+  }
+});
+
+test("Zahlwerte hinter Passwort-, Secret- und Credential-Namen ohne Anführungszeichen am Schlüssel werden geschwärzt", () => {
+  for (const s of ["PASSWORD=12345678", "db_pass: 98765432", "CLIENT_SECRET=424242424242", "credential = 77665544"]) {
+    const out = redactProtocol(s, []);
+    assert.ok(!/\d{6}/.test(out), out);
+    const l = JSON.stringify({ content: s });
+    const outLine = redactProtocol(l, []);
+    assert.ok(!/\d{6}/.test(outLine), outLine);
+    JSON.parse(outLine);
   }
 });
 
