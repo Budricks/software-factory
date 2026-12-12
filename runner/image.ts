@@ -108,9 +108,20 @@ function instructions(lines: string[], unreadable: (reason: string) => Error):
   return { list: result, heredocLines };
 }
 
+/**
+ * Dauerhafte Ablehnung des Projekt-Dockerfiles (mehrstufig, kein FROM, unlesbar, zu groß): Ohne Änderung an der Datei
+ * gelingt der Start nie. Vorübergehende Fehler (GitHub nicht erreichbar, Zeitlimit, Rate-Limit) sind ein normaler Error.
+ */
+export class DockerfileRejected extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DockerfileRejected";
+  }
+}
+
 /** Fehler, wenn das Projekt-Dockerfile nicht eindeutig auf das Basis-Image gebracht werden kann. */
 function rejectionError(repo: string, reason: string): Error {
-  return new Error(`Projekt-Image für ${repo} abgelehnt: .factory/Dockerfile ${reason}. ` +
+  return new DockerfileRejected(`Projekt-Image für ${repo} abgelehnt: .factory/Dockerfile ${reason}. ` +
     `Erwartet wird ein einstufiges Dockerfile, das mit "ARG BASE" und danach "FROM $BASE" beginnt ` +
     `(der Runner setzt BASE auf das konfigurierte Basis-Image). Es wurde nichts gebaut, der Job startet nicht.`);
 }
