@@ -1534,6 +1534,7 @@ test("OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlg
 // ---------- Faire Vergabe über alle Repos (Docker und GitHub simuliert) ----------
 
 const issueUrl = (repo: string, n: number) => `https://github.com/${repo}/issues/${n}`;
+const prUrl = (repo: string, n: number) => `https://github.com/${repo}/pull/${n}`;
 type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[]; blockers?: string[]; body?: string };
 const blockersOf = (i: FakeIssue) => ({ totalCount: i.blockers?.length ?? 0, nodes: (i.blockers ?? []).map((state) => ({ state })) });
 /**
@@ -2672,16 +2673,20 @@ type BoardCard = {
 };
 function boardItemsPage(cards: BoardCard[], endCursor: string | null = null) {
   return { out: JSON.stringify({ data: { node: { items: {
-    nodes: cards.map((k) => ({
-      id: k.id, type: k.type ?? "ISSUE", isArchived: !!k.archived,
-      fieldValueByName: k.column ? { name: k.column } : null,
-      content: (k.type ?? "ISSUE") === "DRAFT_ISSUE" ? { title: "Entwurf" } : {
-        number: k.number, ...(k.type === "PULL_REQUEST" ? { prState: k.state ?? "OPEN", merged: k.state === "MERGED" } : { state: k.state ?? "OPEN" }),
-        url: k.type === "PULL_REQUEST" ? `https://github.com/${k.repo}/pull/${k.number}` : issueUrl(k.repo!, k.number!), parent: k.subIssue ? { id: "PARENT" } : null,
-        repository: { nameWithOwner: k.repo },
-        labels: { totalCount: (k.labels ?? []).length, nodes: (k.labels ?? []).map((name) => ({ name })) },
-      },
-    })),
+    nodes: cards.map((k) => {
+      const pr = k.type === "PULL_REQUEST";
+      return {
+        id: k.id, type: k.type ?? "ISSUE", isArchived: !!k.archived,
+        fieldValueByName: k.column ? { name: k.column } : null,
+        content: (k.type ?? "ISSUE") === "DRAFT_ISSUE" ? { title: "Entwurf" } : {
+          number: k.number,
+          ...(pr ? { prState: k.state ?? "OPEN", merged: k.state === "MERGED" } : { state: k.state ?? "OPEN" }),
+          url: pr ? prUrl(k.repo!, k.number!) : issueUrl(k.repo!, k.number!), parent: k.subIssue ? { id: "PARENT" } : null,
+          repository: { nameWithOwner: k.repo },
+          labels: { totalCount: (k.labels ?? []).length, nodes: (k.labels ?? []).map((name) => ({ name })) },
+        },
+      };
+    }),
     pageInfo: { hasNextPage: endCursor !== null, endCursor },
   } } } }) };
 }
@@ -2954,7 +2959,7 @@ test("Board-Abgleich: PR-Karte MERGED außerhalb „Fertig“ wird im Modus on a
   const r = await b.run();
   assert.deepEqual(movedItems(calls), [["P1", "S:Fertig"]]);
   assert.deepEqual(archivedIds(calls), []);
-  assert.deepEqual(writes(calls).length, 1, "nur die Spalte wird gesetzt");
+  assert.equal(writes(calls).length, 1, "nur die Spalte wird gesetzt");
   const log = r.logs.find((l) => l.event === "board:moved-pr");
   assert.deepEqual({ repo: log.repo, pr: log.pr, itemId: log.itemId, column: log.column }, { repo: "a/b", pr: 81, itemId: "P1", column: "Review" });
 });

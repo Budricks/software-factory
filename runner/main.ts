@@ -452,7 +452,7 @@ async function syncBoard(cfg: Config, url: string, status: string, step?: string
       boardItems.set(url, entry);
       unarchiveFailed = !(await restoreArchivedItem(url, entry.itemId));
     }
-    await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
+    await setItemStatus(entry.itemId, optionId);
     const stepId = wait ? board.step.options[WAIT_STEPS[wait]] : status === "working" && step ? board.step.options[STEPS[step]] : undefined;
     if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
     else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
@@ -499,6 +499,11 @@ async function setItemArchived(itemId: string, archived: boolean) {
   await gh(["api", "graphql", "-f", `query=mutation($project: ID!, $item: ID!) { ${mutation}(input: {projectId: $project, itemId: $item}) { item { id } } }`,
     "-f", `project=${board!.id}`, "-f", `item=${itemId}`]);
 }
+/** Setzt die Spalte (Feld „Status“) einer Board-Karte auf die Option `optionId`. Wirft bei Fehler. */
+async function setItemStatus(itemId: string, optionId: string) {
+  await gh(["project", "item-edit", "--id", itemId, "--project-id", board!.id, "--field-id", board!.status.id,
+    "--single-select-option-id", optionId]);
+}
 /** repo und issue aus einer Issue-URL fürs Protokoll. */
 function issueRef(url: string) {
   const m = url.match(/github\.com\/([^/]+\/[^/]+)\/issues\/(\d+)/);
@@ -507,13 +512,17 @@ function issueRef(url: string) {
 /** Nur für Tests: vergisst die im Speicher gemerkten Board-Items und den letzten Board-Abgleich (wie ein Neustart des Runners). */
 const resetBoardCache = () => { boardItems.clear(); boardReconciledAt = undefined; };
 
-// ---------- Board-Abgleich: Karten geschlossener oder entlabelter Tickets archivieren, erledigte PR-Karten auf „Fertig“ ----------
-// Läuft beim Start (erster Durchlauf) und danach höchstens einmal je Stunde. Archiviert Issue-Karten und setzt die Spalte
-// von PR-Karten gemergter bzw. geschlossener PRs auf „Fertig“. Ändert nie ein Issue oder einen PR (kein Kommentar, kein
-// Label) und zählt nie als Antwort oder Anstoß. Beschreibung: docs/scheduler.md.
+// ---------- Board-Abgleich: Karten archivieren, erledigte PR-Karten auf „Fertig“ ----------
+// Läuft beim Start (erster Durchlauf) und danach höchstens einmal je Stunde. Archiviert Karten geschlossener oder
+// entlabelter Tickets und setzt die Spalte von PR-Karten gemergter bzw. geschlossener PRs auf „Fertig“. Ändert nie ein
+// Issue oder einen PR (kein Kommentar, kein Label) und zählt nie als Antwort oder Anstoß.
+// Beschreibung: docs/scheduler.md.
 
 const BOARD_RECONCILE_MS = 60 * 60 * 1000;
-/** Höchstens so viele Änderungen (Archivieren, PR-Karte verschieben) je Abgleich; der Rest folgt im nächsten Abgleich (eine Stunde später). */
+/**
+ * Höchstens so viele Änderungen (Archivieren, PR-Karte verschieben) je Abgleich; der Rest folgt im nächsten Abgleich
+ * (eine Stunde später).
+ */
 const BOARD_ARCHIVE_LIMIT = 10;
 /** Label für Aufträge an Code-Guardian-Sitzungen (ohne `factory`): offene Tickets damit archiviert der Abgleich nie. */
 const CG_LABEL = "cg";
@@ -535,7 +544,10 @@ const BOARD_ITEMS_QUERY = `query FactoryBoardItems($project: ID!, $endCursor: St
           id type isArchived
           fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
           content {
-            ... on Issue { number state url parent { id } repository { nameWithOwner } labels(first: 100) { totalCount nodes { name } } }
+            ... on Issue {
+              number state url parent { id } repository { nameWithOwner }
+              labels(first: 100) { totalCount nodes { name } }
+            }
             ... on PullRequest { number prState: state merged url repository { nameWithOwner } }
           }
         }
@@ -545,15 +557,14 @@ const BOARD_ITEMS_QUERY = `query FactoryBoardItems($project: ID!, $endCursor: St
   }
 }`;
 
-/**
- * Issue- oder PR-Karte des Boards, wie sie der Abgleich braucht. `labels`: null, wenn die Liste abgeschnitten ist (bei
- * PR-Karten immer leer, sie werden nicht gelesen). `subIssue`: hat ein Eltern-Issue. `state` bei PR-Karten: OPEN, CLOSED
- * oder MERGED.
- */
-type BoardCard = {
-  kind: "issue" | "pr"; itemId: string; archived: boolean; column?: string; subIssue: boolean;
-  repo: string; number: number; url: string; state: string; labels: string[] | null;
-};
+/** Gemeinsame Felder von Issue- und PR-Karten des Boards. */
+type CardBase = { itemId: string; archived: boolean; column?: string; repo: string; number: number; url: string };
+/** Issue-Karte. `labels`: null, wenn die Liste abgeschnitten ist. `subIssue`: hat ein Eltern-Issue. */
+type IssueCard = CardBase & { kind: "issue"; subIssue: boolean; state: string; labels: string[] | null };
+/** PR-Karte. `state`: OPEN, CLOSED oder MERGED. */
+type PrCard = CardBase & { kind: "pr"; state: string };
+/** Issue- oder PR-Karte des Boards, wie sie der Abgleich braucht. */
+type BoardCard = IssueCard | PrCard;
 
 /** Alle Issue- und PR-Karten des Boards (Entwürfe fallen weg). Wirft bei unvollständiger Antwort. */
 async function listBoardCards(projectId: string): Promise<BoardCard[]> {
@@ -570,20 +581,20 @@ async function listBoardCards(projectId: string): Promise<BoardCard[]> {
     for (const item of page.nodes) {
       const c = item?.content;
       if (typeof c?.number !== "number" || typeof c.repository?.nameWithOwner !== "string") continue;
+      const base: CardBase = {
+        itemId: item.id, archived: item.isArchived === true, column: item.fieldValueByName?.name || undefined,
+        repo: c.repository.nameWithOwner, number: c.number, url: c.url,
+      };
       if (item?.type === "PULL_REQUEST") {
         // prState: Alias, weil state bei Issue und PullRequest verschiedene Typen hat (GraphQL lehnt das sonst ab)
-        cards.push({
-          kind: "pr", itemId: item.id, archived: item.isArchived === true, column: item.fieldValueByName?.name || undefined, subIssue: false,
-          repo: c.repository.nameWithOwner, number: c.number, url: c.url, state: c.merged === true ? "MERGED" : c.prState, labels: [],
-        });
+        cards.push({ ...base, kind: "pr", state: c.merged === true ? "MERGED" : c.prState });
         continue;
       }
       if (item?.type !== "ISSUE") continue;
       const nodes = c.labels?.nodes;
       const complete = Array.isArray(nodes) && c.labels.totalCount === nodes.length;
       cards.push({
-        kind: "issue", itemId: item.id, archived: item.isArchived === true, column: item.fieldValueByName?.name || undefined, subIssue: !!c.parent,
-        repo: c.repository.nameWithOwner, number: c.number, url: c.url, state: c.state,
+        ...base, kind: "issue", subIssue: !!c.parent, state: c.state,
         labels: complete ? nodes.map((l: any) => String(l?.name)) : null,
       });
     }
@@ -602,7 +613,7 @@ async function listBoardCards(projectId: string): Promise<BoardCard[]> {
  * „Fertig“, factory:done oder factory:review mit gemergtem PR). Offen ohne Label `cfg.label` zählt nur, wenn die
  * Label-Liste vollständig ist. Offene Tickets mit Label CG_LABEL bleiben immer stehen, unabhängig von Spalte und Labels.
  */
-async function archiveReason(cfg: Config, card: BoardCard): Promise<string | undefined> {
+async function archiveReason(cfg: Config, card: IssueCard): Promise<string | undefined> {
   // GitHub liefert nameWithOwner in der echten Schreibweise; repos kann anders geschrieben sein
   const repo = card.repo.toLowerCase();
   if (card.archived || !cfg.repos.some((r) => r.toLowerCase() === repo)) return undefined;
@@ -621,10 +632,10 @@ async function archiveReason(cfg: Config, card: BoardCard): Promise<string | und
 }
 
 /**
- * Ob eine PR-Karte auf „Fertig“ wandern soll: PR aus cfg.repos, Karte nicht archiviert, PR gemergt oder geschlossen, Karte
- * hat eine Spalte und steht nicht schon in „Fertig“. Karten ohne Status bleiben wie bei Issue-Karten unberührt.
+ * Ob eine PR-Karte auf „Fertig“ wandern soll: PR aus cfg.repos, Karte nicht archiviert, PR gemergt oder geschlossen,
+ * Karte hat eine Spalte und steht nicht schon in „Fertig“. Karten ohne Status bleiben wie bei Issue-Karten unberührt.
  */
-function prCardToDone(cfg: Config, card: BoardCard): boolean {
+function prCardToDone(cfg: Config, card: PrCard): boolean {
   const repo = card.repo.toLowerCase();
   if (card.archived || !cfg.repos.some((r) => r.toLowerCase() === repo)) return false;
   if (card.state !== "MERGED" && card.state !== "CLOSED") return false;
@@ -642,10 +653,10 @@ function forgetWaitReason(cfg: Config, repo: string, issue: number) {
 
 /**
  * Board-Abgleich, beim Start und danach höchstens stündlich. Fehler landen im Protokoll, der Durchlauf läuft weiter.
- * Issue-Karten werden archiviert (archiveReason), PR-Karten gemergter oder geschlossener PRs auf „Fertig“ gesetzt
- * (prCardToDone), nie archiviert. "off": liest das Board dafür nicht. "dry-run": protokolliert nur (`board:would-archive`,
- * `board:would-move-pr`). "on": ändert höchstens BOARD_ARCHIVE_LIMIT Karten (Archivieren und Verschieben zusammen); bei
- * Drosselung bricht die Schleife ab, der Rest folgt im nächsten Abgleich.
+ * Issue-Karten werden archiviert (archiveIssueCard), PR-Karten gemergter oder geschlossener PRs auf „Fertig“ gesetzt
+ * (movePrCard), nie archiviert. "off": liest das Board dafür nicht. "dry-run": protokolliert nur
+ * (`board:would-archive`, `board:would-move-pr`). "on": ändert höchstens BOARD_ARCHIVE_LIMIT Karten (Archivieren und
+ * Verschieben zusammen); bei Drosselung bricht die Schleife ab, der Rest folgt im nächsten Abgleich.
  */
 async function reconcileBoard(cfg: Config) {
   if (!board || !cfg.project) return;
@@ -661,47 +672,75 @@ async function reconcileBoard(cfg: Config) {
   }
   // Änderungen in diesem Abgleich (Archivieren und Verschieben zusammen)
   let changed = 0;
+  const count = () => { changed++; };
   for (const card of cards) {
-    const ref = card.kind === "pr" ? { repo: card.repo, pr: card.number, itemId: card.itemId } : { repo: card.repo, issue: card.number, itemId: card.itemId };
     // Obergrenze erreicht: abbrechen, bevor archiveReason weitere Lese-Aufrufe (findPr) auslöst
     if (mode === "on" && changed >= BOARD_ARCHIVE_LIMIT) {
       log("board:archive-limit", { limit: BOARD_ARCHIVE_LIMIT });
       break;
     }
-    try {
-      if (card.kind === "pr") {
-        if (!prCardToDone(cfg, card)) continue;
-        const entry = { ...ref, column: card.column ?? null, state: card.state };
-        if (mode === "dry-run") {
-          log("board:would-move-pr", entry);
-          continue;
-        }
-        const done = board.status.options[STATUS.done.name];
-        if (!done) throw new Error(`Spalte „${STATUS.done.name}“ fehlt auf dem Board`);
-        await gh(["project", "item-edit", "--id", card.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", done]);
-        changed++;
-        log("board:moved-pr", entry);
-        continue;
-      }
-      const reason = await archiveReason(cfg, card);
-      if (!reason) continue;
-      const entry = { ...ref, column: card.column ?? null, reason };
-      if (mode === "dry-run") {
-        log("board:would-archive", entry);
-        continue;
-      }
-      await setItemArchived(card.itemId, true);
-      changed++;
-      boardItems.delete(card.url);
-      forgetWaitReason(cfg, card.repo, card.number);
-      log("board:archived", entry);
-    } catch (e) {
-      const throttled = isThrottled(e);
-      log(card.kind === "pr" ? "board:move-pr-error" : "board:archive-error", { ...ref, error: redact(String(e)), ...(throttled ? { throttled } : {}) });
-      // Drosselung: keine weiteren Aufrufe in diesem Abgleich, der nächste Versuch folgt im nächsten Abgleich
-      if (throttled) break;
-    }
+    const throttled = card.kind === "pr"
+      ? await movePrCard(cfg, card, mode, count)
+      : await archiveIssueCard(cfg, card, mode, count);
+    // Drosselung: keine weiteren Aufrufe in diesem Abgleich, der nächste Versuch folgt im nächsten Abgleich
+    if (throttled) break;
   }
+}
+
+/**
+ * Abgleich einer Issue-Karte: archiviert sie, wenn archiveReason einen Grund liefert (Probelauf: nur protokollieren).
+ * `count` zählt eine Änderung. Fehler landen als `board:archive-error` im Protokoll; true, wenn GitHub drosselt.
+ */
+async function archiveIssueCard(cfg: Config, card: IssueCard, mode: ArchiveMode, count: () => void): Promise<boolean> {
+  const ref = { repo: card.repo, issue: card.number, itemId: card.itemId };
+  try {
+    const reason = await archiveReason(cfg, card);
+    if (!reason) return false;
+    const entry = { ...ref, column: card.column ?? null, reason };
+    if (mode === "dry-run") {
+      log("board:would-archive", entry);
+      return false;
+    }
+    await setItemArchived(card.itemId, true);
+    count();
+    boardItems.delete(card.url);
+    forgetWaitReason(cfg, card.repo, card.number);
+    log("board:archived", entry);
+    return false;
+  } catch (e) {
+    return logCardError("board:archive-error", ref, e);
+  }
+}
+
+/**
+ * Abgleich einer PR-Karte: setzt sie auf „Fertig“, wenn prCardToDone zutrifft (Probelauf: nur protokollieren).
+ * `count` zählt eine Änderung. Fehler landen als `board:move-pr-error` im Protokoll; true, wenn GitHub drosselt.
+ */
+async function movePrCard(cfg: Config, card: PrCard, mode: ArchiveMode, count: () => void): Promise<boolean> {
+  const ref = { repo: card.repo, pr: card.number, itemId: card.itemId };
+  try {
+    if (!prCardToDone(cfg, card)) return false;
+    const entry = { ...ref, column: card.column ?? null, state: card.state };
+    if (mode === "dry-run") {
+      log("board:would-move-pr", entry);
+      return false;
+    }
+    const done = board!.status.options[STATUS.done.name];
+    if (!done) throw new Error(`Spalte „${STATUS.done.name}“ fehlt auf dem Board`);
+    await setItemStatus(card.itemId, done);
+    count();
+    log("board:moved-pr", entry);
+    return false;
+  } catch (e) {
+    return logCardError("board:move-pr-error", ref, e);
+  }
+}
+
+/** Protokolliert den Fehler eines Karten-Schritts unter `event`; true, wenn GitHub drosselt. */
+function logCardError(event: string, ref: Record<string, unknown>, e: unknown): boolean {
+  const throttled = isThrottled(e);
+  log(event, { ...ref, error: redact(String(e)), ...(throttled ? { throttled } : {}) });
+  return throttled;
 }
 
 // ---------- Jobs ----------

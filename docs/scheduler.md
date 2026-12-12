@@ -183,10 +183,12 @@ Probelauf `board:would-move-pr`, jeweils mit `repo`, `pr` (PR-Nummer), `itemId`,
 - **Keine Nebenwirkung.** Der Abgleich schreibt keinen Kommentar, ändert kein Label, keine Spalte einer Issue-Karte und
   nichts an Issues oder PRs, startet keinen Job und zählt nie als Antwort oder Anstoß. Die einzige Spaltenänderung ist das
   Verschieben erledigter PR-Karten auf „Fertig“.
-- **Obergrenze.** Höchstens 10 Änderungen (Archivieren und PR-Karten verschieben zusammen) je Abgleich. Ist sie erreicht, steht `board:archive-limit` im Log; die
-  übrigen Karten folgen im nächsten Abgleich (eine Stunde später). Der Probelauf protokolliert alle betroffenen Karten.
+- **Obergrenze.** Höchstens 10 Änderungen (Archivieren und PR-Karten verschieben zusammen) je Abgleich. Ist sie
+  erreicht, steht `board:archive-limit` im Log; die übrigen Karten folgen im nächsten Abgleich (eine Stunde später). Der
+  Probelauf protokolliert alle betroffenen Karten.
 - **Drosselung.** Meldet GitHub ein Rate-Limit oder eine Drosselung (auch sekundär), bricht der Abgleich sofort ab
-  (`board:archive-error` bzw. `board:move-pr-error` mit `throttled: true`). Der nächste Versuch folgt im nächsten Abgleich.
+  (`board:archive-error` bzw. `board:move-pr-error` mit `throttled: true`). Der nächste Versuch folgt im nächsten
+  Abgleich.
 - **Protokoll.** Je archivierter Karte `board:archived`, im Probelauf `board:would-archive`, jeweils mit `repo`, `issue`,
   `itemId` (Item-ID der Karte, für die Wiederherstellung), `column` (letzte Spalte) und `reason`.
   Fehler (Board nicht lesbar, Archivieren abgelehnt) stehen als `board:archive-error` im Log; der Durchlauf läuft weiter,
