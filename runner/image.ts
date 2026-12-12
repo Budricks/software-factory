@@ -80,13 +80,15 @@ function instructions(lines: string[], unreadable: (reason: string) => Error): P
     if (skippable(lines[i])) { i++; continue; }
     const first = i;
     let text = lines[i];
-    // Fortsetzungszeilen: Kommentare und Leerzeilen dazwischen zählen nicht
+    // Fortsetzungszeilen: Kommentare und Leerzeilen dazwischen zählen nicht. Wie bei BuildKit wird die Folgezeile ohne
+    // Trennzeichen und mit ihrem führenden Leerraum angehängt: Aus "echo ok\" und "<<EOF" wird "echo ok<<EOF", also
+    // kein Heredoc am Wortanfang; ein Leerzeichen vor dem Fortsetzungszeichen bleibt erhalten.
     while (text.trimEnd().endsWith(escape)) {
       text = text.trimEnd().slice(0, -escape.length);
       i++;
       while (i < lines.length && skippable(lines[i])) i++;
       if (i >= lines.length) { i--; break; }
-      text += " " + lines[i];
+      text += lines[i];
     }
     i++;
     const m = /^\s*(\S+)\s*([\s\S]*)$/.exec(text)!;

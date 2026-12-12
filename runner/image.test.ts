@@ -276,6 +276,17 @@ test("Sicherung greift nicht bei Wörtern wie from-paket oder FROM als Teil eine
   assert.equal(dockerfile, "FROM sf-base:aaaaaaaaaaaa\nRUN apt-get install \\\n  from-paket \\\n  fromage\n");
 });
 
+test("Fortsetzungszeile mit << direkt am Anfang: wie bei BuildKit ohne Leerzeichen angehängt, also kein Heredoc", async () => {
+  // BuildKit liest "RUN echo ok<<'#x'" (kein Heredoc), danach FROM evil:latest als zweite Stufe
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN echo ok\\\n<<'#x'\nFROM evil:latest\n#x\n", /mehrstufig/);
+});
+
+test("Leerzeichen vor dem Fortsetzungszeichen bleibt erhalten: << am Anfang der Folgezeile ist dann ein Heredoc", async () => {
+  const content = "ARG BASE\nFROM $BASE\nRUN cat \\\n<<EOF\nFROM etwas\nEOF\n";
+  const { dockerfile } = await buildOf(content);
+  assert.equal(dockerfile, content);
+});
+
 test("Heredoc ohne Ende-Markierung wird als unlesbar abgelehnt", async () => {
   await assertRejected("FROM node:20\nRUN <<EOF\necho a\nFROM etwas\n", /Heredoc/);
 });
