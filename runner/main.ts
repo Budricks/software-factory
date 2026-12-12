@@ -10,7 +10,7 @@ import {
 import { join } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
-import { projectImage } from "./image.ts";
+import { DockerfileRejected, projectImage } from "./image.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
@@ -1571,6 +1571,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         cfg, env: process.env, cascade: !!cascade, status: current, state: { selection: original },
         trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
       }, issue) : { kind: "run", sel: DEFAULT_SELECTION, confirm: false };
+      // Start endgültig abgelehnt (Anbieterwahl oder Projekt-Dockerfile): einmal failed melden, kein Lauf.
+      // Der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten.
+      const rejectStart = async (heading: string, details: string): Promise<false> => {
+        await setStage(repo, issue, "failed");
+        await syncBoard(cfg, issue.url, "failed");
+        await comment(repo, issue.number, `failed:${nextPhase}`, `${heading} abgelehnt, kein Lauf gestartet\n\n` + details);
+        return false;
+      };
       const pinOriginal = async () => {
         if (!useOriginal || decision.kind !== "run") return;
         if (decision.confirm) {
@@ -1619,13 +1627,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         const message = "message" in pre ? pre.message : (pre as { error: string }).error;
         if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
         log("selection:error", { repo, issue: issue.number, error: message });
-        await setStage(repo, issue, "failed");
-        await syncBoard(cfg, issue.url, "failed");
-        await comment(repo, issue.number, `failed:${nextPhase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
+        return rejectStart(`${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl`,
           `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
           `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
           `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
-        return false; // kein Start: der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten
       }
       const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
       if (lost && !(await lostJob(cfg, repo, issue))) return false;
@@ -1647,6 +1652,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
         if (lost && !(await jobRunning(repo, issue.number))) {
           setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
+        }
+        // Dauerhaft abgelehntes Projekt-Dockerfile: ohne Änderung an der Datei gelingt der Start nie. Einmal als failed
+        // melden (wie die abgelehnte Anbieterwahl); erst ein menschlicher Kommentar macht das Ticket wieder zum Kandidaten.
+        if (e instanceof DockerfileRejected) {
+          log("image:rejected", { repo, issue: issue.number, error: redact(e.message) });
+          return rejectStart("### ⚠️ Projekt-Dockerfile",
+            `**Grund:** ${redact(e.message)}\n\nForm und Regeln: \`docs/projekt-image.md\` in der Software Factory.\n\n` +
+            `_Korrigiere \`.factory/Dockerfile\` auf dem Standard-Branch und schreib dann einen Kommentar, dann versucht die Factory es erneut._`);
         }
         throw e;
       }
@@ -1756,7 +1769,7 @@ async function tickOnce(cfg: Config) {
     // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
     if (!(await net.ok())) break;
     try {
-      // Kein Start, aber Status schon selbst gesetzt (Anbieterwahl abgelehnt oder verlorener Lauf → failed):
+      // Kein Start, aber Status schon selbst gesetzt (Anbieterwahl oder Projekt-Dockerfile abgelehnt, verlorener Lauf → failed):
       // nicht als gestartet zählen, das Board aber auch nicht auf die alte Spalte zurücksetzen
       if (!(await c.start())) { resolved.add(c); continue; }
       running.push(c);

@@ -156,6 +156,8 @@ const calls: Call[] = [];
 let headSha = "abc1234";
 /** Optionale Antwort pro Aufruf (Vorrang vor den Standardantworten), z. B. für Docker-Netzprüfung und Issue-Listen */
 let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
+/** Optionale Antwort auf das Lesen der .factory/Dockerfile (sonst 404: keine Datei) */
+let dockerfileRespond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
 const ghField = (cmd: string[], key: string) => cmd.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
 const isOpenIssues = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryOpenIssues"));
 const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCursor: string | null = null) => ({
@@ -177,7 +179,7 @@ const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCurs
     // Test-Repos haben keine .factory/Dockerfile: so meldet gh die fehlende Datei (Projekt-Images: runner/image.test.ts)
     const noDockerfile = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).endsWith("/contents/.factory/Dockerfile");
     if (noDockerfile) { out = "gh: Not Found (HTTP 404)"; code = 1; }
-    const r = noDockerfile ? null : respond?.(cmd);
+    const r = noDockerfile ? dockerfileRespond?.(cmd) ?? null : respond?.(cmd);
     if (r) { out = r.out; code = r.code ?? 0; }
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
@@ -2164,6 +2166,80 @@ test("Improve: nimmt nicht den Platz eines im selben Durchlauf fehlgeschlagenen 
   await s.ticks();
   assert.deepEqual(s.w.starts, ["a/b#7"]);
   assert.ok(existsSync(join(s.conf.dataDir, "improve-requested")), "a/b#7 wartet weiter, Improve wurde nicht versucht");
+});
+
+// ---------- #82: dauerhaft abgelehntes Projekt-Dockerfile ----------
+
+const dockerfileOf = (repo: string, text: string) => (cmd: string[]) => String(cmd[2]) === `repos/${repo}/contents/.factory/Dockerfile`
+  ? { out: JSON.stringify({ sha: "0123456789abcdef", encoding: "base64", content: Buffer.from(text).toString("base64") }) } : undefined;
+const dockerfileError = (repo: string, error: string) => (cmd: string[]) =>
+  String(cmd[2]) === `repos/${repo}/contents/.factory/Dockerfile` ? { out: error, code: 1 } : undefined;
+const MULTI_STAGE = "FROM node:20 AS bau\nRUN npm ci\nFROM software-factory-job:latest\n";
+
+test("#82 Dauerhafte Dockerfile-Ablehnung: einmal failed mit Kommentar, Platz geht im selben Durchlauf weiter, danach kein Versuch", async (t) => {
+  t.after(() => { dockerfileRespond = null; });
+  await freshBoard();
+  const s = world({ "a/b": [{ number: 7 }], "c/d": [{ number: 8 }] }, [], { maxParallel: 1, project, ...trustedCfg() });
+  dockerfileRespond = dockerfileOf("a/b", MULTI_STAGE);
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["c/d#8"], "a/b#7 startet keinen Container, der Platz geht an c/d#8");
+  assert.deepEqual(s.running(), ["c/d#8"]);
+  assert.ok(!s.w.logs.some((l) => l.event === "job:start-failed"), "kein Fehlstart");
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  const edits = ghWrites(calls).filter(({ cmd }) => cmd[2] === "edit" && cmd.includes("a/b") && cmd[3] === "7");
+  assert.equal(edits.filter(({ cmd }) => cmd.includes("factory:failed")).length, 1, "Status failed genau einmal");
+  const written = calls.filter((x) => x.cmd[0] === "gh" && x.cmd[2] === "comment" && x.cmd.includes("a/b") && x.cmd[3] === "7").map((x) => x.stdin);
+  assert.equal(written.length, 1, "genau ein Kommentar");
+  assert.match(written[0], /<!-- software-factory:failed:build -->/);
+  assert.match(written[0], /mehrstufig/, "Ablehnungsmeldung im Kommentar");
+  assert.match(written[0], /Kommentar/, "Hinweis: korrigieren und kommentieren");
+  const board = boardCalls(calls, "a/b", 7).filter((o) => o.startsWith("S:"));
+  assert.equal(board.at(-1), "S:Fehlgeschlagen", String(board));
+
+  // Nächster Durchlauf (Kommentar der Factory steht jetzt am Issue): kein Startversuch, kein weiterer Kommentar
+  s.issues["a/b"][0].comments = [bot(written[0])];
+  s.containers.delete(s.name({ repo: "c/d", issue: 8 }));
+  s.issues["c/d"] = [];
+  s.w.logs.length = 0;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["c/d#8"]);
+  assert.ok(!s.w.logs.some((l) => l.event === "plan" && l.start.includes("a/b#7")));
+  assert.equal(ghWrites(calls).filter(({ cmd }) => cmd.includes("a/b") && cmd[3] === "7").length, 0);
+
+  // Ein Mensch kommentiert (Dockerfile korrigiert): wie beim normalen Retry-Weg wieder Kandidat
+  s.issues["a/b"][0].comments.push(human("Dockerfile korrigiert"));
+  dockerfileRespond = null;
+  await s.ticks();
+  assert.deepEqual(s.running(), ["a/b#7"]);
+  assert.equal(s.issues["a/b"][0].status, "working");
+});
+
+test("#82 Vorübergehender GitHub-Fehler beim Lesen des Dockerfiles: nur job:start-failed, kein Label, kein Kommentar", async (t) => {
+  t.after(() => { dockerfileRespond = null; });
+  for (const error of ["gh: Server Error (HTTP 502)", "gh: Zeitlimit überschritten", "gh: API rate limit exceeded (HTTP 403)"]) {
+    const s = world({ "a/b": [{ number: 7, status: "approved" }] }, [], { maxParallel: 1 });
+    dockerfileRespond = dockerfileError("a/b", error);
+    await s.ticks();
+    assert.ok(s.w.logs.some((l) => l.event === "job:start-failed" && l.repo === "a/b" && l.issue === 7), error);
+    assert.equal(ghWrites(calls).length, 0, `kein Label-Wechsel, kein Kommentar (${error})`);
+    assert.equal(s.issues["a/b"][0].status, "approved");
+  }
+});
+
+test("#82 Improve: eine dauerhafte Ablehnung setzt Improve nicht aus, ein vorübergehender Fehlstart schon", async (t) => {
+  t.after(() => { dockerfileRespond = null; });
+  const rejected = world({ "a/b": [{ number: 7 }] }, [], { maxParallel: 2, factoryRepo: "x/factory" });
+  writeFileSync(join(rejected.conf.dataDir, "improve-requested"), "");
+  dockerfileRespond = dockerfileOf("a/b", MULTI_STAGE);
+  await rejected.ticks();
+  assert.equal(rejected.issues["a/b"][0].status, "failed");
+  assert.ok(!existsSync(join(rejected.conf.dataDir, "improve-requested")), "Improve wurde versucht");
+
+  const transient = world({ "a/b": [{ number: 7 }] }, [], { maxParallel: 2, factoryRepo: "x/factory" });
+  writeFileSync(join(transient.conf.dataDir, "improve-requested"), "");
+  dockerfileRespond = dockerfileError("a/b", "gh: Server Error (HTTP 502)");
+  await transient.ticks();
+  assert.ok(existsSync(join(transient.conf.dataDir, "improve-requested")), "Improve wurde nicht versucht");
 });
 
 // ---------- Wartegründe auf dem Board (GitHub-Projekt simuliert) ----------
