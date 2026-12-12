@@ -1486,6 +1486,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         cfg, env: process.env, cascade: !!cascade, status: current, state: { selection: original },
         trusted: (login) => isTrusted(cfg, login), isFactory: isFactoryComment,
       }, issue) : { kind: "run", sel: DEFAULT_SELECTION, confirm: false };
+      // Start endgültig abgelehnt (Anbieterwahl oder Projekt-Dockerfile): einmal failed melden, kein Lauf.
+      // Der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten.
+      const rejectStart = async (heading: string, details: string): Promise<false> => {
+        await setStage(repo, issue, "failed");
+        await syncBoard(cfg, issue.url, "failed");
+        await comment(repo, issue.number, `failed:${nextPhase}`, `${heading} abgelehnt, kein Lauf gestartet\n\n` + details);
+        return false;
+      };
       const pinOriginal = async () => {
         if (!useOriginal || decision.kind !== "run") return;
         if (decision.confirm) {
@@ -1534,13 +1542,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         const message = "message" in pre ? pre.message : (pre as { error: string }).error;
         if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
         log("selection:error", { repo, issue: issue.number, error: message });
-        await setStage(repo, issue, "failed");
-        await syncBoard(cfg, issue.url, "failed");
-        await comment(repo, issue.number, `failed:${nextPhase}`, `${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl abgelehnt, kein Lauf gestartet\n\n` +
+        return rejectStart(`${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl`,
           `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
           `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
           `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
-        return false; // kein Start: der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten
       }
       const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
       if (lost && !(await lostJob(cfg, repo, issue))) return false;
@@ -1567,12 +1572,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         // melden (wie die abgelehnte Anbieterwahl); erst ein menschlicher Kommentar macht das Ticket wieder zum Kandidaten.
         if (e instanceof DockerfileRejected) {
           log("image:rejected", { repo, issue: issue.number, error: redact(e.message) });
-          await setStage(repo, issue, "failed");
-          await syncBoard(cfg, issue.url, "failed");
-          await comment(repo, issue.number, `failed:${nextPhase}`, `### ⚠️ Projekt-Dockerfile abgelehnt, kein Lauf gestartet\n\n` +
+          return rejectStart("### ⚠️ Projekt-Dockerfile",
             `**Grund:** ${redact(e.message)}\n\nForm und Regeln: \`docs/projekt-image.md\` in der Software Factory.\n\n` +
             `_Korrigiere \`.factory/Dockerfile\` auf dem Standard-Branch und schreib dann einen Kommentar, dann versucht die Factory es erneut._`);
-          return false; // kein Fehlstart: der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten
         }
         throw e;
       }

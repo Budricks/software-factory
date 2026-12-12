@@ -20,6 +20,9 @@ export type BuildPlan = { dockerfile: string; buildArgs: Record<string, string>;
 /** Eine Dockerfile-Anweisung über ihre Zeilen (Fortsetzungszeilen und Heredocs eingeschlossen). */
 type Instruction = { keyword: string; args: string; first: number; last: number };
 
+/** Zerlegtes Dockerfile: die Anweisungen und die Zeilennummern (ab 0) der Heredoc-Inhalte samt Ende-Markierung. */
+type ParsedDockerfile = { instructions: Instruction[]; heredocLines: Set<number> };
+
 /** Parser-Direktiven, die Docker kennt. Eine andere `# x=y`-Zeile ist ein Kommentar und beendet die Direktiven. */
 const DIRECTIVES = ["syntax", "escape", "check"];
 
@@ -35,20 +38,16 @@ function heredocWords(args: string): string[] {
   let quote = "";
   for (let i = 0; i <= args.length; i++) {
     const c = args[i];
-    if (quote) {
-      word += c ?? "";
-      if (c === "\\" && quote === '"' && i + 1 < args.length) word += args[++i];
-      else if (c === quote) quote = "";
-      continue;
-    }
-    if (c === undefined || /\s/.test(c)) {
+    if (!quote && (c === undefined || /\s/.test(c))) {
       if (word) words.push(word);
       word = "";
       continue;
     }
-    word += c;
-    if (c === '"' || c === "'") quote = c;
-    else if (c === "\\" && i + 1 < args.length) word += args[++i];
+    word += c ?? "";
+    // `\` nimmt das nächste Zeichen mit, außer in '…'
+    if (c === "\\" && quote !== "'" && i + 1 < args.length) word += args[++i];
+    else if (quote) { if (c === quote) quote = ""; }
+    else if (c === '"' || c === "'") quote = c;
   }
   const result: string[] = [];
   for (const w of words) {
@@ -62,11 +61,9 @@ function heredocWords(args: string): string[] {
 
 /**
  * Zerlegt ein Dockerfile in Anweisungen: Parser-Direktiven, Kommentare, Fortsetzungszeilen und Heredocs beachtet.
- * `heredocLines` sind die Zeilennummern (ab 0) der Heredoc-Inhalte samt Ende-Markierung.
  * Ein Heredoc ohne Ende-Markierung ist unlesbar: `unreadable` liefert dann den Grund.
  */
-function instructions(lines: string[], unreadable: (reason: string) => Error):
-  { list: Instruction[]; heredocLines: Set<number> } {
+function instructions(lines: string[], unreadable: (reason: string) => Error): ParsedDockerfile {
   let escape = "\\";
   let i = 0;
   // Parser-Direktiven (`# syntax=…`, `# escape=…`) stehen nur ganz oben. Wie bei Docker endet der Block an der ersten
@@ -105,7 +102,7 @@ function instructions(lines: string[], unreadable: (reason: string) => Error):
     }
     result.push({ keyword, args, first, last: i - 1 });
   }
-  return { list: result, heredocLines };
+  return { instructions: result, heredocLines };
 }
 
 /**
@@ -137,23 +134,23 @@ export function prepareBuild(repo: string, dockerfile: string, base: string): Bu
   const buildArgs = { BASE: base };
   if (dockerfile.includes("\0")) throw rejectionError(repo, "ist keine lesbare Textdatei");
   const lines = dockerfile.split("\n");
-  const clean = lines.map((l) => l.replace(/\r$/, ""));
-  const { list: all, heredocLines } = instructions(clean, (reason) => rejectionError(repo, reason));
-  const froms = all.filter((x) => x.keyword === "FROM");
+  const lineTexts = lines.map((l) => l.replace(/\r$/, ""));
+  const { instructions: parsed, heredocLines } = instructions(lineTexts, (reason) => rejectionError(repo, reason));
+  const froms = parsed.filter((x) => x.keyword === "FROM");
   if (froms.length === 0) throw rejectionError(repo, "hat keine FROM-Zeile");
   if (froms.length > 1) throw rejectionError(repo, `hat ${froms.length} FROM-Zeilen (mehrstufig)`);
   const from = froms[0];
   // Sicherung: Jede weitere Zeile, die mit FROM beginnt und nicht in einem erkannten Heredoc steht, gilt als zweite
   // Stufe, auch wenn die Zerlegung sie nicht als eigene Anweisung zählt (z. B. nach einer Fortsetzungszeile).
   // So endet ein Projekt-Image nie still auf einem anderen als dem Basis-Image.
-  const extra = clean.findIndex((l, n) => n !== from.first && !heredocLines.has(n) && /^\s*from(\s|$)/i.test(l));
-  if (extra >= 0) throw rejectionError(repo, `hat eine weitere FROM-Zeile (Zeile ${extra + 1}, mehrstufig)`);
+  const strayFrom = lineTexts.findIndex((l, n) => n !== from.first && !heredocLines.has(n) && /^\s*from(\s|$)/i.test(l));
+  if (strayFrom >= 0) throw rejectionError(repo, `hat eine weitere FROM-Zeile (Zeile ${strayFrom + 1}, mehrstufig)`);
   const words = from.args.split(/\s+/).filter((w) => w && !w.startsWith("--"));
   const [image, as, stage] = words;
   const stageOk = words.length === 1 || (words.length === 3 && as.toLowerCase() === "as");
   if (!image || !stageOk) throw rejectionError(repo, `hat eine nicht lesbare FROM-Zeile ("FROM ${from.args}")`);
 
-  const argBase = all.slice(0, all.indexOf(from))
+  const argBase = parsed.slice(0, parsed.indexOf(from))
     .some((x) => x.keyword === "ARG" && x.args.split(/\s+/).some((a) => a.split("=")[0] === "BASE"));
   if (argBase && /^\$(BASE|\{BASE(:-[^}]*)?\})$/.test(image)) return { dockerfile, buildArgs };
 
