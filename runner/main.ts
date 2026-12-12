@@ -942,15 +942,17 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     ...(result.errorKind ? { errorKind: result.errorKind } : {}),
   };
 
-  // Dauer klar getrennt: cli = Summe der vom Anbieter gemeldeten duration_ms (ohne Start, Setup, Wartezeit zwischen Schritten),
-  // wall = Wanduhr des Containers von Start bis Ende
+  // Dauer klar getrennt: cliDurationMs = Summe der vom Anbieter gemeldeten duration_ms über alle Runden aller Schritte (#90; ohne
+  // Start, Setup, Wartezeit zwischen Schritten), wallSeconds = Wanduhr des Containers von Start bis Ende.
+  // cliComplete false: CLI-Dauer bzw. Schrittzahl (turns) sind nur eine Untergrenze oder unbekannt.
+  const cliComplete = result.durationMs !== null && result.turns !== null && result.cliComplete !== false;
   const wallSecs = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
   const wallSeconds = Number.isFinite(wallSecs) ? wallSecs : null;
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
-    cliMinutes: result.durationMs ? Math.round(result.durationMs / 60000) : null,
+    cliDurationMinutes: result.durationMs === null ? null : Math.round(result.durationMs / 60000),
     wallMinutes: wallSeconds === null ? null : Math.round(wallSeconds / 60),
-    turns: result.turns, costUsd: result.costUsd,
+    turns: result.turns, cliComplete, costUsd: result.costUsd,
   });
   // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
   // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
@@ -966,7 +968,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
       status: metricStatus, problem, reported: status,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail,
-      cliDurationMs: result.durationMs, wallSeconds, ...usageReport,
+      cliDurationMs: result.durationMs, wallSeconds, cliComplete, ...usageReport,
       // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
       ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
     }, null, 2));
@@ -984,7 +986,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: wallSeconds,
     // model: das Modell, mit dem der Lauf gestartet wurde (bei Claude festgehalten bzw. bei Altaufträgen das Config-Modell)
-    turns: result.turns, costUsd: result.costUsd, model: requestedModel, ...usageReport,
+    turns: result.turns, cliComplete, costUsd: result.costUsd, model: requestedModel, ...usageReport,
   }) + "\n");
 
   if (switching) {

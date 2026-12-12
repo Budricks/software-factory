@@ -33,8 +33,12 @@ export type RunResult = {
   isError: boolean;
   /** Abschlusstext des Agenten (ungeschwärzt; der Runner schwärzt vor jeder Veröffentlichung) */
   resultText: string | null;
+  /** Schrittzahl laut Anbieter; bei Claude die Summe von num_turns über alle Runden (Ergebniszeilen) aller Schritte (#90) */
   turns: number | null;
+  /** CLI-Dauer laut Anbieter (nicht die Wanduhr); bei Claude die Summe von duration_ms über alle Runden aller Schritte (#90) */
   durationMs: number | null;
+  /** false: turns bzw. durationMs sind nur eine Untergrenze oder unbekannt (#90). Fehlt: vollständig, sofern bekannt */
+  cliComplete?: boolean;
   usage: Usage | null;
   /** false: usage ist nur eine Untergrenze (ein Teil des Laufs ohne Verbrauchsangabe). Fehlt: vollständig, sofern usage bekannt */
   usageComplete?: boolean;
@@ -92,6 +96,9 @@ function usageGaps(raw: unknown): UsageGap[] | undefined {
  */
 export const STEP_SCAN_BYTES = 256_000_000;
 
+/** Gelesenes Ende von claude.jsonl im Normalfall (die Gesamtzeile ist die letzte Zeile) */
+const TAIL_BYTES = 500_000;
+
 const parseObject = (line: string): Record<string, any> | null => {
   try {
     const v = JSON.parse(line);
@@ -115,7 +122,8 @@ function strictUsageSum(list: (Usage | null)[]): Usage | null {
  * mit dem höchsten Wert, falls schon eine da ist, und ist immer eine Lücke „abgebrochen“. Liefert null ohne Schrittzeilen.
  * Ergebnis ist eine Untergrenze. Kosten null, solange kein Schritt einen Betrag gemeldet hat (z. B. Einzelaufruf ohne Ergebnis).
  */
-function sumSteps(file: string): { costUsd: number | null; usage: Usage | null; gaps: UsageGap[]; model: string | null } | null {
+function sumSteps(file: string): { costUsd: number | null; usage: Usage | null; gaps: UsageGap[]; model: string | null;
+  turns: number | null; durationMs: number | null } | null {
   const text = readJobFile(file, STEP_SCAN_BYTES) ?? "";
   const lines = text.split("\n");
   let last = -1;
@@ -131,12 +139,16 @@ function sumSteps(file: string): { costUsd: number | null; usage: Usage | null; 
   if (steps.length === 0) return null;
   // Angefangener Schritt: lesbare Ergebniszeilen und unlesbare Zeilen hinter der letzten Schrittzeile
   const rest = lines.slice(last + 1).filter((l) => l.trim());
+  // Dauer und Runden (#90): je Schritt die Summe aus der Schrittzeile, beim angefangenen Schritt die Summe seiner Ergebniszeilen
+  const rounds: { turns: unknown; durationMs: unknown }[] = steps.map((s) => ({ turns: s.reported?.num_turns, durationMs: s.reported?.duration_ms }));
   if (rest.length) {
     let top: any = null, bad = 0;
     for (const l of rest) {
       const o = parseObject(l);
       if (!o) { bad++; continue; }
-      if (o.type === "result" && num(o.total_cost_usd) !== null && (top === null || o.total_cost_usd >= top.total_cost_usd)) top = o;
+      if (o.type !== "result") continue;
+      rounds.push({ turns: o.num_turns, durationMs: o.duration_ms });
+      if (num(o.total_cost_usd) !== null && (top === null || o.total_cost_usd >= top.total_cost_usd)) top = o;
     }
     steps.push({ step: "abgebrochen", reported: top, unreadable: bad });
   }
@@ -156,7 +168,21 @@ function sumSteps(file: string): { costUsd: number | null; usage: Usage | null; 
     usage: strictUsageSum(tokens.filter((t, i) => t || steps[i].step !== "abgebrochen").map((t) => t?.usage ?? null)),
     gaps,
     model: model ? Object.keys(model)[0] : null,
+    turns: knownSum(rounds.map((x) => x.turns)),
+    durationMs: knownSum(rounds.map((x) => x.durationMs)),
   };
+}
+
+/** Summe der bekannten Zahlen (Untergrenze), null ohne eine einzige */
+function knownSum(values: unknown[]): number | null {
+  const known = values.map(num).filter((v): v is number => v !== null);
+  return known.length ? known.reduce((a, v) => a + v, 0) : null;
+}
+
+/** Summe je Runde (#90); null, sobald eine Runde das Feld nicht als Zahl meldet (gleiche Regel wie run_step im Entrypoint) */
+function roundSum(values: unknown[]): number | null {
+  const n = values.map(num);
+  return n.length && n.every((v) => v !== null) ? (n as number[]).reduce((a, v) => a + v, 0) : null;
 }
 
 /** Was ein Lauf beim Container-Start bekommt. */
@@ -266,7 +292,7 @@ const claude: Provider = {
     // dahinter (abgeschnitten, eingestreuter Text; #88) werden übersprungen und als Lücke „protokoll“ benannt, nie mit Inhalt.
     let r: any = {};
     let skipped = 0;
-    const tail = readJobFile(join(jobDir, "claude.jsonl"), 500_000) ?? "";
+    const tail = readJobFile(join(jobDir, "claude.jsonl"), TAIL_BYTES) ?? "";
     for (const line of tail.split("\n").reverse()) {
       if (!line.trim()) continue;
       try {
@@ -287,8 +313,9 @@ const claude: Provider = {
       return {
         isError,
         resultText: typeof r.result === "string" ? r.result : null,
-        turns: num(r.num_turns),
-        durationMs: num(r.duration_ms),
+        turns: steps.turns,
+        durationMs: steps.durationMs,
+        cliComplete: false,
         costUsd: steps.costUsd,
         costComplete: false,
         usage: steps.usage,
@@ -306,11 +333,27 @@ const claude: Provider = {
     // „result“ bzw. „unreadableLines“. Unlesbare Zeilen hinter der letzten lesbaren Zeile machen die Kosten immer unvollständig.
     const costComplete = !skipped && (typeof r.costComplete === "boolean" ? r.costComplete
       : !gaps.some((g) => g.missing.includes("result") || g.missing.includes("unreadableLines")));
+    // Dauer und Runden (#90): Die Gesamtzeile trägt die Summe über alle Runden und sagt selbst, ob sie vollständig ist
+    // (cliComplete); ältere Gesamtzeilen ohne das Feld zählten je Schritt nur die letzte Runde → Untergrenze. Ohne Gesamtzeile
+    // (z. B. improve.sh) summiert der Runner alle Ergebniszeilen im gelesenen Ende; ist die Datei größer, ist es eine Untergrenze.
+    let turns = num(r.num_turns), durationMs = num(r.duration_ms), cliComplete = typeof r.cliComplete === "boolean" ? r.cliComplete : false;
+    if (!total && r.type === "result") {
+      const rounds = tail.split("\n").map(parseObject).filter((o) => o?.type === "result") as Record<string, any>[];
+      let size = 0;
+      try { size = lstatSync(join(jobDir, "claude.jsonl")).size; } catch {}
+      const whole = size <= TAIL_BYTES;
+      const sum = whole ? roundSum : knownSum;
+      turns = sum(rounds.map((o) => o.num_turns));
+      durationMs = sum(rounds.map((o) => o.duration_ms));
+      cliComplete = whole && turns !== null && durationMs !== null;
+    }
+    if (skipped) cliComplete = false;
     return {
       isError,
       resultText: typeof r.result === "string" ? r.result : null,
-      turns: num(r.num_turns),
-      durationMs: num(r.duration_ms),
+      turns,
+      durationMs,
+      ...(cliComplete || (turns === null && durationMs === null) ? {} : { cliComplete: false }),
       costUsd: num(r.total_cost_usd),
       usage: total ? fromClaudeUsage(r.usage) : call?.usage ?? null,
       ...(gaps?.length ? { usageGaps: gaps, usageComplete: false } : {}),

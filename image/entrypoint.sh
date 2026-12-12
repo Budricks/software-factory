@@ -264,7 +264,9 @@ run_claude() {
 # Schreibt ein Aufruf mehrere Ergebniszeilen (Hintergrund-Agenten laufen nach, Werte kumuliert), kommen Kosten und Tokens
 # (total_cost_usd, modelUsage, usage) aus der Zeile mit dem höchsten total_cost_usd (#87): Die CLI sagt steigende Werte nicht zu,
 # eine nachlaufende Zeile mit kleinerem Wert darf den Schritt nicht verbilligen. Bei gleichem Höchstwert zählt die spätere Zeile;
-# hat keine Zeile einen Wert, die letzte. Alles andere (result, is_error, subtype, Dauer, Runden) bleibt aus der letzten Zeile.
+# hat keine Zeile einen Wert, die letzte. Ergebnistext und Fehlerstatus (result, is_error, subtype) bleiben aus der letzten Zeile.
+# Dauer und Runden (duration_ms, num_turns) gelten dagegen je Runde (nicht kumuliert): Die Schrittzeile trägt ihre Summe über alle
+# Ergebniszeilen des Schritts (#90), null, sobald eine Ergebniszeile das Feld nicht als Zahl meldet (nie stillschweigend zu klein).
 # Unlesbare Zeilen (#88) werden übersprungen; ihre Anzahl steht dann als "unreadable" in der Schrittzeile (nie ihr Inhalt),
 # ohne unlesbare Zeilen fehlt das Feld (Schrittzeile wie bisher).
 run_step() {
@@ -274,12 +276,14 @@ run_step() {
   bad=$(tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | unreadable_lines 2>/dev/null || echo 0)
   tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jsonl | jq -s -c --arg step "$step" --argjson bad "${bad:-0}" \
     '[.[] | select(.type == "result")] as $r
-    | (reduce ($r[] | select(.total_cost_usd | type == "number")) as $x (null;
+    | def rounds(f): if any($r[]; (f | type) != "number") then null else $r | map(f) | add end;
+    (reduce ($r[] | select(.total_cost_usd | type == "number")) as $x (null;
         if . == null or $x.total_cost_usd >= .total_cost_usd then $x else . end)) as $top
     | {type: "factory-step", step: $step, reported: ($r | last
         | if . == null or $top == null then .
           else del(.total_cost_usd, .modelUsage, .usage)
-            + ($top | with_entries(select(.key == "total_cost_usd" or .key == "modelUsage" or .key == "usage"))) end)}
+            + ($top | with_entries(select(.key == "total_cost_usd" or .key == "modelUsage" or .key == "usage"))) end
+        | if . == null then . else .duration_ms = rounds(.duration_ms) | .num_turns = rounds(.num_turns) end)}
       + (if $bad > 0 then {unreadable: $bad} else {} end)' \
     >> "$WORK_DIR/claude.jsonl" 2>/dev/null \
     || jq -n -c --arg step "$step" --argjson bad "${bad:-0}" \
@@ -296,11 +300,12 @@ run_step() {
 # summiert. Ein Feld ist in der Summe nur gesetzt, wenn jeder Schritt es meldet, sonst null (unbekannt, nie 0).
 # usageGaps: je Schritt ohne vollständige Verbrauchsangabe nur Schrittname und fehlende Feldnamen, nie Inhalte;
 # "unreadableLines", wenn run_step im Schritt unlesbare Zeilen übersprungen hat (#88).
-# duration_ms ist die Summe der CLI-Angaben je Schritt (nicht die Wanduhr; die misst der Runner am Container),
-# null, sobald ein Schritt keine Dauer meldet.
+# duration_ms und num_turns sind die Summen der Schrittzeilen, also über alle Runden aller Schritte (#90; nicht die Wanduhr, die
+# misst der Runner am Container), null, sobald ein Schritt mit Ergebniszeile das Feld nicht kennt. cliComplete: false, sobald eine
+# der beiden Summen null ist, ein Schritt keine Ergebniszeile hat oder unlesbare Zeilen übersprungen wurden (dann Untergrenze).
 # Ein Abbruch wegen der Kostengrenze (#55) ist kein Fehler des Laufs: Er endet mit der Rückfrage.
-# Argument „aufruf“ (Einzelaufruf): Fehlen Kosten bzw. Runden, sind sie unbekannt (null) statt 0 wie bisher beim Einzelaufruf;
-# der Bau zählt sie unverändert als 0. costComplete (#89): false, sobald ein Schritt keine Kosten geliefert hat (keine
+# Argument „aufruf“ (Einzelaufruf): Fehlen Kosten, sind sie unbekannt (null) statt 0; der Bau zählt sie unverändert als 0
+# (Runden sind seit #90 in beiden Fällen null, wenn sie fehlen). costComplete (#89): false, sobald ein Schritt keine Kosten geliefert hat (keine
 # Ergebniszeile oder kein total_cost_usd) oder unlesbare Zeilen übersprungen wurden; total_cost_usd ist dann nur eine Untergrenze.
 write_total() {
   jsonl "$WORK_DIR/claude.jsonl" | jq -s -c --arg cut "$BUDGET_STOP" --arg call "${1:-}" 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
@@ -314,7 +319,7 @@ write_total() {
     | [$all[] | select(. != null) | if $cut != "" and .subtype == "error_max_budget_usd" then .is_error = false else . end]
     | {type: "result", subtype: "factory-total",
       is_error: (map(.is_error // false) | any),
-      num_turns: (if $call != "" then total(.num_turns | numbers // null) else map(.num_turns // 0) | add // 0 end),
+      num_turns: total(.num_turns | numbers // null),
       duration_ms: total(.duration_ms | numbers // null),
       total_cost_usd: (if $call != "" then total(.total_cost_usd | numbers // null) else map(.total_cost_usd // 0) | add // 0 end),
       result: (last.result // ""),
@@ -324,7 +329,9 @@ write_total() {
       modelUsage: (reduce (map(if (.modelUsage | type) == "object" then .modelUsage | keys_unsorted else [] end) | add // [])[] as $m ({}; .[$m] = {})),
       usageGaps: [$steps[] | {step, missing: ((.reported | missing) + (if (.unreadable // 0) > 0 then ["unreadableLines"] else [] end))}
         | select(.missing | length > 0)],
-      costComplete: ($steps | all((.reported.total_cost_usd | type) == "number" and (.unreadable // 0) == 0))}' >> "$WORK_DIR/claude.jsonl" 2>/dev/null
+      costComplete: ($steps | all((.reported.total_cost_usd | type) == "number" and (.unreadable // 0) == 0)),
+      cliComplete: ($steps | all((.reported.duration_ms | type) == "number" and (.reported.num_turns | type) == "number"
+        and (.unreadable // 0) == 0))}' >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 }
 
 # Hat der Agent schon einen Endstand gemeldet (Rückfrage, Fehlschlag …)? Dann keinen weiteren Schritt starten.

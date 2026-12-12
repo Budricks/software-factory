@@ -40,7 +40,8 @@ Wie ein Issue einen Anbieter wählt, beschreibt der Abschnitt [Anbieterwahl je A
 | `isError` | Der Anbieter selbst meldet einen Fehler. Zusammen mit dem Exit-Code des Containers entscheidet das über Fehlschlag. |
 | `errorKind` | Nur bei Fehler: `access`, `budget`, `limit`, `model`, `request`, `rate_limit`, `api`, `timeout` oder `other`; `budget` und `limit` können einen Kaskadenwechsel auslösen. |
 | `resultText` | Abschlusstext des Agenten (ungeschwärzt; der Runner schwärzt vor jeder Veröffentlichung) |
-| `turns`, `durationMs` | Anzahl Runden und Laufzeit laut Anbieter |
+| `turns`, `durationMs` | Schrittzahl (Runden) und CLI-Dauer laut Anbieter, nicht die Wanduhr; bei Claude Summen über alle Runden (siehe [Dauer und Schrittzahl](#dauer-und-schrittzahl)) |
+| `cliComplete` | `false`: `turns` bzw. `durationMs` sind nur eine Untergrenze oder unbekannt. Fehlt: vollständig, sofern bekannt |
 | `usage` | Tokens, normalisiert (siehe [Verbrauchsausweis](#verbrauchsausweis)) |
 | `costUsd` | Nur ein **tatsächlich gemeldeter** Betrag, nie geschätzt |
 | `reportedModel` | Modell laut Anbieter |
@@ -319,14 +320,19 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
     Gegenrechnung ee#165 unverändert 21,2974 USD), die CLI sagt das aber nicht zu. Trüge eine nachlaufende Zeile einen kleineren Wert,
     zählte sonst der kleinere (Randfall-Test A: 0,30 statt 5,00 USD). Bei gleichem Höchstwert zählt die spätere Zeile; Zeilen ohne
     `total_cost_usd` zählen nur, wenn keine Zeile einen Wert hat (dann die letzte). Ergebnistext (`result`), Fehlerstatus (`is_error`,
-    `subtype`), der Abbruch wegen Kostengrenze (`error_max_budget_usd`), `duration_ms` und `num_turns` kommen weiter aus der letzten
-    Ergebniszeile. Die Auswahl trifft `run_step` beim Schreiben der Schrittzeile; sie gilt damit für Bau und Einzelaufruf.
+    `subtype`) und der Abbruch wegen Kostengrenze (`error_max_budget_usd`) kommen weiter aus der letzten Ergebniszeile. Die Auswahl
+    trifft `run_step` beim Schreiben der Schrittzeile; sie gilt damit für Bau und Einzelaufruf.
+  - **Dauer und Runden je Schritt (#90):** `duration_ms` und `num_turns` gelten je Ergebniszeile (Runde), nicht kumuliert. Die
+    Schrittzeile trägt daher ihre **Summe über alle Ergebniszeilen** des Schritts (`run_step`); fehlt das Feld in einer Zeile, ist die
+    Summe des Schritts `null` (unbekannt, nie stillschweigend zu klein).
   - **Kosten:** `total_cost_usd` dieser Zeile je Schritt, summiert über die Schritte. Damit rechnet auch die Kostengrenze (Restbudget).
   - **Tokens:** je Schritt aus `modelUsage` derselben Zeile, summiert über alle Modelle (`inputTokens`, `outputTokens`,
     `cacheReadInputTokens`, `cacheCreationInputTokens`), in der Gesamtzeile als `usage` (`input_tokens` …). `usage` einer Ergebniszeile
     ist kein Ersatz. Fehlt ein Feld bei einem Schritt, ist es in der Summe `null`.
-  - **`duration_ms`:** Summe der CLI-Angaben je Schritt, also nicht die Wanduhr (siehe Laufbericht unten); `null`, sobald ein Schritt
-    keine Dauer meldet.
+  - **`duration_ms`, `num_turns`:** Summe der Schrittzeilen, also über alle Runden aller Schritte (nicht die Wanduhr, siehe
+    [Dauer und Schrittzahl](#dauer-und-schrittzahl)); `null`, sobald ein Schritt mit Ergebniszeile das Feld nicht kennt (im Bau zählten
+    fehlende Runden früher als 0). Dazu `cliComplete`: `false`, sobald eine der Summen `null` ist, ein Schritt keine Ergebniszeile hat
+    oder unlesbare Zeilen übersprungen wurden; die Summen sind dann eine Untergrenze bzw. unbekannt.
   - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
     (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`, `unreadableLines` = unlesbare Zeilen übersprungen, siehe
     unten; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
@@ -341,8 +347,8 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   einen Schritt `aufruf` (`run_step`) und schreibt dieselbe Gesamtzeile wie im Bau (Funktion `write_total`); die Regeln stehen also nur
   dort, und der Runner liest nur diese kompakte letzte Zeile (er liest `claude.jsonl` nur als Tail von 500 KB; Ausnahme: fehlende
   Gesamtzeile, siehe Zeitlimit-Abbruch). Liefert der Aufruf keine
-  Ergebniszeile, entsteht keine Gesamtzeile: Kosten und Verbrauch bleiben unbekannt (`null`), nicht 0. Ebenso bleiben fehlende
-  `total_cost_usd` bzw. `num_turns` in der Gesamtzeile eines Einzelaufrufs `null` (Aufruf `write_total aufruf`).
+  Ergebniszeile, entsteht keine Gesamtzeile: Kosten und Verbrauch bleiben unbekannt (`null`), nicht 0. Ebenso bleibt ein fehlendes
+  `total_cost_usd` in der Gesamtzeile eines Einzelaufrufs `null` (Aufruf `write_total aufruf`), fehlende Runden (`num_turns`) in jedem Fall.
   Ist die letzte Zeile eine gewöhnliche Ergebniszeile (z. B. Verbesserungs-Lauf `image/improve.sh`, ältere Images), wendet der Runner
   dieselbe Regel selbst an (`fromClaudeModelUsage` in `runner/usage.ts`). Fehlt `modelUsage` oder bei einem Modell ein Tokenfeld, ist
   das Feld unbekannt, `usageComplete` `false` und `usageGaps` nennt den Schritt `aufruf`, z. B. `[{"step": "aufruf", "missing": ["modelUsage"]}]`.
@@ -371,11 +377,6 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   Dasselbe gilt für jeden anderen Lauf ohne Gesamtzeile, der Schrittzeilen hat (z. B. Absturz des Entrypoints). Ohne gemeldeten
   Betrag bleibt `costUsd` `null` (Einzelaufruf ohne Ergebniszeile). Auswertung des Zeitlimits selbst (Fehlschlag, Kommentar) unverändert.
 
-**Dauer.** Der Laufbericht (`runs/*.json`) trennt zwei Werte: `cliDurationMs` ist die vom Anbieter gemeldete Laufzeit (bei Claude
-`duration_ms`, im Pocock-Bau die Summe über die Schritte; ohne Container-Start, Setup und Wartezeit zwischen den Schritten),
-`wallSeconds` ist die Wanduhr des Containers von Start bis Ende (wie `seconds` in `metrics.jsonl`). Die Log-Zeile `job:finished`
-nennt beides gerundet als `cliMinutes` und `wallMinutes`.
-
 **Unbekannt bleibt unbekannt.** Fehlende Werte sind `null`, nie 0. Summen über mehrere Aufrufe oder Läufe eines Auftrags (Wiederaufnahmen)
 bilden die Summe der bekannten Werte und sind mit `complete: false` gekennzeichnet, sobald ein Teil fehlt (dann ist die Summe eine Untergrenze).
 Ein Feld, das ein Anbieter grundsätzlich nicht meldet (z. B. Reasoning bei Claude), bleibt `null`, ohne die Summe unvollständig zu machen.
@@ -400,6 +401,31 @@ Eine Schätzung ist keine Abrechnung und wird nie in `costUsd` geschrieben.
 **Auswertung.** `factory-stats` zeigt Läufe, Modelle, Tokens, gemeldete Kosten und Schätzung **je Anbieter** (`--json`: Feld `anbieter`)
 und **je Auftrag** (Feld `job`, Summe über alle Läufe und Wiederaufnahmen; `--json`: Feld `auftraege`).
 Altzeilen ohne `provider` zählen als Claude, ohne `usage` als „unbekannt“. Teilsummen erscheinen als „mind. …“ bzw. „unvollständig“.
+
+### Dauer und Schrittzahl
+
+Der Laufbericht (`runs/*.json`) trennt zwei Dauerfelder (#90):
+
+| Feld | Bedeutung |
+|---|---|
+| `cliDurationMs` | **CLI-Dauer**: Summe der vom Anbieter gemeldeten Laufzeit. Bei Claude `duration_ms` **aller Ergebniszeilen (Runden)** je Schritt bzw. Einzelaufruf, über alle Schritte summiert; ohne Container-Start, Setup und Wartezeit zwischen den Schritten. Bei OpenAI die Laufzeit des Arbeiters. |
+| `wallSeconds` | **Wanduhr** des Containers von Start bis Ende (wie `seconds` in `metrics.jsonl`), vom Runner gemessen |
+| `turns` | **Schrittzahl**: bei Claude Summe von `num_turns` aller Ergebniszeilen (Runden) aller Schritte; bei OpenAI die API-Aufrufe ohne Wiederholungen |
+| `cliComplete` | `false`: `cliDurationMs` bzw. `turns` sind nur eine **Untergrenze** oder unbekannt (`null`), sonst `true` (auch in `metrics.jsonl`) |
+
+Warum Summen: Laufen Hintergrund-Agenten nach, schreibt ein Claude-Aufruf mehrere Ergebniszeilen; `duration_ms` und `num_turns` gelten
+je Zeile. Früher zählte je Schritt nur die letzte Zeile (Befund ee#165: 52 statt 91 Minuten CLI-Dauer bei rund 157 Minuten Wanduhr,
+29 statt 74 Runden). Kosten und Tokens dagegen sind kumuliert und bleiben beim höchsten Wert je Schritt (nicht summiert).
+Die CLI-Dauer bleibt meist kleiner als die Wanduhr (Start, Setup, Warten auf Hintergrund-Agenten).
+
+`cliComplete` ist `false`, wenn eine Runde Dauer oder Runden nicht meldet (die Summe ist dann `null`), ein Schritt keine Ergebniszeile
+hat, unlesbare Zeilen übersprungen wurden, die Gesamtzeile fehlt (Zeitlimit-Abbruch: der Runner summiert die bekannten Schrittzeilen und
+die Runden des angefangenen Schritts) oder die Gesamtzeile aus einem älteren Image ohne `cliComplete` stammt (dort nur die letzte Runde
+je Schritt). Ohne Gesamtzeile (z. B. `image/improve.sh`) summiert der Runner alle Ergebniszeilen in `claude.jsonl`; reicht das gelesene
+Ende (500 KB) nicht bis zum Anfang, ist die Summe eine Untergrenze.
+
+Die Log-Zeile `job:finished` nennt beides gerundet als `cliDurationMinutes` (bisher `cliMinutes`) und `wallMinutes`, dazu `turns` und
+`cliComplete`.
 
 ## Phasen mit OpenAI (#11)
 
