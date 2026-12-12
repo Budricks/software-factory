@@ -513,6 +513,8 @@ const resetBoardCache = () => { boardItems.clear(); boardReconciledAt = undefine
 const BOARD_RECONCILE_MS = 60 * 60 * 1000;
 /** Höchstens so viele Archivierungen je Abgleich; der Rest folgt im nächsten Abgleich (eine Stunde später). */
 const BOARD_ARCHIVE_LIMIT = 10;
+/** Label für Aufträge an Code-Guardian-Sitzungen (ohne `factory`): offene Tickets damit archiviert der Abgleich nie. */
+const CG_LABEL = "cg";
 /** Stellung des Abgleichs. Fehlt der Wert oder ist er unbekannt: Probelauf, damit nie unbeabsichtigt archiviert wird. */
 const archiveMode = (cfg: Config): ArchiveMode => {
   const mode = cfg.project?.archive;
@@ -580,7 +582,7 @@ async function listBoardCards(projectId: string): Promise<BoardCard[]> {
  * oder das Ticket trägt ein Label `factory:*`. Sub-Issues, Karten ohne Status und von Hand angelegte Karten (z. B.
  * „Vorgemerkt“ ohne `factory:*`) bleiben immer unberührt. Geschlossen zählt nicht, wenn der Fertig-Pfad greift (Spalte
  * „Fertig“, factory:done oder factory:review mit gemergtem PR). Offen ohne Label `cfg.label` zählt nur, wenn die
- * Label-Liste vollständig ist.
+ * Label-Liste vollständig ist. Offene Tickets mit Label CG_LABEL bleiben immer stehen, unabhängig von Spalte und Labels.
  */
 async function archiveReason(cfg: Config, card: BoardCard): Promise<string | undefined> {
   // GitHub liefert nameWithOwner in der echten Schreibweise; repos kann anders geschrieben sein
@@ -589,6 +591,7 @@ async function archiveReason(cfg: Config, card: BoardCard): Promise<string | und
   if (card.subIssue || !card.column) return undefined;
   const matches = (test: (label: string) => boolean) => !!card.labels?.some((l) => test(l.toLowerCase()));
   const has = (name: string) => matches((l) => l === name.toLowerCase());
+  if (card.state === "OPEN" && has(CG_LABEL)) return undefined;
   const factoryColumn = Object.values(STATUS).some((s) => s.name === card.column);
   if (!factoryColumn && !matches((l) => l.startsWith(`${cfg.label.toLowerCase()}:`))) return undefined;
   if (card.state === "CLOSED") {
