@@ -20,8 +20,17 @@ export type BuildPlan = { dockerfile: string; buildArgs: Record<string, string>;
 /** Eine Dockerfile-Anweisung über ihre Zeilen (Fortsetzungszeilen und Heredocs eingeschlossen). */
 type Instruction = { keyword: string; args: string; first: number; last: number };
 
-/** Zerlegtes Dockerfile: die Anweisungen und die Zeilennummern (ab 0) der Heredoc-Inhalte samt Ende-Markierung. */
-type ParsedDockerfile = { instructions: Instruction[]; heredocLines: Set<number> };
+/**
+ * Zerlegtes Dockerfile: die Anweisungen und die Zeilennummern (ab 0) der Heredoc-Inhalte samt Ende-Markierung.
+ * `heredocsUnambiguous` ist nur wahr, wenn jedes `<<` im Dockerfile eindeutig so zerlegt wird wie bei BuildKit.
+ */
+type ParsedDockerfile = {
+  instructions: Instruction[];
+  heredocLines: Set<number>;
+  heredocsUnambiguous: boolean;
+  /** Zeilen (ab 0), ab denen der Text samt Fortsetzungszeilen eine FROM-Anweisung ergäbe, falls dort eine beginnt */
+  fromStarts: number[];
+};
 
 /** Parser-Direktiven, die Docker kennt. Eine andere `# x=y`-Zeile ist ein Kommentar und beendet die Direktiven. */
 const DIRECTIVES = ["syntax", "escape", "check"];
@@ -71,6 +80,29 @@ function heredocWords(args: string): Heredoc[] {
   return result;
 }
 
+/** Anweisungen, in denen der Runner Heredocs liest. */
+const HEREDOC_KEYWORDS = ["RUN", "COPY", "ADD"];
+
+/** Ein Heredoc-Wort, das bei BuildKit und hier sicher gleich gelesen wird: `<<EOF`, `3<<-'EOF'`, `<<"EOF"`. */
+const PLAIN_HEREDOC = /^\d*<<-?(\w+|'\w+'|"\w+")$/;
+
+/**
+ * Ob BuildKit die `<<` einer Anweisung sicher genauso liest wie `heredocWords`. Der Nachbau von BuildKits Lexer ist
+ * nur für einfache Zeilen verlässlich: Sonst weicht er ab (Lexer-Fehler bei `${x` verwirft alle Heredocs der Zeile,
+ * `<< A` mit Leerraum ist ein Heredoc, `ONBUILD RUN <<A` auch). Sicher ist eine Zeile ohne `<<`, oder eine RUN-,
+ * COPY- oder ADD-Zeile aus druckbarem ASCII ohne `$`, `` ` ``, `\`, `[` (JSON-Form: dort liest BuildKit keinen
+ * Heredoc), das Fortsetzungszeichen und Anführungszeichen, in der jedes Wort mit `<<` ein einfaches Heredoc-Wort ist
+ * (Anführungszeichen nur um dessen Namen).
+ */
+function isHeredocUnambiguous(keyword: string, text: string, args: string, escape: string): boolean {
+  if (!text.includes("<<")) return true;
+  // Nur druckbares ASCII und Tabs: Exotischen Leerraum kürzt bzw. trennt BuildKit womöglich anders als JavaScript
+  if (!/^[\t\x20-\x7e]*$/.test(text) || !HEREDOC_KEYWORDS.includes(keyword)) return false;
+  // Bewusst schlicht an Leerzeichen und Tabs getrennt: Die erlaubten Wörter enthalten nichts, was anders trennen könnte
+  return args.split(/[ \t]+/).every((w) => PLAIN_HEREDOC.test(w) ||
+    (!w.includes("<<") && !/[$`\\"'[]/.test(w) && !w.includes(escape)));
+}
+
 /**
  * Zerlegt ein Dockerfile in Anweisungen: Parser-Direktiven, Kommentare, Fortsetzungszeilen und Heredocs beachtet.
  * Ein Heredoc ohne Ende-Markierung ist unlesbar: `unreadable` liefert dann den Grund.
@@ -81,35 +113,63 @@ function instructions(lines: string[], unreadable: (reason: string) => Error): P
   // Parser-Direktiven (`# syntax=…`, `# escape=…`) stehen nur ganz oben. Wie bei Docker endet der Block an der ersten
   // anderen Zeile, auch an einem Kommentar, einer Leerzeile oder einer unbekannten Direktive.
   for (; i < lines.length; i++) {
-    const m = /^[\t\n\f\r ]*#[\t\n\f\r ]*([a-zA-Z]+)[\t\n\f\r ]*=[\t\n\f\r ]*([^\t\n\f\r ]+)[\t\n\f\r ]*$/.exec(lines[i]);
+    // Wie bei BuildKit erst jeder Go-Leerraum vorn gekürzt (auch \v, U+00A0), dann die Direktive gelesen
+    const m = /^#[\t\n\f\r ]*([a-zA-Z]+)[\t\n\f\r ]*=[\t\n\f\r ]*([^\t\n\f\r ]+)[\t\n\f\r ]*$/.exec(trimGoSpaceStart(lines[i]));
     if (!m || !DIRECTIVES.includes(m[1].toLowerCase())) break;
     if (m[1].toLowerCase() === "escape") escape = m[2];
   }
   const skippable = (line: string) => /^(#|$)/.test(trimGoSpaceStart(line));
   // Fortsetzung wie bei BuildKit (`\\[ \t]*$`): nach dem Fortsetzungszeichen nur Leerzeichen und Tabs
   const continued = new RegExp(`${escape.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \t]*$`);
+  // Fortsetzungszeilen ab Zeile `start`: Kommentare und Leerzeilen dazwischen zählen nicht. Wie bei BuildKit wird die
+  // Folgezeile ohne Trennzeichen und mit ihrem führenden Leerraum angehängt: Aus "echo ok\" und "<<EOF" wird
+  // "echo ok<<EOF", also kein Heredoc am Wortanfang; ein Leerzeichen vor dem Fortsetzungszeichen bleibt erhalten.
+  // Mit `limit` endet das Anhängen, sobald der Text so viele Zeichen nach dem führenden Leerraum der ersten Zeile hat
+  // (nur für Zeilen mit Inhalt am Anfang gedacht, wie bei `fromStarts`).
+  const join = (start: number, limit = Infinity) => {
+    let last = start;
+    const parts = [lines[start]];
+    const indent = lines[start].length - trimGoSpaceStart(lines[start]).length;
+    let length = lines[start].length;
+    // Geprüft und gekürzt wird nur die zuletzt angehängte Zeile, nicht der wachsende Text (sonst quadratische Laufzeit).
+    // Gleichwertig, denn angehängt werden nur Zeilen mit Inhalt: Die Markierung liegt ganz in der letzten Zeile.
+    for (let mark = continued.exec(lines[last]); mark; mark = continued.exec(lines[last])) {
+      parts[parts.length - 1] = lines[last].slice(0, mark.index);
+      length -= lines[last].length - mark.index;
+      if (length - indent >= limit) break;
+      let next = last + 1;
+      while (next < lines.length && skippable(lines[next])) next++;
+      if (next >= lines.length) break;
+      last = next;
+      parts.push(lines[next]);
+      length += lines[next].length;
+    }
+    return { text: parts.join(""), last };
+  };
+  // Jede Zeile, an der eine Anweisung beginnen könnte und die dann (samt Fortsetzungszeilen) eine FROM-Anweisung wäre,
+  // auch über Zeilen geteilt ("FR\" und "OM x"). Als Einrückung zählt jeder Leerraum (JavaScript und Go). Das „f“
+  // steht in der Zeile selbst (sonst zählt die spätere Zeile mit dem „f“), und fünf Zeichen entscheiden, ob es „FROM“
+  // mit Leerraum oder Zeilenende dahinter ist. So bleibt die Prüfung auch bei vielen Fortsetzungszeilen linear.
+  const fromStarts = lines.map((_, n) => n).filter((n) => /^[\s\u0085]*f/i.test(lines[n]) &&
+    /^[\s\u0085]*from([\s\u0085]|$)/i.test(join(n, 5).text));
   const result: Instruction[] = [];
   const heredocLines = new Set<number>();
+  let unambiguous = true;
   while (i < lines.length) {
     if (skippable(lines[i])) { i++; continue; }
     const first = i;
-    let text = lines[i];
-    // Fortsetzungszeilen: Kommentare und Leerzeilen dazwischen zählen nicht. Wie bei BuildKit wird die Folgezeile ohne
-    // Trennzeichen und mit ihrem führenden Leerraum angehängt: Aus "echo ok\" und "<<EOF" wird "echo ok<<EOF", also
-    // kein Heredoc am Wortanfang; ein Leerzeichen vor dem Fortsetzungszeichen bleibt erhalten.
-    while (continued.test(text)) {
-      text = text.replace(continued, "");
-      i++;
-      while (i < lines.length && skippable(lines[i])) i++;
-      if (i >= lines.length) { i--; break; }
-      text += lines[i];
-    }
-    i++;
-    const m = /^(\S+)\s*([\s\S]*)$/.exec(trimGoSpaceStart(text))!;
+    const joined = join(i);
+    const text = joined.text;
+    i = joined.last + 1;
+    // Schlüsselwort bis zum ersten Leerraum, wie bei BuildKit nur [\t\v\f\r ]. (JavaScripts \s enthielte U+FEFF:
+    // Eine Zeile "\uFEFF" hätte dann kein Schlüsselwort.)
+    const m = /^([^\t\v\f\r ]+)[\t\v\f\r ]*([\s\S]*)$/.exec(trimGoSpaceStart(text));
+    if (!m) throw unreadable(`hat eine Anweisung ohne Inhalt (Zeile ${first + 1})`);
     const keyword = m[1].toUpperCase();
     const args = m[2].trim();
+    if (!isHeredocUnambiguous(keyword, text, args, escape)) unambiguous = false;
     // Heredocs (`RUN <<EOF … EOF`): deren Inhalt ist keine Anweisung, auch wenn dort „FROM“ steht
-    if (["RUN", "COPY", "ADD"].includes(keyword)) {
+    if (HEREDOC_KEYWORDS.includes(keyword)) {
       for (const { name, chomp } of heredocWords(args)) {
         // Ende-Markierung wie bei BuildKit genau verglichen, bei <<- nur ohne führende Tabs
         const ends = (line: string) => (chomp ? line.replace(/^\t+/, "") : line) === name;
@@ -120,7 +180,7 @@ function instructions(lines: string[], unreadable: (reason: string) => Error): P
     }
     result.push({ keyword, args, first, last: i - 1 });
   }
-  return { instructions: result, heredocLines };
+  return { instructions: result, heredocLines, heredocsUnambiguous: unambiguous, fromStarts };
 }
 
 /**
@@ -152,17 +212,21 @@ export function prepareBuild(repo: string, dockerfile: string, base: string): Bu
   const buildArgs = { BASE: base };
   if (dockerfile.includes("\0")) throw rejectionError(repo, "ist keine lesbare Textdatei");
   const lines = dockerfile.split("\n");
+  // Wie bei BuildKit: \r am Zeilenende und ein BOM am Dateianfang zählen nicht
   const lineTexts = lines.map((l) => l.replace(/\r$/, ""));
-  const { instructions: parsed, heredocLines } = instructions(lineTexts, (reason) => rejectionError(repo, reason));
+  lineTexts[0] = lineTexts[0].replace(/^\ufeff/, "");
+  const { instructions: parsed, heredocLines, heredocsUnambiguous, fromStarts } = instructions(lineTexts, (reason) => rejectionError(repo, reason));
   const froms = parsed.filter((x) => x.keyword === "FROM");
   if (froms.length === 0) throw rejectionError(repo, "hat keine FROM-Zeile");
   if (froms.length > 1) throw rejectionError(repo, `hat ${froms.length} FROM-Zeilen (mehrstufig)`);
   const from = froms[0];
-  // Sicherung: Jede weitere Zeile, die mit FROM beginnt und nicht in einem erkannten Heredoc steht, gilt als zweite
-  // Stufe, auch wenn die Zerlegung sie nicht als eigene Anweisung zählt (z. B. nach einer Fortsetzungszeile).
-  // So endet ein Projekt-Image nie still auf einem anderen als dem Basis-Image. Als Einrückung zählt jeder Leerraum (JavaScript und Go).
-  const strayFrom = lineTexts.findIndex((l, n) => n !== from.first && !heredocLines.has(n) && /^[\s\u0085]*from([\s\u0085]|$)/i.test(l));
-  if (strayFrom >= 0) throw rejectionError(repo, `hat eine weitere FROM-Zeile (Zeile ${strayFrom + 1}, mehrstufig)`);
+  // Sicherung: Jede weitere Zeile, ab der (samt Fortsetzungszeilen) FROM steht und die nicht in einem erkannten Heredoc
+  // steht, gilt als zweite Stufe, auch wenn die Zerlegung sie nicht als eigene Anweisung zählt (z. B. nach einer
+  // Fortsetzungszeile). Heredocs nimmt sie nur aus, wenn jedes `<<` im Dockerfile eindeutig wie bei BuildKit gelesen
+  // wird. Sonst zählt auch eine FROM-Zeile im Heredoc, denn BuildKit könnte dort keinen Heredoc sehen (oder einen
+  // anderen). So endet ein Projekt-Image nie still auf einem anderen als dem Basis-Image.
+  const strayFrom = fromStarts.find((n) => n !== from.first && !(heredocsUnambiguous && heredocLines.has(n)));
+  if (strayFrom !== undefined) throw rejectionError(repo, `hat eine weitere FROM-Zeile (Zeile ${strayFrom + 1}, mehrstufig)`);
   const words = from.args.split(/\s+/).filter((w) => w && !w.startsWith("--"));
   const [image, as, stage] = words;
   const stageOk = words.length === 1 || (words.length === 3 && as.toLowerCase() === "as");

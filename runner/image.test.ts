@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DockerfileRejected, projectImage, type ImageIo } from "./image.ts";
+import { DockerfileRejected, prepareBuild, projectImage, type ImageIo } from "./image.ts";
 
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 const BASE_DF = "ARG BASE\nFROM $BASE\nRUN echo hallo\n";
@@ -310,6 +310,79 @@ test("Leerraum wie bei Go: U+0085 vor FROM zählt als Einrückung", async () => 
 
 test("Heredoc-Wörter werden nur an Leerzeichen und Tabs getrennt: U+FEFF davor eröffnet keinen Heredoc", async () => {
   await assertRejected("ARG BASE\nFROM $BASE\nRUN echo x\ufeff<<'#x'\nFROM evil:latest\n#x\n", /mehrstufig/);
+});
+
+test("Abnahme B2: ${x vor << (BuildKits Lexer scheitert, kein Heredoc) verdeckt kein zweites FROM", async () => {
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN echo ${x <<'#x'\nFROM evil:latest\n#x\n", /mehrstufig/);
+});
+
+test("Abnahme B3: << mit Leerraum dahinter (bei BuildKit ein Heredoc) verdeckt kein zweites FROM", async () => {
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN << A\nRUN <<'#B'\nA\nFROM evil:latest\n#B\n", /mehrstufig/);
+});
+
+test("Abnahme B4: ONBUILD RUN << (bei BuildKit ein Heredoc) verdeckt kein zweites FROM", async () => {
+  await assertRejected("ARG BASE\nFROM $BASE\nONBUILD RUN <<A\nRUN <<'#B'\nA\nFROM evil:latest\n#B\n", /mehrstufig/);
+});
+
+test("Heredoc nur bei eindeutiger Zeile sicher: sonst zählt auch FROM im Heredoc als zweite Stufe", async () => {
+  // Zeichen, bei denen BuildKits Lexer anders zerlegen könnte ($, `, \, Anführungszeichen außerhalb des Namens)
+  for (const zeile of ["RUN echo $HOME <<EOF", "RUN echo `x` <<EOF", "RUN echo \"a b\" <<EOF", "RUN <<EOF <<<x", "COPY --chmod=$M <<EOF /a"]) {
+    await assertRejected(`ARG BASE\nFROM $BASE\n${zeile}\nFROM etwas\nEOF\n`, /mehrstufig/).catch((e) => {
+      throw new Error(`${zeile}: ${e.message}`);
+    });
+  }
+  // Exotischer Leerraum (am Ende von JavaScript weggekürzt, bei BuildKit womöglich Teil des Namens)
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN <<EOF\u00a0\nEOF\nRUN <<B\nEOF\u00a0\nFROM evil:latest\nB\n", /mehrstufig/);
+  // Ein zweideutiges << irgendwo im Dockerfile hebt die Ausnahme für alle Heredocs auf
+  await assertRejected("ARG BASE\nFROM $BASE\nLABEL a=b<<c\nRUN <<EOF\nFROM etwas\nEOF\n", /mehrstufig/);
+  // Ohne FROM im Heredoc bleiben solche Zeilen erlaubt
+  const content = "ARG BASE\nFROM $BASE\nRUN cat $HOME <<EOF\necho hallo\nEOF\nONBUILD RUN <<A\nA\n";
+  assert.equal((await buildOf(content)).dockerfile, content);
+});
+
+test("Über Fortsetzungszeilen geteiltes FROM wird auch bei zweideutigem Heredoc als zweite Stufe erkannt", async () => {
+  // BuildKit: kein Heredoc (Lexer scheitert an ${x), "FR\\" + "OM evil:latest" ergibt FROM evil:latest
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN echo ${x <<'#x'\nFR\\\nOM evil:latest\n#x\n", /mehrstufig/);
+  // Auch mit Kommentar zwischen den Teilen und mit escape=`
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN << A\nf\\\n# x\nrom evil:latest\nA\n", /mehrstufig/);
+  await assertRejected("# escape=`\nARG BASE\nFROM $BASE\nRUN << A\nFRO`\nM evil:latest\nA\n", /mehrstufig/);
+});
+
+test("JSON-Form (RUN [] <<EOF) ist bei BuildKit kein Heredoc und verdeckt kein zweites FROM", async () => {
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN [] <<EOF\nFROM evil:latest\nRUN echo \\\nEOF\n", /mehrstufig/);
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN --network=none [ ] <<EOF\nFROM evil:latest\nEOF\n", /mehrstufig/);
+});
+
+test("Viele Fortsetzungszeilen (nahe 1 MB) werden in linearer Zeit geprüft", { timeout: 5000 }, async () => {
+  for (const zeile of ["f\\\n", "  \\\n", "echo a \\\n"]) {
+    const content = `ARG BASE\nFROM $BASE\nRUN true \\\n${zeile.repeat(200_000)}x\n`;
+    assert.equal((await buildOf(content)).dockerfile, content);
+  }
+});
+
+test("Parser-Direktive nach Leerraum wie bei Go und nach BOM wird wie bei BuildKit erkannt", async () => {
+  // BuildKit kürzt vor der Direktive jeden Go-Leerraum: escape=` gilt, "FR`" + "OM evil:latest" ist eine zweite Stufe
+  await assertRejected("\v# escape=`\nARG BASE\nFROM $BASE\nFR`\nOM evil:latest\n", /mehrstufig/);
+  await assertRejected("\u00a0# escape=`\nARG BASE\nFROM $BASE\nFR`\nOM evil:latest\n", /mehrstufig/);
+  // BuildKit entfernt ein BOM am Dateianfang
+  await assertRejected("\ufeff# escape=`\nARG BASE\nFROM $BASE\nFR`\nOM evil:latest\n", /mehrstufig/);
+  const content = "\ufeffARG BASE\nFROM $BASE\n";
+  assert.equal(prepareBuild("a/b", content, "sf-base:abc").dockerfile, content);
+});
+
+test("U+FEFF am Zeilenanfang führt nicht zum Absturz (unbekannte Anweisung, an der BuildKit selbst scheitert)", async () => {
+  for (const content of ["ARG BASE\nFROM $BASE\n\ufeff\n", "ARG BASE\nFROM $BASE\n\ufeffRUN true\n"]) {
+    assert.equal(prepareBuild("a/b", content, "sf-base:abc").dockerfile, content);
+  }
+});
+
+test("Anweisung ohne Inhalt (nur Fortsetzungszeichen am Dateiende) ist eine dauerhafte Ablehnung, kein Absturz", async () => {
+  assert.throws(() => prepareBuild("a/b", "ARG BASE\nFROM $BASE\n\\\n", "sf-base:abc"), DockerfileRejected);
+});
+
+test("Eindeutige Heredocs mit FROM-Text bleiben erlaubt (Flags, Umleitungen, mehrere Heredocs)", async () => {
+  const content = "ARG BASE\nFROM $BASE\nRUN --mount=type=cache,target=/root/.npm cat <<A 2>&1 >/dev/null <<-\"B_2\"\nFROM a\nA\n\tFROM b\n\tB_2\nCOPY <<EOF /datei\nFROM c\nEOF\n";
+  assert.equal((await buildOf(content)).dockerfile, content);
 });
 
 test("Heredoc ohne Ende-Markierung wird als unlesbar abgelehnt", async () => {
