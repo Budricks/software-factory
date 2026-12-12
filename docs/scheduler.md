@@ -163,6 +163,12 @@ Eine solche Karte wird archiviert, wenn ihr Issue
 - **offen** ist, aber das Label `label` (`factory`) nicht mehr trägt. Hat das Issue mehr als 100 Labels, gilt das
   nicht als bewiesen, die Karte bleibt.
 
+**Ausnahme `cg`.** Karten **offener** Tickets mit dem Label `cg` archiviert der Abgleich nie, unabhängig von Spalte und
+übrigen Labels; auch der Probelauf protokolliert für sie kein `board:would-archive`. Das sind Aufträge an
+Code-Guardian-Sitzungen: Sie stehen ohne Label `factory` auf dem Board, ihre Spalte führt der Leitstand. Das Label wird
+wie die übrigen ohne Rücksicht auf Groß-/Kleinschreibung erkannt (`cg`, `CG`). **Geschlossene** `cg`-Tickets laufen
+weiter durch die Regel für geschlossene Tickets und werden archiviert. `cg` startet keinen Lauf; das tut nur `factory`.
+
 Archiviert statt in eine Endspalte verschoben, weil so keine Spalte und kein Feld des Boards geändert wird.
 Karten aus anderen Repos, Entwürfe und PR-Karten bleiben unberührt; bereits archivierte Karten fasst der Runner nicht an.
 

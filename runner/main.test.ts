@@ -2916,6 +2916,31 @@ test("Board-Abgleich: Probelauf (Vorgabe) protokolliert nur board:would-archive 
   }
 });
 
+// ---------- Board-Abgleich: offene Tickets mit Label „cg“ bleiben stehen (#74) ----------
+
+test("Board-Abgleich: offenes Ticket mit cg (ohne factory) in einer Factory-Spalte bleibt stehen, auch als CG; ohne cg weiter „Label entfernt“", async () => {
+  for (const archive of ["dry-run", "on"] as const) {
+    await freshBoard();
+    const b = boardWorld([
+      { id: "C1", repo: "a/b", number: 146, labels: ["cg"], column: "Freigegeben" },
+      { id: "C2", repo: "a/b", number: 147, labels: ["CG", "factory:approved"], column: "In Arbeit" },
+      { id: "O1", repo: "a/b", number: 148, labels: ["idee"], column: "Freigegeben" },
+    ], { archive });
+    const r = await b.run();
+    const hits = r.logs.filter((l) => l.event === (archive === "on" ? "board:archived" : "board:would-archive"));
+    assert.deepEqual(hits.map((l) => ({ issue: l.issue, reason: l.reason })), [{ issue: 148, reason: "Label entfernt" }], archive);
+    assert.deepEqual(archivedIds(calls), archive === "on" ? ["O1"] : [], archive);
+  }
+});
+
+test("Board-Abgleich: geschlossenes Ticket mit cg wird weiter archiviert („Issue geschlossen“)", async () => {
+  await freshBoard();
+  const b = boardWorld([{ id: "C1", repo: "a/b", number: 146, state: "CLOSED", labels: ["cg"], column: "Freigegeben" }], { archive: "dry-run" });
+  const r = await b.run();
+  assert.deepEqual(r.logs.filter((l) => l.event === "board:would-archive").map((l) => ({ issue: l.issue, reason: l.reason })),
+    [{ issue: 146, reason: "Issue geschlossen" }]);
+});
+
 test("Board-Abgleich: „off“ liest das Board für den Abgleich nicht", async () => {
   await freshBoard();
   const b = boardWorld([{ id: "I1", repo: "a/b", number: 7, state: "CLOSED", labels: ["factory:failed"], column: "Fehlgeschlagen" }], { archive: "off" });
