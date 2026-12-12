@@ -287,6 +287,31 @@ test("Leerzeichen vor dem Fortsetzungszeichen bleibt erhalten: << am Anfang der 
   assert.equal(dockerfile, content);
 });
 
+test("Ende-Markierung wie bei BuildKit genau verglichen: \" EOF\" beendet keinen Heredoc und verdeckt kein FROM", async () => {
+  // BuildKit: EOF endet erst an der genauen Zeile "EOF", danach ist FROM evil:latest eine zweite Stufe
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN <<EOF\n EOF\nRUN <<'#x'\nEOF\nFROM evil:latest\n#x\n", /mehrstufig/);
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN <<EOF\nEOF \nRUN <<'#x'\nEOF\nFROM evil:latest\n#x\n", /mehrstufig/);
+});
+
+test("<<- entfernt vor der Ende-Markierung nur Tabs", async () => {
+  const content = "ARG BASE\nFROM $BASE\nRUN <<-EOF\n\techo FROM x\n\tEOF\n";
+  assert.equal((await buildOf(content)).dockerfile, content);
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN <<-EOF\n  EOF\nRUN <<'#x'\nEOF\nFROM evil:latest\n#x\n", /mehrstufig/);
+});
+
+test("Fortsetzung nur bei Leerzeichen oder Tabs nach dem Fortsetzungszeichen, wie bei BuildKit", async () => {
+  // Seitenvorschub nach \: bei BuildKit keine Fortsetzung, die LABEL-Zeile ist eigenständig
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN true #\"\\\f\nLABEL x=\" <<#x y=\"\nFROM evil:latest\n#x\n", /mehrstufig/);
+});
+
+test("Leerraum wie bei Go: U+0085 vor FROM zählt als Einrückung", async () => {
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN true\n\u0085FROM evil:latest\n", /mehrstufig/);
+});
+
+test("Heredoc-Wörter werden nur an Leerzeichen und Tabs getrennt: U+FEFF davor eröffnet keinen Heredoc", async () => {
+  await assertRejected("ARG BASE\nFROM $BASE\nRUN echo x\ufeff<<'#x'\nFROM evil:latest\n#x\n", /mehrstufig/);
+});
+
 test("Heredoc ohne Ende-Markierung wird als unlesbar abgelehnt", async () => {
   await assertRejected("FROM node:20\nRUN <<EOF\necho a\nFROM etwas\n", /Heredoc/);
 });

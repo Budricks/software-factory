@@ -27,18 +27,30 @@ type ParsedDockerfile = { instructions: Instruction[]; heredocLines: Set<number>
 const DIRECTIVES = ["syntax", "escape", "check"];
 
 /**
+ * Leerraum wie bei Go (`unicode.IsSpace`), mit dem BuildKit Zeilen links kürzt. JavaScripts `\s` weicht davon ab (U+0085
+ * fehlt, U+FEFF ist zusätzlich dabei): Mit `\s` würde z. B. "\u0085FROM x" nicht als FROM-Zeile erkannt.
+ */
+const GO_SPACE = "[\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+const trimGoSpaceStart = (s: string) => s.replace(new RegExp(`^${GO_SPACE}+`), "");
+
+/** Ein Heredoc einer Anweisung: Ende-Markierung und ob `<<-` vor ihr Tabs entfernt. */
+type Heredoc = { name: string; chomp: boolean };
+
+/**
  * Ende-Markierungen der Heredocs in den Argumenten einer Anweisung, erkannt wie bei BuildKit: Die Argumente werden in
  * Wörter zerlegt (Anführungszeichen und `\` halten ein Wort zusammen), und nur ein Wort der Form `<<EOF`, `<<-"EOF"`
  * oder `2<<EOF` (am Wortanfang, optional mit Ziffern davor) eröffnet einen Heredoc. `<<` mitten im Wort
  * (`$((1<<y))`), in Anführungszeichen oder als `<<<` (Here-String der Shell) zählt nicht.
  */
-function heredocWords(args: string): string[] {
+function heredocWords(args: string): Heredoc[] {
   const words: string[] = [];
   let word = "";
   let quote = "";
   for (let i = 0; i <= args.length; i++) {
     const c = args[i];
-    if (!quote && (c === undefined || /\s/.test(c))) {
+    // Getrennt wird nur an Leerzeichen und Tabs: Ein exotischer Leerraum, den BuildKit nicht trennt, darf hier keinen
+    // Heredoc eröffnen. Umgekehrt ergibt er höchstens einen Heredoc weniger, also eine strengere Prüfung.
+    if (!quote && (c === undefined || c === " " || c === "\t")) {
       if (word) words.push(word);
       word = "";
       continue;
@@ -49,12 +61,12 @@ function heredocWords(args: string): string[] {
     else if (quote) { if (c === quote) quote = ""; }
     else if (c === '"' || c === "'") quote = c;
   }
-  const result: string[] = [];
+  const result: Heredoc[] = [];
   for (const w of words) {
     const m = /^(\d*)<<(-?)([^<]*)$/.exec(w);
     // Anführungszeichen um den Namen entfallen wie in der Shell: <<"EOF" und <<'EOF' enden an EOF
     const name = m?.[3].replace(/(["'])(.*?)\1/g, "$2");
-    if (name) result.push(name);
+    if (name) result.push({ name, chomp: m![2] === "-" });
   }
   return result;
 }
@@ -69,11 +81,13 @@ function instructions(lines: string[], unreadable: (reason: string) => Error): P
   // Parser-Direktiven (`# syntax=…`, `# escape=…`) stehen nur ganz oben. Wie bei Docker endet der Block an der ersten
   // anderen Zeile, auch an einem Kommentar, einer Leerzeile oder einer unbekannten Direktive.
   for (; i < lines.length; i++) {
-    const m = /^\s*#\s*([a-zA-Z]+)\s*=\s*(\S+)\s*$/.exec(lines[i]);
+    const m = /^[\t\n\f\r ]*#[\t\n\f\r ]*([a-zA-Z]+)[\t\n\f\r ]*=[\t\n\f\r ]*([^\t\n\f\r ]+)[\t\n\f\r ]*$/.exec(lines[i]);
     if (!m || !DIRECTIVES.includes(m[1].toLowerCase())) break;
     if (m[1].toLowerCase() === "escape") escape = m[2];
   }
-  const skippable = (line: string) => /^\s*(#|$)/.test(line);
+  const skippable = (line: string) => /^(#|$)/.test(trimGoSpaceStart(line));
+  // Fortsetzung wie bei BuildKit (`\\[ \t]*$`): nach dem Fortsetzungszeichen nur Leerzeichen und Tabs
+  const continued = new RegExp(`${escape.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \t]*$`);
   const result: Instruction[] = [];
   const heredocLines = new Set<number>();
   while (i < lines.length) {
@@ -83,22 +97,24 @@ function instructions(lines: string[], unreadable: (reason: string) => Error): P
     // Fortsetzungszeilen: Kommentare und Leerzeilen dazwischen zählen nicht. Wie bei BuildKit wird die Folgezeile ohne
     // Trennzeichen und mit ihrem führenden Leerraum angehängt: Aus "echo ok\" und "<<EOF" wird "echo ok<<EOF", also
     // kein Heredoc am Wortanfang; ein Leerzeichen vor dem Fortsetzungszeichen bleibt erhalten.
-    while (text.trimEnd().endsWith(escape)) {
-      text = text.trimEnd().slice(0, -escape.length);
+    while (continued.test(text)) {
+      text = text.replace(continued, "");
       i++;
       while (i < lines.length && skippable(lines[i])) i++;
       if (i >= lines.length) { i--; break; }
       text += lines[i];
     }
     i++;
-    const m = /^\s*(\S+)\s*([\s\S]*)$/.exec(text)!;
+    const m = /^(\S+)\s*([\s\S]*)$/.exec(trimGoSpaceStart(text))!;
     const keyword = m[1].toUpperCase();
     const args = m[2].trim();
     // Heredocs (`RUN <<EOF … EOF`): deren Inhalt ist keine Anweisung, auch wenn dort „FROM“ steht
     if (["RUN", "COPY", "ADD"].includes(keyword)) {
-      for (const word of heredocWords(args)) {
-        while (i < lines.length && lines[i].trim() !== word) heredocLines.add(i++);
-        if (i >= lines.length) throw unreadable(`hat ein Heredoc ohne Ende-Markierung "${word}" (Zeile ${first + 1})`);
+      for (const { name, chomp } of heredocWords(args)) {
+        // Ende-Markierung wie bei BuildKit genau verglichen, bei <<- nur ohne führende Tabs
+        const ends = (line: string) => (chomp ? line.replace(/^\t+/, "") : line) === name;
+        while (i < lines.length && !ends(lines[i])) heredocLines.add(i++);
+        if (i >= lines.length) throw unreadable(`hat ein Heredoc ohne Ende-Markierung "${name}" (Zeile ${first + 1})`);
         heredocLines.add(i++);
       }
     }
@@ -144,8 +160,8 @@ export function prepareBuild(repo: string, dockerfile: string, base: string): Bu
   const from = froms[0];
   // Sicherung: Jede weitere Zeile, die mit FROM beginnt und nicht in einem erkannten Heredoc steht, gilt als zweite
   // Stufe, auch wenn die Zerlegung sie nicht als eigene Anweisung zählt (z. B. nach einer Fortsetzungszeile).
-  // So endet ein Projekt-Image nie still auf einem anderen als dem Basis-Image.
-  const strayFrom = lineTexts.findIndex((l, n) => n !== from.first && !heredocLines.has(n) && /^\s*from(\s|$)/i.test(l));
+  // So endet ein Projekt-Image nie still auf einem anderen als dem Basis-Image. Als Einrückung zählt jeder Leerraum (JavaScript und Go).
+  const strayFrom = lineTexts.findIndex((l, n) => n !== from.first && !heredocLines.has(n) && /^[\s\u0085]*from([\s\u0085]|$)/i.test(l));
   if (strayFrom >= 0) throw rejectionError(repo, `hat eine weitere FROM-Zeile (Zeile ${strayFrom + 1}, mehrstufig)`);
   const words = from.args.split(/\s+/).filter((w) => w && !w.startsWith("--"));
   const [image, as, stage] = words;
