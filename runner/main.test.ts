@@ -2775,7 +2775,7 @@ test("Board-Abgleich: gemergtes factory:review geht weiter nach „Fertig“ und
   assert.deepEqual(archivedIds(calls), ["I9"]);
 });
 
-test("Board-Abgleich: fremde Repos, Entwürfe und PR-Karten bleiben unberührt", async () => {
+test("Board-Abgleich: fremde Repos und Entwürfe bleiben unberührt, PR-Karten werden nie archiviert", async () => {
   await freshBoard();
   const b = boardWorld([
     { id: "X1", repo: "x/y", number: 1, state: "CLOSED", labels: [] },
@@ -2784,7 +2784,9 @@ test("Board-Abgleich: fremde Repos, Entwürfe und PR-Karten bleiben unberührt",
   ]);
   await b.run();
   assert.deepEqual(archivedIds(calls), []);
-  assert.deepEqual(writes(calls), []);
+  // Die geschlossene PR-Karte (ohne Status) wandert nur nach „Fertig“ (#76), sonst wird nichts geschrieben
+  assert.deepEqual(movedItems(calls), [["P1", "S:Fertig"]]);
+  assert.equal(writes(calls).length, 1);
 });
 
 test("Board-Abgleich: Repo-Name aus repos gilt unabhängig von Groß-/Kleinschreibung", async () => {
@@ -2971,6 +2973,23 @@ test("Board-Abgleich: PR-Karte CLOSED (nicht gemergt) außerhalb „Fertig“ wi
   assert.deepEqual(movedItems(calls), [["P2", "S:Fertig"]]);
   assert.deepEqual(archivedIds(calls), []);
   assert.ok(r.logs.some((l) => l.event === "board:moved-pr" && l.pr === 82));
+});
+
+test("Board-Abgleich: PR-Karte MERGED ohne Status-Spalte wird auf „Fertig“ gesetzt, im Probelauf mit column null protokolliert", async () => {
+  const cards = (): BoardCard[] => [
+    { id: "P7", type: "PULL_REQUEST", repo: "a/b", number: 87, state: "MERGED" },
+    { id: "P8", type: "PULL_REQUEST", repo: "a/b", number: 88, state: "OPEN" },
+  ];
+  await freshBoard();
+  const r = await boardWorld(cards()).run();
+  assert.deepEqual(movedItems(calls), [["P7", "S:Fertig"]]);
+  assert.deepEqual(archivedIds(calls), []);
+  const log = r.logs.find((l) => l.event === "board:moved-pr");
+  assert.deepEqual({ pr: log.pr, itemId: log.itemId, column: log.column }, { pr: 87, itemId: "P7", column: null });
+  await freshBoard();
+  const dry = await boardWorld(cards(), { archive: "dry-run" }).run();
+  assert.deepEqual(writes(calls), []);
+  assert.deepEqual(dry.logs.filter((l) => l.event === "board:would-move-pr").map((l) => ({ pr: l.pr, column: l.column })), [{ pr: 87, column: null }]);
 });
 
 test("Board-Abgleich: offene PR-Karte, PR-Karte schon in „Fertig“, fremdes Repo und archivierte PR-Karte bleiben unberührt", async () => {

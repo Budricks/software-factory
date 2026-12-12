@@ -633,13 +633,13 @@ async function archiveReason(cfg: Config, card: IssueCard): Promise<string | und
 
 /**
  * Ob eine PR-Karte auf „Fertig“ wandern soll: PR aus cfg.repos, Karte nicht archiviert, PR gemergt oder geschlossen,
- * Karte hat eine Spalte und steht nicht schon in „Fertig“. Karten ohne Status bleiben wie bei Issue-Karten unberührt.
+ * Karte steht nicht schon in „Fertig“. Anders als Issue-Karten wandern auch PR-Karten ohne Status (leere Spalte) nach „Fertig“.
  */
 function prCardToDone(cfg: Config, card: PrCard): boolean {
   const repo = card.repo.toLowerCase();
   if (card.archived || !cfg.repos.some((r) => r.toLowerCase() === repo)) return false;
   if (card.state !== "MERGED" && card.state !== "CLOSED") return false;
-  return !!card.column && card.column !== STATUS.done.name;
+  return card.column !== STATUS.done.name;
 }
 
 /** Vergisst den gemerkten Wartegrund eines Auftrags, damit ein Wiederauftauchen ihn neu aufs Board schreibt. */

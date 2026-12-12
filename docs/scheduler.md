@@ -174,8 +174,9 @@ wird. Karten aus anderen Repos und Entwürfe bleiben unberührt; bereits archivi
 
 **PR-Karten auf „Fertig“.** PR-Karten archiviert der Abgleich nie. Er setzt stattdessen die Spalte (Feld „Status“) einer
 PR-Karte auf **„Fertig“**, wenn alles gilt: Der PR stammt aus `repos`, die Karte ist nicht archiviert, der PR ist
-**gemergt oder geschlossen**, und die Karte hat eine Spalte, die nicht schon „Fertig“ ist. Offene PRs, Karten in „Fertig“,
-PR-Karten ohne Status, PR-Karten aus anderen Repos und archivierte PR-Karten bleiben unberührt. Labels und die
+**gemergt oder geschlossen**, und die Karte steht nicht schon in „Fertig“. Das gilt anders als bei Issue-Karten auch für
+PR-Karten **ohne Status** (Spalte „No Status“); sie stehen im Protokoll mit `column: null`. Offene PRs, Karten in „Fertig“,
+PR-Karten aus anderen Repos und archivierte PR-Karten bleiben unberührt. Labels und die
 `cg`-Ausnahme gelten nur für Issue-Karten; deren Verhalten ändert sich dadurch nicht. Protokoll: `board:moved-pr`, im
 Probelauf `board:would-move-pr`, jeweils mit `repo`, `pr` (PR-Nummer), `itemId`, `column` (bisherige Spalte) und `state`
 (`MERGED` oder `CLOSED`). Fehler beim Verschieben stehen als `board:move-pr-error` im Log.
