@@ -57,19 +57,21 @@ export const TOKEN_PATTERNS = {
   pem: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:\\{1,8}[nrt]|[A-Za-z0-9+\/=\s:,]|-(?!-))*(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----)?/g,
 } as const;
 
-/** Passwortteil einer URL (`scheme://user:passwort@host`); Benutzer und Host bleiben lesbar. */
-const URL_PASSWORD = /\b([a-z][a-z0-9+.-]*:\/\/[^\s:\/@"'\\]+:)[^\s\/@"'\\]+(?=@)/gi;
+/** Passwortteil einer URL (`scheme://user:passwort@host`, auch ohne Benutzer: `redis://:passwort@host`); Benutzer und Host bleiben lesbar. */
+const URL_PASSWORD = /\b([a-z][a-z0-9+.-]*:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]+(?=@)/gi;
 
 /**
  * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
  * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
- * Zwischen Schlüssel, Trenner und Wert nur Leerzeichen/Tab, kein Zeilenumbruch. Vor und nach dem Stichwort höchstens 64 Zeichen
+ * Zwischen Schlüssel, Trenner und Wert nur Leerzeichen/Tab, kein Zeilenumbruch. Werte in Anführungszeichen dürfen Leerzeichen und Tabs
+ * enthalten (`PASSWORD="my secret phrase"`, in JSON-Zeilen auch `\\t`), enden aber spätestens am Zeilenende
+ * bzw. am nächsten Anführungszeichen oder Backslash (eindeutig, damit linear). Vor und nach dem Stichwort höchstens 64 Zeichen
  * Schlüsselname: Ohne Grenze kostete ein langer Lauf ohne Trenner (`tokentoken…`) quadratisch viel Backtracking.
  * Gruppen: 1 Schlüssel samt Trenner, 2 Anführungszeichen des Schlüssels, 3 Anführungszeichen des Werts,
  * 4 Wert in Anführungszeichen, 5 Wert ohne.
  */
 const KEYED_VALUE =
-  /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)(?:(\\?["'])([^\s"'\\]{6,})\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
+  /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)(?:(\\?["'])((?:[^"'\\\r\n]|\\t){6,})\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
 /** Werte, die keine Zugangsdaten sind: Variablenbezüge ($X, %X%, process.env.X), Versionsangaben, Pfade, URLs. */
 const NOT_SECRET = /^(?:\$|%|process\.env\.|[\^~<>=]*\d+(?:\.[\dx*]+)+(?:[-+][\w.]+)?$|\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i;
 /**

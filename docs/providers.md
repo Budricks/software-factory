@@ -79,10 +79,12 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
     - PEM-Blöcke privater Schlüssel (`-----BEGIN … PRIVATE KEY-----` bis `-----END … PRIVATE KEY-----`, auch mit `\n`-Maskierung
       in JSON; fehlt die END-Zeile, bis zum Ende des Schlüsselinhalts; der Inhalt umfasst Base64, Leerraum und Kopffelder wie
       `Proc-Type: 4,ENCRYPTED`);
-    - der Passwortteil in URLs: `postgres://user:[Zugangsdaten entfernt]@host`, Benutzer und Host bleiben lesbar;
+    - der Passwortteil in URLs: `postgres://user:[Zugangsdaten entfernt]@host`, auch ohne Benutzer
+      (`redis://:[Zugangsdaten entfernt]@host`), Benutzer und Host bleiben lesbar;
     - Werte hinter Schlüsselnamen, die `PASS`, `SECRET`, `TOKEN`, `KEY` oder `CREDENTIAL` enthalten (Groß-/Kleinschreibung egal),
       in `=`-, `:`- und JSON-Form (`PASSWORD=…`, `GH_TOKEN: …`, `"client_secret": "…"`, `aws_secret_access_key = …`), auch innerhalb
       JSON-maskierter Zeichenketten einer Protokollzeile. Der Wert muss mindestens 6 Zeichen haben und in derselben Zeile stehen.
+      In Anführungszeichen darf er Leerzeichen und Tabs enthalten (`PASSWORD="my secret phrase"`, `DB_PASSWORD='Fake Pw 123'`).
       Nicht geschwärzt werden Variablenbezüge (`$GH_TOKEN`, `${…}`, `%…%`, `process.env.…`), Versionsangaben (`^4.0.0`), Pfade
       (`/…`, `./…`, `~/…`), URLs als Wert und in Quelltext-Schreibweise (`token = getToken()`, `token: string`, `apiKey = config.apiKey`)
       reine Bezeichner. `NAME=Wert` ohne Leerzeichen (Umgebungsvariable) wird immer geschwärzt. Nicht geschwärzt werden reine Zahlen
@@ -101,7 +103,10 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
     Passwort allein im Fließtext), unbekannte oder neue Anbieterformate, Werte unter 6 Zeichen hinter Schlüsselnamen, Werte nur aus
     Buchstaben in Quelltext-Schreibweise (`password: geheimwort`), rein numerische Werte ohne Anführungszeichen hinter JSON-Schlüsseln (`"password": 12345678`) oder hinter Schlüsselnamen nur
     mit `TOKEN`/`KEY` (`PIN_KEY=12345678`),
-    Schlüsselnamen über 64 Zeichen vor oder nach dem Stichwort, mehrzeilige Werte (außer PEM), Zugangsdaten in Schlüsselnamen
+    Schlüsselnamen über 64 Zeichen vor oder nach dem Stichwort, mehrzeilige Werte (außer PEM), Werte mit Leerzeichen ohne
+    Anführungszeichen (`PASSWORD=my secret phrase`: höchstens das erste Wort, ab 6 Zeichen), Werte in Anführungszeichen mit
+    eingebettetem Anführungszeichen oder Backslash (außer `\t`), Passwörter mit unkodiertem `@` in URLs (`postgres://user:p@ss@host`, ungültige URL:
+    der Teil hinter dem ersten `@` bleibt stehen), Zugangsdaten in Schlüsselnamen
     ohne `PASS`/`SECRET`/`TOKEN`/`KEY`/`CREDENTIAL` (z. B. `DB_PWD=…`, `auth=…`) und kodierte oder zerlegte Werte (base64, hex).
     Die Kopie ist deshalb zusätzlich nur für root lesbar (0600) und begrenzt aufbewahrt.
   - Begrenzt über `protocolRetention` in der Config: `maxCount` (Vorgabe 200 Kopien) und `maxAgeDays` (Vorgabe 30 Tage), beide gelten

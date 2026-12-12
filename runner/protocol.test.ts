@@ -331,3 +331,37 @@ test("Maskierte JSON-Form mit Leerzeichen \\\"GH_TOKEN\\\": \\\"…\\\" in einer
   assert.ok(!out.includes(secret), out);
   assert.equal(JSON.parse(out).content, `{"GH_TOKEN": "[Zugangsdaten entfernt]", "user": "bot"}`);
 });
+
+// ---------- Abnahme Runde 1: URL ohne Benutzer, Werte mit Leerzeichen in Anführungszeichen ----------
+const ROUND1: Format[] = [
+  fmt("Redis-URL ohne Benutzer", "FAKEredisPw99", (s) => `REDIS_URL=redis://:${s}@cache:6379`, { keep: ["redis://:", "@cache:6379"] }),
+  fmt("Postgres-URL ohne Benutzer", "FAKEpgPw12345", (s) => `psql postgres://:${s}@h/db`, { keep: ["postgres://:", "@h/db"] }),
+  fmt("PASSWORD=\"…\" mit Leerzeichen", "my FAKE secret phrase", (s) => `PASSWORD="${s}"`, { keep: ['PASSWORD="'] }),
+  fmt("export DB_PASSWORD='…' mit Leerzeichen", "Fake Pw 123", (s) => `export DB_PASSWORD='${s}'`, { keep: ["DB_PASSWORD='"] }),
+  fmt("db_secret: \"…\" mit Tab und Leerzeichen", "FAKE\tsecret value", (s) => `db_secret: "${s}"`, { keep: ['db_secret: "'] }),
+  fmt("JSON-Feld mit Leerzeichen im Wert", "FAKE example phrase", (s) => `{"apiKey": "${s}", "id": "app"}`, { keep: ['"id": "app"'] }),
+];
+
+for (const f of ROUND1) {
+  test(`Schwärzung (Abnahme) ${f.name}: roh und als Teil einer JSON-Protokollzeile`, () => {
+    const raw = redactProtocol(f.text, []);
+    assert.ok(!raw.includes(f.secret) && !/FAKE|Pw\b|phrase/.test(raw), `roh: ${raw}`);
+    assert.match(raw, /Zugangsdaten entfernt/);
+    for (const k of f.keep ?? []) assert.ok(raw.includes(k), `lesbar bleiben soll ${k}: ${raw}`);
+    const jsonLine = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: f.text }] } });
+    const out = redactProtocol(jsonLine, []);
+    const content = JSON.parse(out).message.content[0].content;
+    assert.ok(!content.includes(f.secret) && !/FAKE|phrase/.test(content), `JSON: ${out}`);
+  });
+}
+
+test("Werte in Anführungszeichen enden am Zeilenende: kein Schwärzen über Zeilen hinweg, lange Läufe ohne Schlussanführung bleiben linear", () => {
+  const text = 'PASSWORD="offen\nnaechste Zeile bleibt lesbar"';
+  assert.ok(redactProtocol(text, []).includes("naechste Zeile bleibt lesbar"));
+  for (const long of [`token: "${"a b ".repeat(250_000)}`, `token: "x `.repeat(100_000), `${"tokentoken".repeat(12)}: "${"a".repeat(1_000_000)}`]) {
+    const t0 = performance.now();
+    redactProtocol(long, []);
+    redactProtocol(JSON.stringify({ content: long }), []);
+    assert.ok(performance.now() - t0 < 1000);
+  }
+});
