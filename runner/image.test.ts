@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { projectImage, type ImageIo } from "./image.ts";
+import { DockerfileRejected, projectImage, type ImageIo } from "./image.ts";
 
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 const BASE_DF = "ARG BASE\nFROM $BASE\nRUN echo hallo\n";
@@ -176,6 +176,7 @@ async function assertRejected(content: string, reason: RegExp) {
     assert.match(e.message, /ARG BASE/);
     assert.match(e.message, /FROM \$BASE/);
     assert.match(e.message, reason);
+    assert.ok(e instanceof DockerfileRejected, "dauerhafte Ablehnung");
     return true;
   });
   assert.equal(f.builds().length, 0, "kein Bau");
@@ -280,4 +281,22 @@ test("Gültiger Text mit U+FFFD wird gebaut, ungültiges UTF-8 abgelehnt", async
   const f = fake({ ghResponse: { sha: "0123456789abcdef", encoding: "base64",
     content: Buffer.concat([Buffer.from("FROM node:20\nRUN echo "), Buffer.from([0xff, 0xfe])]).toString("base64") } });
   await assert.rejects(projectImage(cfg(), "a/b", f.io), /keine lesbare Textdatei/);
+});
+
+test("Dauerhafte Ablehnungen (zu groß, kein UTF-8) sind DockerfileRejected", async () => {
+  const big = fake({ ghResponse: { sha: "0123456789abcdef", encoding: "none", content: "", size: 2_000_000 } });
+  await assert.rejects(projectImage(cfg(), "a/b", big.io), (e: Error) => e instanceof DockerfileRejected && /zu groß/.test(e.message));
+  const binary = fake({ ghResponse: { sha: "0123456789abcdef", encoding: "base64", content: Buffer.from([0xff, 0xfe]).toString("base64") } });
+  await assert.rejects(projectImage(cfg(), "a/b", binary.io), (e: Error) => e instanceof DockerfileRejected && /keine lesbare Textdatei/.test(e.message));
+});
+
+test("Vorübergehende GitHub-Fehler (5xx, Zeitlimit, Rate-Limit) sind keine dauerhafte Ablehnung", async () => {
+  for (const error of [
+    "gh api repos/a/b/contents/.factory/Dockerfile: gh: Server Error (HTTP 502)",
+    "gh api repos/a/b/contents/.factory/Dockerfile: Zeitlimit überschritten",
+    "gh api repos/a/b/contents/.factory/Dockerfile: gh: API rate limit exceeded (HTTP 403)",
+  ]) {
+    const f = fake({ ghError: error });
+    await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => !(e instanceof DockerfileRejected) && /\.factory\/Dockerfile/.test(e.message));
+  }
 });
