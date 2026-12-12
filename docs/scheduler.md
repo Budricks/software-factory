@@ -127,23 +127,23 @@ Regeln:
   Schritte fehlen). Die vorhandenen Schritte behalten dabei ihre IDs, gesetzte Werte auf den Items bleiben also stehen;
   nur ihre Farbe wird auf Grau und ihre Beschreibung auf leer gesetzt.
 
-## Board aufräumen: Karten archivieren
+## Board aufräumen: Karten archivieren, PR-Karten auf „Fertig“
 
 Der Runner gleicht das Board (falls `project` konfiguriert ist) beim Start und danach **höchstens einmal je Stunde** ab,
 nicht in jedem Durchlauf. Was dabei passiert, steuert der Schalter `project.archive` in der Config:
 
 | Stellung            | Wirkung |
 |---------------------|---------|
-| `off`               | Kein Abgleich. Der Runner liest das Board dafür nicht. |
-| `dry-run` (Vorgabe) | Probelauf: Der Runner liest das Board und protokolliert je betroffener Karte `board:would-archive`. Er archiviert nichts. Fehlt der Schalter oder hat er einen unbekannten Wert, gilt `dry-run`. |
-| `on`                | Der Runner archiviert die betroffenen Karten, höchstens **10 je Abgleich**. |
+| `off`               | Kein Abgleich. Der Runner liest das Board dafür nicht, archiviert nichts und verschiebt keine PR-Karte. |
+| `dry-run` (Vorgabe) | Probelauf: Der Runner liest das Board und protokolliert je betroffener Issue-Karte `board:would-archive` und je betroffener PR-Karte `board:would-move-pr`. Er archiviert und verschiebt nichts. Fehlt der Schalter oder hat er einen unbekannten Wert, gilt `dry-run`. |
+| `on`                | Der Runner archiviert die betroffenen Issue-Karten und setzt betroffene PR-Karten auf „Fertig“, zusammen höchstens **10 Änderungen je Abgleich**. |
 
 ```json
 { "project": { "owner": "DEIN-GITHUB-NAME", "number": 1, "archive": "dry-run" } }
 ```
 
 Die Config wird in jedem Durchlauf neu gelesen; eine Änderung wirkt ohne Neustart beim nächsten fälligen Abgleich.
-Empfohlen: erst im Probelauf die `board:would-archive`-Einträge prüfen, dann auf `on` stellen.
+Empfohlen: erst im Probelauf die `board:would-archive`- und `board:would-move-pr`-Einträge prüfen, dann auf `on` stellen.
 
 **Auswahlregel.** Der Runner fasst nur Karten an, die **die Factory selbst geführt hat**. Eine Karte kommt nur in Frage,
 wenn alles gilt:
@@ -169,15 +169,24 @@ Code-Guardian-Sitzungen: Sie stehen ohne Label `factory` auf dem Board, ihre Spa
 wie die übrigen ohne Rücksicht auf Groß-/Kleinschreibung erkannt (`cg`, `CG`). **Geschlossene** `cg`-Tickets laufen
 weiter durch die Regel für geschlossene Tickets und werden archiviert. `cg` startet keinen Lauf; das tut nur `factory`.
 
-Archiviert statt in eine Endspalte verschoben, weil so keine Spalte und kein Feld des Boards geändert wird.
-Karten aus anderen Repos, Entwürfe und PR-Karten bleiben unberührt; bereits archivierte Karten fasst der Runner nicht an.
+Issue-Karten werden archiviert statt in eine Endspalte verschoben, weil so keine Spalte und kein Feld des Boards geändert
+wird. Karten aus anderen Repos und Entwürfe bleiben unberührt; bereits archivierte Karten fasst der Runner nicht an.
 
-- **Keine Nebenwirkung.** Der Abgleich schreibt keinen Kommentar, ändert kein Label und keine Spalte, startet keinen Job
-  und zählt nie als Antwort oder Anstoß.
-- **Obergrenze.** Höchstens 10 Archivierungen je Abgleich. Ist sie erreicht, steht `board:archive-limit` im Log; die
+**PR-Karten auf „Fertig“.** PR-Karten archiviert der Abgleich nie. Er setzt stattdessen die Spalte (Feld „Status“) einer
+PR-Karte auf **„Fertig“**, wenn alles gilt: Der PR stammt aus `repos`, die Karte ist nicht archiviert, der PR ist
+**gemergt oder geschlossen**, und die Karte hat eine Spalte, die nicht schon „Fertig“ ist. Offene PRs, Karten in „Fertig“,
+PR-Karten ohne Status, PR-Karten aus anderen Repos und archivierte PR-Karten bleiben unberührt. Labels und die
+`cg`-Ausnahme gelten nur für Issue-Karten; deren Verhalten ändert sich dadurch nicht. Protokoll: `board:moved-pr`, im
+Probelauf `board:would-move-pr`, jeweils mit `repo`, `pr` (PR-Nummer), `itemId`, `column` (bisherige Spalte) und `state`
+(`MERGED` oder `CLOSED`). Fehler beim Verschieben stehen als `board:move-pr-error` im Log.
+
+- **Keine Nebenwirkung.** Der Abgleich schreibt keinen Kommentar, ändert kein Label, keine Spalte einer Issue-Karte und
+  nichts an Issues oder PRs, startet keinen Job und zählt nie als Antwort oder Anstoß. Die einzige Spaltenänderung ist das
+  Verschieben erledigter PR-Karten auf „Fertig“.
+- **Obergrenze.** Höchstens 10 Änderungen (Archivieren und PR-Karten verschieben zusammen) je Abgleich. Ist sie erreicht, steht `board:archive-limit` im Log; die
   übrigen Karten folgen im nächsten Abgleich (eine Stunde später). Der Probelauf protokolliert alle betroffenen Karten.
 - **Drosselung.** Meldet GitHub ein Rate-Limit oder eine Drosselung (auch sekundär), bricht der Abgleich sofort ab
-  (`board:archive-error` mit `throttled: true`). Der nächste Versuch folgt im nächsten Abgleich.
+  (`board:archive-error` bzw. `board:move-pr-error` mit `throttled: true`). Der nächste Versuch folgt im nächsten Abgleich.
 - **Protokoll.** Je archivierter Karte `board:archived`, im Probelauf `board:would-archive`, jeweils mit `repo`, `issue`,
   `itemId` (Item-ID der Karte, für die Wiederherstellung), `column` (letzte Spalte) und `reason`.
   Fehler (Board nicht lesbar, Archivieren abgelehnt) stehen als `board:archive-error` im Log; der Durchlauf läuft weiter,

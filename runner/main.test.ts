@@ -2668,7 +2668,7 @@ test("#55 ungültiger Wert im Job: keine Grenze an Claude, Warnung im Protokoll"
 /** Karte auf dem simulierten Board. Ohne `type`: Issue. `column`: Spalte (Status-Feld). */
 type BoardCard = {
   id: string; type?: "ISSUE" | "PULL_REQUEST" | "DRAFT_ISSUE"; archived?: boolean; column?: string;
-  repo?: string; number?: number; state?: "OPEN" | "CLOSED"; labels?: string[]; subIssue?: boolean;
+  repo?: string; number?: number; state?: "OPEN" | "CLOSED" | "MERGED"; labels?: string[]; subIssue?: boolean;
 };
 function boardItemsPage(cards: BoardCard[], endCursor: string | null = null) {
   return { out: JSON.stringify({ data: { node: { items: {
@@ -2676,7 +2676,8 @@ function boardItemsPage(cards: BoardCard[], endCursor: string | null = null) {
       id: k.id, type: k.type ?? "ISSUE", isArchived: !!k.archived,
       fieldValueByName: k.column ? { name: k.column } : null,
       content: (k.type ?? "ISSUE") === "DRAFT_ISSUE" ? { title: "Entwurf" } : {
-        number: k.number, state: k.state ?? "OPEN", url: issueUrl(k.repo!, k.number!), parent: k.subIssue ? { id: "PARENT" } : null,
+        number: k.number, ...(k.type === "PULL_REQUEST" ? { prState: k.state ?? "OPEN", merged: k.state === "MERGED" } : { state: k.state ?? "OPEN" }),
+        url: k.type === "PULL_REQUEST" ? `https://github.com/${k.repo}/pull/${k.number}` : issueUrl(k.repo!, k.number!), parent: k.subIssue ? { id: "PARENT" } : null,
         repository: { nameWithOwner: k.repo },
         labels: { totalCount: (k.labels ?? []).length, nodes: (k.labels ?? []).map((name) => ({ name })) },
       },
@@ -2939,6 +2940,69 @@ test("Board-Abgleich: geschlossenes Ticket mit cg wird weiter archiviert („Iss
   const r = await b.run();
   assert.deepEqual(r.logs.filter((l) => l.event === "board:would-archive").map((l) => ({ issue: l.issue, reason: l.reason })),
     [{ issue: 146, reason: "Issue geschlossen" }]);
+});
+
+// ---------- Board-Abgleich: PR-Karten gemergter/geschlossener PRs auf „Fertig“ (#80) ----------
+
+/** Spalten-Wechsel per item-edit: [Item-ID, gesetzte Option] */
+const movedItems = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "project" && x.cmd[2] === "item-edit")
+  .map((x) => [x.cmd[x.cmd.indexOf("--id") + 1], x.cmd[x.cmd.indexOf("--single-select-option-id") + 1]]);
+
+test("Board-Abgleich: PR-Karte MERGED außerhalb „Fertig“ wird im Modus on auf „Fertig“ gesetzt, nie archiviert", async () => {
+  await freshBoard();
+  const b = boardWorld([{ id: "P1", type: "PULL_REQUEST", repo: "a/b", number: 81, state: "MERGED", column: "Review" }]);
+  const r = await b.run();
+  assert.deepEqual(movedItems(calls), [["P1", "S:Fertig"]]);
+  assert.deepEqual(archivedIds(calls), []);
+  assert.deepEqual(writes(calls).length, 1, "nur die Spalte wird gesetzt");
+  const log = r.logs.find((l) => l.event === "board:moved-pr");
+  assert.deepEqual({ repo: log.repo, pr: log.pr, itemId: log.itemId, column: log.column }, { repo: "a/b", pr: 81, itemId: "P1", column: "Review" });
+});
+
+test("Board-Abgleich: PR-Karte CLOSED (nicht gemergt) außerhalb „Fertig“ wird auf „Fertig“ gesetzt", async () => {
+  await freshBoard();
+  const b = boardWorld([{ id: "P2", type: "PULL_REQUEST", repo: "a/b", number: 82, state: "CLOSED", column: "In Arbeit" }]);
+  const r = await b.run();
+  assert.deepEqual(movedItems(calls), [["P2", "S:Fertig"]]);
+  assert.deepEqual(archivedIds(calls), []);
+  assert.ok(r.logs.some((l) => l.event === "board:moved-pr" && l.pr === 82));
+});
+
+test("Board-Abgleich: offene PR-Karte, PR-Karte schon in „Fertig“, fremdes Repo und archivierte PR-Karte bleiben unberührt", async () => {
+  await freshBoard();
+  const b = boardWorld([
+    { id: "P3", type: "PULL_REQUEST", repo: "a/b", number: 83, state: "OPEN", column: "Review" },
+    { id: "P4", type: "PULL_REQUEST", repo: "a/b", number: 84, state: "MERGED", column: "Fertig" },
+    { id: "P5", type: "PULL_REQUEST", repo: "x/y", number: 85, state: "MERGED", column: "Review" },
+    { id: "P6", type: "PULL_REQUEST", repo: "a/b", number: 86, state: "CLOSED", column: "Review", archived: true },
+  ]);
+  const r = await b.run();
+  assert.deepEqual(writes(calls), []);
+  assert.ok(!r.logs.some((l) => /^board:(would-)?move/.test(String(l.event))));
+});
+
+test("Board-Abgleich: PR-Karten im Probelauf nur board:would-move-pr, im Modus off nichts", async () => {
+  const cards = (): BoardCard[] => [
+    { id: "P1", type: "PULL_REQUEST", repo: "a/b", number: 81, state: "MERGED", column: "Review" },
+    { id: "P2", type: "PULL_REQUEST", repo: "a/b", number: 82, state: "CLOSED", column: "In Arbeit" },
+    { id: "P3", type: "PULL_REQUEST", repo: "a/b", number: 83, state: "OPEN", column: "Review" },
+  ];
+  for (const archive of [null, "dry-run"] as const) {
+    await freshBoard();
+    const r = await boardWorld(cards(), { archive }).run();
+    assert.deepEqual(writes(calls), [], `${archive}: keine Mutation`);
+    assert.ok(!r.logs.some((l) => l.event === "board:moved-pr"));
+    assert.deepEqual(r.logs.filter((l) => l.event === "board:would-move-pr").map((l) => ({ repo: l.repo, pr: l.pr, itemId: l.itemId, column: l.column })), [
+      { repo: "a/b", pr: 81, itemId: "P1", column: "Review" },
+      { repo: "a/b", pr: 82, itemId: "P2", column: "In Arbeit" },
+    ], String(archive));
+  }
+  await freshBoard();
+  const off = boardWorld(cards(), { archive: "off" });
+  const r = await off.run();
+  assert.equal(off.lists.length, 0);
+  assert.deepEqual(writes(calls), []);
+  assert.ok(!r.logs.some((l) => /^board:(would-)?move/.test(String(l.event))));
 });
 
 test("Board-Abgleich: „off“ liest das Board für den Abgleich nicht", async () => {
