@@ -84,7 +84,10 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
     - Werte hinter Schlüsselnamen, die `PASS`, `SECRET`, `TOKEN`, `KEY` oder `CREDENTIAL` enthalten (Groß-/Kleinschreibung egal),
       in `=`-, `:`- und JSON-Form (`PASSWORD=…`, `GH_TOKEN: …`, `"client_secret": "…"`, `aws_secret_access_key = …`), auch innerhalb
       JSON-maskierter Zeichenketten einer Protokollzeile. Der Wert muss mindestens 6 Zeichen haben und in derselben Zeile stehen.
-      In Anführungszeichen darf er Leerzeichen und Tabs enthalten (`PASSWORD="my secret phrase"`, `DB_PASSWORD='Fake Pw 123'`).
+      In Anführungszeichen darf er Leerzeichen und Tabs enthalten (`PASSWORD="my secret phrase"`, `DB_PASSWORD='Fake Pw 123'`),
+      wenn der Schlüsselname auf das Stichwort endet (`DB_PASSWORD`, `apiKey`, `passphrase`; nicht `tokenMessage`, `passwordHint`)
+      und der Wert nicht mit Leerraum beginnt oder endet. Hinweistexte hinter solchen Namen (`password: "Please enter a password"`)
+      werden dadurch ebenfalls geschwärzt.
       Nicht geschwärzt werden Variablenbezüge (`$GH_TOKEN`, `${…}`, `%…%`, `process.env.…`), Versionsangaben (`^4.0.0`), Pfade
       (`/…`, `./…`, `~/…`), URLs als Wert und in Quelltext-Schreibweise (`token = getToken()`, `token: string`, `apiKey = config.apiKey`)
       reine Bezeichner. `NAME=Wert` ohne Leerzeichen (Umgebungsvariable) wird immer geschwärzt. Nicht geschwärzt werden reine Zahlen
@@ -105,7 +108,8 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
     mit `TOKEN`/`KEY` (`PIN_KEY=12345678`),
     Schlüsselnamen über 64 Zeichen vor oder nach dem Stichwort, mehrzeilige Werte (außer PEM), Werte mit Leerzeichen ohne
     Anführungszeichen (`PASSWORD=my secret phrase`: höchstens das erste Wort, ab 6 Zeichen), Werte in Anführungszeichen mit
-    eingebettetem Anführungszeichen oder Backslash (außer `\t`), Passwörter mit unkodiertem `@` in URLs (`postgres://user:p@ss@host`, ungültige URL:
+    eingebettetem Anführungszeichen oder Backslash (außer `\t`), Werte mit Leerzeichen hinter Namen, die nicht auf das Stichwort
+    enden (`passwordHint: "…"`) oder in Quelltext direkt vor weiterem Code (`"a b c"+x`), Passwörter mit unkodiertem `@` in URLs (`postgres://user:p@ss@host`, ungültige URL:
     der Teil hinter dem ersten `@` bleibt stehen), Zugangsdaten in Schlüsselnamen
     ohne `PASS`/`SECRET`/`TOKEN`/`KEY`/`CREDENTIAL` (z. B. `DB_PWD=…`, `auth=…`) und kodierte oder zerlegte Werte (base64, hex).
     Die Kopie ist deshalb zusätzlich nur für root lesbar (0600) und begrenzt aufbewahrt.

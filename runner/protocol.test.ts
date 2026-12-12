@@ -333,7 +333,7 @@ test("Maskierte JSON-Form mit Leerzeichen \\\"GH_TOKEN\\\": \\\"…\\\" in einer
 });
 
 // ---------- Abnahme Runde 1: URL ohne Benutzer, Werte mit Leerzeichen in Anführungszeichen ----------
-const ROUND1: Format[] = [
+const QUOTED_AND_USERLESS: Format[] = [
   fmt("Redis-URL ohne Benutzer", "FAKEredisPw99", (s) => `REDIS_URL=redis://:${s}@cache:6379`, { keep: ["redis://:", "@cache:6379"] }),
   fmt("Postgres-URL ohne Benutzer", "FAKEpgPw12345", (s) => `psql postgres://:${s}@h/db`, { keep: ["postgres://:", "@h/db"] }),
   fmt("PASSWORD=\"…\" mit Leerzeichen", "my FAKE secret phrase", (s) => `PASSWORD="${s}"`, { keep: ['PASSWORD="'] }),
@@ -342,7 +342,7 @@ const ROUND1: Format[] = [
   fmt("JSON-Feld mit Leerzeichen im Wert", "FAKE example phrase", (s) => `{"apiKey": "${s}", "id": "app"}`, { keep: ['"id": "app"'] }),
 ];
 
-for (const f of ROUND1) {
+for (const f of QUOTED_AND_USERLESS) {
   test(`Schwärzung (Abnahme) ${f.name}: roh und als Teil einer JSON-Protokollzeile`, () => {
     const raw = redactProtocol(f.text, []);
     assert.ok(!raw.includes(f.secret) && !/FAKE|Pw\b|phrase/.test(raw), `roh: ${raw}`);
@@ -364,4 +364,29 @@ test("Werte in Anführungszeichen enden am Zeilenende: kein Schwärzen über Zei
     redactProtocol(JSON.stringify({ content: long }), []);
     assert.ok(performance.now() - t0 < 1000);
   }
+});
+
+test("Werte mit Leerzeichen: Quelltext und Hinweistexte bleiben stehen, kein Schwärzen über zwei Zeichenketten hinweg", () => {
+  const harmless = [
+    'console.log("token: ", value, "more text here")',
+    "x='token: ' + y + ' end of text'",
+    'const tokenMessage = "Please enter your token";',
+    'passwordHint: "Mindestens acht Zeichen"',
+    'keyboard: "German layout"',
+    '"keyId": "my key id"',
+    'password: "  /etc/passwd "',
+  ];
+  for (const h of harmless) {
+    assert.equal(redactProtocol(h, []), h);
+    const l = JSON.stringify({ content: h });
+    assert.equal(redactProtocol(l, []), l);
+  }
+});
+
+test("URL-Muster bleibt linear: langer Lauf aus Schema-Zeichen ohne :// dauert unter 1 s", () => {
+  const text = "a-".repeat(200_000);
+  const t0 = performance.now();
+  redactProtocol(text, []);
+  redactProtocol(JSON.stringify({ content: text }), []);
+  assert.ok(performance.now() - t0 < 1000, `${Math.round(performance.now() - t0)} ms`);
 });

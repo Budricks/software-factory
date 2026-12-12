@@ -57,21 +57,26 @@ export const TOKEN_PATTERNS = {
   pem: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:\\{1,8}[nrt]|[A-Za-z0-9+\/=\s:,]|-(?!-))*(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----)?/g,
 } as const;
 
-/** Passwortteil einer URL (`scheme://user:passwort@host`, auch ohne Benutzer: `redis://:passwort@host`); Benutzer und Host bleiben lesbar. */
-const URL_PASSWORD = /\b([a-z][a-z0-9+.-]*:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]+(?=@)/gi;
+/**
+ * Passwortteil einer URL (`scheme://user:passwort@host`, auch ohne Benutzer: `redis://:passwort@host`); Benutzer und Host bleiben
+ * lesbar. Das Schema ist auf 32 Zeichen begrenzt: Ohne Grenze kostete ein langer Lauf wie `a-a-a-…` quadratisch viel Backtracking.
+ */
+const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]+(?=@)/gi;
 
 /**
  * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
  * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
  * Zwischen Schlüssel, Trenner und Wert nur Leerzeichen/Tab, kein Zeilenumbruch. Werte in Anführungszeichen dürfen Leerzeichen und Tabs
  * enthalten (`PASSWORD="my secret phrase"`, in JSON-Zeilen auch `\\t`), enden aber spätestens am Zeilenende
- * bzw. am nächsten Anführungszeichen oder Backslash (eindeutig, damit linear). Vor und nach dem Stichwort höchstens 64 Zeichen
- * Schlüsselname: Ohne Grenze kostete ein langer Lauf ohne Trenner (`tokentoken…`) quadratisch viel Backtracking.
+ * bzw. am nächsten Anführungszeichen oder Backslash (eindeutig, damit linear). Gegen Fehltreffer im Quelltext beginnt und endet ein
+ * solcher Wert ohne Leerraum, beginnt nicht mit `,` `+` `)` und hinter dem schließenden Anführungszeichen folgt Leerraum, Satzzeichen
+ * oder das Ende (sonst träfe `"token: ", value, "…"` die Strecke zwischen zwei Zeichenketten); siehe auch `SPACED_VALUE_KEY`.
+ * Vor und nach dem Stichwort höchstens 64 Zeichen Schlüsselname: Ohne Grenze kostete ein langer Lauf ohne Trenner (`tokentoken…`) quadratisch viel Backtracking.
  * Gruppen: 1 Schlüssel samt Trenner, 2 Anführungszeichen des Schlüssels, 3 Anführungszeichen des Werts,
  * 4 Wert in Anführungszeichen, 5 Wert ohne.
  */
 const KEYED_VALUE =
-  /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)(?:(\\?["'])((?:[^"'\\\r\n]|\\t){6,})\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
+  /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)(?:(\\?["'])([^\s"'\\]{6,}(?=\3)|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=\3(?:[\s,;)}\]"\\]|$)))\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
 /** Werte, die keine Zugangsdaten sind: Variablenbezüge ($X, %X%, process.env.X), Versionsangaben, Pfade, URLs. */
 const NOT_SECRET = /^(?:\$|%|process\.env\.|[\^~<>=]*\d+(?:\.[\dx*]+)+(?:[-+][\w.]+)?$|\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i;
 /**
@@ -83,9 +88,16 @@ const JSON_LITERAL = /^(?:-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|true|false|null)$/i;
 /** Bezeichner oder Zugriffskette im Quelltext (`getToken`, `string`, `config.apiKey`), kein Zugangswert. */
 const IDENTIFIER = /^[A-Za-z_$]+$|^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
 
+/**
+ * Werte mit Leerzeichen werden nur hinter Schlüsseln geschwärzt, die auf das Stichwort enden (`DB_PASSWORD`, `apiKey`, `client_secret`,
+ * `passphrase`), nicht hinter Namen wie `tokenMessage`, `passwordHint` oder `keyboard`: Dort stehen meist Hinweistexte.
+ */
+const SPACED_VALUE_KEY = /(?:pass(?:word|wd|phrase)?|secret|token|key|credential)s?\\?["']?[ \t]*[:=][ \t]*$/i;
+
 function keyedValue(m: string, key: string, _q: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) {
   const value = quoted ?? bare ?? "";
   if (NOT_SECRET.test(value)) return m;
+  if (quoted !== undefined && /\s|\\t/.test(quoted) && !SPACED_VALUE_KEY.test(key)) return m;
   // Ausnahme: Ohne Anführungszeichen am Schlüssel (`PASSWORD=12345678`, `db_pass: 98765432`) ist eine Zahl hinter einem
   // Passwort-, Secret- oder Credential-Namen ein Zugangswert und wird geschwärzt (keine JSON-Zeile, die ungültig würde).
   if (bare !== undefined && JSON_LITERAL.test(bare) && (_q !== "" || !/pass|secret|credential/i.test(key))) return m;
