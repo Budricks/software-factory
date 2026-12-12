@@ -29,7 +29,7 @@ export function protocolRetention(cfg?: { maxCount?: number; maxAgeDays?: number
 /** Platzhalter für geschwärzte Zugangsdaten (Protokollkopien und öffentliche Texte, siehe `redact` in main.ts). */
 export const MASK = "[Zugangsdaten entfernt]";
 
-/** Gemeinsame Token-Muster der Schwärzung (Protokollkopien und `redact` in main.ts). */
+/** Gemeinsame Token-Muster der Schwärzung (Protokollkopien und `redact` in main.ts). Ersatz jeweils durch MASK. */
 export const TOKEN_PATTERNS = {
   /** Anthropic-Schlüssel und -Token */
   anthropic: /sk-ant-[A-Za-z0-9_-]+/g,
@@ -37,12 +37,65 @@ export const TOKEN_PATTERNS = {
   github: /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
   /** OpenAI-Schlüssel (sk-…, sk-proj-…, sk-svcacct-…) */
   openai: /\bsk-[A-Za-z0-9_-]{8,}/g,
+  /** Stripe: geheime und eingeschränkte Schlüssel (sk_live_, sk_test_, rk_live_, rk_test_) */
+  stripe: /\b[sr]k_(?:live|test)_[A-Za-z0-9]{8,}/g,
+  /** AWS-Zugangsschlüssel-ID (dauerhaft AKIA…, temporär ASIA…) */
+  awsKeyId: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  /** Slack-Token (xoxa-, xoxb-, xoxp-, xoxr-, xoxs-) */
+  slack: /\bxox[abprs]-[A-Za-z0-9-]{8,}/g,
+  /** Slack-Webhook-URL (der Pfad ist der Zugang) */
+  slackWebhook: /https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9_\/-]+/g,
+  /** Google-API-Schlüssel */
+  google: /\bAIza[0-9A-Za-z_-]{35}/g,
+  /** JWT: drei base64url-Teile, der erste beginnt mit eyJ (Kopf `{"…`) */
+  jwt: /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}/g,
+  /** Privater Schlüssel im PEM-Format, auch mit \n-Maskierung (JSON); ohne END-Zeile bis zum Ende des Schlüsselinhalts */
+  pem: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\\[nr]|[A-Za-z0-9+\/=\s])*)/g,
 } as const;
+
+/** Passwortteil einer URL (`scheme://user:passwort@host`); Benutzer und Host bleiben lesbar. */
+const URL_PASSWORD = /\b([a-z][a-z0-9+.-]*:\/\/[^\s:\/@"'\\]+:)[^\s\/@"'\\]+(?=@)/gi;
+
+/**
+ * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
+ * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
+ * Zwischen Schlüssel, Trenner und Wert nur Leerzeichen/Tab, kein Zeilenumbruch.
+ * Gruppen: 1 Schlüssel samt Trenner, 2 Anführungszeichen des Schlüssels, 3 Anführungszeichen des Werts,
+ * 4 Wert in Anführungszeichen, 5 Wert ohne.
+ */
+const KEYED_VALUE =
+  /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]*(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]*\2[ \t]*[:=][ \t]*)(?:(\\?["'])([^\s"'\\]{6,})\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
+/** Werte, die keine Zugangsdaten sind: Variablenbezüge ($X, %X%, process.env.X), Versionsangaben, Pfade, URLs. */
+const NOT_SECRET = /^(?:\$|%|process\.env\.|[\^~<>=]*\d+(?:\.[\dx*]+)+(?:[-+][\w.]+)?$|\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i;
+
+/** Bezeichner oder Zugriffskette im Quelltext (`getToken`, `string`, `config.apiKey`), kein Zugangswert. */
+const IDENTIFIER = /^[A-Za-z_$]+$|^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
+
+function keyedValue(m: string, key: string, _q: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) {
+  const value = quoted ?? bare ?? "";
+  if (NOT_SECRET.test(value)) return m;
+  // Ohne Anführungszeichen in Quelltext-Schreibweise (`token = getToken`, `token: string`) bleiben Bezeichner stehen;
+  // eine Zuweisung ohne Leerzeichen (`NAME=Wert`, Umgebungsvariable) wird immer geschwärzt.
+  if (bare !== undefined && !/\S=$/.test(key) && IDENTIFIER.test(bare)) return m;
+  if (bare !== undefined && /^[A-Za-z_][\w.-]*[:=]$/.test(bare)) return m; // leerer Wert, danach beginnt der nächste Schlüssel
+  return quote ? `${key}${quote}${MASK}${quote}` : key + MASK;
+}
+
+/**
+ * Gemeinsame Musterregeln ohne Kenntnis der Werte: Anbieterformate, JWT, PEM, Passwortteil von URLs und Werte hinter
+ * Schlüsselnamen. Ersetzt nur innerhalb von Zeichenketten-Inhalten, JSON-Zeilen bleiben gültig. Genutzt von `redactProtocol`
+ * und `redact` (main.ts).
+ */
+export function redactPatterns(text: string): string {
+  let out = text;
+  for (const re of Object.values(TOKEN_PATTERNS)) out = out.replace(re, MASK);
+  return out.replace(URL_PASSWORD, `$1${MASK}`).replace(KEYED_VALUE, keyedValue);
+}
 
 /** Zuweisungen bekannter Zugangsvariablen (NAME=Wert); `value` ist das Muster für den Wert. Ersatz: `$1=[entfernt]`. */
 export const secretAssignment = (value: string): RegExp =>
   new RegExp(`(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=${value}`, "g");
-const PROTOCOL_ASSIGNMENT = secretAssignment(String.raw`[^\s"\\]+`);
+const PROTOCOL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])[^\s"\\]+`);
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Formen, in denen ein Zugangswert in einer JSON-Zeilen-Datei stehen kann: roh, JSON-maskiert, mit \u-Maskierung. */
@@ -53,7 +106,8 @@ function forms(value: string): string[] {
 }
 
 /**
- * Schwärzt bekannte Zugangswerte (in allen Formen aus `forms`) und typische Token-Muster.
+ * Schwärzt bekannte Zugangswerte (in allen Formen aus `forms`), die gemeinsamen Muster (`redactPatterns`),
+ * bekannte `NAME=Wert`-Zuweisungen und `Bearer …`/`token …`.
  * Ersetzt wird nur innerhalb von Zeichenketten-Inhalten, damit JSON-Zeilen gültig bleiben.
  */
 export function redactProtocol(text: string, secrets: string[]): string {
@@ -61,11 +115,7 @@ export function redactProtocol(text: string, secrets: string[]): string {
     .sort((a, b) => b.length - a.length);
   let out = text;
   if (values.length) out = out.replace(new RegExp(values.map(escapeRe).join("|"), "g"), MASK);
-  return out
-    .replace(TOKEN_PATTERNS.anthropic, MASK)
-    .replace(TOKEN_PATTERNS.github, MASK)
-    .replace(TOKEN_PATTERNS.openai, MASK)
-    .replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]")
+  return redactPatterns(out.replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]"))
     .replace(/\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi, `$1 ${MASK}`);
 }
 
