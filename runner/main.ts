@@ -935,6 +935,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     provider: provider.id, requestedModel, reportedModel: result.reportedModel,
     job: `${c.repo}#${c.issue}`, runId: `${c.name}@${c.startedAt}`,
     usage: result.usage, usageComplete: result.usage !== null && result.usageComplete !== false,
+    // false: costUsd ist nur eine Untergrenze (#89) bzw. unbekannt
+    costComplete: result.costUsd !== null && result.costComplete !== false,
     costEstimateUsd: estimate?.costEstimateUsd ?? null,
     ...(estimate ? { priceModel: estimate.priceModel, priceSource: estimate.priceSource, priceDate: estimate.priceDate } : {}),
     ...(result.errorKind ? { errorKind: result.errorKind } : {}),

@@ -296,6 +296,7 @@ Jeder Lauf weist in der Metrikzeile (`metrics.jsonl`) und in der Runs-Datei (`ru
 | `job`, `runId` | Auftrag (`<repo>#<issue>`) und Lauf (`<container>@<Startzeit>`) |
 | `usage` | normalisierter Verbrauch (unten) oder `null` |
 | `costUsd` | **vom Anbieter gemeldeter** Betrag (nur Claude: `total_cost_usd`, bei Abo-Login ein API-Preis-Gegenwert) |
+| `costComplete` | `false`: `costUsd` ist nur eine **Untergrenze** oder unbekannt (siehe „Kosten als Untergrenze“ unten), sonst `true` |
 | `costEstimateUsd` | **Schätzung** aus der Preistabelle des Betreibers, sonst `null`; dazu `priceModel`, `priceSource`, `priceDate` |
 
 Bisherige Felder (`turns`, `costUsd`, `model`, …) bleiben erhalten. `model` ist das Modell, mit dem der Lauf gestartet wurde; bei Claude ist das
@@ -338,7 +339,8 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   dem höchsten `total_cost_usd` (#87), die Tokens aus deren `modelUsage`, summiert über alle Modelle (Eingabe = `inputTokens` + `cacheReadInputTokens` + `cacheCreationInputTokens`), nie aus
   `usage` (nur die letzte Runde; Befund hausverwaltung#276: 6.583 statt 12.721 Ausgabe-Tokens). Der Entrypoint behandelt den Aufruf als
   einen Schritt `aufruf` (`run_step`) und schreibt dieselbe Gesamtzeile wie im Bau (Funktion `write_total`); die Regeln stehen also nur
-  dort, und der Runner liest nur diese kompakte letzte Zeile (er liest `claude.jsonl` nur als Tail von 500 KB). Liefert der Aufruf keine
+  dort, und der Runner liest nur diese kompakte letzte Zeile (er liest `claude.jsonl` nur als Tail von 500 KB; Ausnahme: fehlende
+  Gesamtzeile, siehe Zeitlimit-Abbruch). Liefert der Aufruf keine
   Ergebniszeile, entsteht keine Gesamtzeile: Kosten und Verbrauch bleiben unbekannt (`null`), nicht 0. Ebenso bleiben fehlende
   `total_cost_usd` bzw. `num_turns` in der Gesamtzeile eines Einzelaufrufs `null` (Aufruf `write_total aufruf`).
   Ist die letzte Zeile eine gewöhnliche Ergebniszeile (z. B. Verbesserungs-Lauf `image/improve.sh`, ältere Images), wendet der Runner
@@ -353,6 +355,21 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   `usageGaps` nennt den Schritt mit `unreadableLines`, z. B. `[{"step": "implement-spec", "missing": ["unreadableLines"]}]`;
   `usageComplete` ist dann `false`. Ohne unlesbare Zeilen bleiben Schritt- und Gesamtzeile unverändert. Der Runner nimmt die letzte
   lesbare Zeile von `claude.jsonl`; stehen dahinter unlesbare Zeilen, ergänzt er die Lücke `{"step": "protokoll", "missing": ["unreadableLines"]}`.
+
+- **Kosten als Untergrenze** (#89): `costComplete` steht im Laufbericht (`runs/*.json`) und in `metrics.jsonl`. Es ist `false`, sobald
+  ein Schritt keine Kosten geliefert hat (keine Ergebniszeile oder kein `total_cost_usd`; im Bau zählt er dann als 0 USD), unlesbare
+  Zeilen übersprungen wurden, die Gesamtzeile fehlt oder `costUsd` unbekannt ist (`null`, z. B. immer bei OpenAI). Dann ist `costUsd`
+  nur die Summe der bekannten Schritte. Die Gesamtzeile trägt dazu selbst `costComplete` (`write_total`); bei älteren Gesamtzeilen ohne
+  das Feld leitet der Runner es aus `usageGaps` ab (`result` oder `unreadableLines` → `false`).
+- **Zeitlimit-Abbruch** (#89): Stoppt der Runner den Container wegen `jobTimeoutMinutes` (Exit-Code 137), schreibt der Entrypoint keine
+  Gesamtzeile mehr. Der Runner summiert dann die vorhandenen Schrittzeilen (`factory-step`) selbst, nach denselben Regeln wie die
+  Gesamtzeile (je Schritt der von `run_step` gewählte höchste Wert, Tokens aus `modelUsage`), und meldet Kosten und Tokens als
+  Untergrenze: `costComplete: false`, `usageComplete: false`. Der angefangene Schritt (Zeilen hinter der letzten Schrittzeile) steht als
+  Lücke `{"step": "abgebrochen", "missing": ["result"]}` in `usageGaps`; hat er schon eine Ergebniszeile, zählen deren Kosten mit
+  (höchster Wert). Dafür liest der Runner die ganze `claude.jsonl` (höchstens 256 MB; ist die Datei größer, fehlen frühere Schrittzeilen
+  und `usageGaps` nennt zusätzlich `protokoll`), denn das 500-KB-Ende reicht nach langen Schritten nicht bis zur ersten Schrittzeile.
+  Dasselbe gilt für jeden anderen Lauf ohne Gesamtzeile, der Schrittzeilen hat (z. B. Absturz des Entrypoints). Ohne gemeldeten
+  Betrag bleibt `costUsd` `null` (Einzelaufruf ohne Ergebniszeile). Auswertung des Zeitlimits selbst (Fehlschlag, Kommentar) unverändert.
 
 **Dauer.** Der Laufbericht (`runs/*.json`) trennt zwei Werte: `cliDurationMs` ist die vom Anbieter gemeldete Laufzeit (bei Claude
 `duration_ms`, im Pocock-Bau die Summe über die Schritte; ohne Container-Start, Setup und Wartezeit zwischen den Schritten),

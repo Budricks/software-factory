@@ -300,7 +300,8 @@ run_step() {
 # null, sobald ein Schritt keine Dauer meldet.
 # Ein Abbruch wegen der Kostengrenze (#55) ist kein Fehler des Laufs: Er endet mit der Rückfrage.
 # Argument „aufruf“ (Einzelaufruf): Fehlen Kosten bzw. Runden, sind sie unbekannt (null) statt 0 wie bisher beim Einzelaufruf;
-# der Bau zählt sie unverändert als 0 (Lücke dort siehe #89).
+# der Bau zählt sie unverändert als 0. costComplete (#89): false, sobald ein Schritt keine Kosten geliefert hat (keine
+# Ergebniszeile oder kein total_cost_usd) oder unlesbare Zeilen übersprungen wurden; total_cost_usd ist dann nur eine Untergrenze.
 write_total() {
   jsonl "$WORK_DIR/claude.jsonl" | jq -s -c --arg cut "$BUDGET_STOP" --arg call "${1:-}" 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
     def models: if (.modelUsage | type) == "object" and (.modelUsage | length) > 0 then [.modelUsage[]] else null end;
@@ -322,7 +323,8 @@ write_total() {
         cache_read_input_tokens: total(tokens("cacheReadInputTokens")), cache_creation_input_tokens: total(tokens("cacheCreationInputTokens"))}),
       modelUsage: (reduce (map(if (.modelUsage | type) == "object" then .modelUsage | keys_unsorted else [] end) | add // [])[] as $m ({}; .[$m] = {})),
       usageGaps: [$steps[] | {step, missing: ((.reported | missing) + (if (.unreadable // 0) > 0 then ["unreadableLines"] else [] end))}
-        | select(.missing | length > 0)]}' >> "$WORK_DIR/claude.jsonl" 2>/dev/null
+        | select(.missing | length > 0)],
+      costComplete: ($steps | all((.reported.total_cost_usd | type) == "number" and (.unreadable // 0) == 0))}' >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 }
 
 # Hat der Agent schon einen Endstand gemeldet (Rückfrage, Fehlschlag …)? Dann keinen weiteren Schritt starten.

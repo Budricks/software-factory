@@ -749,7 +749,7 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
   // … plus Verbrauchsausweis (#10); ohne gemeldeten Verbrauch und ohne Preistabelle: unbekannt
   const { t, ...metric } = r.metric;
   assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, costUsd: 0.25, model: "opus",
-    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null });
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costComplete: true, costEstimateUsd: null });
   const dataDir = join(r.dir, "..", "..");
   const runsDir = join(dataDir, "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
@@ -757,7 +757,7 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
     reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
     // Dauer klar getrennt: Summe der CLI-duration_ms (Anbieter) und Wanduhr des Containers (Start bis Ende)
     cliDurationMs: 150000, wallSeconds: 300,
-    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null,
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costComplete: true, costEstimateUsd: null,
     // Einzelaufruf ohne modelUsage (#86): Lücke benannt
     usageGaps: [{ step: "aufruf", missing: ["modelUsage"] }] });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
@@ -789,7 +789,9 @@ test("OpenAI-Lauf: Anbieter, angefordertes und gemeldetes Modell, Verbrauch und 
   const { t, ...metric } = r.metric;
   assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "check", mode: "new", status: "approved", exitCode: 0, seconds: 300, turns: 3, costUsd: null,
     model: "gpt-test", provider: "openai", requestedModel: "gpt-test", reportedModel: "gpt-test-2026-05-01", job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z",
-    usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 }, usageComplete: true, costEstimateUsd: null });
+    usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 }, usageComplete: true,
+    // OpenAI meldet keine Kosten: unbekannt, also nicht vollständig (#89)
+    costComplete: false, costEstimateUsd: null });
   const runsDir = join(r.dir, "..", "..", "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.equal(runs.provider, "openai");
@@ -2897,6 +2899,67 @@ test("#88 ohne unlesbare Zeilen: Schritt- und Gesamtzeilen bitgleich wie bisher 
   const lines = r.stream.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   for (const s of lines.filter((l) => l.type === "factory-step")) assert.deepEqual(Object.keys(s), ["type", "step", "reported"]);
   assert.deepEqual(lines.at(-1).usageGaps, []);
+});
+
+// ---------- #89: Kosten als Untergrenze kennzeichnen, auch nach Zeitlimit-Abbruch ----------
+
+/** Laufbericht (data/runs/*.json) eines finishRun */
+const runReport = (f: { dir: string }) => {
+  const runsDir = join(f.dir, "..", "..", "runs");
+  return JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir).find((x) => x.endsWith(".json"))!), "utf8"));
+};
+
+test("#89 Bau mit einem Schritt ohne Ergebniszeile: costUsd = Summe der übrigen Schritte, als Untergrenze gekennzeichnet", async () => {
+  const r = budgetRun([{ line: cum(1, 100) }, { line: { type: "system", subtype: "init" } }, { line: cum(2, 200) }]);
+  assert.equal(r.code, 0, r.out);
+  const f = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.costUsd, 3);
+  assert.equal(f.metric.costComplete, false);
+  const report = runReport(f);
+  assert.equal(report.costUsd, 3);
+  assert.equal(report.costComplete, false);
+  assert.deepEqual(report.usageGaps, [{ step: "implement-spec", missing: ["result"] }]);
+});
+
+test("#89 Zeitlimit-Abbruch: ohne Gesamtzeile summiert der Runner die Schrittzeilen (auch jenseits des 500-KB-Endes) als Untergrenze", async () => {
+  // Erster Schritt mit viel Ausgabe: seine Schrittzeile liegt weiter als 500 KB vor dem Dateiende
+  const chatter = Array.from({ length: 12 }, () => ({ type: "assistant", message: { content: "x".repeat(60_000) } }));
+  const r = budgetRun([{ line: cum(1, 100), more: chatter }, { line: cum(2, 200) }, { line: cum(4, 400) }]);
+  assert.equal(r.code, 0, r.out);
+  // Stand beim Abbruch: zwei fertige Schritte, der dritte angefangen (Ausgabe, aber noch keine Ergebnis- und Schrittzeile)
+  const lines = r.stream.trim().split("\n");
+  const second = lines.map((l, i) => [l, i] as const).filter(([l]) => l.includes('"factory-step"'))[1][1];
+  const killed = [...lines.slice(0, second + 1), JSON.stringify({ type: "system", subtype: "init" }),
+    JSON.stringify({ type: "assistant", message: { content: "arbeite" } })].join("\n") + "\n";
+  const f = await finishRun("build", { "status.json": '{"status":"working","step":"implementing"}', "claude.jsonl": killed },
+    137, "Zeitlimit von 90 Minuten überschritten.");
+  assert.equal(f.metric.costUsd, 3);
+  assert.equal(f.metric.costComplete, false);
+  assert.equal(f.metric.usageComplete, false);
+  assert.equal(f.metric.usage.outputTokens, 300);
+  const report = runReport(f);
+  assert.equal(report.costUsd, 3);
+  assert.equal(report.costComplete, false);
+  assert.equal(report.usageComplete, false);
+  assert.deepEqual(report.usageGaps, [{ step: "abgebrochen", missing: ["result"] }]);
+  // Auswertung des Zeitlimits unverändert
+  assert.equal(f.metric.status, "failed");
+  assert.ok(f.failedComment.includes("Zeitlimit"));
+});
+
+test("#89 vollständiger Lauf: costComplete=true, Werte unverändert", async () => {
+  const r = budgetRun([{ line: cum(1, 100) }, { line: cum(2, 200) }, { line: cum(4, 400) }]);
+  assert.equal(r.code, 0, r.out);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.costComplete, true);
+  const f = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.costUsd, 7);
+  assert.equal(f.metric.costComplete, true);
+  assert.equal(f.metric.usageComplete, true);
+  assert.equal(f.metric.usage.outputTokens, 700);
+  const report = runReport(f);
+  assert.equal(report.costComplete, true);
+  assert.equal(report.usageGaps, undefined);
 });
 
 test("#55 ungültiger Wert im Job: keine Grenze an Claude, Warnung im Protokoll", () => {

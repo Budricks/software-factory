@@ -175,6 +175,20 @@ test("#88 unlesbare letzte Zeile: Ergebnis aus der letzten lesbaren Zeile, Lück
   assert.equal(claude.readResult(d).usageGaps, undefined);
 });
 
+test("#89 costComplete: aus der Gesamtzeile, bei älteren Gesamtzeilen aus den Lücken; unlesbares Ende macht Kosten unvollständig", () => {
+  const d = tmp();
+  const total = { type: "result", subtype: "factory-total", result: "fertig", total_cost_usd: 2, usageGaps: [] as object[] };
+  const read = (lines: string[]) => { writeFileSync(join(d, "claude.jsonl"), lines.join("\n") + "\n"); return claude.readResult(d); };
+  assert.equal(read([JSON.stringify({ ...total, costComplete: true })]).costComplete, undefined);
+  assert.equal(read([JSON.stringify({ ...total, costComplete: false })]).costComplete, false);
+  // Ältere Gesamtzeile ohne costComplete: Schritt ohne Ergebniszeile bzw. mit unlesbaren Zeilen → Untergrenze
+  assert.equal(read([JSON.stringify(total)]).costComplete, undefined);
+  assert.equal(read([JSON.stringify({ ...total, usageGaps: [{ step: "finish", missing: ["result"] }] })]).costComplete, false);
+  assert.equal(read([JSON.stringify({ ...total, usageGaps: [{ step: "finish", missing: ["modelUsage"] }] })]).costComplete, undefined);
+  assert.equal(read([JSON.stringify({ ...total, costComplete: true }), "kaputt {"]).costComplete, false);
+  assert.equal(read([JSON.stringify({ ...total, costComplete: true })]).costUsd, 2);
+});
+
 test("Claude: gemeldeter Fehler wird als Fehler mit Fehlerart ausgewiesen", () => {
   const d = tmp();
   writeFileSync(join(d, "claude.jsonl"), JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: true, num_turns: 3 }) + "\n");
