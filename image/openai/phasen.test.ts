@@ -101,7 +101,10 @@ echo '{"type":"result","result":"fertig","num_turns":1}'
   const playbook = existsSync("/factory/workflows/starter-kit/playbook.md") ? "/factory/workflows/starter-kit/playbook.md" : "/factory/playbook.md";
   assert.deepEqual(calls, [["-p", "CLAUDE-AUFTRAG", "--append-system-prompt-file", playbook, "--add-dir", "/factory/workflows",
     "--model", "opus", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]]);
-  assert.equal(readFileSync(join(work, "claude.jsonl"), "utf8").trim(), '{"type":"result","result":"fertig","num_turns":1}');
+  // Ausgabe von Claude Code unverändert vorn; dahinter Schritt- und Gesamtzeile des Einzelaufrufs (#86)
+  const out = readFileSync(join(work, "claude.jsonl"), "utf8").trim().split("\n");
+  assert.equal(out[0], '{"type":"result","result":"fertig","num_turns":1}');
+  assert.deepEqual(out.slice(1).map((l) => JSON.parse(l).type), ["factory-step", "result"]);
   // kein OpenAI-Arbeiter, keine OpenAI-Dateien
   assert.ok(!readdirSync(work).some((f) => f.startsWith("openai")), readdirSync(work).join(","));
 });

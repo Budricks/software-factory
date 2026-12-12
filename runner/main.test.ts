@@ -730,7 +730,9 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
     reported: { status: "review" }, result: "fertig", turns: 4, costUsd: 0.25, errTail: "warnung",
     // Dauer klar getrennt: Summe der CLI-duration_ms (Anbieter) und Wanduhr des Containers (Start bis Ende)
     cliDurationMs: 150000, wallSeconds: 300,
-    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null });
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costEstimateUsd: null,
+    // Einzelaufruf ohne modelUsage (#86): Lücke benannt
+    usageGaps: [{ step: "aufruf", missing: ["modelUsage"] }] });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
   assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
     status: "review", problem: null, cliMinutes: 3, wallMinutes: 5, turns: 4, costUsd: 0.25 });
@@ -738,8 +740,8 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
 
 test("Claude-Lauf: Verbrauch normalisiert, gemeldetes Modell, gemeldete Kosten getrennt von der Schätzung", async () => {
   const pricing = { "test-claude": { inputPerMTok: 3, cachedInputPerMTok: 0.3, cacheWritePerMTok: 3.75, outputPerMTok: 15, source: "Testdaten", date: "2026-12-06" } };
-  const r = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ total_cost_usd: 1.25, modelUsage: { "test-claude": {} },
-    usage: { input_tokens: 100_000, output_tokens: 10_000, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 200_000 } }) },
+  const r = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ total_cost_usd: 1.25,
+    modelUsage: { "test-claude": { inputTokens: 100_000, outputTokens: 10_000, cacheReadInputTokens: 1_000_000, cacheCreationInputTokens: 200_000 } } }) },
     0, undefined, { container: { model: "sonnet" }, config: { pricing } });
   // model = Modell, mit dem der Lauf gestartet wurde (festgehalten, US-4), nicht das inzwischen geänderte Config-Modell
   assert.equal(r.metric.model, "sonnet");
@@ -2580,7 +2582,11 @@ test("#55 aus: ohne Grenze startet der Entrypoint jeden Claude-Aufruf mit genau 
   assert.ok(!r.reports.some((x) => x[0] === "question"));
   const single = budgetRun([ok(5)], { WORKFLOW: "starter-kit", PHASE: "check" });
   assert.deepEqual(flags(single.args[0]), base("starter-kit"));
-  assert.equal(single.stream, JSON.stringify(ok(5).line) + "\n", "Ausgabe unverändert, keine Zusatzzeile");
+  // Ausgabe von Claude Code unverändert; dahinter nur Schritt- und Gesamtzeile (#86), ohne Grenze kein Budget-Eingriff
+  const out = single.stream.trim().split("\n");
+  assert.equal(out[0], JSON.stringify(ok(5).line), "Ausgabe unverändert");
+  assert.deepEqual(out.slice(1).map((l) => JSON.parse(l).type), ["factory-step", "result"]);
+  assert.equal(JSON.parse(out[2]).total_cost_usd, 5);
 });
 
 test("#55 nicht erreicht: jeder Schritt bekommt nur das Restbudget, normaler Ablauf ohne Rückfrage", () => {
@@ -2651,6 +2657,69 @@ test("#55 erreicht im Einzelaufruf (Prüfung): Rückfrage mit Phase, letzte Zeil
   assert.equal(f.metric.status, "question");
   assert.equal(f.metric.costUsd, 0.8);
   assert.equal(f.metric.usageComplete, true);
+});
+
+test("#86 Einzelaufruf im Entrypoint: Schrittzeile „aufruf“ und Gesamtzeile mit Tokens aus modelUsage, Laufbericht vollständig", async () => {
+  // Zwei Ergebniszeilen (Hintergrund-Agent lief nach): usage zeigt nur die letzte Runde, modelUsage (zwei Modelle) ist kumuliert
+  const two = { "test-claude": { inputTokens: 40, outputTokens: 12000, cacheReadInputTokens: 5000, cacheCreationInputTokens: 700, costUSD: 0.7 },
+    "test-haiku": { inputTokens: 2, outputTokens: 721, cacheReadInputTokens: 100, cacheCreationInputTokens: 30, costUSD: 0.05 } };
+  const first = { type: "result", subtype: "success", result: "Zwischenstand", num_turns: 4, duration_ms: 30000, total_cost_usd: 0.5,
+    usage: stepUsage(1, 2), modelUsage: modelUsage(30, 6000) };
+  const last = { type: "result", subtype: "success", result: "fertig", num_turns: 9, duration_ms: 60000, total_cost_usd: 0.75,
+    usage: stepUsage(3, 6583), modelUsage: two };
+  const r = budgetRun([{ line: first, more: [last] }], { WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(r.code, 0, r.out);
+  const lines = r.stream.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.slice(0, 2), [first, last], "Ausgabe von Claude Code bleibt unverändert davor");
+  assert.equal(lines[2].type, "factory-step");
+  assert.equal(lines[2].step, "aufruf");
+  const total = lines.at(-1);
+  assert.equal(total.subtype, "factory-total");
+  assert.equal(total.total_cost_usd, 0.75);
+  assert.equal(total.result, "fertig");
+  assert.deepEqual(total.usage, { input_tokens: 42, output_tokens: 12721, cache_read_input_tokens: 5100, cache_creation_input_tokens: 730 });
+  assert.deepEqual(total.usageGaps, []);
+  const f = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.costUsd, 0.75);
+  assert.equal(f.metric.turns, 9);
+  assert.equal(f.metric.reportedModel, "test-claude");
+  assert.equal(f.metric.usageComplete, true);
+  assert.deepEqual(f.metric.usage, { inputTokens: 5872, cachedInputTokens: 5100, cacheWriteTokens: 730, outputTokens: 12721, reasoningTokens: null, totalTokens: 18593 });
+});
+
+test("#86 Einzelaufruf im Entrypoint ohne modelUsage: Gesamtzeile nennt die Lücke, Laufbericht unvollständig", async () => {
+  const line = { type: "result", subtype: "success", result: "fertig", num_turns: 9, total_cost_usd: 0.75, usage: stepUsage(3, 6583) };
+  const r = budgetRun([{ line }], { WORKFLOW: "starter-kit", PHASE: "accept" });
+  assert.equal(r.code, 0, r.out);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.deepEqual(total.usageGaps, [{ step: "aufruf", missing: ["modelUsage"] }]);
+  const f = await finishRun("accept", { "status.json": '{"status":"review"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.usage, null);
+  assert.equal(f.metric.usageComplete, false);
+  assert.equal(f.metric.costUsd, 0.75);
+  const runsDir = join(f.dir, "..", "..", "runs");
+  const report = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir).find((x) => x.endsWith(".json"))!), "utf8"));
+  assert.deepEqual(report.usageGaps, [{ step: "aufruf", missing: ["modelUsage"] }]);
+});
+
+test("#86 Einzelaufruf im Entrypoint: Ergebniszeile ohne Kosten und Runden bleibt unbekannt (null), nicht 0", async () => {
+  const r = budgetRun([{ line: { type: "result", subtype: "success", result: "fertig" } }], { WORKFLOW: "starter-kit", PHASE: "check" });
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  assert.equal(total.total_cost_usd, null);
+  assert.equal(total.num_turns, null);
+  const f = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.costUsd, null);
+  assert.equal(f.metric.turns, null);
+});
+
+test("#86 Einzelaufruf im Entrypoint ohne Ergebniszeile: keine Gesamtzeile, Kosten bleiben unbekannt statt 0", async () => {
+  const r = budgetRun([{ line: { type: "system", subtype: "init" }, code: 1 }], { WORKFLOW: "starter-kit", PHASE: "check" });
+  const last = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.deepEqual(last, { type: "factory-step", step: "aufruf", reported: null });
+  const f = await finishRun("check", { "status.json": '{"status":"working"}', "claude.jsonl": r.stream }, 1);
+  assert.equal(f.metric.costUsd, null);
+  assert.equal(f.metric.usageComplete, false);
 });
 
 test("#55 ungültiger Wert im Job: keine Grenze an Claude, Warnung im Protokoll", () => {

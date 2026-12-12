@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { AccessEntry } from "./access.ts";
 import { readJobFile } from "./jobfile.ts";
 import type { Config } from "./main.ts";
-import { fromClaudeUsage, fromWorkerUsage, type Usage } from "./usage.ts";
+import { fromClaudeModelUsage, fromClaudeUsage, fromWorkerUsage, type Usage } from "./usage.ts";
 
 export type ProviderId = "claude" | "openai";
 
@@ -59,7 +59,8 @@ export type UsageGap = { step: string; missing: string[] };
 
 // Nur bekannte Schritt- und Feldnamen aus der Gesamtzeile des Entrypoints übernehmen: claude.jsonl liegt im Job-Ordner,
 // alles andere (z. B. Ergebnistexte in einer manipulierten Zeile) gelangt so nie in Laufbericht oder Metriken.
-const GAP_STEPS = ["to-tickets", "implement-spec", "implement", "finish"];
+// „aufruf“ = Einzelaufruf (Prüfung, Abnahme, Läufe außerhalb des Bau-Workflows), siehe readResult.
+const GAP_STEPS = ["to-tickets", "implement-spec", "implement", "finish", "aufruf"];
 // Tokens je Schritt kommen aus modelUsage (Änderungswunsch #50); die usage-Namen stammen aus Gesamtzeilen älterer Stände.
 const GAP_FIELDS = ["result", "modelUsage", "modelUsage.inputTokens", "modelUsage.outputTokens", "modelUsage.cacheReadInputTokens",
   "modelUsage.cacheCreationInputTokens", "usage", "usage.input_tokens", "usage.output_tokens", "usage.cache_read_input_tokens",
@@ -187,14 +188,18 @@ const claude: Provider = {
     const errTail = readJobFile(join(jobDir, "claude.err"), 1500) ?? "";
     const error = detectClaudeExhaustion ? claudeError(r, tail, errTail, exitCode) : r.is_error ? { errorKind: "other" as const } : {};
     const isError = !!r.is_error || error.errorKind === "limit" || error.errorKind === "budget";
-    const gaps = r.subtype === "factory-total" ? usageGaps(r.usageGaps) : undefined;
+    // Gesamtzeile (factory-total): usage ist dort schon aus modelUsage summiert, Lücken je Schritt stehen in usageGaps.
+    // Sonst eine Ergebniszeile eines Einzelaufrufs: Tokens aus modelUsage (#86), nie aus usage (nur die letzte Runde).
+    const total = r.subtype === "factory-total";
+    const call = !total && r.type === "result" ? fromClaudeModelUsage(r.modelUsage) : undefined;
+    const gaps = total ? usageGaps(r.usageGaps) : call?.missing.length ? [{ step: "aufruf", missing: call.missing }] : undefined;
     return {
       isError,
       resultText: typeof r.result === "string" ? r.result : null,
       turns: num(r.num_turns),
       durationMs: num(r.duration_ms),
       costUsd: num(r.total_cost_usd),
-      usage: fromClaudeUsage(r.usage),
+      usage: total ? fromClaudeUsage(r.usage) : call?.usage ?? null,
       ...(gaps?.length ? { usageGaps: gaps, usageComplete: false } : {}),
       reportedModel: r.modelUsage && typeof r.modelUsage === "object" ? Object.keys(r.modelUsage)[0] ?? null : null,
       ...error,

@@ -51,6 +51,26 @@ export function fromClaudeUsage(raw: unknown): Usage | null {
   return { inputTokens: input, cachedInputTokens: cached, cacheWriteTokens: write, outputTokens: output, reasoningTokens: null, totalTokens: add(input, output) };
 }
 
+/** Tokenfelder je Modell in `modelUsage` einer Claude-Ergebniszeile (kumuliert über alle Runden des Aufrufs). */
+const MODEL_USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"] as const;
+
+/**
+ * Verbrauch einer Claude-Ergebniszeile aus `modelUsage`, summiert über alle Modelle (#86; gleiche Regel wie die Gesamtzeile
+ * des Bau-Workflows in image/entrypoint.sh). `usage` der Zeile gilt nur für die letzte Runde und ist kein Ersatz.
+ * Ein Feld ist nur gesetzt, wenn jedes Modell es meldet, sonst null. `missing`: fehlende Feldnamen (`modelUsage`,
+ * `modelUsage.<feld>`) für die Lückenangabe; leer = vollständig.
+ */
+export function fromClaudeModelUsage(raw: unknown): { usage: Usage | null; missing: string[] } {
+  const models = obj(raw) ? Object.values(raw as Record<string, unknown>) : [];
+  if (models.length === 0) return { usage: null, missing: ["modelUsage"] };
+  const sum = (k: string) => add(...models.map((m) => num(obj(m)?.[k])));
+  const [input, output, read, write] = MODEL_USAGE_FIELDS.map(sum);
+  return {
+    usage: fromClaudeUsage({ input_tokens: input, output_tokens: output, cache_read_input_tokens: read, cache_creation_input_tokens: write }),
+    missing: MODEL_USAGE_FIELDS.filter((_, i) => [input, output, read, write][i] === null).map((k) => `modelUsage.${k}`),
+  };
+}
+
 /** `usage` aus `openai-result.json` des OpenAI-Arbeiters (dort schon über alle Aufrufe summiert, OpenAI-Zählweise). */
 export function fromWorkerUsage(raw: unknown): Usage | null {
   const u = obj(raw);

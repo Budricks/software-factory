@@ -58,8 +58,10 @@ und bei Fehlschlag den Fehlerkommentar im Issue.
 
 - **Zugang:** `CLAUDE_CODE_OAUTH_TOKEN` oder `ANTHROPIC_API_KEY` in der Umgebung des Runners. Sind beide gesetzt, bekommt der Container nur das OAuth-Token.
 - **Eingaben:** `-e MODEL=<model>`, `-e CLAUDE_CODE_OAUTH_TOKEN` bzw. `-e ANTHROPIC_API_KEY`. Keine zusätzlichen Container-Argumente; der Container läuft als `pwuser`.
-- **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf. Im Pocock-Bau summiert
-  eine zusätzliche Ergebniszeile den Verbrauch der Schritte und übernimmt ihre gemeldeten Fehler (`errors[]`).
+- **Aufruf im Container:** `image/entrypoint.sh` ruft `claude -p … --output-format stream-json` auf. Danach summiert
+  eine zusätzliche Ergebniszeile (Gesamtzeile `factory-total`) den Verbrauch der Schritte und übernimmt ihre gemeldeten Fehler
+  (`errors[]`): im Pocock-Bau über alle Bau-Schritte, bei Einzelaufrufen (Prüfung, Abnahme, Bau anderer Workflows) über den einen
+  Schritt `aufruf`.
 - **Ergebnis:** letzte Zeile von `/work/claude.jsonl` (Ergebniszeile von Claude Code: `is_error`, `result`, `num_turns`, `duration_ms`,
   `total_cost_usd`, `usage`, `modelUsage`), Fehlerausgabe aus `/work/claude.err`. Ohne Kaskade hat ein gemeldeter Fehler wie bisher die Fehlerart `other`.
 - **Protokoll je Lauf** (`runner/protocol.ts`): Nach jedem Claude-Lauf legt der Runner eine Kopie von `/work/claude.jsonl` neben dem
@@ -300,6 +302,17 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   übernimmt nur bekannte Schritt- und Feldnamen, alles andere wird zu `unbekannt`. In `metrics.jsonl` steht nur `usageComplete`.
   Eine Gesamtzeile ohne `usage` und `modelUsage` (Format älterer Basis-Images, Ursache von #50) ergibt `usage` und `reportedModel` `null`
   und `usageComplete: false`; die gemeldeten Kosten (`costUsd`) bleiben erhalten.
+- **Einzelaufrufe** (Prüfung, Abnahme, Läufe außerhalb des Pocock-Baus; #86): Die Tokens kommen genauso aus `modelUsage` der letzten
+  Ergebniszeile, summiert über alle Modelle (Eingabe = `inputTokens` + `cacheReadInputTokens` + `cacheCreationInputTokens`), nie aus
+  `usage` (nur die letzte Runde; Befund hausverwaltung#276: 6.583 statt 12.721 Ausgabe-Tokens). Der Entrypoint behandelt den Aufruf als
+  einen Schritt `aufruf` (`run_step`) und schreibt dieselbe Gesamtzeile wie im Bau (Funktion `write_total`); die Regeln stehen also nur
+  dort, und der Runner liest nur diese kompakte letzte Zeile (er liest `claude.jsonl` nur als Tail von 500 KB). Liefert der Aufruf keine
+  Ergebniszeile, entsteht keine Gesamtzeile: Kosten und Verbrauch bleiben unbekannt (`null`), nicht 0. Ebenso bleiben fehlende
+  `total_cost_usd` bzw. `num_turns` in der Gesamtzeile eines Einzelaufrufs `null` (Aufruf `write_total aufruf`).
+  Ist die letzte Zeile eine gewöhnliche Ergebniszeile (z. B. Verbesserungs-Lauf `image/improve.sh`, ältere Images), wendet der Runner
+  dieselbe Regel selbst an (`fromClaudeModelUsage` in `runner/usage.ts`). Fehlt `modelUsage` oder bei einem Modell ein Tokenfeld, ist
+  das Feld unbekannt, `usageComplete` `false` und `usageGaps` nennt den Schritt `aufruf`, z. B. `[{"step": "aufruf", "missing": ["modelUsage"]}]`.
+  `costUsd` (`total_cost_usd`) und `reportedModel` ändern sich dadurch nicht.
 
 **Dauer.** Der Laufbericht (`runs/*.json`) trennt zwei Werte: `cliDurationMs` ist die vom Anbieter gemeldete Laufzeit (bei Claude
 `duration_ms`, im Pocock-Bau die Summe über die Schritte; ohne Container-Start, Setup und Wartezeit zwischen den Schritten),

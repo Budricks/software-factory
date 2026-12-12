@@ -93,7 +93,7 @@ test("Claude: Ergebnis aus der letzten Zeile von claude.jsonl im einheitlichen F
   writeFileSync(join(d, "claude.jsonl"), '{"type":"system"}\n' + JSON.stringify({
     type: "result", is_error: false, result: "fertig", num_turns: 12, duration_ms: 125000, total_cost_usd: 1.5,
     usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 5, cache_creation_input_tokens: 7 },
-    modelUsage: { "claude-opus-4-1": {} },
+    modelUsage: { "claude-opus-4-1": { inputTokens: 100, outputTokens: 20, cacheReadInputTokens: 5, cacheCreationInputTokens: 7 } },
   }) + "\n");
   writeFileSync(join(d, "claude.err"), "warnung");
   assert.deepEqual(claude.readResult(d), {
@@ -101,6 +101,50 @@ test("Claude: Ergebnis aus der letzten Zeile von claude.jsonl im einheitlichen F
     usage: { inputTokens: 112, cachedInputTokens: 5, cacheWriteTokens: 7, outputTokens: 20, reasoningTokens: null, totalTokens: 132 },
     reportedModel: "claude-opus-4-1", errTail: "warnung",
   });
+});
+
+// #86: Einzelaufrufe (Prüfung, Abnahme, Läufe außerhalb des Bau-Workflows) zählen Tokens wie die Bauschritte aus modelUsage.
+// usage einer Ergebniszeile gilt nur für die letzte Runde (Befund hausverwaltung#276: 6.583 statt 12.721 Ausgabe-Tokens).
+const callLine = (extra: Record<string, unknown>) => JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "fertig",
+  num_turns: 9, duration_ms: 60000, total_cost_usd: 0.75, usage: { input_tokens: 3, output_tokens: 6583, cache_read_input_tokens: 10, cache_creation_input_tokens: 20 },
+  ...extra }) + "\n";
+
+test("#86 Einzelaufruf: Tokens aus modelUsage aller Modelle, nicht aus usage der letzten Runde", () => {
+  const d = tmp();
+  writeFileSync(join(d, "claude.jsonl"), '{"type":"system"}\n' + callLine({ modelUsage: {
+    "test-claude": { inputTokens: 40, outputTokens: 12000, cacheReadInputTokens: 5000, cacheCreationInputTokens: 700, costUSD: 0.7 },
+    "test-haiku": { inputTokens: 2, outputTokens: 721, cacheReadInputTokens: 100, cacheCreationInputTokens: 30, costUSD: 0.05 } } }));
+  const r = claude.readResult(d);
+  assert.deepEqual(r.usage, { inputTokens: 42 + 5100 + 730, cachedInputTokens: 5100, cacheWriteTokens: 730, outputTokens: 12721,
+    reasoningTokens: null, totalTokens: 42 + 5100 + 730 + 12721 });
+  assert.notEqual(r.usageComplete, false);
+  assert.equal(r.usageGaps, undefined);
+  // Kosten und gemeldetes Modell unverändert
+  assert.equal(r.costUsd, 0.75);
+  assert.equal(r.reportedModel, "test-claude");
+});
+
+test("#86 Einzelaufruf ohne modelUsage: usage der letzten Runde zählt nicht als vollständig, Lücke benannt", () => {
+  const d = tmp();
+  writeFileSync(join(d, "claude.jsonl"), callLine({}));
+  const r = claude.readResult(d);
+  assert.equal(r.usage, null);
+  assert.equal(r.usageComplete, false);
+  assert.deepEqual(r.usageGaps, [{ step: "aufruf", missing: ["modelUsage"] }]);
+  assert.equal(r.costUsd, 0.75);
+});
+
+test("#86 Einzelaufruf: fehlt einem Modell ein Tokenfeld, ist der Verbrauch unvollständig", () => {
+  const d = tmp();
+  writeFileSync(join(d, "claude.jsonl"), callLine({ modelUsage: {
+    "test-claude": { inputTokens: 40, outputTokens: 12000, cacheReadInputTokens: 5000, cacheCreationInputTokens: 700 },
+    "test-haiku": { inputTokens: 2, outputTokens: 721, cacheCreationInputTokens: 30 } } }));
+  const r = claude.readResult(d);
+  assert.equal(r.usageComplete, false);
+  assert.deepEqual(r.usageGaps, [{ step: "aufruf", missing: ["modelUsage.cacheReadInputTokens"] }]);
+  // Ohne Cache-Lesen ist die Eingabe unbekannt (nie zu klein), die Ausgabe bleibt bekannt
+  assert.equal(r.usage?.inputTokens, null);
+  assert.equal(r.usage?.outputTokens, 12721);
 });
 
 test("Claude: fehlende oder kaputte Ausgabe heißt unbekannt (null), nie 0", () => {
