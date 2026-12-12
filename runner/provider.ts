@@ -6,7 +6,7 @@ import { limitsEnv, validateOpenaiLimits } from "./limits.ts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AccessEntry } from "./access.ts";
-import { readJobFile } from "./jobfile.ts";
+import { readJobFile, scanJobFileLines } from "./jobfile.ts";
 import type { Config } from "./main.ts";
 import { fromClaudeModelUsage, fromClaudeUsage, fromWorkerUsage, type Usage } from "./usage.ts";
 
@@ -74,9 +74,10 @@ export type UsageGap = { step: string; missing: string[] };
 const GAP_STEPS = ["to-tickets", "implement-spec", "implement", "finish", "aufruf", "protokoll", "abgebrochen"];
 // Tokens je Schritt kommen aus modelUsage (Änderungswunsch #50); die usage-Namen stammen aus Gesamtzeilen älterer Stände.
 // „unreadableLines“: Im Schritt wurden Zeilen übersprungen, die kein JSON-Objekt waren (#88).
+// „truncated“: Nicht alles gelesen (Datei größer als STEP_SCAN_BYTES bzw. eine Zeile länger als die Zeilengrenze); gekürzt, nicht unlesbar.
 const GAP_FIELDS = ["result", "modelUsage", "modelUsage.inputTokens", "modelUsage.outputTokens", "modelUsage.cacheReadInputTokens",
   "modelUsage.cacheCreationInputTokens", "usage", "usage.input_tokens", "usage.output_tokens", "usage.cache_read_input_tokens",
-  "usage.cache_creation_input_tokens", "unreadableLines"];
+  "usage.cache_creation_input_tokens", "unreadableLines", "truncated"];
 
 function usageGaps(raw: unknown): UsageGap[] | undefined {
   if (!Array.isArray(raw)) return;
@@ -93,8 +94,11 @@ function usageGaps(raw: unknown): UsageGap[] | undefined {
 /**
  * Höchstens so viel liest der Runner von claude.jsonl, wenn die Gesamtzeile fehlt (#89) und er die Schrittzeilen selbst
  * summiert. Sonst reicht das Ende der Datei (500 KB); hier liegt die erste Schrittzeile aber oft Megabytes davor.
+ * Gelesen wird zeilenweise in Blöcken von 1 MB (scanJobFileLines), nie die ganze Datei auf einmal im Speicher.
  */
 export const STEP_SCAN_BYTES = 256_000_000;
+/** Kennzeichen einer Schrittzeile; nur Zeilen damit werden beim Suchen überhaupt dekodiert und geparst */
+const STEP_MARK = '"factory-step"';
 
 /** Gelesenes Ende von claude.jsonl im Normalfall (die Gesamtzeile ist die letzte Zeile) */
 const TAIL_BYTES = 500_000;
@@ -124,43 +128,43 @@ function strictUsageSum(list: (Usage | null)[]): Usage | null {
  */
 function sumSteps(file: string): { costUsd: number | null; usage: Usage | null; gaps: UsageGap[]; model: string | null;
   turns: number | null; durationMs: number | null } | null {
-  const text = readJobFile(file, STEP_SCAN_BYTES) ?? "";
-  const lines = text.split("\n");
-  let last = -1;
+  // Zeilenweise in Blöcken (wenig Speicher): erst nur die Schrittzeilen suchen; ohne sie (z. B. improve.sh) ist nichts zu tun
   const steps: { step: unknown; reported: any; unreadable: number }[] = [];
-  lines.forEach((line, i) => {
-    if (!line.includes('"factory-step"')) return;
-    const o = parseObject(line);
+  let lastEnd = -1;
+  const scan = scanJobFileLines(file, { maxBytes: STEP_SCAN_BYTES }, (line, end) => {
+    if (!line || !line.includes(STEP_MARK)) return;
+    const o = parseObject(line.toString("utf8"));
     if (o?.type !== "factory-step") return;
     steps.push({ step: o.step, reported: o.reported && typeof o.reported === "object" ? o.reported : null,
       unreadable: typeof o.unreadable === "number" ? o.unreadable : 0 });
-    last = i;
+    lastEnd = end;
   });
-  if (steps.length === 0) return null;
-  // Angefangener Schritt: lesbare Ergebniszeilen und unlesbare Zeilen hinter der letzten Schrittzeile
-  const rest = lines.slice(last + 1).filter((l) => l.trim());
+  if (!scan || steps.length === 0) return null;
   // Dauer und Runden (#90): je Schritt die Summe aus der Schrittzeile, beim angefangenen Schritt die Summe seiner Ergebniszeilen
   const rounds: { turns: unknown; durationMs: unknown }[] = steps.map((s) => ({ turns: s.reported?.num_turns, durationMs: s.reported?.duration_ms }));
-  if (rest.length) {
-    let top: any = null, bad = 0;
-    for (const l of rest) {
-      const o = parseObject(l);
-      if (!o) { bad++; continue; }
-      if (o.type !== "result") continue;
-      rounds.push({ turns: o.num_turns, durationMs: o.duration_ms });
-      if (num(o.total_cost_usd) !== null && (top === null || o.total_cost_usd >= top.total_cost_usd)) top = o;
-    }
-    steps.push({ step: "abgebrochen", reported: top, unreadable: bad });
-  }
+  // Angefangener Schritt: lesbare Ergebniszeilen und unlesbare Zeilen hinter der letzten Schrittzeile; zu lange Zeilen (nicht
+  // gehalten) zählen als gekürzt
+  let top: any = null, bad = 0, rest = 0, long = 0;
+  scanJobFileLines(file, { maxBytes: STEP_SCAN_BYTES, from: lastEnd }, (line) => {
+    if (!line) { rest++; long++; return; }
+    const text = line.toString("utf8");
+    if (!text.trim()) return;
+    rest++;
+    const o = parseObject(text);
+    if (!o) { bad++; return; }
+    if (o.type !== "result") return;
+    rounds.push({ turns: o.num_turns, durationMs: o.duration_ms });
+    if (num(o.total_cost_usd) !== null && (top === null || o.total_cost_usd >= top.total_cost_usd)) top = o;
+  });
+  if (rest) steps.push({ step: "abgebrochen", reported: top, unreadable: bad });
   const priced = steps.map((s) => num(s.reported?.total_cost_usd));
   const tokens = steps.map((s) => s.reported ? fromClaudeModelUsage(s.reported.modelUsage) : null);
   const raw = steps.map((s, i) => ({ step: s.step,
-    missing: [...(s.step === "abgebrochen" || !tokens[i] ? ["result"] : tokens[i]!.missing), ...(s.unreadable > 0 ? ["unreadableLines"] : [])] }));
-  // Gekürzt eingelesen (Datei größer als die Grenze): frühere Schrittzeilen können fehlen
-  let size = 0;
-  try { size = lstatSync(file).size; } catch {}
+    missing: [...(s.step === "abgebrochen" || !tokens[i] ? ["result"] : tokens[i]!.missing), ...(s.unreadable > 0 ? ["unreadableLines"] : []),
+      ...(s.step === "abgebrochen" && long ? ["truncated"] : [])] }));
+  // Gekürzt eingelesen (Datei größer als die Grenze): frühere Schrittzeilen können fehlen. Das ist keine unlesbare Zeile.
   const gaps = [...(usageGaps(raw.filter((g) => g.missing.length)) ?? []),
-    ...(size > STEP_SCAN_BYTES ? [{ step: "protokoll", missing: ["unreadableLines"] }] : [])];
+    ...(scan.cut ? [{ step: "protokoll", missing: ["truncated"] }] : [])];
   const model = steps.map((s) => s.reported?.modelUsage).find((m) => m && typeof m === "object" && Object.keys(m).length);
   return {
     costUsd: priced.some((c) => c !== null) ? priced.reduce<number>((a, c) => a + (c ?? 0), 0) : null,
@@ -310,6 +314,9 @@ const claude: Provider = {
     // Ohne Gesamtzeile (Zeitlimit-Abbruch, Absturz) summiert der Runner die Schrittzeilen selbst, als Untergrenze (#89).
     const steps = total ? null : sumSteps(join(jobDir, "claude.jsonl"));
     if (steps) {
+      // Unlesbare Zeilen am Ende stehen normalerweise schon im angefangenen Schritt („abgebrochen“); sonst eigene Lücke
+      const gaps = skipped && !steps.gaps.some((g) => g.missing.includes("unreadableLines"))
+        ? [...steps.gaps, { step: "protokoll", missing: ["unreadableLines"] }] : steps.gaps;
       return {
         isError,
         resultText: typeof r.result === "string" ? r.result : null,
@@ -320,7 +327,7 @@ const claude: Provider = {
         costComplete: false,
         usage: steps.usage,
         usageComplete: false,
-        ...(steps.gaps.length ? { usageGaps: steps.gaps } : {}),
+        ...(gaps.length ? { usageGaps: gaps } : {}),
         reportedModel: steps.model,
         ...error,
         errTail,

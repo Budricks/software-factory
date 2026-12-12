@@ -335,7 +335,7 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
     oder unlesbare Zeilen übersprungen wurden; die Summen sind dann eine Untergrenze bzw. unbekannt.
   - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
     (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`, `unreadableLines` = unlesbare Zeilen übersprungen, siehe
-    unten; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
+    unten; `truncated` = nur der Runner: `claude.jsonl` bzw. eine Zeile nur gekürzt gelesen, siehe Zeitlimit-Abbruch; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
     Ist die Liste nicht leer, ist `usageComplete` `false`, und der Laufbericht (`runs/*.json`) enthält das Feld **`usageGaps`**, z. B.
     `[{"step": "implement-spec", "missing": ["modelUsage"]}]`. Inhalte (Ergebnistexte, Prompts) stehen dort nie: Der Runner
   übernimmt nur bekannte Schritt- und Feldnamen, alles andere wird zu `unbekannt`. In `metrics.jsonl` steht nur `usageComplete`.
@@ -372,8 +372,13 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   Gesamtzeile (je Schritt der von `run_step` gewählte höchste Wert, Tokens aus `modelUsage`), und meldet Kosten und Tokens als
   Untergrenze: `costComplete: false`, `usageComplete: false`. Der angefangene Schritt (Zeilen hinter der letzten Schrittzeile) steht als
   Lücke `{"step": "abgebrochen", "missing": ["result"]}` in `usageGaps`; hat er schon eine Ergebniszeile, zählen deren Kosten mit
-  (höchster Wert). Dafür liest der Runner die ganze `claude.jsonl` (höchstens 256 MB; ist die Datei größer, fehlen frühere Schrittzeilen
-  und `usageGaps` nennt zusätzlich `protokoll`), denn das 500-KB-Ende reicht nach langen Schritten nicht bis zur ersten Schrittzeile.
+  (höchster Wert). Dafür liest der Runner die ganze `claude.jsonl` (höchstens die letzten 256 MB), denn das 500-KB-Ende reicht nach
+  langen Schritten nicht bis zur ersten Schrittzeile. Er liest zeilenweise in Blöcken von 1 MB und dekodiert beim Suchen nur Zeilen mit
+  `"factory-step"`, hält also nie die ganze Datei im Speicher; ohne Schrittzeilen (z. B. `image/improve.sh`) bleibt es bei dieser Suche.
+  Ist die Datei größer als die Grenze, fehlen frühere Schrittzeilen, und `usageGaps` nennt zusätzlich
+  `{"step": "protokoll", "missing": ["truncated"]}` (gekürzt gelesen, nicht unlesbar). Eine Zeile des angefangenen Schritts über 16 MB
+  wird nicht gehalten und ergänzt `truncated` bei `abgebrochen`. Unlesbare Zeilen am Dateiende stehen als `unreadableLines` bei
+  `abgebrochen` (sonst als Lücke `protokoll`).
   Dasselbe gilt für jeden anderen Lauf ohne Gesamtzeile, der Schrittzeilen hat (z. B. Absturz des Entrypoints). Ohne gemeldeten
   Betrag bleibt `costUsd` `null` (Einzelaufruf ohne Ergebniszeile). Auswertung des Zeitlimits selbst (Fehlschlag, Kommentar) unverändert.
 

@@ -3,10 +3,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, copyFileSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, mkdtempSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getProvider, providerOf } from "./provider.ts";
+import { getProvider, providerOf, STEP_SCAN_BYTES } from "./provider.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-provider-"));
 const claude = getProvider("claude");
@@ -187,6 +188,63 @@ test("#89 costComplete: aus der Gesamtzeile, bei älteren Gesamtzeilen aus den L
   assert.equal(read([JSON.stringify({ ...total, usageGaps: [{ step: "finish", missing: ["modelUsage"] }] })]).costComplete, undefined);
   assert.equal(read([JSON.stringify({ ...total, costComplete: true }), "kaputt {"]).costComplete, false);
   assert.equal(read([JSON.stringify({ ...total, costComplete: true })]).costUsd, 2);
+});
+
+// ---------- Review: Zeitlimit-Auswertung (sumSteps) speicherschonend, Lücken richtig benannt ----------
+const stepLine = (cost: number, out: number) => JSON.stringify({ type: "factory-step", step: "implement",
+  reported: { type: "result", total_cost_usd: cost, num_turns: 1, duration_ms: 1000,
+    modelUsage: { "test-claude": { inputTokens: 1, outputTokens: out, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } } } });
+
+test("Review: gekürzt gelesene claude.jsonl heißt Lücke „protokoll“ mit „truncated“, nicht „unreadableLines“", () => {
+  const d = tmp();
+  const file = join(d, "claude.jsonl");
+  // Erste Schrittzeile, dann mehr als STEP_SCAN_BYTES (dünn besetzte Datei), dann die zweite Schrittzeile und ein angefangener Schritt
+  writeFileSync(file, stepLine(1, 100) + "\n");
+  truncateSync(file, STEP_SCAN_BYTES + 1000);
+  appendFileSync(file, "\n" + stepLine(2, 200) + "\n" + JSON.stringify({ type: "system", subtype: "init" }) + "\n");
+  const r = claude.readResult(d, 137);
+  assert.equal(r.costUsd, 2);
+  assert.equal(r.usage?.outputTokens, 200);
+  assert.equal(r.costComplete, false);
+  assert.deepEqual(r.usageGaps, [{ step: "abgebrochen", missing: ["result"] }, { step: "protokoll", missing: ["truncated"] }]);
+});
+
+test("Review: Zeitlimit-Zweig benennt unlesbare Zeilen am Dateiende als Lücke", () => {
+  const d = tmp();
+  writeFileSync(join(d, "claude.jsonl"), [stepLine(1, 100), "Geheimer Text {abgeschnit", "[1]"].join("\n") + "\n");
+  const r = claude.readResult(d, 137);
+  assert.equal(r.costUsd, 1);
+  assert.equal(r.costComplete, false);
+  assert.ok(r.usageGaps?.some((g) => g.missing.includes("unreadableLines")), JSON.stringify(r.usageGaps));
+  assert.ok(!JSON.stringify(r).includes("Geheimer"));
+});
+
+test("Review: Zeitlimit-Zweig mit überlanger unlesbarer letzter Zeile: gekürzt im angefangenen Schritt und unlesbar im Protokoll", () => {
+  const d = tmp();
+  writeFileSync(join(d, "claude.jsonl"), stepLine(1, 100) + "\n" + "{kaputt " + "x".repeat(17_000_000));
+  const r = claude.readResult(d, 137);
+  assert.equal(r.costUsd, 1);
+  assert.deepEqual(r.usageGaps, [{ step: "abgebrochen", missing: ["result", "truncated"] }, { step: "protokoll", missing: ["unreadableLines"] }]);
+});
+
+test("Review: große claude.jsonl ohne Schrittzeilen (improve.sh) wird mit wenig Speicher ausgewertet", () => {
+  const d = tmp();
+  const file = join(d, "claude.jsonl");
+  const chunk = (JSON.stringify({ type: "assistant", message: { content: "x".repeat(1000) } }) + "\n").repeat(1000); // ~1 MB
+  writeFileSync(file, "");
+  for (let i = 0; i < 120; i++) appendFileSync(file, chunk);
+  appendFileSync(file, JSON.stringify({ type: "result", total_cost_usd: 0.5, num_turns: 2, duration_ms: 3000 }) + "\n");
+  // Eigener Prozess: Spitzenwert des Speichers (maxRSS) vor und nach der Auswertung. Die ganze Datei als Buffer, String und Zeilen
+  // läge bei mehreren hundert MB; zeilenweise in Blöcken bleibt der Zuwachs klein.
+  const script = `const { getProvider } = await import(${JSON.stringify(join(import.meta.dirname, "provider.ts"))});
+    const before = process.resourceUsage().maxRSS;
+    const r = getProvider("claude").readResult(${JSON.stringify(d)});
+    const grownMb = (process.resourceUsage().maxRSS - before) / 1024;
+    process.stdout.write(JSON.stringify({ cost: r.costUsd, turns: r.turns, grownMb }));`;
+  const out = JSON.parse(execFileSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+  assert.deepEqual({ cost: out.cost, turns: out.turns }, { cost: 0.5, turns: 2 });
+  assert.ok(out.grownMb < 40, `Speicherzuwachs ${Math.round(out.grownMb)} MB`);
 });
 
 test("Claude: gemeldeter Fehler wird als Fehler mit Fehlerart ausgewiesen", () => {
