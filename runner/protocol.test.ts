@@ -213,8 +213,17 @@ for (const f of FORMATS) {
   });
 }
 
+// Echte Ergebniszeile mit Verbrauchszahlen hinter Schlüsseln mit „token“/„key“ (Review-Befund C1): Zahlen bleiben stehen.
+const USAGE_LINE = {
+  type: "result", subtype: "success", total_cost_usd: 12.3456,
+  usage: { input_tokens: 4096000, cache_read_input_tokens: 1234567, cache_creation_input_tokens: 7654321, output_tokens: 654321 },
+  modelUsage: { "claude-opus-4-5": { inputTokens: 1000000, outputTokens: 654321, cacheReadInputTokens: 9876543,
+    cacheCreationInputTokens: 7654321, costUSD: 12.3456 } },
+  request: { max_tokens: 4096000, apiKeySource: "none", tokenized: true, keyFrame: null, passed: false, budget_tokens: -1.5e7 },
+};
+
 test("Schwärzungsprobe: alle 21 Formate in einer Protokolldatei vollständig geschwärzt, jede Zeile gültiges JSON, Rechte 0600", () => {
-  const text = FORMATS.map((f, i) => line({ type: i % 2 ? "assistant" : "user", content: f.text })).join("");
+  const text = [...FORMATS.map((f, i) => line({ type: i % 2 ? "assistant" : "user", content: f.text })), line(USAGE_LINE)].join("");
   const { jobDir, runsDir } = setup(text);
   const file = keepProtocol({ jobDir, runsDir, base: "probe", secrets: [KNOWN] });
   assert.ok(file);
@@ -222,8 +231,9 @@ test("Schwärzungsprobe: alle 21 Formate in einer Protokolldatei vollständig ge
   for (const f of FORMATS) assert.ok(!copy.includes(f.secret) && !copy.includes(JSON.stringify(f.secret).slice(1, -1)), f.name);
   assert.ok(!copy.includes("FAKEEXAMPLE0123") && !copy.includes("EXAMPLE-"), copy);
   const lines = copy.trimEnd().split("\n");
-  assert.equal(lines.length, 21);
+  assert.equal(lines.length, 22);
   for (const l of lines) JSON.parse(l);
+  assert.deepEqual(JSON.parse(lines[21]), USAGE_LINE);
   assert.equal(statSync(file).mode & 0o777, 0o600);
 });
 
@@ -245,6 +255,10 @@ test("Harmlose Inhalte werden nicht geschwärzt: Code, Pfade, Commit-SHAs, URLs 
     "GH_TOKEN= PASSWORD=\n\"password\": \"\"\napiKey:\nsecret: null",
     "GH_TOKEN=$GH_TOKEN OPENAI_API_KEY=${OPENAI_API_KEY}",
     "tokenUrl: https://auth.example.com/oauth/token",
+    JSON.stringify(USAGE_LINE),
+    JSON.stringify({ content: JSON.stringify(USAGE_LINE) }),
+    "max_tokens: 4096000\nmax_tokens=4096000\noutput_tokens = 654321, cacheReadInputTokens: 9876543;",
+    "keepAlive: true\nprimary_key: false\ntoken: null\nsecret_key: -12345678",
   ];
   for (const h of harmless) {
     assert.equal(redactProtocol(h, []), h);

@@ -67,6 +67,11 @@ const KEYED_VALUE =
   /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]*(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]*\2[ \t]*[:=][ \t]*)(?:(\\?["'])([^\s"'\\]{6,})\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
 /** Werte, die keine Zugangsdaten sind: Variablenbezüge ($X, %X%, process.env.X), Versionsangaben, Pfade, URLs. */
 const NOT_SECRET = /^(?:\$|%|process\.env\.|[\^~<>=]*\d+(?:\.[\dx*]+)+(?:[-+][\w.]+)?$|\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i;
+/**
+ * Reine JSON-Literale ohne Anführungszeichen (Zahl, true/false/null) sind nie Zugangswerte: Sie stehen in Ergebniszeilen
+ * (`"output_tokens":654321`, `max_tokens: 4096000`); geschwärzt wäre die Zeile kein gültiges JSON mehr und der Verbrauch verloren.
+ */
+const JSON_LITERAL = /^(?:-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|true|false|null)$/i;
 
 /** Bezeichner oder Zugriffskette im Quelltext (`getToken`, `string`, `config.apiKey`), kein Zugangswert. */
 const IDENTIFIER = /^[A-Za-z_$]+$|^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
@@ -74,6 +79,7 @@ const IDENTIFIER = /^[A-Za-z_$]+$|^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
 function keyedValue(m: string, key: string, _q: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) {
   const value = quoted ?? bare ?? "";
   if (NOT_SECRET.test(value)) return m;
+  if (bare !== undefined && JSON_LITERAL.test(bare)) return m;
   // Ohne Anführungszeichen in Quelltext-Schreibweise (`token = getToken`, `token: string`) bleiben Bezeichner stehen;
   // eine Zuweisung ohne Leerzeichen (`NAME=Wert`, Umgebungsvariable) wird immer geschwärzt.
   if (bare !== undefined && !/\S=$/.test(key) && IDENTIFIER.test(bare)) return m;
