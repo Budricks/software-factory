@@ -326,6 +326,7 @@ test("Abnahme B4: ONBUILD RUN << (bei BuildKit ein Heredoc) verdeckt kein zweite
 
 test("Abnahme B5: mehrere \\r am Ende der Ende-Markierung beenden den Heredoc wie bei BuildKit, kein verdecktes FROM", async () => {
   // BuildKit kürzt am Zeilenende alle \r und \n (trimNewline): "EOF\r\r" beendet den Heredoc, FROM evil:latest ist Stufe 2
+  // (Das EOF am Ende hält die Datei für einen Leser, der dort nicht endet, gültig: FROM läge dann im Heredoc.)
   await assertRejected("ARG BASE\nFROM $BASE\nRUN <<EOF\necho hi\nEOF\r\r\nFROM evil:latest\nRUN echo \\\nEOF\n", /mehrstufig/);
 });
 
