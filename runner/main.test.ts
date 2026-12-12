@@ -2749,6 +2749,93 @@ test("#86 Einzelaufruf im Entrypoint ohne Ergebniszeile: keine Gesamtzeile, Kost
   assert.equal(f.metric.usageComplete, false);
 });
 
+// ---------- #87: höchster statt letzter Wert je Schritt ----------
+
+/** Ergebniszeile mit kumulierten Werten; Tokens (Ausgabe) unterscheiden die Zeilen */
+const cum = (cost: number, output: number, extra: Record<string, unknown> = {}) => ({ type: "result", subtype: "success", result: `Stand ${cost}`,
+  num_turns: 1, total_cost_usd: cost, modelUsage: modelUsage(10, output), ...extra });
+
+test("#87 Randfall A im Bau: Ergebniszeilen 5,00 und danach 0,30 USD → Schritt zählt 5,00, Tokens aus derselben Zeile, Restbudget danach", async () => {
+  const r = budgetRun([{ line: cum(5, 500), more: [cum(0.3, 30, { result: "nachgelaufen" })] }, { line: cum(1, 100) }, { line: cum(1, 100) }],
+    { FACTORY_MAX_RUN_COST_USD: "20" });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.calls, 3);
+  // 20 − 5 (nicht 0,3) − 1
+  assert.deepEqual(r.args.map((a) => a[a.indexOf("--max-budget-usd") + 1]), ["20", "15", "14"]);
+  const lines = r.stream.trim().split("\n").map((l) => JSON.parse(l));
+  const step = lines.find((l) => l.type === "factory-step");
+  assert.equal(step.reported.total_cost_usd, 5);
+  assert.equal(step.reported.modelUsage["test-claude"].outputTokens, 500);
+  // Ergebnistext aus der letzten Ergebniszeile
+  assert.equal(step.reported.result, "nachgelaufen");
+  const total = lines.at(-1);
+  assert.equal(total.total_cost_usd, 7);
+  assert.equal(total.usage.output_tokens, 700);
+  const f = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.costUsd, 7);
+  assert.equal(f.metric.usage.outputTokens, 700);
+});
+
+test("#87 Randfall A im Einzelaufruf: costUsd 5,00 und Tokens aus der 5,00-Zeile; Ergebnistext und is_error aus der letzten Zeile", async () => {
+  const r = budgetRun([{ line: cum(5, 500), more: [cum(0.3, 30, { result: "nachgelaufen" })] }], { WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(r.code, 0, r.out);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(total.subtype, "factory-total");
+  assert.equal(total.total_cost_usd, 5);
+  assert.equal(total.result, "nachgelaufen");
+  assert.equal(total.is_error, false);
+  const f = await finishRun("check", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(f.metric.costUsd, 5);
+  assert.equal(f.metric.usage.outputTokens, 500);
+  assert.equal(f.metric.usageComplete, true);
+  // Fehlerstatus folgt der letzten Zeile, auch wenn die teurere Zeile erfolgreich war (und umgekehrt)
+  const failedLast = budgetRun([{ line: cum(5, 500), more: [cum(0.3, 30, { is_error: true, result: "Fehler zuletzt" })], code: 1 }],
+    { WORKFLOW: "starter-kit", PHASE: "check" });
+  const t1 = JSON.parse(failedLast.stream.trim().split("\n").at(-1)!);
+  assert.equal(t1.is_error, true);
+  assert.equal(t1.result, "Fehler zuletzt");
+  assert.equal(t1.total_cost_usd, 5);
+  const okLast = budgetRun([{ line: cum(5, 500, { is_error: true, result: "Fehler zuerst" }), more: [cum(0.3, 30, { result: "gut" })] }],
+    { WORKFLOW: "starter-kit", PHASE: "check" });
+  const t2 = JSON.parse(okLast.stream.trim().split("\n").at(-1)!);
+  assert.equal(t2.is_error, false);
+  assert.equal(t2.result, "gut");
+  assert.equal(t2.total_cost_usd, 5);
+});
+
+test("#87 Gleichstand und Zeilen ohne Kosten: spätere Zeile beim Höchstwert, ohne Werte wie bisher die letzte", () => {
+  const tie = budgetRun([{ line: cum(2, 100), more: [cum(2, 200), cum(1, 300)] }], { WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(JSON.parse(tie.stream.trim().split("\n").at(-1)!).usage.output_tokens, 200);
+  // Zeile ohne total_cost_usd zählt nicht, solange eine Zeile einen Wert hat
+  const some = budgetRun([{ line: cum(2, 100), more: [{ type: "result", subtype: "success", result: "ohne", modelUsage: modelUsage(10, 999) }] }],
+    { WORKFLOW: "starter-kit", PHASE: "check" });
+  const s = JSON.parse(some.stream.trim().split("\n").at(-1)!);
+  assert.equal(s.total_cost_usd, 2);
+  assert.equal(s.usage.output_tokens, 100);
+  assert.equal(s.result, "ohne");
+  const none = budgetRun([{ line: { type: "result", result: "a", modelUsage: modelUsage(10, 1) },
+    more: [{ type: "result", result: "b", modelUsage: modelUsage(10, 2) }] }], { WORKFLOW: "starter-kit", PHASE: "check" });
+  const n = JSON.parse(none.stream.trim().split("\n").at(-1)!);
+  assert.equal(n.total_cost_usd, null);
+  assert.equal(n.usage.output_tokens, 2);
+});
+
+test("#87 Normalfall steigende Werte: Gegenrechnung im Stil von ee#165 ergibt unverändert die Summe der letzten = höchsten Werte (21,2974 USD)", async () => {
+  const r = budgetRun([
+    { line: cum(0.8123, 100), more: [cum(1.9871, 200)] },
+    { line: cum(3.1, 300), more: [cum(7.4512, 400), cum(12.0045, 500)] },
+    { line: cum(0.9, 600), more: [cum(7.3058, 700, { result: "fertig" })] },
+  ], { FACTORY_MAX_RUN_COST_USD: "100" });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.args.map((a) => a[a.indexOf("--max-budget-usd") + 1]), ["100", "98.0129", "86.0084"]);
+  const total = JSON.parse(r.stream.trim().split("\n").at(-1)!);
+  assert.equal(Math.round(total.total_cost_usd * 10000) / 10000, 21.2974);
+  assert.equal(total.usage.output_tokens, 200 + 500 + 700);
+  assert.equal(total.result, "fertig");
+  const f = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  assert.equal(Math.round(f.metric.costUsd * 10000) / 10000, 21.2974);
+});
+
 test("#55 ungültiger Wert im Job: keine Grenze an Claude, Warnung im Protokoll", () => {
   for (const bad of ["abc", "0", "-2", "nan", "inf", "1e999", ""]) {
     const r = budgetRun([ok(5), ok(5), ok(5)], { FACTORY_MAX_RUN_COST_USD: bad });

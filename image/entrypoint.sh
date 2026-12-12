@@ -196,10 +196,11 @@ if [ -n "${FACTORY_MAX_RUN_COST_USD+x}" ]; then
   [ -n "$BUDGET" ] || log "Warnung: Kostengrenze (FACTORY_MAX_RUN_COST_USD) ist ungültig und wird ignoriert; der Lauf hat keine Kostengrenze." >&2
 fi
 
-# Bisherige Kosten dieses Laufs: Summe der Schrittzeilen (Bau im Workflow pocock), sonst die letzte Ergebniszeile
+# Bisherige Kosten dieses Laufs: Summe der Schrittzeilen (je Schritt schon der höchste Wert, siehe run_step),
+# ohne Schrittzeilen der höchste Wert der Ergebniszeilen (kumuliert, #87)
 spent_usd() {
   jq -s '[.[] | select(.type == "factory-step") | .reported.total_cost_usd | numbers] as $s
-    | if ($s | length) > 0 then $s | add else ([.[] | select(.type == "result") | .total_cost_usd | numbers] | last // 0) end' \
+    | if ($s | length) > 0 then $s | add else ([.[] | select(.type == "result") | .total_cost_usd | numbers] | max // 0) end' \
     "$WORK_DIR/claude.jsonl" 2>/dev/null || echo 0
 }
 
@@ -251,15 +252,25 @@ run_claude() {
     >> "$WORK_DIR/claude.jsonl" 2>> "$WORK_DIR/claude.err" < /dev/null
 }
 
-# Ein Bau-Schritt (Workflow pocock): ein Claude-Aufruf plus eine Schrittzeile in claude.jsonl.
-# Die Schrittzeile {"type":"factory-step","step":…,"reported":…} trägt die letzte Ergebniszeile dieses Aufrufs
+# Ein Schritt: ein Claude-Aufruf plus eine Schrittzeile in claude.jsonl (Bau im Workflow pocock bzw. Einzelaufruf „aufruf“).
+# Die Schrittzeile {"type":"factory-step","step":…,"reported":…} trägt die Ergebniszeile dieses Aufrufs
 # (null, wenn der Aufruf keine geliefert hat). Daraus bildet die Gesamtzeile Summen und die Lückenangabe je Schritt.
+# Schreibt ein Aufruf mehrere Ergebniszeilen (Hintergrund-Agenten laufen nach, Werte kumuliert), kommen Kosten und Tokens
+# (total_cost_usd, modelUsage, usage) aus der Zeile mit dem höchsten total_cost_usd (#87): Die CLI sagt steigende Werte nicht zu,
+# eine nachlaufende Zeile mit kleinerem Wert darf den Schritt nicht verbilligen. Bei gleichem Höchstwert zählt die spätere Zeile;
+# hat keine Zeile einen Wert, die letzte. Alles andere (result, is_error, subtype, Dauer, Runden) bleibt aus der letzten Zeile.
 run_step() {
   local step="$1" from code
   from=$(wc -l < "$WORK_DIR/claude.jsonl")
   run_claude "$2"; code=$?
   tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jq -s -c --arg step "$step" \
-    '{type: "factory-step", step: $step, reported: ([.[] | select(.type == "result")] | last)}' \
+    '[.[] | select(.type == "result")] as $r
+    | (reduce ($r[] | select(.total_cost_usd | type == "number")) as $x (null;
+        if . == null or $x.total_cost_usd >= .total_cost_usd then $x else . end)) as $top
+    | {type: "factory-step", step: $step, reported: ($r | last
+        | if . == null or $top == null then .
+          else del(.total_cost_usd, .modelUsage, .usage)
+            + ($top | with_entries(select(.key == "total_cost_usd" or .key == "modelUsage" or .key == "usage"))) end)}' \
     >> "$WORK_DIR/claude.jsonl" 2>/dev/null \
     || jq -n -c --arg step "$step" '{type: "factory-step", step: $step, reported: null}' >> "$WORK_DIR/claude.jsonl"
   return $code
@@ -268,9 +279,9 @@ run_step() {
 # Eine Gesamtzeile für den Runner: Kosten, Schritte und Dauer aller Aufrufe zusammen, aus den Schrittzeilen (run_step).
 # Gilt für den Bau im Workflow pocock (ein Schritt je Skill) und für Einzelaufrufe (ein Schritt „aufruf“, #86): Die Regeln stehen
 # nur hier, und der Runner liest nur diese eine kompakte letzte Zeile (claude.jsonl liest er nur als Tail).
-# Je Schritt zählt nur die letzte Ergebniszeile: Laufen Hintergrund-Agenten nach, schreibt ein Aufruf mehrere Ergebniszeilen,
-# und total_cost_usd und modelUsage sind darin kumuliert (Summe über alle Zeilen = Mehrfachzählung). usage gilt dagegen nur
-# für die letzte Runde und ist deshalb kein Ersatz: Tokens kommen je Schritt aus modelUsage der letzten Zeile, über alle Modelle
+# Je Schritt zählt eine Ergebniszeile (die von run_step gewählte, höchster Wert #87): Laufen Hintergrund-Agenten nach, schreibt ein
+# Aufruf mehrere Ergebniszeilen, und total_cost_usd und modelUsage sind darin kumuliert (Summe über alle Zeilen = Mehrfachzählung).
+# usage gilt dagegen nur für die letzte Runde und ist deshalb kein Ersatz: Tokens kommen je Schritt aus modelUsage dieser Zeile, über alle Modelle
 # summiert. Ein Feld ist in der Summe nur gesetzt, wenn jeder Schritt es meldet, sonst null (unbekannt, nie 0).
 # usageGaps: je Schritt ohne vollständige Verbrauchsangabe nur Schrittname und fehlende Feldnamen, nie Inhalte.
 # duration_ms ist die Summe der CLI-Angaben je Schritt (nicht die Wanduhr; die misst der Runner am Container),

@@ -310,11 +310,18 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   (fehlt ein Anteil, ist die Eingabe unbekannt). Reasoning meldet Claude nicht getrennt → `null`. Bei mehreren Claude-Aufrufen
   (Workflow `pocock`) schreibt `image/entrypoint.sh` nach jedem Bau-Schritt (`to-tickets`, `implement-spec`, `implement`, `finish`)
   eine Schrittzeile (`factory-step`, Funktion `run_step`) und am Ende die Gesamtzeile (`factory-total`).
-  - **Je Schritt zählt nur die letzte Ergebniszeile des Aufrufs.** Laufen Hintergrund-Agenten nach, schreibt ein `claude -p`-Aufruf
+  - **Je Schritt zählt eine Ergebniszeile des Aufrufs, nie die Summe.** Laufen Hintergrund-Agenten nach, schreibt ein `claude -p`-Aufruf
     mehrere Ergebniszeilen; `total_cost_usd` und `modelUsage` sind darin kumuliert, `usage` gilt nur für die letzte Runde.
     Die Summe aller Zeilen wäre eine Mehrfachzählung (Befund an entscheidungs-eingang#165: 123,00 statt 21,30 USD).
-  - **Kosten:** `total_cost_usd` der letzten Zeile je Schritt, summiert über die Schritte. Damit rechnet auch die Kostengrenze.
-  - **Tokens:** je Schritt aus `modelUsage` der letzten Zeile, summiert über alle Modelle (`inputTokens`, `outputTokens`,
+  - **Höchster Wert je Schritt (#87):** Kosten und Tokens (`total_cost_usd`, `modelUsage`, `usage`) kommen aus der Ergebniszeile mit dem
+    höchsten `total_cost_usd`. Warum: In echten Läufen stiegen die kumulierten Werte bisher immer (dann ist die höchste die letzte Zeile,
+    Gegenrechnung ee#165 unverändert 21,2974 USD), die CLI sagt das aber nicht zu. Trüge eine nachlaufende Zeile einen kleineren Wert,
+    zählte sonst der kleinere (Randfall-Test A: 0,30 statt 5,00 USD). Bei gleichem Höchstwert zählt die spätere Zeile; Zeilen ohne
+    `total_cost_usd` zählen nur, wenn keine Zeile einen Wert hat (dann die letzte). Ergebnistext (`result`), Fehlerstatus (`is_error`,
+    `subtype`), der Abbruch wegen Kostengrenze (`error_max_budget_usd`), `duration_ms` und `num_turns` kommen weiter aus der letzten
+    Ergebniszeile. Die Auswahl trifft `run_step` beim Schreiben der Schrittzeile; sie gilt damit für Bau und Einzelaufruf.
+  - **Kosten:** `total_cost_usd` dieser Zeile je Schritt, summiert über die Schritte. Damit rechnet auch die Kostengrenze (Restbudget).
+  - **Tokens:** je Schritt aus `modelUsage` derselben Zeile, summiert über alle Modelle (`inputTokens`, `outputTokens`,
     `cacheReadInputTokens`, `cacheCreationInputTokens`), in der Gesamtzeile als `usage` (`input_tokens` …). `usage` einer Ergebniszeile
     ist kein Ersatz. Fehlt ein Feld bei einem Schritt, ist es in der Summe `null`.
   - **`duration_ms`:** Summe der CLI-Angaben je Schritt, also nicht die Wanduhr (siehe Laufbericht unten); `null`, sobald ein Schritt
@@ -326,8 +333,8 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
   übernimmt nur bekannte Schritt- und Feldnamen, alles andere wird zu `unbekannt`. In `metrics.jsonl` steht nur `usageComplete`.
   Eine Gesamtzeile ohne `usage` und `modelUsage` (Format älterer Basis-Images, Ursache von #50) ergibt `usage` und `reportedModel` `null`
   und `usageComplete: false`; die gemeldeten Kosten (`costUsd`) bleiben erhalten.
-- **Einzelaufrufe** (Prüfung, Abnahme, Läufe außerhalb des Pocock-Baus; #86): Die Tokens kommen genauso aus `modelUsage` der letzten
-  Ergebniszeile, summiert über alle Modelle (Eingabe = `inputTokens` + `cacheReadInputTokens` + `cacheCreationInputTokens`), nie aus
+- **Einzelaufrufe** (Prüfung, Abnahme, Läufe außerhalb des Pocock-Baus; #86): Kosten und Tokens kommen genauso aus der Ergebniszeile mit
+  dem höchsten `total_cost_usd` (#87), die Tokens aus deren `modelUsage`, summiert über alle Modelle (Eingabe = `inputTokens` + `cacheReadInputTokens` + `cacheCreationInputTokens`), nie aus
   `usage` (nur die letzte Runde; Befund hausverwaltung#276: 6.583 statt 12.721 Ausgabe-Tokens). Der Entrypoint behandelt den Aufruf als
   einen Schritt `aufruf` (`run_step`) und schreibt dieselbe Gesamtzeile wie im Bau (Funktion `write_total`); die Regeln stehen also nur
   dort, und der Runner liest nur diese kompakte letzte Zeile (er liest `claude.jsonl` nur als Tail von 500 KB). Liefert der Aufruf keine
