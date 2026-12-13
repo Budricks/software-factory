@@ -265,18 +265,42 @@ const shortId = (id: string) => id.replace("sha256:", "").slice(0, 12);
  */
 export const baseRef = (baseId: string) => `sf-base:${shortId(baseId)}`;
 
+/**
+ * Zerlegt eine Antwort von `gh api --include` in HTTP-Status (z. B. "HTTP 200") und Inhalt. Ohne Statuszeile gilt
+ * die ganze Antwort als Inhalt und der Status als unbekannt.
+ */
+function splitResponse(raw: string): { status: string | null; body: string } {
+  // Statuszeile, Header-Zeilen (nicht leer), dann eine Leerzeile
+  const m = /^HTTP\/[\d.]+ (\d{3})[^\n]*\n(?:[^\r\n][^\n]*\n)*\r?\n/.exec(raw);
+  if (!m) return { status: null, body: raw };
+  return { status: `HTTP ${m[1]}`, body: raw.slice(m[0].length) };
+}
+
 /** Inhalt der .factory/Dockerfile laut GitHub-API, oder null, wenn das Repo keine hat (404). */
 async function fetchDockerfile(repo: string, io: ImageIo): Promise<{ sha: string; text: string } | null> {
   let raw: string;
   try {
-    raw = await io.gh(["api", `repos/${repo}/contents/.factory/Dockerfile`]);
+    // --include: Statuszeile und Header vor dem Inhalt, damit eine Antwort ohne JSON ihren HTTP-Status nennen kann
+    raw = await io.gh(["api", `repos/${repo}/contents/.factory/Dockerfile`, "--include"]);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     if (/\(HTTP 404\)/.test(message)) return null;
     throw new Error(`Projekt-Image für ${repo}: .factory/Dockerfile konnte nicht von GitHub gelesen werden (${message}). ` +
       `Der Job startet nicht und wird später erneut versucht.`);
   }
-  const file = JSON.parse(raw) as { sha: string; content?: string; encoding?: string; size?: number };
+  const { status, body } = splitResponse(raw);
+  let file: { type?: string; sha: string; content?: string; encoding?: string; size?: number };
+  try {
+    file = JSON.parse(body);
+  } catch {
+    throw new Error(`Projekt-Image für ${repo}: GitHub hat beim Lesen von .factory/Dockerfile kein JSON geliefert ` +
+      `(${status ?? "HTTP-Status unbekannt"}). Der Job startet nicht und wird später erneut versucht.`);
+  }
+  // Ein Ordner kommt als Liste von Einträgen, ein Verweis mit type "symlink" (Ziel außerhalb des Repos oder kein
+  // Datei-Ziel) oder "submodule", beide ohne Inhalt: keine Datei, also nicht „zu groß“
+  if (Array.isArray(file) || typeof file !== "object" || file === null || (file.type !== undefined && file.type !== "file")) {
+    throw rejectionError(repo, "ist keine Datei (Ordner/Verweis)");
+  }
   // Dateien über 1 MB liefert die API ohne Inhalt (encoding "none")
   if (file.encoding === "none" || typeof file.content !== "string") {
     throw rejectionError(repo, `ist zu groß, die GitHub-API liefert keinen Inhalt (${file.size ?? "?"} Bytes, Grenze 1 MB)`);
