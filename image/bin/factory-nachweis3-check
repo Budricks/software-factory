@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Wertet den Nachweis-3-Beleg (scripts/laeufer-pruefung.ts, #102/#103) im Ticket aus.
+#
+#   factory-nachweis3-check <issue-nr> [--repo owner/name]      (Standard: $REPO)
+#
+# Voraussetzung ist ein gültiger, grüner Studio-Beleg im selben Ticket: Der Prüfer ruft dafür factory-image-check auf
+# (liegt im selben Ordner) und übernimmt dessen Digest. Fehlt der Studio-Beleg oder ist er ungültig/rot, ist auch der
+# Nachweis-3-Beleg rot (Exit 1); gh-Fehler dort ergeben Exit 2.
+#
+# Es zählt nur der neueste Kommentar des Repo-Eigentümers mit der Marke <!-- software-factory:nachweis-3 -->.
+# Kommentarformat (siehe docs/studio-image-check.md, Abschnitt Nachweis 3):
+#
+#   ### Nachweis 3 und Nachweis 2: Pflichtsuite image/openai/      (Überschrift, optional)
+#   <!-- software-factory:nachweis-3 -->
+#   ```json
+#   <Inhalt von nachweis-3.json, unverändert>
+#   ```
+#   <Inhalt von nachweis-3.json.sha256, also "<64 hex>  nachweis-3.json">
+#
+# Die sha256 wird wie beim Studio-Beleg über die Zeilen des json-Blocks plus abschließendes Newline gerechnet (CR
+# vorher entfernt). Der Dateiname auf der sha256-Zeile ist frei (ohne Pfad), die Prüfsumme muss stimmen. Geprüft
+# werden: Schema, sha256, Commit = erwarteter Commit (Stand von PR #31), kandidat_digest = einziger Digest im
+# Issue-Text = Digest im Studio-Beleg, Gesamtergebnis, alle Fälle und alle Testreihen grün.
+# Exit 0 nur bei gültigem, grünem Beleg; 1 bei ungültigem oder rotem Beleg; 2 bei Aufruf- oder gh-Fehlern.
+# Nur Bash-3.2-taugliche Mittel (kein mapfile/readarray, keine leeren Arrays unter set -u).
+set -euo pipefail
+
+MARKER='<!-- software-factory:nachweis-3 -->'
+# Erwarteter Commit des Läufer-Stands (= COMMIT in scripts/laeufer-pruefung.ts).
+EXPECTED_COMMIT='8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919'
+
+usage() { echo "Aufruf: factory-nachweis3-check <issue-nr> [--repo owner/name]" >&2; exit 2; }
+invalid() { echo "Nachweis-3-Beleg ungültig: $*" >&2; exit 1; }
+broken() { echo "Nachweis-3-Beleg nicht auswertbar: $*" >&2; exit 2; }
+
+ISSUE=""; TARGET="${REPO:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) [ $# -ge 2 ] || usage; TARGET="$2"; shift 2 ;;
+    -*) usage ;;
+    *) [ -z "$ISSUE" ] || usage; ISSUE="$1"; shift ;;
+  esac
+done
+[[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || usage
+[[ "$TARGET" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Repo fehlt oder ungültig (--repo owner/name oder \$REPO): '$TARGET'" >&2; exit 2; }
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+
+# ---------- Studio-Beleg: gültig und grün laut factory-image-check ----------
+image_check="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/factory-image-check"
+[ -x "$image_check" ] || image_check=$(command -v factory-image-check) || broken "factory-image-check nicht gefunden"
+status=0
+"$image_check" "$ISSUE" --repo "$TARGET" > "$work/studio.out" 2> "$work/studio.err" || status=$?
+case "$status" in
+  0) ;;
+  1) invalid "Studio-Beleg fehlt oder ist ungültig (factory-image-check Exit 1), ohne ihn ist kein Kandidaten-Digest belegt: $(tr '\n' ' ' < "$work/studio.err")" ;;
+  *) broken "factory-image-check Exit $status: $(tr '\n' ' ' < "$work/studio.err")" ;;
+esac
+studio_digest=$(sed -n 's/^  Digest:[[:space:]]*\(sha256:[0-9a-f]\{64\}\)$/\1/p' "$work/studio.out")
+[[ "$studio_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || broken "Digest des Studio-Belegs nicht aus der Ausgabe von factory-image-check lesbar"
+
+# ---------- Ticket-Digest aus dem Issue-Text (gleiche Regel wie factory-image-check) ----------
+gh api "repos/$TARGET/issues/$ISSUE" > "$work/issue.json" || broken "Issue $TARGET#$ISSUE nicht lesbar"
+digests=(); count=0
+while IFS= read -r line; do digests[count]="$line"; count=$((count + 1)); done \
+  < <(jq -r '.body // ""' "$work/issue.json" | grep -oE 'sha256:[0-9a-f]+' | grep -xE 'sha256:[0-9a-f]{64}' | sort -u || true)
+[ "$count" -gt 0 ] || invalid "im Text von $TARGET#$ISSUE steht kein Digest (sha256:<64 hex>)"
+[ "$count" -eq 1 ] || invalid "im Text von $TARGET#$ISSUE stehen mehrere verschiedene Digests, eindeutige Zuordnung unmöglich: ${digests[*]}"
+ticket_digest="${digests[0]}"
+
+# ---------- Neuester Kommentar des Eigentümers mit Marke ----------
+gh api "repos/$TARGET" > "$work/repo.json" || broken "Repo $TARGET nicht lesbar"
+owner=$(jq -r '.owner.login // empty' "$work/repo.json")
+[ -n "$owner" ] || broken "Eigentümer von $TARGET nicht ermittelbar"
+gh api --paginate "repos/$TARGET/issues/$ISSUE/comments" > "$work/comments.json" || broken "Kommentare von $TARGET#$ISSUE nicht lesbar"
+jq -s --arg marker "$MARKER" --arg owner "$owner" '
+  [add // [] | .[] | select((.body // "") | split("\n") | map(sub("\r$"; "") | gsub("^\\s+|\\s+$"; "")) | index($marker) != null)]
+  | {foreign: [.[] | select(.user.login != $owner) | .user.login] | unique,
+     latest: ([.[] | select(.user.login == $owner)] | sort_by(.created_at, .id) | last)}' \
+  "$work/comments.json" > "$work/pick.json"
+foreign=$(jq -r '.foreign | join(", ")' "$work/pick.json")
+[ -z "$foreign" ] || echo "Hinweis: Nachweis-3-Kommentare fremder Autoren ignoriert: $foreign" >&2
+jq -e '.latest != null' "$work/pick.json" >/dev/null ||
+  invalid "kein Kommentar von $owner mit der Marke $MARKER in $TARGET#$ISSUE (Beleg fehlt)"
+jq -r '.latest.body' "$work/pick.json" | tr -d '\r' > "$work/body"
+comment_url=$(jq -r '.latest.html_url // "Kommentar \(.latest.id)"' "$work/pick.json")
+
+# ---------- Beleg zerlegen: Marke, ```json-Block, sha256-Zeile ----------
+awk -v marker="$MARKER" -v json="$work/beleg.json" -v hash="$work/hash" '
+  function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+  state == 0 && trim($0) == marker { state = 1; next }
+  state == 1 && trim($0) == "```json" { state = 2; printf "" > json; next }
+  state == 2 && trim($0) == "```" { state = 3; next }
+  state == 2 { print > json; next }
+  state == 3 && trim($0) != "" { print trim($0) > hash; state = 4; next }
+  END { exit state == 4 ? 0 : 10 + state }' "$work/body" || case $? in
+    11) invalid "$comment_url: nach der Marke fehlt der \`\`\`json-Block mit nachweis-3.json" ;;
+    12) invalid "$comment_url: der \`\`\`json-Block ist nicht geschlossen" ;;
+    13) invalid "$comment_url: nach dem json-Block fehlt die sha256-Zeile (Inhalt von nachweis-3.json.sha256)" ;;
+    *) invalid "$comment_url: Beleg nicht lesbar" ;;
+  esac
+hash_line=$(cat "$work/hash")
+[[ "$hash_line" =~ ^([0-9a-f]{64})[[:space:]]+\*?[^[:space:]/]+$ ]] ||
+  invalid "$comment_url: sha256-Zeile hat nicht das Format '<64 hex>  nachweis-3.json': $hash_line"
+posted_sha="${BASH_REMATCH[1]}"
+actual_sha=$(sha256 "$work/beleg.json" | cut -d' ' -f1)
+[ "$posted_sha" = "$actual_sha" ] ||
+  invalid "$comment_url: sha256 passt nicht zum geposteten nachweis-3.json (gepostet $posted_sha, berechnet $actual_sha) – Beleg verändert oder unvollständig kopiert"
+
+# ---------- Schema ----------
+jq -e 'type == "object"' "$work/beleg.json" >/dev/null 2>&1 || invalid "$comment_url: nachweis-3.json ist kein lesbares JSON-Objekt"
+schema_errors=$(jq -r '
+  def num: type == "number";
+  def str: type == "string";
+  def strnull: type == "string" or type == "null";
+  def numnull: type == "number" or type == "null";
+  [ (if .version != 1 then "version (verlangt 1)" else empty end),
+    (if .nachweis != 3 then "nachweis (verlangt 3)" else empty end),
+    (if (.commit | strnull) | not then "commit (Text oder null)" else empty end),
+    (if (.commit_erwartet | str) | not then "commit_erwartet (Text)" else empty end),
+    (if (.kandidat_digest | str) | not then "kandidat_digest (Text)" else empty end),
+    (if (.ergebnis | str) | not then "ergebnis (Text)" else empty end),
+    (if (.gruende | type) != "array" then "gruende (Liste)" else empty end),
+    (if (.faelle | type) != "array" then "faelle (Liste)"
+     elif any(.faelle[]; type != "object" or ((.name | str) and (.tor | str) and (.art | str) and (.ergebnis | str)
+          and (.exitcode | numnull) and (.tests | num) and (.bestanden | num) and (.uebersprungen | num)) | not)
+     then "faelle[] (name, tor, art, ergebnis, exitcode, tests, bestanden, uebersprungen)" else empty end),
+    (if (.testreihen | type) != "array" then "testreihen (Liste)"
+     elif any(.testreihen[]; type != "object" or ((.name | str) and (.ergebnis | str) and (.exit_code | numnull)
+          and all(.tests, .pass, .fail, .skipped, .cancelled, .todo; numnull)) | not)
+     then "testreihen[] (name, ergebnis, exit_code, tests, pass, fail, skipped, cancelled, todo)" else empty end)
+  ] | join(", ")' "$work/beleg.json")
+[ -z "$schema_errors" ] || invalid "$comment_url: nachweis-3.json verletzt das Schema (Version 1, Nachweis 3): fehlend oder falscher Typ: $schema_errors"
+
+# ---------- Commit ----------
+commit=$(jq -r '.commit // "fehlt"' "$work/beleg.json")
+commit_expected=$(jq -r .commit_erwartet "$work/beleg.json")
+[ "$commit_expected" = "$EXPECTED_COMMIT" ] ||
+  invalid "$comment_url: commit_erwartet im Beleg ist $commit_expected, verlangt ist $EXPECTED_COMMIT (Stand von PR #31)"
+[ "$commit" = "$EXPECTED_COMMIT" ] ||
+  invalid "$comment_url: geprüfter Commit ist $commit, verlangt ist $EXPECTED_COMMIT (Stand von PR #31)"
+
+# ---------- Digest: Issue-Text und Studio-Beleg ----------
+kandidat=$(jq -r .kandidat_digest "$work/beleg.json")
+[ "$kandidat" = "$ticket_digest" ] ||
+  invalid "$comment_url: kandidat_digest im Beleg ($kandidat) entspricht nicht dem Digest im Ticket ($ticket_digest)"
+[ "$kandidat" = "$studio_digest" ] ||
+  invalid "$comment_url: kandidat_digest im Beleg ($kandidat) entspricht nicht dem Digest im Studio-Beleg ($studio_digest)"
+
+# ---------- Ergebnis ----------
+cases=$(jq '.faelle | length' "$work/beleg.json")
+suites=$(jq '.testreihen | length' "$work/beleg.json")
+[ "$cases" -gt 0 ] || invalid "$comment_url: nachweis-3.json enthält keine Fälle"
+[ "$suites" -gt 0 ] || invalid "$comment_url: nachweis-3.json enthält keine Testreihen"
+red_cases=$(jq -r '[.faelle[] | select(.ergebnis != "grün") | "\(.name) (\(.ergebnis))"] | join(", ")' "$work/beleg.json")
+[ -z "$red_cases" ] || invalid "$comment_url: Ergebnis rot – Fälle nicht grün: $red_cases"
+red_suites=$(jq -r '[.testreihen[] | select(.ergebnis != "grün") | "\(.name) (\(.ergebnis))"] | join(", ")' "$work/beleg.json")
+[ -z "$red_suites" ] || invalid "$comment_url: Ergebnis rot – Testreihen nicht grün: $red_suites"
+# Grün-Regel der Testreihen wie beim Studio-Beleg (#70): Exit 0, mindestens ein Test, 0 fehlgeschlagen, übersprungen,
+# abgebrochen und offen. Eine als grün gemeldete Testreihe mit anderer Zählung ist kein gültiger Beleg.
+bad_suites=$(jq -r '[.testreihen[] | select((.exit_code == 0 and (.tests | type) == "number" and .tests >= 1
+    and .fail == 0 and .skipped == 0 and .cancelled == 0 and .todo == 0) | not) | .name] | join(", ")' "$work/beleg.json")
+[ -z "$bad_suites" ] ||
+  invalid "$comment_url: Testreihe $bad_suites als grün gemeldet, aber die Zählung verletzt die Grün-Regel (Exit 0, mindestens ein Test, 0 fehlgeschlagen, übersprungen, abgebrochen, offen)"
+overall=$(jq -r .ergebnis "$work/beleg.json")
+[ "$overall" = "grün" ] || invalid "$comment_url: Gesamtergebnis ist '$overall', nicht 'grün'"
+
+echo "Nachweis 3 grün ($comment_url)"
+echo "  Commit:        $commit (erwartet, Stand von PR #31)"
+echo "  Kandidat:      $kandidat (= Issue-Text = Studio-Beleg)"
+echo "  Fälle:         $cases/$cases Fälle grün"
+jq -r '.faelle[] | "    [\(.tor)/\(.art)] \(.name): \(.ergebnis)"' "$work/beleg.json"
+echo "  Testreihen:    $suites/$suites Testreihen grün"
+jq -r '.testreihen[] | "    \(.name): \(.tests) Tests, \(.pass) bestanden, \(.fail) fehlgeschlagen, \(.skipped) übersprungen, \(.cancelled) abgebrochen, \(.todo) offen, Exit \(.exit_code)"' "$work/beleg.json"
