@@ -135,6 +135,7 @@ test('Abnahme-Anweisungen verweisen auf factory-image-check; fehlender oder ung�
   ];
   for (const [file, text] of sections) {
     assert.match(text, /`factory-image-check \$ISSUE`/, file);
+    assert.match(text, /`factory-nachweis3-check \$ISSUE`/, file);
     assert.match(text, /fehlt der Beleg oder ist er ungültig[^.]*nicht bestanden/i, file);
     assert.match(text, /nie (als )?(bestanden|grün)/i, file);
   }

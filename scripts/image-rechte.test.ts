@@ -148,8 +148,8 @@ test('Bau aus einem Arbeitsbaum mit 600/700-Rechten ergibt ein für alle lesbare
   assert.equal(bin & 0o055, 0o055, `/usr/local/bin hat ${bin.toString(8)}`);
   const report = statSync(join(wurzel, 'usr', 'local', 'bin', 'factory-report')).mode & 0o777;
   assert.equal(report & 0o755, 0o755, `factory-report hat ${report.toString(8)}`);
-  for (const skript of ['usr/local/bin/factory-verify', 'usr/local/bin/factory-image-check', 'factory/entrypoint.sh',
-    'factory/preview.sh', 'factory/improve.sh']) {
+  for (const skript of ['usr/local/bin/factory-verify', 'usr/local/bin/factory-image-check', 'usr/local/bin/factory-nachweis3-check',
+    'factory/entrypoint.sh', 'factory/preview.sh', 'factory/improve.sh']) {
     const modus = statSync(join(wurzel, skript)).mode & 0o777;
     assert.equal(modus & 0o755, 0o755, `${skript} hat ${modus.toString(8)}`);
   }

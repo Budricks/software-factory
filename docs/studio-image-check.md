@@ -224,3 +224,13 @@ Die Abnahme kann den Prüflauf selbst im Worker ausführen.
 ```
 
 `$OUT/nachweis-3-kommentar.md` kurz ansehen, dann als Repo-Eigentümer posten, z. B. `gh issue comment 30 -R Budricks/software-factory --body-file "$OUT/nachweis-3-kommentar.md"`.
+
+**Auswertung in der Abnahme** (#103): Die Abnahme ruft im Job `factory-nachweis3-check <issue-nr>` (Repo aus `$REPO` oder `--repo owner/name`) auf und wertet nur dessen Ergebnis als Beleg. Der Prüfer liest den neuesten Kommentar des Repo-Eigentümers mit der Marke `<!-- software-factory:nachweis-3 -->` (fremde Autoren werden ignoriert) und setzt einen gültigen, grünen Studio-Beleg voraus: Er ruft dafür selbst `factory-image-check <issue-nr>` auf und übernimmt dessen Digest. Grün (Exit 0) nur, wenn
+- der Studio-Beleg laut `factory-image-check` gültig und grün ist,
+- die sha256-Zeile zu den Bytes des json-Blocks passt (gleiche Regel wie beim Studio-Beleg; der Dateiname auf der Zeile ist frei, nur ohne Pfad),
+- das Schema stimmt (`version` 1, `nachweis` 3, `commit`, `commit_erwartet`, `kandidat_digest`, `ergebnis`, `gruende`, `faelle[]`, `testreihen[]` mit ihren Typen),
+- `commit` und `commit_erwartet` beide `8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919` sind (Stand von PR #31),
+- `kandidat_digest` gleich dem einzigen Digest im Issue-Text **und** gleich dem Digest im Studio-Beleg ist,
+- `ergebnis`, alle Fälle und alle Testreihen `grün` sind und jede Testreihe die Grün-Regel erfüllt (Exit 0, mindestens ein Test, 0 fehlgeschlagen, übersprungen, abgebrochen, offen).
+
+Exit 1: Nachweis-3-Beleg oder Studio-Beleg fehlt, ist ungültig oder rot (die Meldung nennt die Abweichung). Exit 2: Aufruf- oder gh-Fehler. Beides zählt in der Abnahme nie als bestanden. Tests: `scripts/factory-nachweis3-check.test.ts` (simuliertes `gh`, dazu ein echter Beleg aus `scripts/laeufer-pruefung.ts` mit dem Kommentar-Bau oben).
