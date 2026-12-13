@@ -299,9 +299,14 @@ async function fetchDockerfile(repo: string, io: ImageIo): Promise<{ sha: string
     throw new Error(`Projekt-Image für ${repo}: GitHub hat beim Lesen von .factory/Dockerfile kein JSON geliefert ` +
       `(${status ?? "HTTP-Status unbekannt"}). Der Job startet nicht und wird später erneut versucht.`);
   }
+  // JSON, das weder Objekt noch Liste ist (null, Text, Zahl): keine Antwort der Contents-API, also vorübergehend
+  if (typeof file !== "object" || file === null) {
+    throw new Error(`Projekt-Image für ${repo}: unerwartete Antwort von GitHub beim Lesen von .factory/Dockerfile ` +
+      `(${status ?? "HTTP-Status unbekannt"}). Der Job startet nicht und wird später erneut versucht.`);
+  }
   // Ein Ordner kommt als Liste von Einträgen, ein Verweis mit type "symlink" (Ziel außerhalb des Repos oder kein
   // Datei-Ziel) oder "submodule", beide ohne Inhalt: keine Datei, also nicht „zu groß“
-  if (Array.isArray(file) || typeof file !== "object" || file === null || (file.type !== undefined && file.type !== "file")) {
+  if (Array.isArray(file) || (file.type !== undefined && file.type !== "file")) {
     throw rejectionError(repo, "ist keine Datei (Ordner/Verweis)");
   }
   // Dateien über 1 MB liefert die API ohne Inhalt (encoding "none")
@@ -365,8 +370,15 @@ async function cleanup(image: string, repo: string, keep: string[], io: ImageIo)
   }
   const own = `${projectRepo(repo)}:`;
   const spared = new Set([image, ...keep, ...running]);
+  // docker ps nennt nur das Projekt-Image eines Containers, nicht den sf-base-Tag darunter. Die Basis-ID steht aber im
+  // Tag (projectTag): Jedes laufende oder bleibende sf-job-Image behält so seinen sf-base-Tag.
+  const removable = (t: string) => (t.startsWith(own) || t.startsWith("sf-base:")) && !spared.has(t);
+  for (const t of [...all, ...running]) {
+    const m = /^sf-job-[^:]*:[0-9a-f]{12}-([0-9a-f]{12})(-|$)/.exec(t);
+    if (m && !removable(t)) spared.add(`sf-base:${m[1]}`);
+  }
   for (const t of all) {
-    if (!(t.startsWith(own) || t.startsWith("sf-base:")) || spared.has(t)) continue;
+    if (!removable(t)) continue;
     try {
       await io.docker(["rmi", t]);
       io.log("image:geloescht", { repo, tag: t });
