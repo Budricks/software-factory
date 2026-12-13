@@ -14,7 +14,7 @@ const BASE_DF = "ARG BASE\nFROM $BASE\nRUN echo hallo\n";
 /** Gefälschtes Docker/GitHub: ein Basis-Image, optional ein Repo-Dockerfile, gebaute Tags merken. */
 function fake(opts: {
   dockerfile?: { sha: string; content: string }; baseId?: string; existing?: string[];
-  ghError?: string; ghResponse?: Record<string, unknown>;
+  ghError?: string; ghResponse?: Record<string, unknown>; ghBody?: string; ghStatus?: string;
 } = {}) {
   const calls: { cmd: string[]; timeoutMs?: number; dockerfile?: string }[] = [];
   const tags = new Set(opts.existing ?? []);
@@ -25,9 +25,12 @@ function fake(opts: {
       calls.push({ cmd: ["gh", ...args] });
       if (opts.ghError) throw new Error(opts.ghError);
       if (args[0] === "api" && args[1].endsWith("/contents/.factory/Dockerfile")) {
-        if (opts.ghResponse) return JSON.stringify(opts.ghResponse);
+        // Mit --include stellt gh der Antwort Statuszeile und Header voran (Leerzeile davor)
+        const head = args.includes("--include") ? `${opts.ghStatus ?? "HTTP/2.0 200 OK"}\r\nContent-Type: application/json\r\n\r\n` : "";
+        if (opts.ghBody !== undefined) return head + opts.ghBody;
+        if (opts.ghResponse) return head + JSON.stringify(opts.ghResponse);
         if (opts.dockerfile) {
-          return JSON.stringify({ sha: opts.dockerfile.sha, encoding: "base64", content: b64(opts.dockerfile.content) });
+          return head + JSON.stringify({ sha: opts.dockerfile.sha, encoding: "base64", content: b64(opts.dockerfile.content) });
         }
       }
       // So meldet der gh-Aufruf des Runners eine fehlende Datei (runner/main.ts: run())
@@ -451,4 +454,47 @@ test("Vorübergehende GitHub-Fehler (5xx, Zeitlimit, Rate-Limit) sind keine daue
     const f = fake({ ghError: error });
     await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => !(e instanceof DockerfileRejected) && /\.factory\/Dockerfile/.test(e.message));
   }
+});
+
+test("Ordner statt .factory/Dockerfile (API liefert eine Liste): keine Datei, nicht „zu groß“", async () => {
+  const f = fake({ ghBody: JSON.stringify([{ type: "file", name: "a", path: ".factory/Dockerfile/a", sha: "1" }]) });
+  await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+    assert.ok(e instanceof DockerfileRejected, "dauerhafte Ablehnung");
+    assert.match(e.message, /\.factory\/Dockerfile ist keine Datei \(Ordner\/Verweis\)/);
+    assert.doesNotMatch(e.message, /zu groß/);
+    return true;
+  });
+  assert.equal(f.builds().length, 0);
+});
+
+test("Verweis statt .factory/Dockerfile (Symlink, Submodul): keine Datei, nicht „zu groß“", async () => {
+  for (const response of [
+    { type: "symlink", target: "../anderswo", sha: "0123456789abcdef", size: 11 },
+    { type: "submodule", submodule_git_url: "https://github.com/x/y.git", sha: "0123456789abcdef", size: 0 },
+  ]) {
+    const f = fake({ ghResponse: response });
+    await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+      assert.ok(e instanceof DockerfileRejected, "dauerhafte Ablehnung");
+      assert.match(e.message, /\.factory\/Dockerfile ist keine Datei \(Ordner\/Verweis\)/);
+      assert.doesNotMatch(e.message, /zu groß/);
+      return true;
+    });
+    assert.equal(f.builds().length, 0);
+  }
+});
+
+test("GitHub antwortet ohne JSON: verständliche Meldung mit HTTP-Status, vorübergehend, kein Parser-Fehler", async () => {
+  const f = fake({ ghBody: "<html><body>Unicorn!</body></html>", ghStatus: "HTTP/2.0 200 OK" });
+  await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+    assert.ok(!(e instanceof DockerfileRejected), "keine dauerhafte Ablehnung");
+    assert.ok(!(e instanceof SyntaxError), "kein roher Parser-Fehler");
+    assert.match(e.message, /a\/b/);
+    assert.match(e.message, /\.factory\/Dockerfile/);
+    assert.match(e.message, /kein JSON/);
+    assert.match(e.message, /HTTP 200/);
+    assert.match(e.message, /später erneut versucht/);
+    assert.doesNotMatch(e.message, /Unexpected token|JSON\.parse/);
+    return true;
+  });
+  assert.equal(f.builds().length, 0);
 });
