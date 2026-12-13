@@ -253,8 +253,11 @@ const BUILD_SCHEME = "b2";
 
 /** Tag eines Projekt-Images: gebunden an Repo, Dockerfile-SHA, Basis-ID und Bauverfahren. */
 export function projectTag(repo: string, dockerfileSha: string, baseId: string): string {
-  return `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${dockerfileSha.slice(0, 12)}-${shortId(baseId)}-${BUILD_SCHEME}`;
+  return `${projectRepo(repo)}:${dockerfileSha.slice(0, 12)}-${shortId(baseId)}-${BUILD_SCHEME}`;
 }
+
+/** Image-Name (ohne Tag) der Projekt-Images eines Repos, z. B. `sf-job-budricks-hausverwaltung`. */
+const projectRepo = (repo: string) => `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}`;
 
 /** Die ersten 12 Zeichen einer Image-ID, ohne `sha256:`. */
 const shortId = (id: string) => id.replace("sha256:", "").slice(0, 12);
@@ -318,5 +321,35 @@ export async function projectImage(cfg: { image: string; dataDir: string }, repo
   io.log("image:building", { repo, tag });
   await io.docker(["build", "-q", ...args, "-t", tag, dir], undefined, BUILD_TIMEOUT_MS);
   io.log("image:built", { repo, tag });
+  await cleanup(cfg.image, repo, [tag, base], io);
   return tag;
 }
+
+/**
+ * Nach einem erfolgreichen Bau: frühere Tags desselben Projekts (`sf-job-<repo>:*`) und ungenutzte `sf-base:*`-Tags
+ * löschen. Bleiben: was ein laufender Container nutzt, das konfigurierte Standard-Image und `keep` (neues Image samt
+ * Basis-Tag). Fehler sind nur Log-Einträge, der Job startet trotzdem.
+ */
+async function cleanup(image: string, repo: string, keep: string[], io: ImageIo): Promise<void> {
+  let all: string[], running: string[];
+  try {
+    all = lines(await io.docker(["images", "--format", "{{.Repository}}:{{.Tag}}"]));
+    running = lines(await io.docker(["ps", "--format", "{{.Image}}"]));
+  } catch (e) {
+    io.log("image:aufraeumen-fehler", { repo, fehler: e instanceof Error ? e.message : String(e) });
+    return;
+  }
+  const own = `${projectRepo(repo)}:`;
+  const spared = new Set([image, ...keep, ...running]);
+  for (const t of all) {
+    if (!(t.startsWith(own) || t.startsWith("sf-base:")) || spared.has(t)) continue;
+    try {
+      await io.docker(["rmi", t]);
+      io.log("image:geloescht", { repo, tag: t });
+    } catch (e) {
+      io.log("image:aufraeumen-fehler", { repo, tag: t, fehler: e instanceof Error ? e.message : String(e) });
+    }
+  }
+}
+
+const lines = (out: string) => out.split("\n").map((l) => l.trim()).filter(Boolean);
