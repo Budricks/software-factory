@@ -3694,3 +3694,53 @@ test("Board-Wiederherstellen: Fehler werden als board:unarchive-error protokolli
   await w.run();
   assert.deepEqual(unarchivedIds(calls), [w.card.id], "nächster Takt versucht es erneut");
 });
+
+// ---------- Verlorener Lauf meldet die Phase aus dem Status-Label (#93) ----------
+
+import { lostJob, lostPhase } from "./main.ts";
+
+const failedMarkers = (cs: Call[]) => comments(cs).map((b) => b.match(/<!-- software-factory:(failed:\w+) -->/)?.[1]).filter(Boolean);
+
+test("Zweimal verlorener Prüf-Lauf (letzter Marker nur claimed) meldet failed:check, ein Kommentar danach startet die Prüfung", async () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  const lost = await tickIssue(withIssue("checking", [claimedBot]), { config: trustedCfg(), state: { lostRetries: 1 }, env });
+  assert.equal(jobStarts(lost.calls).length, 0, "kein dritter Start");
+  assert.deepEqual(failedMarkers(lost.calls), ["failed:check"]);
+  const failedComment = comments(lost.calls).find((b) => b.includes("software-factory:failed:"))!;
+  const answered = await tickIssue(withIssue("failed", [claimedBot, bot(failedComment), human("Bitte nochmal")]),
+    { config: trustedCfg({ dataDir: lost.config.dataDir }), env });
+  const start = jobStarts(answered.calls)[0];
+  assert.ok(start, "Job gestartet");
+  assert.ok(start.cmd.includes("sf.phase=check"), "Phase check, nicht build");
+  assert.ok(start.cmd.includes("sf.mode=retry"));
+});
+
+test("Zweimal verlorener Bau-Lauf meldet über die Repo-Pflege weiterhin failed:build", async () => {
+  const r = await tickIssue(withIssue("working", [claimedBot, bot("<!-- software-factory:approved:check -->\nok")]),
+    { config: trustedCfg(), state: { lostRetries: 1 }, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.deepEqual(failedMarkers(r.calls), ["failed:build"]);
+});
+
+test("Verlorener Abnahme-Lauf: Zuordnung und Meldung ergeben failed:accept (direkt, nicht über die Repo-Pflege)", async () => {
+  const i = { ...issue([claimedBot, bot("<!-- software-factory:accepting:build -->\nPR")]), labels: [{ name: "factory:accepting" }] } as any;
+  assert.equal(lostPhase("accepting", i), "accept");
+  const config = cfg({ repos: ["a/b"] });
+  mkdirSync(join(config.dataDir, "state"), { recursive: true });
+  writeFileSync(join(config.dataDir, "state", "a__b__7.json"), JSON.stringify({ lostRetries: 1 }));
+  respond = () => ({ out: "" });
+  calls.length = 0;
+  try { assert.equal(await lostJob(config, "a/b", i, lostPhase("accepting", i)), false); } finally { respond = null; }
+  assert.deepEqual(failedMarkers(calls), ["failed:accept"]);
+});
+
+test("Zuordnung Label → Phase: checking/working/accepting; ohne Label der letzte Marker, danach build", () => {
+  const claimedOnly = issue([claimedBot]) as any;
+  const afterCheck = issue([claimedBot, bot("<!-- software-factory:approved:check -->\nok")]) as any;
+  assert.equal(lostPhase("checking", afterCheck), "check");
+  assert.equal(lostPhase("working", claimedOnly), "build");
+  assert.equal(lostPhase("accepting", claimedOnly), "accept");
+  assert.equal(lostPhase(undefined, afterCheck), "check", "Rückfall auf den letzten Marker");
+  assert.equal(lostPhase(undefined, claimedOnly), "build", "zuletzt build");
+  assert.equal(lostPhase("checking", issue([claimedBot, bot("<!-- software-factory:question:build -->\n?")]) as any), "check", "Label vor Marker");
+});

@@ -1442,13 +1442,19 @@ export function networkGate(cfg: Config, canRestart: boolean): NetGate {
 
 // ---------- Hauptschleife ----------
 
+/** Phase eines verlorenen Laufs: aus dem Status-Label, ohne Label aus dem letzten Marker, zuletzt `build`. */
+export function lostPhase(status: string | undefined, issue: Issue): Phase {
+  const byLabel: Record<string, Phase> = { checking: "check", working: "build", accepting: "accept" };
+  return (status && byLabel[status]) || lastFactoryMarker(issue)?.phase || "build";
+}
+
 /** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
-async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean> {
+export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Phase): Promise<boolean> {
   const s = getState(cfg, repo, issue.number);
   if ((s.lostRetries ?? 0) < 1) { setState(cfg, repo, issue.number, { ...s, lostRetries: (s.lostRetries ?? 0) + 1 }); return true; }
   await setStage(repo, issue, "failed");
   await syncBoard(cfg, issue.url, "failed");
-  await comment(repo, issue.number, `failed:${lastFactoryMarker(issue)?.phase ?? "build"}`,
+  await comment(repo, issue.number, `failed:${phase}`,
     `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`);
   setState(cfg, repo, issue.number, {});
   return false;
@@ -1634,7 +1640,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
       }
       const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
-      if (lost && !(await lostJob(cfg, repo, issue))) return false;
+      if (lost && !(await lostJob(cfg, repo, issue, lostPhase(current, issue)))) return false;
       const guard = "guard" in pre ? pre.guard : undefined;
       await pinOriginal();
       if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }, !!cascade));
