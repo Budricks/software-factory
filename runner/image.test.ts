@@ -513,6 +513,22 @@ test("GitHub antwortet ohne JSON: verständliche Meldung mit HTTP-Status, vorüb
   assert.equal(f.builds().length, 0);
 });
 
+test("GitHub liefert JSON, das weder Objekt noch Liste ist: unerwartete Antwort mit HTTP-Status, vorübergehend", async () => {
+  for (const body of ["null", "\"text\"", "42", "true"]) {
+    const f = fake({ ghBody: body, ghStatus: "HTTP/2.0 200 OK" });
+    await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+      assert.ok(!(e instanceof DockerfileRejected), `${body}: keine dauerhafte Ablehnung`);
+      assert.match(e.message, /\.factory\/Dockerfile/);
+      assert.match(e.message, /unerwartete Antwort/);
+      assert.match(e.message, /HTTP 200/);
+      assert.match(e.message, /später erneut versucht/);
+      assert.doesNotMatch(e.message, /keine Datei/);
+      return true;
+    });
+    assert.equal(f.builds().length, 0);
+  }
+});
+
 // Aufräumen nach erfolgreichem Bau (#100)
 const OLD_SAME = "sf-job-a-b:111111111111-cccccccccccc-b2";
 const OLD_SAME_NOB2 = "sf-job-a-b:222222222222-cccccccccccc";
@@ -541,12 +557,26 @@ test("Aufräumen: von laufenden Containern genutzte Tags, das Standard-Image und
   const f = fake({
     dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, image,
     existing: [image, OLD_SAME, OLD_SAME_NOB2, OLD_BASE, "sf-base:eeeeeeeeeeee"],
-    running: [OLD_SAME, OLD_BASE, "ubuntu:24.04"],
+    running: [OLD_SAME, "ubuntu:24.04"],
   });
   const c = { ...cfg(), image };
   assert.equal(await projectImage(c, "a/b", f.io), NEW_TAG);
   assert.deepEqual(f.removed().sort(), [OLD_SAME_NOB2, "sf-base:eeeeeeeeeeee"].sort());
   for (const t of [image, OLD_SAME, OLD_BASE, NEW_TAG, NEW_BASE]) assert.ok(f.tags.has(t), `${t} bleibt`);
+});
+
+test("Aufräumen: der sf-base-Tag unter einem laufenden oder bleibenden sf-job-Image bleibt", async () => {
+  // docker ps zeigt nur das Projekt-Image eines Containers, nicht den sf-base-Tag darunter: Die Basis steht im Tag
+  const OTHER_BASE = "sf-base:ffffffffffff";
+  const OTHER_KEPT = "sf-job-x-y:444444444444-ffffffffffff-b2";
+  const f = fake({
+    dockerfile: { sha: "0123456789abcdef", content: BASE_DF },
+    existing: [OLD_SAME, OLD_BASE, OTHER_KEPT, OTHER_BASE, "sf-base:eeeeeeeeeeee"],
+    running: [OLD_SAME],
+  });
+  assert.equal(await projectImage(cfg(), "a/b", f.io), NEW_TAG);
+  assert.deepEqual(f.removed(), ["sf-base:eeeeeeeeeeee"]);
+  for (const t of [OLD_SAME, OLD_BASE, OTHER_KEPT, OTHER_BASE, NEW_TAG, NEW_BASE]) assert.ok(f.tags.has(t), `${t} bleibt`);
 });
 
 test("Aufräumen: ein Löschfehler ist nur ein Log-Eintrag, der Job bekommt den neuen Tag", async () => {
