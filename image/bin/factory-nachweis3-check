@@ -22,7 +22,7 @@
 # werden: Schema, sha256, Commit = erwarteter Commit (Stand von PR #31), kandidat_digest = einziger Digest im
 # Issue-Text = Digest im Studio-Beleg, Gesamtergebnis, alle Fälle und alle Testreihen grün.
 # Exit 0 nur bei gültigem, grünem Beleg; 1 bei ungültigem oder rotem Beleg; 2 bei Aufruf- oder gh-Fehlern.
-# Nur Bash-3.2-taugliche Mittel (kein mapfile/readarray, keine leeren Arrays unter set -u).
+# Nur Bash-3.2-taugliche Mittel (keine Bash-4-Einbauten zum Zeilen-Einlesen, keine leeren Arrays unter set -u).
 set -euo pipefail
 
 MARKER='<!-- software-factory:nachweis-3 -->'

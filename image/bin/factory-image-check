@@ -46,7 +46,7 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum 
 # ---------- Ticket-Digest aus dem Issue-Text ----------
 gh api "repos/$TARGET/issues/$ISSUE" > "$work/issue.json" || broken "Issue $TARGET#$ISSUE nicht lesbar"
 # Ganze Hex-Folgen greifen und nur genau 64 Zeichen zulassen: kein Präfix-Treffer bei längeren Folgen.
-# Ohne mapfile und mit eigenem Zähler, damit es auch unter Bash 3.2 (Mac) mit set -u bei leerer Liste läuft (#101).
+# Ohne Bash-4-Einbau zum Zeilen-Einlesen und mit eigenem Zähler, damit es auch unter Bash 3.2 (Mac) mit set -u bei leerer Liste läuft (#101).
 digests=(); count=0
 while IFS= read -r line; do digests[count]="$line"; count=$((count + 1)); done \
   < <(jq -r '.body // ""' "$work/issue.json" | grep -oE 'sha256:[0-9a-f]+' | grep -xE 'sha256:[0-9a-f]{64}' | sort -u || true)
