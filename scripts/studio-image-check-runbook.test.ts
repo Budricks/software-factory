@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 const root = new URL('..', import.meta.url).pathname;
 const runbook = readFileSync(join(root, 'docs', 'studio-image-check.md'), 'utf8');
@@ -209,4 +210,47 @@ test('Runbook: Pflichtsuiten für #30 (Entscheidung A in #49): Ort, tmpfs ohne n
   assert.match(runbook, /Testreihen.*ohne `noexec`.*ausführbare/s);
   // Die beiden Root-Skips stehen namentlich und gelten als durch Nachweis 1 abgedeckt.
   for (const skip of [/phasen\.test\.ts[^\n]*Z\. 48[^\n]*Nachweis 1/, /nachbau-e2e\.test\.ts[^\n]*Z\. 53[^\n]*Nachweis 1/]) assert.match(runbook, skip);
+});
+
+test('Runbook Nachweis 3 (#102): Aufruf mit --kandidat-digest; Kommentar-Bau ergibt eigene Marke, json-Block und passende sha256-Zeile', async (t) => {
+  const { MARKE } = await import('./laeufer-pruefung.ts');
+  const section = runbook.split(/^## /m).find((s) => /^Nachweis 3/.test(s));
+  assert.ok(section, 'Abschnitt „Nachweis 3“');
+  assert.ok(!section!.includes(marker), 'keine Image-Check-Marke im Abschnitt Nachweis 3');
+  assert.notEqual(MARKE, marker);
+  const sectionBlocks = [...section!.matchAll(/^```bash\n([\s\S]*?)^```$/gm)].map((m) => m[1]);
+  const run = sectionBlocks.filter((b) => b.includes('scripts/laeufer-pruefung.ts'));
+  assert.equal(run.length, 1, 'genau ein Bash-Block führt die Läufer-Prüfung aus');
+  assert.match(run[0], /--kandidat-digest sha256:[0-9a-f]{64}/);
+  assert.match(section!, /`<64 hex>  <dateiname>`/);
+  const build = sectionBlocks.filter((b) => b.includes(MARKE));
+  assert.equal(build.length, 1, 'genau ein Bash-Block baut den Nachweis-3-Kommentar mit der eigenen Marke');
+  assert.doesNotMatch(build[0], /\bgh\b/, 'Kommentar-Bau und Posten sind getrennte Schritte');
+
+  // Echten (roten) Beleg erzeugen: leeres Repo ohne den erwarteten Commit, offline.
+  const dir = mkdtempSync(join(tmpdir(), 'nachweis-3-runbook-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo'), out = join(dir, 'out');
+  mkdirSync(repo);
+  mkdirSync(out);
+  assert.equal(spawnSync('git', ['init', '-q', repo]).status, 0);
+  const lauf = spawnSync(process.execPath, ['--experimental-strip-types', join(root, 'scripts', 'laeufer-pruefung.ts'),
+    join(out, 'nachweis-3.json'), '--repo', repo, '--kandidat-digest', digest], { encoding: 'utf8' });
+  assert.equal(lauf.status, 1, lauf.stderr);
+
+  const made = spawnSync('bash', ['-euo', 'pipefail', '-c', build[0]], { cwd: dir, encoding: 'utf8', env: { ...process.env, OUT: out } });
+  assert.equal(made.status, 0, made.stderr);
+  const lines = readFileSync(join(out, 'nachweis-3-kommentar.md'), 'utf8').split('\n');
+  const start = lines.indexOf(MARKE);
+  assert.ok(start >= 0, 'Marke auf eigener Zeile');
+  assert.equal(lines[start + 1], '```json');
+  const end = lines.indexOf('```', start + 2);
+  assert.ok(end > start, 'json-Block geschlossen');
+  // Wie factory-image-check: Zeilen des json-Blocks plus abschließendes Newline = exakte Bytes der Ergebnisdatei.
+  const json = lines.slice(start + 2, end).join('\n') + '\n';
+  assert.equal(json, readFileSync(join(out, 'nachweis-3.json'), 'utf8'));
+  assert.equal(JSON.parse(json).kandidat_digest, digest);
+  const hashLine = lines[end + 1];
+  assert.match(hashLine, /^[0-9a-f]{64} {2}nachweis-3\.json$/);
+  assert.equal(hashLine.slice(0, 64), createHash('sha256').update(json).digest('hex'));
 });

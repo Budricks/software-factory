@@ -2,7 +2,12 @@
 // Nachweis 3 für #30 (#71): Läufer-Prüftore Verify-SHA und Wiederholungssperre gegen den PR-#31-Stand.
 //
 // Aufruf (im Worker, nicht im Studio-Container):
-//   node --experimental-strip-types scripts/laeufer-pruefung.ts <ergebnis.json> [--repo <pfad>] [--commit <ref>]
+//   node --experimental-strip-types scripts/laeufer-pruefung.ts <ergebnis.json> --kandidat-digest sha256:<64 hex> \
+//     [--repo <pfad>] [--commit <ref>]
+//
+// Den Kandidaten-Digest misst nur der Studio-Beleg (studio-image-check.sh); dieses Skript übernimmt ihn als Pflicht-Argument
+// und bleibt offline (Entscheidung A in #79). Neben der Ergebnisdatei entsteht <ergebnis.json>.sha256 im Format von
+// sha256sum ("<64 hex>  <dateiname>"), wie result.json.sha256 beim Studio-Beleg. Gepostet wird mit der Marke MARKE.
 //
 // Holt den Läufer-Stand genau des Commits COMMIT per `git archive` in ein Temp-Verzeichnis (der Arbeitsbaum bleibt
 // unberührt), hängt die Fälle aus laeufer-pruefung.faelle.ts an dessen runner/main.test.ts an und führt jeden Fall
@@ -19,10 +24,13 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 export const COMMIT = "8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919";
-export const KANDIDAT_DIGEST = "sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1";
+/** Marke des geposteten Nachweis-3-Belegs; bewusst verschieden von der Image-Check-Marke (factory-image-check). */
+export const MARKE = "<!-- software-factory:nachweis-3 -->";
+/** Genau `sha256:` + 64 Kleinbuchstaben-Hex. */
+export const DIGEST_FORM = /^sha256:[0-9a-f]{64}$/;
 export const TORE = ["Verify-SHA", "Wiederholungssperre"] as const;
 
 export type Fall = { name: string; tor: (typeof TORE)[number]; art: "positiv" | "negativ"; erwartet: string };
@@ -66,7 +74,7 @@ const FILTER = 'import { test as nachweis3Test } from "node:test";\n' +
   "(nachweis3Test as any)(name, ...rest) : undefined) as unknown as typeof nachweis3Test;";
 
 type Optionen = {
-  repo: string; commit?: string; erwartet?: string; faelle?: Fall[]; faelleCode?: string; timeoutMs?: number; suiteTimeoutMs?: number;
+  repo: string; kandidatDigest: string; commit?: string; erwartet?: string; faelle?: Fall[]; faelleCode?: string; timeoutMs?: number; suiteTimeoutMs?: number;
 };
 
 const ohneTestKontext = (extra: Record<string, string> = {}) => {
@@ -147,10 +155,10 @@ function fuehreSuiteAus(stand: string, suite: (typeof PFLICHTSUITEN)[number], ti
 }
 
 /** Roter Beleg ohne Fälle; Ausgangspunkt jedes Laufs. */
-export function roterBeleg(erwartet: string, code: string): Beleg {
+export function roterBeleg(erwartet: string, code: string, kandidatDigest: string): Beleg {
   return {
     version: 1, nachweis: 3, bezug: "#30 (Läufer-Prüftore und Pflichtsuite image/openai/, PR #31)", zeitpunkt: new Date().toISOString(), node: process.version,
-    commit: null, commit_erwartet: erwartet, kandidat_digest: KANDIDAT_DIGEST, laeufer_baum: null,
+    commit: null, commit_erwartet: erwartet, kandidat_digest: kandidatDigest, laeufer_baum: null,
     faelle_sha256: createHash("sha256").update(code).digest("hex"),
     skript_commit: git(import.meta.dirname, ["rev-parse", "--verify", "--quiet", "HEAD"]).stdout?.trim() || null, ergebnis: "rot", gruende: [], faelle: [], testreihen: [],
   };
@@ -162,7 +170,7 @@ export function pruefeLaeufer(opt: Optionen): Beleg {
   const erwartet = opt.erwartet ?? COMMIT;
   const faelle = opt.faelle ?? FAELLE;
   const code = opt.faelleCode ?? faelleDatei();
-  const beleg = roterBeleg(erwartet, code);
+  const beleg = roterBeleg(erwartet, code, opt.kandidatDigest);
   for (const tor of TORE) {
     for (const art of ["positiv", "negativ"] as const) {
       if (!faelle.some((f) => f.tor === tor && f.art === art)) {
@@ -216,24 +224,34 @@ if (import.meta.main ?? process.argv[1] === import.meta.filename) {
   const wert = (flag: string) => { const i = args.indexOf(flag); return i >= 0 ? args.splice(i, 2)[1] : undefined; };
   const repo = wert("--repo") ?? join(import.meta.dirname, "..");
   const commit = wert("--commit");
+  const kandidatDigest = wert("--kandidat-digest");
   const [ziel, ...rest] = args;
+  const aufruf = "Aufruf: laeufer-pruefung.ts <ergebnis.json> --kandidat-digest sha256:<64 hex> [--repo <pfad>] [--commit <ref>]";
   if (!ziel || rest.length || ziel.startsWith("--")) {
-    console.error("Aufruf: laeufer-pruefung.ts <ergebnis.json> [--repo <pfad>] [--commit <ref>]");
+    console.error(aufruf);
+    process.exit(2);
+  }
+  if (kandidatDigest === undefined || !DIGEST_FORM.test(kandidatDigest)) {
+    console.error(`${kandidatDigest === undefined ? "--kandidat-digest fehlt" : `--kandidat-digest ungültig: ${JSON.stringify(kandidatDigest)}`}` +
+      ` (genau sha256:<64 hex>, Kleinbuchstaben; gemessen im Studio-Beleg).\n${aufruf}`);
     process.exit(2);
   }
   let beleg: Beleg;
-  try { beleg = pruefeLaeufer({ repo: resolve(repo), commit }); }
+  try { beleg = pruefeLaeufer({ repo: resolve(repo), kandidatDigest, commit }); }
   catch (e) {
-    beleg = roterBeleg(COMMIT, faelleDatei());
+    beleg = roterBeleg(COMMIT, faelleDatei(), kandidatDigest);
     beleg.gruende.push(`Abbruch: ${String((e as Error)?.message ?? e).slice(0, 300)}`);
   }
-  writeFileSync(ziel, JSON.stringify(beleg, null, 2) + "\n");
+  const text = JSON.stringify(beleg, null, 2) + "\n";
+  writeFileSync(ziel, text);
+  // Format wie `sha256sum <datei>` im Ordner der Datei (zwei Leerzeichen, Dateiname ohne Pfad), wie result.json.sha256.
+  writeFileSync(`${ziel}.sha256`, `${createHash("sha256").update(text).digest("hex")}  ${basename(ziel)}\n`);
   for (const r of beleg.testreihen) {
     console.log(`${r.ergebnis === "grün" ? "✔" : "✖"} [Nachweis 2/Testreihe] ${r.name}: ${r.tests} Tests, ${r.pass} bestanden, ` +
       `${r.fail} fehlgeschlagen, ${r.skipped} übersprungen, ${r.cancelled} abgebrochen, ${r.todo} offen (Exit ${r.exit_code})`);
   }
   for (const f of beleg.faelle) console.log(`${f.ergebnis === "grün" ? "✔" : "✖"} [${f.tor}/${f.art}] ${f.name} (Exit ${f.exitcode})`);
   for (const g of beleg.gruende) console.error(`rot: ${g}`);
-  console.log(`Nachweis 3: ${beleg.ergebnis} – Commit ${beleg.commit ?? "fehlt"}, Kandidat ${beleg.kandidat_digest}, Beleg ${ziel}`);
+  console.log(`Nachweis 3: ${beleg.ergebnis} – Commit ${beleg.commit ?? "fehlt"}, Kandidat ${beleg.kandidat_digest}, Beleg ${ziel} (sha256 in ${ziel}.sha256)`);
   process.exit(beleg.ergebnis === "grün" ? 0 : 1);
 }
