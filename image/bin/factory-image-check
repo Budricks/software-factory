@@ -46,9 +46,12 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum 
 # ---------- Ticket-Digest aus dem Issue-Text ----------
 gh api "repos/$TARGET/issues/$ISSUE" > "$work/issue.json" || broken "Issue $TARGET#$ISSUE nicht lesbar"
 # Ganze Hex-Folgen greifen und nur genau 64 Zeichen zulassen: kein Präfix-Treffer bei längeren Folgen.
-mapfile -t digests < <(jq -r '.body // ""' "$work/issue.json" | grep -oE 'sha256:[0-9a-f]+' | grep -xE 'sha256:[0-9a-f]{64}' | sort -u || true)
-[ "${#digests[@]}" -gt 0 ] || invalid "im Text von $TARGET#$ISSUE steht kein Digest (sha256:<64 hex>)"
-[ "${#digests[@]}" -eq 1 ] || invalid "im Text von $TARGET#$ISSUE stehen mehrere verschiedene Digests, eindeutige Zuordnung unmöglich: ${digests[*]}"
+# Ohne mapfile und mit eigenem Zähler, damit es auch unter Bash 3.2 (Mac) mit set -u bei leerer Liste läuft (#101).
+digests=(); count=0
+while IFS= read -r line; do digests[count]="$line"; count=$((count + 1)); done \
+  < <(jq -r '.body // ""' "$work/issue.json" | grep -oE 'sha256:[0-9a-f]+' | grep -xE 'sha256:[0-9a-f]{64}' | sort -u || true)
+[ "$count" -gt 0 ] || invalid "im Text von $TARGET#$ISSUE steht kein Digest (sha256:<64 hex>)"
+[ "$count" -eq 1 ] || invalid "im Text von $TARGET#$ISSUE stehen mehrere verschiedene Digests, eindeutige Zuordnung unmöglich: ${digests[*]}"
 ticket_digest="${digests[0]}"
 
 # ---------- Neuester Kommentar des Eigentümers mit Marke ----------
