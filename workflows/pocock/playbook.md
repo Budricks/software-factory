@@ -41,6 +41,10 @@ Ziel: eine klare Entscheidung in wenigen Minuten. **Kein Code, keine Commits, ke
   - Gibt es Widersprüche in der Spec oder zum bestehenden Code, zu ADRs, zur PRD?
   - Passt es zum Stack in `docs/stack.md`, oder bräuchte es neue Dienste (Datenbank, Login, Bezahlung …), die dort nicht vorgesehen sind?
   - Fehlen Voraussetzungen (ein Feature, das die Spec braucht, ist noch nicht gebaut)?
+- **Fertige Lösung vor Eigenbau:** Ist das Feature ein eigenständiges Werkzeug oder Modul (z. B. Kalender, Aufgaben, CRM, Chat, Rechnungen, Formularbau), suche vor der Freigabe kurz im Netz (höchstens 10 Minuten) nach fertigen Werkzeugen oder Open-Source-Projekten, die es ganz oder im Kern abdecken. Prüfe je Kandidat Lizenz (kommerziell nutzbar?), Pflege (letzte Veröffentlichung, aktive Mitwirkende) und ob er zum Stack passt oder als eigener Dienst daneben laufen kann.
+  - **Passt ein Kandidat** → nicht freigeben, sondern `question` mit höchstens drei Kandidaten (Name, Link, Lizenz, letzte Veröffentlichung, was fehlt) und den Optionen **A)** fertige Lösung nutzen, **B)** Open-Source-Projekt als Grundlage weiterentwickeln, **C)** trotzdem selbst bauen, mit deiner Empfehlung.
+  - **Nichts Passendes** → weiter wie unten und die geprüften Kandidaten in einem Satz in der `approved`-Meldung nennen.
+  - Hat der Mensch im Verlauf schon entschieden (z. B. „selbst bauen“), gilt das, keine neue Suche. Kleine Erweiterungen an Bestehendem und Bugs sind ausgenommen.
 - Entscheidung:
   - **Klein und eindeutig klärbar** (eine Story unklar, eine Entscheidung fehlt) → `question`
   - **Grundlegend nicht baubar** (widersprüchlich, nicht prüfbar, außerhalb des Stacks, Voraussetzung fehlt) → `rejected` mit Grund und dem, was der Mensch ändern muss
