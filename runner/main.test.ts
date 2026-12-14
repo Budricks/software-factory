@@ -3801,3 +3801,31 @@ test("Fehlgeschlagene Abnahme löscht das Merkmal, der Wiederholungszähler blei
   try { await quiet(() => finishRun("accept", { "claude.jsonl": result() }, 1, undefined, { config: { dataDir } })); } finally { respond = null; }
   assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "state", "a__b__7.json"), "utf8")), { lostRetries: 1 });
 });
+
+test("Startfehler einer verlorenen Abnahme verbraucht keinen Wiederholungsversuch", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "accepting", comments: acceptReady() }] }, [], { maxParallel: 2 });
+  mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+  writeFileSync(join(s.conf.dataDir, "state", "a__b__7.json"), JSON.stringify({ acceptRunning: true }));
+  s.w.failStart = () => true;
+  await s.ticks();
+  await s.ticks();
+  assert.equal(s.w.starts.length, 2, "Start versucht");
+  assert.deepEqual(issueState(s.conf), { acceptRunning: true }, "kein Versuch verbraucht, Merkmal bleibt");
+  assert.deepEqual(failedMarkers(calls), []);
+  s.w.failStart = () => false;
+  await s.ticks();
+  assert.deepEqual(s.running(), ["a/b#7"]);
+  assert.deepEqual(issueState(s.conf), { acceptRunning: true, lostRetries: 1 }, "erst der gelungene Neustart zählt");
+});
+
+test("Ausstehender Zugangswechsel einer Abnahme verbraucht keinen Wiederholungsversuch", async () => {
+  const h = cascadeWorld({ status: "accepting", comments: acceptReady() });
+  mkdirSync(join(h.conf.dataDir, "state"), { recursive: true });
+  writeFileSync(join(h.conf.dataDir, "state", "a__b__7.json"), JSON.stringify({ acceptRunning: true }));
+  writeFileSync(join(h.conf.dataDir, "state", "a__b__7.access.json"), JSON.stringify({
+    active: { id: "anthropic-key-1", provider: "claude" }, pending: { phase: "accept", mode: "new", from: "anthropic-key-1", reason: "budget" } }));
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.phase"], "accept");
+  assert.equal(issueState(h.conf).lostRetries, undefined);
+  assert.deepEqual(failedMarkers(calls), []);
+});
