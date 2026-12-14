@@ -253,8 +253,11 @@ const BUILD_SCHEME = "b2";
 
 /** Tag eines Projekt-Images: gebunden an Repo, Dockerfile-SHA, Basis-ID und Bauverfahren. */
 export function projectTag(repo: string, dockerfileSha: string, baseId: string): string {
-  return `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${dockerfileSha.slice(0, 12)}-${shortId(baseId)}-${BUILD_SCHEME}`;
+  return `${projectRepo(repo)}:${dockerfileSha.slice(0, 12)}-${shortId(baseId)}-${BUILD_SCHEME}`;
 }
+
+/** Image-Name (ohne Tag) der Projekt-Images eines Repos, z. B. `sf-job-budricks-hausverwaltung`. */
+const projectRepo = (repo: string) => `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}`;
 
 /** Die ersten 12 Zeichen einer Image-ID, ohne `sha256:`. */
 const shortId = (id: string) => id.replace("sha256:", "").slice(0, 12);
@@ -265,18 +268,47 @@ const shortId = (id: string) => id.replace("sha256:", "").slice(0, 12);
  */
 export const baseRef = (baseId: string) => `sf-base:${shortId(baseId)}`;
 
+/**
+ * Zerlegt eine Antwort von `gh api --include` in HTTP-Status (z. B. "HTTP 200") und Inhalt. Ohne Statuszeile gilt
+ * die ganze Antwort als Inhalt und der Status als unbekannt.
+ */
+function splitResponse(raw: string): { status: string | null; body: string } {
+  // Statuszeile, Header-Zeilen (nicht leer), dann eine Leerzeile
+  const m = /^HTTP\/[\d.]+ (\d{3})[^\n]*\n(?:[^\r\n][^\n]*\n)*\r?\n/.exec(raw);
+  if (!m) return { status: null, body: raw };
+  return { status: `HTTP ${m[1]}`, body: raw.slice(m[0].length) };
+}
+
 /** Inhalt der .factory/Dockerfile laut GitHub-API, oder null, wenn das Repo keine hat (404). */
 async function fetchDockerfile(repo: string, io: ImageIo): Promise<{ sha: string; text: string } | null> {
   let raw: string;
   try {
-    raw = await io.gh(["api", `repos/${repo}/contents/.factory/Dockerfile`]);
+    // --include: Statuszeile und Header vor dem Inhalt, damit eine Antwort ohne JSON ihren HTTP-Status nennen kann
+    raw = await io.gh(["api", `repos/${repo}/contents/.factory/Dockerfile`, "--include"]);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     if (/\(HTTP 404\)/.test(message)) return null;
     throw new Error(`Projekt-Image für ${repo}: .factory/Dockerfile konnte nicht von GitHub gelesen werden (${message}). ` +
       `Der Job startet nicht und wird später erneut versucht.`);
   }
-  const file = JSON.parse(raw) as { sha: string; content?: string; encoding?: string; size?: number };
+  const { status, body } = splitResponse(raw);
+  let file: { type?: string; sha: string; content?: string; encoding?: string; size?: number };
+  try {
+    file = JSON.parse(body);
+  } catch {
+    throw new Error(`Projekt-Image für ${repo}: GitHub hat beim Lesen von .factory/Dockerfile kein JSON geliefert ` +
+      `(${status ?? "HTTP-Status unbekannt"}). Der Job startet nicht und wird später erneut versucht.`);
+  }
+  // JSON, das weder Objekt noch Liste ist (null, Text, Zahl): keine Antwort der Contents-API, also vorübergehend
+  if (typeof file !== "object" || file === null) {
+    throw new Error(`Projekt-Image für ${repo}: unerwartete Antwort von GitHub beim Lesen von .factory/Dockerfile ` +
+      `(${status ?? "HTTP-Status unbekannt"}). Der Job startet nicht und wird später erneut versucht.`);
+  }
+  // Ein Ordner kommt als Liste von Einträgen, ein Verweis mit type "symlink" (Ziel außerhalb des Repos oder kein
+  // Datei-Ziel) oder "submodule", beide ohne Inhalt: keine Datei, also nicht „zu groß“
+  if (Array.isArray(file) || (file.type !== undefined && file.type !== "file")) {
+    throw rejectionError(repo, "ist keine Datei (Ordner/Verweis)");
+  }
   // Dateien über 1 MB liefert die API ohne Inhalt (encoding "none")
   if (file.encoding === "none" || typeof file.content !== "string") {
     throw rejectionError(repo, `ist zu groß, die GitHub-API liefert keinen Inhalt (${file.size ?? "?"} Bytes, Grenze 1 MB)`);
@@ -318,5 +350,42 @@ export async function projectImage(cfg: { image: string; dataDir: string }, repo
   io.log("image:building", { repo, tag });
   await io.docker(["build", "-q", ...args, "-t", tag, dir], undefined, BUILD_TIMEOUT_MS);
   io.log("image:built", { repo, tag });
+  await cleanup(cfg.image, repo, [tag, base], io);
   return tag;
 }
+
+/**
+ * Nach einem erfolgreichen Bau: frühere Tags desselben Projekts (`sf-job-<repo>:*`) und ungenutzte `sf-base:*`-Tags
+ * löschen. Bleiben: was ein laufender Container nutzt, das konfigurierte Standard-Image und `keep` (neues Image samt
+ * Basis-Tag). Fehler sind nur Log-Einträge, der Job startet trotzdem.
+ */
+async function cleanup(image: string, repo: string, keep: string[], io: ImageIo): Promise<void> {
+  let all: string[], running: string[];
+  try {
+    all = lines(await io.docker(["images", "--format", "{{.Repository}}:{{.Tag}}"]));
+    running = lines(await io.docker(["ps", "--format", "{{.Image}}"]));
+  } catch (e) {
+    io.log("image:aufraeumen-fehler", { repo, fehler: e instanceof Error ? e.message : String(e) });
+    return;
+  }
+  const own = `${projectRepo(repo)}:`;
+  const spared = new Set([image, ...keep, ...running]);
+  // docker ps nennt nur das Projekt-Image eines Containers, nicht den sf-base-Tag darunter. Die Basis-ID steht aber im
+  // Tag (projectTag): Jedes laufende oder bleibende sf-job-Image behält so seinen sf-base-Tag.
+  const removable = (t: string) => (t.startsWith(own) || t.startsWith("sf-base:")) && !spared.has(t);
+  for (const t of [...all, ...running]) {
+    const m = /^sf-job-[^:]*:[0-9a-f]{12}-([0-9a-f]{12})(-|$)/.exec(t);
+    if (m && !removable(t)) spared.add(`sf-base:${m[1]}`);
+  }
+  for (const t of all) {
+    if (!removable(t)) continue;
+    try {
+      await io.docker(["rmi", t]);
+      io.log("image:geloescht", { repo, tag: t });
+    } catch (e) {
+      io.log("image:aufraeumen-fehler", { repo, tag: t, fehler: e instanceof Error ? e.message : String(e) });
+    }
+  }
+}
+
+const lines = (out: string) => out.split("\n").map((l) => l.trim()).filter(Boolean);

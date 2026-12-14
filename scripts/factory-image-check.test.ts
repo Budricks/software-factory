@@ -239,6 +239,13 @@ test('Befehl ist im Job-Image verfügbar wie die übrigen factory-*-Werkzeuge', 
   assert.equal(spawnSync('bash', ['-n', command]).status, 0);
 });
 
+test('Skript läuft auch unter Bash 3.2 (Mac): kein mapfile/readarray (#101)', () => {
+  // Kommentare zählen nicht: nur Code-Zeilen prüfen.
+  const hits = readFileSync(command, 'utf8').split('\n')
+    .filter((line) => !/^\s*#/.test(line) && /\b(mapfile|readarray)\b/.test(line));
+  assert.deepEqual(hits, []);
+});
+
 test('Beleg mit root-Profil (Profil je Check, #68) wird ausgewertet und das Profil angezeigt', (t) => {
   const json = resultJson({ root_profile: true, checks: [
     { name: 'als-nicht-root', expect: 'pass', profile: 'nonroot', exit_code: 0, result: 'pass', output: '65532', output_truncated: false },

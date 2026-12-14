@@ -176,11 +176,15 @@ Dieser Abschnitt steht für sich. Derselbe Lauf belegt auch die Pflichtsuite `im
 
 ```bash
 git cat-file -e 8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919^{commit} || git fetch origin 8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919
-node --experimental-strip-types scripts/laeufer-pruefung.ts "$(mktemp -d)/nachweis-3.json"
+OUT=$(mktemp -d)
+node --experimental-strip-types scripts/laeufer-pruefung.ts "$OUT/nachweis-3.json" \
+  --kandidat-digest sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1
 echo "Exit $?"
 ```
 
-Optionen: `--repo <pfad>` (Standard: dieser Checkout), `--commit <ref>` (Standard: der erwartete Commit; jede andere Auflösung ist rot). Exitcode 0 grün, 1 rot, 2 falscher Aufruf.
+Pflicht-Argument `--kandidat-digest sha256:<64 hex>`: der Digest des Kandidaten-Abbilds, genau `sha256:` und 64 Kleinbuchstaben-Hex. Gemessen wird er **nur im Studio-Beleg** (`digest` in dessen `result.json`, per `docker image inspect` auf dem Studio). Für #30 ist es der Digest aus dem Issue-Text, wie oben. Das Skript misst nichts und hat keinen Digest fest eingetragen. Fehlt das Argument oder hat es eine andere Form, ist das ein falscher Aufruf: Exitcode 2, es entsteht keine Ergebnisdatei. Optionen: `--repo <pfad>` (Standard: dieser Checkout), `--commit <ref>` (Standard: der erwartete Commit; jede andere Auflösung ist rot). Exitcode 0 grün, 1 rot, 2 falscher Aufruf.
+
+Neben der Ergebnisdatei entsteht `<ergebnisdatei>.sha256`, im selben Format wie `result.json.sha256` beim Studio-Beleg: eine Zeile `<64 hex>  <dateiname>` (zwei Leerzeichen, Dateiname ohne Pfad, abschließendes Newline), also die Ausgabe von `sha256sum nachweis-3.json` im Ergebnisordner. Die sha256 läuft über die exakten Bytes der Ergebnisdatei.
 
 **Ablauf** (`scripts/laeufer-pruefung.ts`):
 
@@ -201,6 +205,32 @@ Optionen: `--repo <pfad>` (Standard: dieser Checkout), `--commit <ref>` (Standar
 
 Ein Pflicht-Negativfall ist nur grün, wenn das Prüftor ablehnt bzw. sperrt. Lässt es durch, scheitert der Fall, und der Beleg ist rot. Das belegen die Worker-Tests in `scripts/laeufer-pruefung.test.ts` mit gezielt geschwächten Kopien des 8c8ad1b-Stands.
 
-**Beleg und Zuordnung:** Die Pflichtsuite steht in `testreihen` (je Suite `nachweis: 2`, `name`, `dateien`, `tests`, `pass`, `fail`, `skipped`, `cancelled`, `todo`, `exit_code`, `signal`, `ergebnis`, ggf. `grund`). Sie ist über `commit` und `kandidat_digest` desselben Belegs eindeutig zugeordnet. Die Ergebnisdatei (JSON) enthält `commit` (voller geprüfter Commit), `commit_erwartet`, `kandidat_digest` (`sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1`, das Manifest aus #30, auf das sich der Nachweis bezieht), `laeufer_baum` (git-Baum von `runner/` im Commit), `faelle_sha256` (Hash der Falldatei), `skript_commit` (Stand des Prüfskripts), `zeitpunkt`, `node`, Gesamtergebnis `ergebnis` (`grün`/`rot`) mit `gruende` und je Fall `name`, `tor`, `art`, `pflicht`, `erwartet`, `exitcode`, `signal`, `tests`, `bestanden`, `uebersprungen`, `ergebnis` und bei Rot `grund`. Der Digest ordnet den Beleg dem Kandidaten zu; geprüft wird der Läufer-Quellstand, aus dem dieser Kandidat gebaut wurde, nicht das Abbild selbst.
+**Beleg und Zuordnung:** Die Pflichtsuite steht in `testreihen` (je Suite `nachweis: 2`, `name`, `dateien`, `tests`, `pass`, `fail`, `skipped`, `cancelled`, `todo`, `exit_code`, `signal`, `ergebnis`, ggf. `grund`). Sie ist über `commit` und `kandidat_digest` desselben Belegs eindeutig zugeordnet. Die Ergebnisdatei (JSON) enthält `commit` (voller geprüfter Commit), `commit_erwartet`, `kandidat_digest` (der mit `--kandidat-digest` übergebene Digest, für #30 das Manifest `sha256:a7d9a38934ac9dd302cfe6cff592f281a50b05d6390ea30d22db340a95788fa1`, auf das sich der Nachweis bezieht), `laeufer_baum` (git-Baum von `runner/` im Commit), `faelle_sha256` (Hash der Falldatei), `skript_commit` (Stand des Prüfskripts), `zeitpunkt`, `node`, Gesamtergebnis `ergebnis` (`grün`/`rot`) mit `gruende` und je Fall `name`, `tor`, `art`, `pflicht`, `erwartet`, `exitcode`, `signal`, `tests`, `bestanden`, `uebersprungen`, `ergebnis` und bei Rot `grund`. Der Digest ordnet den Beleg dem Kandidaten zu; geprüft wird der Läufer-Quellstand, aus dem dieser Kandidat gebaut wurde, nicht das Abbild selbst.
 
-Die Abnahme kann den Prüflauf selbst im Worker ausführen. Für #30 die Ergebnisdatei unverändert in einem `json`-Block posten (Überschrift „Nachweis 3 und Nachweis 2: Pflichtsuite image/openai/“, damit der Teil von Nachweis 2 unter `testreihen` auffindbar ist, ohne die Image-Check-Marke, damit `factory-image-check` den Studio-Beleg weiter eindeutig findet).
+Die Abnahme kann den Prüflauf selbst im Worker ausführen.
+
+**Beleg ins Ticket posten** (festes Postformat wie beim Studio-Beleg): Marke `<!-- software-factory:nachweis-3 -->` auf eigener Zeile, darunter die Ergebnisdatei **unverändert** in einem `json`-Block, danach der Inhalt von `nachweis-3.json.sha256`. Die Marke ist eine **eigene Marke**, nicht die Image-Check-Marke, damit `factory-image-check` den Studio-Beleg weiter eindeutig findet. Eine Überschrift („Nachweis 3 und Nachweis 2: Pflichtsuite image/openai/“, damit der Teil von Nachweis 2 unter `testreihen` auffindbar ist) steht **vor** der Marke. Nichts von Hand am JSON ändern, sonst passt die sha256 nicht mehr. Kommentar bauen:
+
+```bash
+{
+  echo '### Nachweis 3 und Nachweis 2: Pflichtsuite image/openai/'
+  echo
+  echo '<!-- software-factory:nachweis-3 -->'
+  echo '```json'
+  cat "$OUT/nachweis-3.json"
+  echo '```'
+  cat "$OUT/nachweis-3.json.sha256"
+} > "$OUT/nachweis-3-kommentar.md"
+```
+
+`$OUT/nachweis-3-kommentar.md` kurz ansehen, dann als Repo-Eigentümer posten, z. B. `gh issue comment 30 -R Budricks/software-factory --body-file "$OUT/nachweis-3-kommentar.md"`.
+
+**Auswertung in der Abnahme** (#103): Die Abnahme ruft im Job `factory-nachweis3-check <issue-nr>` (Repo aus `$REPO` oder `--repo owner/name`) auf und wertet nur dessen Ergebnis als Beleg. Der Prüfer liest den neuesten Kommentar des Repo-Eigentümers mit der Marke `<!-- software-factory:nachweis-3 -->` (fremde Autoren werden ignoriert) und setzt einen gültigen, grünen Studio-Beleg voraus: Er ruft dafür selbst `factory-image-check <issue-nr>` auf und übernimmt dessen Digest. Grün (Exit 0) nur, wenn
+- der Studio-Beleg laut `factory-image-check` gültig und grün ist,
+- die sha256-Zeile zu den Bytes des json-Blocks passt (gleiche Regel wie beim Studio-Beleg; der Dateiname auf der Zeile ist frei, nur ohne Pfad),
+- das Schema stimmt (`version` 1, `nachweis` 3, `commit`, `commit_erwartet`, `kandidat_digest`, `ergebnis`, `gruende`, `faelle[]`, `testreihen[]` mit ihren Typen),
+- `commit` und `commit_erwartet` beide `8c8ad1b394d89aaa2d4e7ac25e209bfe7368c919` sind (Stand von PR #31),
+- `kandidat_digest` gleich dem einzigen Digest im Issue-Text **und** gleich dem Digest im Studio-Beleg ist,
+- `ergebnis`, alle Fälle und alle Testreihen `grün` sind und jede Testreihe die Grün-Regel erfüllt (Exit 0, mindestens ein Test, 0 fehlgeschlagen, übersprungen, abgebrochen, offen).
+
+Exit 1: Nachweis-3-Beleg oder Studio-Beleg fehlt, ist ungültig oder rot (die Meldung nennt die Abweichung). Exit 2: Aufruf- oder gh-Fehler. Beides zählt in der Abnahme nie als bestanden. Tests: `scripts/factory-nachweis3-check.test.ts` (simuliertes `gh`, dazu ein echter Beleg aus `scripts/laeufer-pruefung.ts` mit dem Kommentar-Bau oben).

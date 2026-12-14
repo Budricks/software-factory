@@ -14,7 +14,8 @@ const BASE_DF = "ARG BASE\nFROM $BASE\nRUN echo hallo\n";
 /** Gefälschtes Docker/GitHub: ein Basis-Image, optional ein Repo-Dockerfile, gebaute Tags merken. */
 function fake(opts: {
   dockerfile?: { sha: string; content: string }; baseId?: string; existing?: string[];
-  ghError?: string; ghResponse?: Record<string, unknown>;
+  ghError?: string; ghResponse?: Record<string, unknown>; ghBody?: string; ghStatus?: string;
+  running?: string[]; rmiError?: string[]; listError?: boolean; image?: string;
 } = {}) {
   const calls: { cmd: string[]; timeoutMs?: number; dockerfile?: string }[] = [];
   const tags = new Set(opts.existing ?? []);
@@ -25,9 +26,12 @@ function fake(opts: {
       calls.push({ cmd: ["gh", ...args] });
       if (opts.ghError) throw new Error(opts.ghError);
       if (args[0] === "api" && args[1].endsWith("/contents/.factory/Dockerfile")) {
-        if (opts.ghResponse) return JSON.stringify(opts.ghResponse);
+        // Mit --include stellt gh der Antwort Statuszeile und Header voran (Leerzeile davor)
+        const head = args.includes("--include") ? `${opts.ghStatus ?? "HTTP/2.0 200 OK"}\r\nContent-Type: application/json\r\n\r\n` : "";
+        if (opts.ghBody !== undefined) return head + opts.ghBody;
+        if (opts.ghResponse) return head + JSON.stringify(opts.ghResponse);
         if (opts.dockerfile) {
-          return JSON.stringify({ sha: opts.dockerfile.sha, encoding: "base64", content: b64(opts.dockerfile.content) });
+          return head + JSON.stringify({ sha: opts.dockerfile.sha, encoding: "base64", content: b64(opts.dockerfile.content) });
         }
       }
       // So meldet der gh-Aufruf des Runners eine fehlende Datei (runner/main.ts: run())
@@ -36,9 +40,21 @@ function fake(opts: {
     docker: async (args, _env, timeoutMs) => {
       const call: { cmd: string[]; timeoutMs?: number; dockerfile?: string } = { cmd: ["docker", ...args], timeoutMs };
       calls.push(call);
-      if (args[0] === "image" && args[1] === "inspect" && args[2] === "base:latest") return state.baseId + "\n";
+      if (args[0] === "image" && args[1] === "inspect" && args[2] === (opts.image ?? "base:latest")) return state.baseId + "\n";
       if (args[0] === "image" && args[1] === "inspect") { if (tags.has(args[2])) return "[]"; throw new Error("No such image"); }
       if (args[0] === "tag") { tags.add(args[2]); return ""; }
+      if (args[0] === "images") {
+        if (opts.listError) throw new Error("docker images: Daemon nicht erreichbar");
+        return [...tags, "<none>:<none>"].join("\n") + "\n";
+      }
+      if (args[0] === "ps") {
+        if (opts.listError) throw new Error("docker ps: Daemon nicht erreichbar");
+        return (opts.running ?? []).map((t) => t + "\n").join("");
+      }
+      if (args[0] === "rmi") {
+        if (opts.rmiError?.includes(args[1])) throw new Error(`conflict: unable to remove ${args[1]}`);
+        tags.delete(args[1]); return `Untagged: ${args[1]}\n`;
+      }
       if (args[0] === "build") {
         const dir = args[args.length - 1];
         call.dockerfile = readFileSync(join(dir, "Dockerfile"), "utf8");
@@ -50,7 +66,8 @@ function fake(opts: {
     log: (event, data) => { logs.push({ event, data }); },
   };
   const builds = () => calls.filter((c) => c.cmd[1] === "build");
-  return { io, calls, builds, state, logs };
+  const removed = () => calls.filter((c) => c.cmd[1] === "rmi").map((c) => c.cmd[2]);
+  return { io, calls, builds, state, logs, tags, removed };
 }
 const cfg = () => ({ image: "base:latest", dataDir: mkdtempSync(join(tmpdir(), "sf-image-")) });
 
@@ -450,5 +467,145 @@ test("Vorübergehende GitHub-Fehler (5xx, Zeitlimit, Rate-Limit) sind keine daue
   ]) {
     const f = fake({ ghError: error });
     await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => !(e instanceof DockerfileRejected) && /\.factory\/Dockerfile/.test(e.message));
+  }
+});
+
+test("Ordner statt .factory/Dockerfile (API liefert eine Liste): keine Datei, nicht „zu groß“", async () => {
+  const f = fake({ ghBody: JSON.stringify([{ type: "file", name: "a", path: ".factory/Dockerfile/a", sha: "1" }]) });
+  await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+    assert.ok(e instanceof DockerfileRejected, "dauerhafte Ablehnung");
+    assert.match(e.message, /\.factory\/Dockerfile ist keine Datei \(Ordner\/Verweis\)/);
+    assert.doesNotMatch(e.message, /zu groß/);
+    return true;
+  });
+  assert.equal(f.builds().length, 0);
+});
+
+test("Verweis statt .factory/Dockerfile (Symlink, Submodul): keine Datei, nicht „zu groß“", async () => {
+  for (const response of [
+    { type: "symlink", target: "../anderswo", sha: "0123456789abcdef", size: 11 },
+    { type: "submodule", submodule_git_url: "https://github.com/x/y.git", sha: "0123456789abcdef", size: 0 },
+  ]) {
+    const f = fake({ ghResponse: response });
+    await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+      assert.ok(e instanceof DockerfileRejected, "dauerhafte Ablehnung");
+      assert.match(e.message, /\.factory\/Dockerfile ist keine Datei \(Ordner\/Verweis\)/);
+      assert.doesNotMatch(e.message, /zu groß/);
+      return true;
+    });
+    assert.equal(f.builds().length, 0);
+  }
+});
+
+test("GitHub antwortet ohne JSON: verständliche Meldung mit HTTP-Status, vorübergehend, kein Parser-Fehler", async () => {
+  const f = fake({ ghBody: "<html><body>Unicorn!</body></html>", ghStatus: "HTTP/2.0 200 OK" });
+  await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+    assert.ok(!(e instanceof DockerfileRejected), "keine dauerhafte Ablehnung");
+    assert.ok(!(e instanceof SyntaxError), "kein roher Parser-Fehler");
+    assert.match(e.message, /a\/b/);
+    assert.match(e.message, /\.factory\/Dockerfile/);
+    assert.match(e.message, /kein JSON/);
+    assert.match(e.message, /HTTP 200/);
+    assert.match(e.message, /später erneut versucht/);
+    assert.doesNotMatch(e.message, /Unexpected token|JSON\.parse/);
+    return true;
+  });
+  assert.equal(f.builds().length, 0);
+});
+
+test("GitHub liefert JSON, das weder Objekt noch Liste ist: unerwartete Antwort mit HTTP-Status, vorübergehend", async () => {
+  for (const body of ["null", "\"text\"", "42", "true"]) {
+    const f = fake({ ghBody: body, ghStatus: "HTTP/2.0 200 OK" });
+    await assert.rejects(projectImage(cfg(), "a/b", f.io), (e: Error) => {
+      assert.ok(!(e instanceof DockerfileRejected), `${body}: keine dauerhafte Ablehnung`);
+      assert.match(e.message, /\.factory\/Dockerfile/);
+      assert.match(e.message, /unerwartete Antwort/);
+      assert.match(e.message, /HTTP 200/);
+      assert.match(e.message, /später erneut versucht/);
+      assert.doesNotMatch(e.message, /keine Datei/);
+      return true;
+    });
+    assert.equal(f.builds().length, 0);
+  }
+});
+
+// Aufräumen nach erfolgreichem Bau (#100)
+const OLD_SAME = "sf-job-a-b:111111111111-cccccccccccc-b2";
+const OLD_SAME_NOB2 = "sf-job-a-b:222222222222-cccccccccccc";
+const OTHER = "sf-job-a-bc:333333333333-cccccccccccc-b2";
+const OLD_BASE = "sf-base:cccccccccccc";
+const NEW_TAG = "sf-job-a-b:0123456789ab-aaaaaaaaaaaa-b2";
+const NEW_BASE = "sf-base:aaaaaaaaaaaa";
+
+test("Nach dem Bau: alte Tags desselben Projekts und ungenutzte sf-base-Tags werden gelöscht", async () => {
+  const f = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: [OLD_SAME, OLD_SAME_NOB2, OLD_BASE] });
+  assert.equal(await projectImage(cfg(), "a/b", f.io), NEW_TAG);
+  assert.deepEqual(f.removed().sort(), [OLD_SAME, OLD_SAME_NOB2, OLD_BASE].sort());
+  assert.ok(f.calls.findIndex((c) => c.cmd[1] === "rmi") > f.calls.indexOf(f.builds()[0]), "erst nach dem Bau");
+  assert.deepEqual([...f.tags].sort(), [NEW_BASE, NEW_TAG].sort());
+});
+
+test("Aufräumen: sf-job-Tags eines anderen Projekts bleiben", async () => {
+  const f = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: [OTHER, "sf-job-x-y:444444444444-aaaaaaaaaaaa-b2"] });
+  await projectImage(cfg(), "a/b", f.io);
+  assert.deepEqual(f.removed(), []);
+  assert.ok(f.tags.has(OTHER) && f.tags.has("sf-job-x-y:444444444444-aaaaaaaaaaaa-b2"));
+});
+
+test("Aufräumen: von laufenden Containern genutzte Tags, das Standard-Image und das neue Image samt Basis-Tag bleiben", async () => {
+  const image = "sf-base:dddddddddddd"; // Standard-Image, das zufällig wie ein sf-base-Tag heißt
+  const f = fake({
+    dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, image,
+    existing: [image, OLD_SAME, OLD_SAME_NOB2, OLD_BASE, "sf-base:eeeeeeeeeeee"],
+    running: [OLD_SAME, "ubuntu:24.04"],
+  });
+  const c = { ...cfg(), image };
+  assert.equal(await projectImage(c, "a/b", f.io), NEW_TAG);
+  assert.deepEqual(f.removed().sort(), [OLD_SAME_NOB2, "sf-base:eeeeeeeeeeee"].sort());
+  for (const t of [image, OLD_SAME, OLD_BASE, NEW_TAG, NEW_BASE]) assert.ok(f.tags.has(t), `${t} bleibt`);
+});
+
+test("Aufräumen: der sf-base-Tag unter einem laufenden oder bleibenden sf-job-Image bleibt", async () => {
+  // docker ps zeigt nur das Projekt-Image eines Containers, nicht den sf-base-Tag darunter: Die Basis steht im Tag
+  const OTHER_BASE = "sf-base:ffffffffffff";
+  const OTHER_KEPT = "sf-job-x-y:444444444444-ffffffffffff-b2";
+  const f = fake({
+    dockerfile: { sha: "0123456789abcdef", content: BASE_DF },
+    existing: [OLD_SAME, OLD_BASE, OTHER_KEPT, OTHER_BASE, "sf-base:eeeeeeeeeeee"],
+    running: [OLD_SAME],
+  });
+  assert.equal(await projectImage(cfg(), "a/b", f.io), NEW_TAG);
+  assert.deepEqual(f.removed(), ["sf-base:eeeeeeeeeeee"]);
+  for (const t of [OLD_SAME, OLD_BASE, OTHER_KEPT, OTHER_BASE, NEW_TAG, NEW_BASE]) assert.ok(f.tags.has(t), `${t} bleibt`);
+});
+
+test("Aufräumen: ein Löschfehler ist nur ein Log-Eintrag, der Job bekommt den neuen Tag", async () => {
+  const f = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: [OLD_SAME, OLD_BASE], rmiError: [OLD_SAME] });
+  assert.equal(await projectImage(cfg(), "a/b", f.io), NEW_TAG);
+  assert.deepEqual(f.removed().sort(), [OLD_SAME, OLD_BASE].sort(), "nach dem Fehler wird weiter aufgeräumt");
+  const errors = f.logs.filter((l) => l.event === "image:aufraeumen-fehler");
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].data.tag, OLD_SAME);
+  assert.match(String(errors[0].data.fehler), /conflict/);
+});
+
+test("Aufräumen: ein Fehler beim Auflisten ist nur ein Log-Eintrag, nichts wird gelöscht", async () => {
+  const f = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: [OLD_SAME], listError: true });
+  assert.equal(await projectImage(cfg(), "a/b", f.io), NEW_TAG);
+  assert.deepEqual(f.removed(), []);
+  assert.equal(f.logs.filter((l) => l.event === "image:aufraeumen-fehler").length, 1);
+});
+
+test("Aufräumen: ohne Neubau (Tag existiert schon, kein Dockerfile, Bau fehlgeschlagen) wird nichts gelöscht", async () => {
+  const exists = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: [NEW_TAG, OLD_SAME, OLD_BASE] });
+  assert.equal(await projectImage(cfg(), "a/b", exists.io), NEW_TAG);
+  const none = fake({ existing: [OLD_SAME, OLD_BASE] });
+  assert.equal(await projectImage(cfg(), "a/b", none.io), "base:latest");
+  const failing = fake({ dockerfile: { sha: "0123456789abcdef", content: BASE_DF }, existing: [OLD_SAME, OLD_BASE] });
+  const docker = failing.io.docker;
+  failing.io.docker = async (args, env, t) => { if (args[0] === "build") throw new Error("Bau fehlgeschlagen"); return docker(args, env, t); };
+  await assert.rejects(projectImage(cfg(), "a/b", failing.io), /Bau fehlgeschlagen/);
+  for (const f of [exists, none, failing]) {
+    assert.ok(!f.calls.some((c) => ["images", "ps", "rmi"].includes(c.cmd[1])), "kein Aufräumen");
   }
 });
