@@ -3768,3 +3768,26 @@ test("Verlorene Abnahme (Merkmal gesetzt, kein Container): ein Neustart, danach 
   await s.ticks();
   assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"], "kein dritter Start");
 });
+
+test("Abnahme nach accepting:build zählt nicht als verloren, auch nicht nach Rückgaben; reguläres Ende löscht das Merkmal", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "accepting", comments: acceptReady() }] }, [], { maxParallel: 2 });
+  const i = s.issues["a/b"][0];
+  for (const round of [1, 2, 3]) {
+    i.status = "accepting";
+    i.comments = acceptReady(round);
+    await s.ticks();
+    assert.equal(s.w.starts.length, round, `Abnahme-Runde ${round} startet`);
+    assert.deepEqual(failedMarkers(calls), []);
+    assert.equal(issueState(s.conf).lostRetries, undefined, "kein Wiederholungsversuch verbraucht");
+    assert.equal(issueState(s.conf).acceptRunning, true, "Merkmal beim Start gesetzt");
+    // Reguläres Ende mit Rückgabe an die Entwicklung; der Bau (hier übersprungen) meldet danach wieder accepting:build
+    const j = s.containers.get(s.name({ repo: "a/b", issue: 7 }))!;
+    j.running = false;
+    writeFileSync(join(s.conf.dataDir, "jobs", "a__b__7", "status.json"), '{"status":"working"}');
+    writeFileSync(join(s.conf.dataDir, "jobs", "a__b__7", "claude.jsonl"), result());
+    i.status = "review";
+    await s.ticks();
+    assert.equal(issueState(s.conf).acceptRunning, undefined, "finish() löscht das Merkmal");
+  }
+  assert.equal(s.w.starts.length, 3);
+});
