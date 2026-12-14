@@ -3791,3 +3791,13 @@ test("Abnahme nach accepting:build zählt nicht als verloren, auch nicht nach R�
   }
   assert.equal(s.w.starts.length, 3);
 });
+
+test("Fehlgeschlagene Abnahme löscht das Merkmal, der Wiederholungszähler bleibt", async () => {
+  const dataDir = tmp();
+  mkdirSync(join(dataDir, "state"), { recursive: true });
+  writeFileSync(join(dataDir, "state", "a__b__7.json"), JSON.stringify({ lostRetries: 1, acceptRunning: true }));
+  respond = (cmd) => cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view"
+    ? { out: JSON.stringify({ ...issue([]), labels: [{ name: "factory:accepting" }] }) } : { out: "" };
+  try { await quiet(() => finishRun("accept", { "claude.jsonl": result() }, 1, undefined, { config: { dataDir } })); } finally { respond = null; }
+  assert.deepEqual(JSON.parse(readFileSync(join(dataDir, "state", "a__b__7.json"), "utf8")), { lostRetries: 1 });
+});
