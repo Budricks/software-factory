@@ -1715,6 +1715,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       return issuePage(list.slice(offset, offset + 100).map((i) => materialize(repo, i)), offset + 100 < list.length ? String(offset + 100) : null);
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) return { out: "[]" };
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("merged") ? [] : [{ number: 1, url: "https://x/pull/1", state: "OPEN" }]) };
     return boardRespond(cmd);
   };
   /** Ein Durchlauf oder mehrere gleichzeitig laufende */
@@ -3743,4 +3744,27 @@ test("Zuordnung Label → Phase: checking/working/accepting; ohne Label der letz
   assert.equal(lostPhase(undefined, afterCheck), "check", "Rückfall auf den letzten Marker");
   assert.equal(lostPhase(undefined, claimedOnly), "build", "zuletzt build");
   assert.equal(lostPhase("checking", issue([claimedBot, bot("<!-- software-factory:question:build -->\n?")]) as any), "check", "Label vor Marker");
+});
+
+// ---------- Verlorene Abnahme an eigenem Merkmal erkennen (#105) ----------
+
+const acceptReady = (n = 1): FakeIssue["comments"] => [claimedBot, bot("<!-- software-factory:approved:check -->\nok"),
+  ...Array.from({ length: n - 1 }, () => [bot("<!-- software-factory:accepting:build -->\nPR"), bot("<!-- software-factory:rework:accept -->\nBefunde")]).flat(),
+  bot("<!-- software-factory:accepting:build -->\nPR")];
+const issueState = (conf: Config) => { try { return JSON.parse(readFileSync(join(conf.dataDir, "state", "a__b__7.json"), "utf8")); } catch { return {}; } };
+
+test("Verlorene Abnahme (Merkmal gesetzt, kein Container): ein Neustart, danach failed:accept und kein weiterer Start", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "accepting", comments: acceptReady() }] }, [], { maxParallel: 2 });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"], "reguläre Abnahme startet");
+  s.containers.delete(s.name({ repo: "a/b", issue: 7 })); // verloren (z. B. Server-Neustart)
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"], "ein automatischer Neustart");
+  assert.equal(issueState(s.conf).lostRetries, 1);
+  s.containers.delete(s.name({ repo: "a/b", issue: 7 })); // wieder verloren
+  await s.ticks();
+  assert.deepEqual(failedMarkers(calls), ["failed:accept"]);
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"], "kein dritter Start");
 });

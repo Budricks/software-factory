@@ -203,7 +203,12 @@ export function redact(text: string): string {
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
-type IssueState = { lostRetries?: number; /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */ selection?: ProviderSelection };
+type IssueState = {
+  lostRetries?: number;
+  /** Eine Abnahme wurde gestartet und noch nicht von finish() ausgewertet. Ohne laufenden Container: verlorene Abnahme. */
+  acceptRunning?: boolean;
+  /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */ selection?: ProviderSelection;
+};
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
@@ -861,6 +866,8 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     if (entry) throw new Error(`Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
     throw e;
   }
+  // Merkmal einer laufenden Abnahme: `accepting` ist auch der normale Startzustand, verloren ist nur eine gestartete Abnahme
+  if (phase === "accept") setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), acceptRunning: true });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
 
   // Status und Übernahme-Kommentar erst, wenn der Container wirklich läuft: Ein fehlgeschlagener Start lässt Label,
@@ -1074,6 +1081,9 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     turns: result.turns, cliComplete, costUsd: result.costUsd, model: requestedModel, ...usageReport,
   }) + "\n");
 
+  // Jedes Ende eines Laufs (auch Fehler, Pause, Zugangswechsel) löscht das Merkmal einer laufenden Abnahme
+  const { acceptRunning, ...rest } = getState(cfg, c.repo, c.issue);
+  if (acceptRunning) setState(cfg, c.repo, c.issue, rest);
   if (switching) {
     await docker(["rm", "-f", c.name]);
     return; // Der Planer startet dieselbe Phase mit dem nächsten Zugang, ohne lostJob.
@@ -1540,7 +1550,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       lost = mode === "retry";
       if (mode === "rework") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
-    else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
+    else if (current === "accepting") {
+      phase = "accept";
+      prUrl = (await findPr(repo, issue.number, "open"))?.url;
+      lost = !!getState(cfg, repo, issue.number).acceptRunning;                              // Abnahme gestartet, Container weg
+    }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
