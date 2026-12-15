@@ -108,3 +108,24 @@ echo '{"type":"result","result":"fertig","num_turns":1}'
   // kein OpenAI-Arbeiter, keine OpenAI-Dateien
   assert.ok(!readdirSync(work).some((f) => f.startsWith("openai")), readdirSync(work).join(","));
 });
+
+test("Abschluss-Prompts knüpfen gh pr ready an die Entwurfs-Vorgabe des Issues (#116)", () => {
+  const prompts = {
+    "workflows/pocock/steps/finish.md": readFileSync(join(REPO_ROOT, "workflows", "pocock", "steps", "finish.md"), "utf8"),
+    "image/openai/build-pocock.md": readFileSync(join(DIR, "build-pocock.md"), "utf8"),
+  };
+  for (const [f, t] of Object.entries(prompts)) {
+    // Prüfung konkret: Labels und Issue-Text lesen
+    assert.match(t, /gh issue view \$ISSUE -R "?\$REPO"? --json labels,body/, f);
+    assert.match(t, /`nur-entwurf`/, f);
+    assert.match(t, /„Entwurfs-PR“/, f);
+    assert.match(t, /„PR ist ein Entwurf“/, f);
+    assert.match(t, /Fertig, wenn/, f);
+    // mit Vorgabe: kein gh pr ready, PR bleibt Entwurf, trotzdem built
+    assert.match(t, /kein `gh pr ready`/, f);
+    assert.match(t, /PR bleibt (ein )?Entwurf/, f);
+    assert.match(t, /`built` auch (mit|bei) Entwurfs-PR/, f);
+    // ohne Vorgabe: wie bisher gh pr ready
+    assert.match(t, /Ohne (diese )?Vorgabe[^\n]*`gh pr ready <url>/, f);
+  }
+});
