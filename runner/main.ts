@@ -886,6 +886,11 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   }
 }
 
+/** Frist eines Agent-Laufs (#108): Startzeitpunkt plus `minutes`, als ISO-Zeit in UTC. */
+export function jobDeadline(start: Date, minutes: number): string {
+  return new Date(start.getTime() + minutes * 60_000).toISOString();
+}
+
 /**
  * Argumente für `docker run` eines Agent-Laufs und zusätzliche Werte für die Prozessumgebung des docker-Aufrufs.
  * Anbieterspezifisches (Modell, Zugang, Container-Optionen) kommt aus dem Anbietervertrag (provider.ts).

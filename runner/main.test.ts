@@ -3832,3 +3832,13 @@ test("Ausstehender Zugangswechsel einer Abnahme verbraucht keinen Wiederholungsv
   assert.equal(issueState(h.conf.dataDir).lostRetries, undefined);
   assert.deepEqual(failedMarkers(calls), []);
 });
+
+// ---------- #108: FACTORY_DEADLINE (Start + jobTimeoutMinutes) für jeden Agent-Lauf ----------
+
+import { jobDeadline } from "./main.ts";
+
+test("#108 Frist: Start plus Minuten als ISO-Zeit in UTC, unabhängig von der lokalen Zeitzone des Starts", () => {
+  assert.equal(jobDeadline(new Date("2026-12-12T10:00:00Z"), 180), "2026-12-12T13:00:00.000Z");
+  assert.equal(jobDeadline(new Date("2026-12-12T11:00:00+01:00"), 180), "2026-12-12T13:00:00.000Z");
+  assert.equal(jobDeadline(new Date("2026-12-12T05:30:00-04:30"), 90), "2026-12-12T11:30:00.000Z");
+});
