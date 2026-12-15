@@ -934,6 +934,36 @@ export function dockerRunArgs(
   };
 }
 
+/** Label, mit dem ein Issue einen Entwurfs-PR verlangt (#107, verlässliche Quelle der Entwurfs-Vorgabe). */
+export const DRAFT_LABEL = "nur-entwurf";
+
+/**
+ * Verlangt das Issue einen Entwurfs-PR? Labels als Namen oder wie von `gh … --json labels` (`{ name }`).
+ * Verlässlich ist das Label `nur-entwurf`; als Rückfall zählt der Wortlaut „Entwurfs-PR“ bzw. „PR ist ein Entwurf“,
+ * aber nur im Ziel- bzw. „Fertig, wenn“-Abschnitt. Ein Abschnitt beginnt mit einer Markdown-Überschrift oder einer
+ * Zeile, die fett beginnt (`**Ziel**`, `**Fertig, wenn (…)**`), und reicht bis zum nächsten Abschnittsbeginn.
+ */
+export function draftRequired(labels: (string | { name?: string })[], body: string): boolean {
+  if (labels.some((l) => (typeof l === "string" ? l : l?.name) === DRAFT_LABEL)) return true;
+  let inGoal = false;
+  for (const line of (body ?? "").split(/\r?\n/)) {
+    const start = /^\s{0,3}#{1,6}\s+(.*)$/.exec(line) ?? /^\s{0,3}\*\*(.+?)\*\*/.exec(line);
+    if (start) inGoal = /^(ziel|fertig,?\s+wenn)\b/i.test(start[1].trim());
+    if (inGoal && /Entwurfs-PR|PR ist ein Entwurf/i.test(line)) return true;
+  }
+  return false;
+}
+
+/**
+ * Entwurfs-Vorgabe (#115) gegen den Draft-Status des PR: Verlangt das Issue einen Entwurfs-PR und ist der PR bereit gemeldet
+ * (`isDraft` false) oder der Draft-Status nicht lesbar (`null`), ist das ein Problem. Ohne Vorgabe immer `null`.
+ */
+export function draftProblem(required: boolean, isDraft: boolean | null): string | null {
+  if (!required || isDraft === true) return null;
+  if (isDraft === null) return "Das Issue verlangt einen Entwurfs-PR, der Draft-Status des Pull Requests ist aber nicht lesbar. Bitte prüfen, ob der PR Entwurf ist.";
+  return "Das Issue verlangt einen Entwurfs-PR, der Pull Request ist aber bereit gemeldet (kein Entwurf). Er muss Entwurf bleiben (`gh pr ready --undo`).";
+}
+
 /** Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün und ist die Spec unverändert? */
 async function checkBuild(repo: string, issue: number, dir: string, prUrl?: string): Promise<string | null> {
   const verify = readJobJson(join(dir, "verify.json"));
@@ -951,7 +981,19 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
       if (spec) return `Der Pull Request ändert die Spec \`${spec.trim()}\`. Die Spec ist der Vertrag und darf nur vom Menschen geändert werden.`;
     } catch {}
   }
-  return null;
+  // Entwurfs-Vorgabe (#115): Issue nicht lesbar = keine erkennbare Vorgabe; Draft-Status nicht lesbar bei Vorgabe = Problem
+  let required = false;
+  try {
+    const iss = JSON.parse(await gh(["issue", "view", String(issue), "-R", repo, "--json", "labels,body"]));
+    required = draftRequired(Array.isArray(iss.labels) ? iss.labels : [], String(iss.body ?? ""));
+  } catch {}
+  if (!required) return null;
+  let isDraft: boolean | null = null;
+  try {
+    const pr = JSON.parse(await gh(["pr", "view", prUrl || `factory/${issue}`, "-R", repo, "--json", "isDraft"]));
+    if (typeof pr.isDraft === "boolean") isDraft = pr.isDraft;
+  } catch {}
+  return draftProblem(required, isDraft);
 }
 
 /** Vergleicht die beim Start festgehaltenen Prüftor-Werte mit dem Stand nach dem Lauf. Fehlende Startwerte = Verstoß. */
