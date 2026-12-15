@@ -66,6 +66,7 @@ case "$1" in
     case "$2" in
       view)
         case "$*" in
+          *"--json labels,body"*) printf '%s\\n' '${issue}' ;;
           *"--json labels"*) cat "$S/labels" 2>/dev/null; exit 0 ;;
           *totalCount*) echo 0 ;;
           *subIssues*--jq*) : ;;

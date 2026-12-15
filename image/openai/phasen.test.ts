@@ -31,6 +31,26 @@ test("Phasenanweisungen setzen keine Claude-Slash-Commands, Skills oder Sub-Agen
   assert.deepEqual([...order].sort((a, b) => a - b), order);
 });
 
+// Entwurfs-Vorgabe (#117): Verlangt das Issue einen Entwurfs-PR und ist der PR keiner, ist das ein blockierender Befund.
+test("Abnahme-Anweisungen: nicht-Entwurf bei verlangtem Entwurfs-PR ist blockierender Befund, ohne Vorgabe kein Befund", () => {
+  const abnahme = (f: string) => readFileSync(f, "utf8").split('## Phase „Abnahme"')[1]?.split(/^## /m)[0] ?? "";
+  const sections: [string, string][] = [
+    ["playbooks/factory.md", abnahme(join(REPO_ROOT, "playbooks", "factory.md"))],
+    ["workflows/pocock/playbook.md", abnahme(join(REPO_ROOT, "workflows", "pocock", "playbook.md"))],
+    ["image/openai/accept.md", readFileSync(join(DIR, "accept.md"), "utf8")],
+  ];
+  for (const [file, text] of sections) {
+    assert.match(text, /Label `nur-entwurf`/, file);
+    assert.match(text, /gh issue view \$ISSUE -R "\$REPO" --json labels,body/, file);
+    assert.match(text, /„Entwurfs-PR“/, file);
+    assert.match(text, /„PR ist ein Entwurf“/, file);
+    assert.match(text, /gh pr view <url> --json isDraft/, file);
+    assert.match(text, /\*\*blockierende(r)? Befund\*\*/, file);
+    assert.match(text, /nie `accepted`[^.]*`rework`[^.]*`unresolved`/, file);
+    assert.match(text, /Ohne (diese )?Vorgabe ist ein bereiter PR kein Befund/, file);
+  }
+});
+
 test("Dockerfile kopiert die OpenAI-Anweisungen neben den Entrypoint", () => {
   assert.match(readFileSync(join(REPO_ROOT, "image", "Dockerfile"), "utf8"), /COPY image\/openai\/ \/factory\/openai\//);
 });
@@ -107,4 +127,45 @@ echo '{"type":"result","result":"fertig","num_turns":1}'
   assert.deepEqual(out.slice(1).map((l) => JSON.parse(l).type), ["factory-step", "result"]);
   // kein OpenAI-Arbeiter, keine OpenAI-Dateien
   assert.ok(!readdirSync(work).some((f) => f.startsWith("openai")), readdirSync(work).join(","));
+});
+
+test("Abschluss-Prompts knüpfen gh pr ready an die Entwurfs-Vorgabe des Issues (#116)", () => {
+  const prompts = {
+    "workflows/pocock/steps/finish.md": readFileSync(join(REPO_ROOT, "workflows", "pocock", "steps", "finish.md"), "utf8"),
+    "image/openai/build-pocock.md": readFileSync(join(DIR, "build-pocock.md"), "utf8"),
+  };
+  for (const [f, t] of Object.entries(prompts)) {
+    // Prüfung konkret: Labels und Issue-Text lesen
+    assert.match(t, /gh issue view \$ISSUE -R "?\$REPO"? --json labels,body/, f);
+    assert.match(t, /`nur-entwurf`/, f);
+    assert.match(t, /„Entwurfs-PR“/, f);
+    assert.match(t, /„PR ist ein Entwurf“/, f);
+    assert.match(t, /Fertig, wenn/, f);
+    // mit Vorgabe: kein gh pr ready, PR bleibt Entwurf, trotzdem built
+    assert.match(t, /kein `gh pr ready`/, f);
+    assert.match(t, /PR bleibt (ein )?Entwurf/, f);
+    assert.match(t, /`built` auch (mit|bei) Entwurfs-PR/, f);
+    // ohne Vorgabe: wie bisher gh pr ready
+    assert.match(t, /Ohne (diese )?Vorgabe[^\n]*`gh pr ready <url>/, f);
+  }
+});
+
+test("Bau-Prompts ohne pocock legen den PR bei Entwurfs-Vorgabe mit --draft an (#107)", () => {
+  const bau = readFileSync(join(REPO_ROOT, "playbooks", "factory.md"), "utf8").split('## Phase „Bau"')[1]?.split(/^## /m)[0] ?? "";
+  const prompts = {
+    "playbooks/factory.md": bau,
+    "image/openai/build.md": readFileSync(join(DIR, "build.md"), "utf8"),
+  };
+  for (const [f, t] of Object.entries(prompts)) {
+    assert.match(t, /gh issue view \$ISSUE -R "?\$REPO"? --json labels,body/, f);
+    assert.match(t, /`nur-entwurf`/, f);
+    assert.match(t, /„Entwurfs-PR“/, f);
+    assert.match(t, /„PR ist ein Entwurf“/, f);
+    assert.match(t, /Fertig, wenn/, f);
+    // mit Vorgabe: als Entwurf anlegen, nie bereit melden, trotzdem built
+    assert.match(t, /Mit dieser Vorgabe[^\n]*`--draft`/, f);
+    assert.match(t, /kein `gh pr ready`/, f);
+    assert.match(t, /PR bleibt (ein )?Entwurf/, f);
+    assert.match(t, /`built` auch (mit|bei) Entwurfs-PR/, f);
+  }
 });
