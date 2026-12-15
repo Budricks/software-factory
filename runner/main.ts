@@ -1099,11 +1099,21 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const cliComplete = result.durationMs !== null && result.turns !== null && result.cliComplete !== false;
   const wallSecs = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
   const wallSeconds = Number.isFinite(wallSecs) ? wallSecs : null;
+  // Aufteilung der Wanduhr (#113), nur aus der Gesamtzeile des Entrypoints; fehlt ein Wert, bleibt das Feld null (nie 0).
+  // outsideStepsMinutes: Wanduhr des Containers minus Schritt-Wanduhr (Setup vor dem ersten, Zeit nach dem letzten Schritt).
+  const minutes = (ms: number | null) => (ms === null ? null : Math.round(ms / 60000));
+  const stepsWallMs = result.stepsWallMs ?? null;
+  const wallSplit = {
+    stepsWallMinutes: minutes(stepsWallMs),
+    waitMinutes: minutes(result.waitMs ?? null),
+    outsideStepsMinutes: wallSeconds === null || stepsWallMs === null ? null : minutes(Math.max(0, wallSeconds * 1000 - stepsWallMs)),
+    maxRounds: result.maxRounds ?? null,
+  };
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
     cliDurationMinutes: result.durationMs === null ? null : Math.round(result.durationMs / 60000),
     wallMinutes: wallSeconds === null ? null : Math.round(wallSeconds / 60),
-    turns: result.turns, cliComplete, costUsd: result.costUsd,
+    turns: result.turns, cliComplete, costUsd: result.costUsd, ...wallSplit,
   });
   // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
   // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
@@ -1137,7 +1147,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: wallSeconds,
     // model: das Modell, mit dem der Lauf gestartet wurde (bei Claude festgehalten bzw. bei Altaufträgen das Config-Modell)
-    turns: result.turns, cliComplete, costUsd: result.costUsd, model: requestedModel, ...usageReport,
+    turns: result.turns, cliComplete, costUsd: result.costUsd, model: requestedModel, ...usageReport, ...wallSplit,
   }) + "\n");
 
   // Jedes Ende eines Laufs (auch Fehler, Pause, Zugangswechsel) löscht das Merkmal einer laufenden Abnahme

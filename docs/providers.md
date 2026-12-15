@@ -455,6 +455,18 @@ Ende (500 KB) nicht bis zum Anfang, ist die Summe eine Untergrenze.
 Die Log-Zeile `job:finished` nennt beides gerundet als `cliDurationMinutes` (bisher `cliMinutes`) und `wallMinutes`, dazu `turns` und
 `cliComplete`.
 
+Aufteilung der Wanduhr (#113), in `job:finished` und `metrics.jsonl`, aus der Gesamtzeile des Entrypoints, gerundet auf Minuten wie oben:
+
+| Feld | Bedeutung |
+|---|---|
+| `stepsWallMinutes` | Summe der Wanduhr aller Schritte (`steps_wall_ms`) |
+| `waitMinutes` | Wartezeit zwischen Runden (`wait_ms`), z. B. auf Hintergrund-Agenten |
+| `outsideStepsMinutes` | Wanduhr des Containers minus Schritt-Wanduhr (Setup vor dem ersten, Zeit nach dem letzten Schritt), nie negativ |
+| `maxRounds` | höchste Rundenzahl (`rounds`) eines Schritts |
+
+Fehlt ein Wert (ältere Gesamtzeile ohne diese Felder, keine Gesamtzeile etwa nach Zeitlimit-Abbruch, `wait_ms` null, Wanduhr unbekannt),
+ist das Feld `null`, nie 0. `runs/*.json` bleibt unverändert.
+
 ## Phasen mit OpenAI (#11)
 
 Ein OpenAI-Auftrag durchläuft dieselben Phasen wie ein Claude-Auftrag: **Prüfung → Bau → Abnahme**, jede ein eigener Container-Lauf.
