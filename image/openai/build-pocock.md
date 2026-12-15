@@ -18,8 +18,9 @@ Spec = Issue #$ISSUE (Text nie ändern), Branch `factory/$ISSUE` (ist ausgecheck
    **Merge Danger** (was riskant ist, wo du unsicher bist).
    Gibt es schon einen offenen PR (`gh pr list -R "$REPO" --head factory/$ISSUE --json url --jq '.[0].url'`), aktualisiere ihn mit `gh pr edit <url> -R "$REPO" --body-file "$HOME/pr.md"`,
    sonst `gh pr create -R "$REPO" --base "$FACTORY_DEFAULT_BRANCH" --head factory/$ISSUE --title "feat(#$ISSUE): <Titel>" --body-file "$HOME/pr.md"`.
-   Ein Entwurfs-PR wird mit `gh pr ready <url> -R "$REPO"` bereit gemeldet. Kein `gh pr merge`.
-6. **Melden.** `factory-report built "<1–2 Sätze, was umgesetzt wurde>" --pr <url>` und beenden.
+   Entwurfs-Vorgabe prüfen: `gh issue view $ISSUE -R "$REPO" --json labels,body`. Das Issue verlangt einen Entwurfs-PR, wenn es das Label `nur-entwurf` trägt oder (Rückfall) im Ziel- bzw. „Fertig, wenn“-Abschnitt der Wortlaut „Entwurfs-PR“ bzw. „PR ist ein Entwurf“ steht.
+   Mit dieser Vorgabe: kein `gh pr ready`, der PR bleibt Entwurf. Ohne Vorgabe wird ein Entwurfs-PR mit `gh pr ready <url> -R "$REPO"` bereit gemeldet. Kein `gh pr merge`.
+6. **Melden.** `factory-report built "<1–2 Sätze, was umgesetzt wurde>" --pr <url>` und beenden. Du meldest `built` auch mit Entwurfs-PR.
 
 Hast du nach `factory-verify` noch etwas committet, zuerst pushen und `factory-verify` wiederholen: Der Runner übernimmt `built` nur, wenn die Checks auf genau dem gepushten Commit grün waren.
 Bei echter Unklarheit: `factory-report question "…" --question "…"` und beenden. Technisch festgefahren: `factory-report failed "…"`.
