@@ -977,6 +977,19 @@ async function knownSecrets(cfg: Config): Promise<string[]> {
   return values.filter((v) => v.trim());
 }
 
+/** Gesicherter Stand von `factory/<nummer>` auf dem Remote, oder warum er nicht gelesen werden konnte. */
+export type BranchState = { head: string; ahead: number } | { error: string };
+
+/** Grund für den Abbruch wegen Zeitlimit: nennt den gesicherten Stand und wie es weitergeht (#94). */
+export function timeoutReason(minutes: number, issue: number, state: BranchState): string {
+  const branch = `\`factory/${issue}\``;
+  const saved = "error" in state
+    ? `Der gesicherte Stand von ${branch} konnte nicht gelesen werden (${state.error.replace(/\s+/g, " ").trim().slice(0, 200)}).`
+    : `Gesicherter Stand: ${branch} steht auf dem Remote auf \`${state.head}\`, ${state.ahead} Commits über main.`;
+  return `Zeitlimit von ${minutes} Minuten überschritten.\n\n${saved}\n\n` +
+    "Ungesicherte Arbeit bleibt im Job-Ordner erhalten. Ein Kommentar setzt auf demselben Branch fort.";
+}
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);

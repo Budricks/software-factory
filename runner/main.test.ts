@@ -820,6 +820,28 @@ test("Zeitüberschreitung wird als Fehlschlag mit Grund erfasst", async () => {
   assert.ok(r.failedComment.includes("Zeitlimit"));
 });
 
+// ---------- Abbruch wegen Zeitlimit: Kommentar nennt den gesicherten Stand (#94) ----------
+
+import { timeoutReason } from "./main.ts";
+
+test("Zeitlimit-Grund nennt Head-SHA von factory/<nummer>, Commits über main und wie es weitergeht", () => {
+  const text = timeoutReason(180, 529, { head: "1a2b3c4d5e6f", ahead: 6 });
+  assert.ok(text.startsWith("Zeitlimit von 180 Minuten überschritten."));
+  assert.ok(text.includes("`factory/529`"));
+  assert.ok(text.includes("`1a2b3c4d5e6f`"));
+  assert.ok(text.includes("6 Commits über main"));
+  assert.ok(text.includes("Ungesicherte Arbeit bleibt im Job-Ordner erhalten"));
+  assert.ok(text.includes("Ein Kommentar setzt auf demselben Branch fort"));
+});
+
+test("Zeitlimit-Grund: Stand nicht lesbar wird benannt, Fortsetzungs-Satz bleibt", () => {
+  const text = timeoutReason(90, 7, { error: "gh: Not Found (HTTP 404)" });
+  assert.ok(text.startsWith("Zeitlimit von 90 Minuten überschritten."));
+  assert.ok(text.includes("Der gesicherte Stand von `factory/7` konnte nicht gelesen werden"));
+  assert.ok(text.includes("HTTP 404"));
+  assert.ok(text.includes("Ungesicherte Arbeit bleibt im Job-Ordner erhalten"));
+});
+
 test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () => {
   const config = cfg();
   const secret = join(config.dataDir, "secrets.env");
