@@ -820,6 +820,38 @@ test("Zeitüberschreitung wird als Fehlschlag mit Grund erfasst", async () => {
   assert.ok(r.failedComment.includes("Zeitlimit"));
 });
 
+// ---------- Abbruch wegen Zeitlimit: Kommentar nennt den gesicherten Stand (#94) ----------
+
+import { timeoutReason } from "./main.ts";
+
+test("Zeitlimit-Grund nennt Head-SHA von factory/<nummer>, Commits über dem Standardzweig und wie es weitergeht", () => {
+  const text = timeoutReason(180, 529, { head: "1a2b3c4d5e6f", base: "trunk", ahead: 6 });
+  assert.ok(text.startsWith("Zeitlimit von 180 Minuten überschritten."));
+  assert.ok(text.includes("`factory/529`"));
+  assert.ok(text.includes("`1a2b3c4d5e6f`"));
+  assert.ok(text.includes("6 Commits über trunk"), text);
+  assert.ok(!text.includes("über main"));
+  assert.ok(text.includes("Ungesicherte Arbeit bleibt im Job-Ordner erhalten"));
+  assert.ok(text.includes("Ein Kommentar setzt auf demselben Branch fort"));
+});
+
+test("Zeitlimit-Grund: Stand nicht lesbar wird benannt, Fortsetzungs-Satz bleibt", () => {
+  const text = timeoutReason(90, 7, { error: "gh: Not Found (HTTP 404)" });
+  assert.ok(text.startsWith("Zeitlimit von 90 Minuten überschritten."));
+  assert.ok(text.includes("Der gesicherte Stand von `factory/7` konnte nicht gelesen werden"));
+  assert.ok(text.includes("HTTP 404"));
+  assert.ok(text.includes("Ungesicherte Arbeit bleibt im Job-Ordner erhalten"));
+});
+
+test("Zeitlimit-Grund: Head-SHA bekannt, Commit-Zahl nicht lesbar: SHA steht drin, mit Hinweis", () => {
+  const text = timeoutReason(90, 7, { head: "9f8e7d6c5b4a", aheadError: "gh: Server Error (HTTP 502)" });
+  assert.ok(text.includes("`factory/7` steht auf dem Remote auf `9f8e7d6c5b4a`"), text);
+  assert.ok(text.includes("Die Zahl der Commits über dem Standardzweig konnte nicht gelesen werden"), text);
+  assert.ok(text.includes("HTTP 502"));
+  assert.ok(!text.includes("Der gesicherte Stand von"));
+  assert.ok(text.includes("Ein Kommentar setzt auf demselben Branch fort"));
+});
+
 test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () => {
   const config = cfg();
   const secret = join(config.dataDir, "secrets.env");
@@ -1052,9 +1084,12 @@ test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbra
 
 import { dockerRunArgs } from "./main.ts";
 
+/** Feste Startzeit, damit FACTORY_DEADLINE (#108) vorhersagbar ist: 10:00 UTC + 90 Minuten (jobTimeoutMinutes aus cfg). */
+const fixedStart = new Date("2026-12-12T10:00:00Z");
 const runArgs = (phase: "check" | "build" | "accept", env: Record<string, string | undefined>) =>
   dockerRunArgs(cfg({ model: "opus", workflow: "pocock", containerMemory: "3g" }), {
     name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", dir: "/data/jobs/a__b__7", scen: "/data/scenarios/a__b__7", image: "img:1",
+    startedAt: fixedStart,
   }, undefined, env);
 
 test("Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-Naht", () => {
@@ -1065,6 +1100,7 @@ test("Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-N
     "--memory", "3g", "--memory-swap", "3g", "--pids-limit", "4096", "--shm-size", "1g",
     "-e", "REPO=a/b", "-e", "ISSUE=7", "-e", "BRANCH=factory/7",
     "-e", "MODEL=opus", "-e", "WORKFLOW=pocock", "-e", "PHASE=build", "-e", "MODE=new",
+    "-e", "FACTORY_DEADLINE=2026-12-12T11:30:00.000Z",
     "-e", "GH_TOKEN", "-e", "CLAUDE_CODE_OAUTH_TOKEN",
     "-v", "/data/jobs/a__b__7:/work",
     "img:1",
@@ -1237,6 +1273,88 @@ const envOf = (start: Call | undefined, name: string) => {
   const i = a.findIndex((v, k) => a[k - 1] === "-e" && v.startsWith(`${name}=`));
   return i < 0 ? undefined : a[i].slice(name.length + 1);
 };
+
+/** Ein Durchlauf, in dem der Bau-Container für #7 das Zeitlimit (90 Minuten) überschritten hat; `branch` beantwortet die Stand-Abfragen
+ * (Ref von factory/7, Standardzweig, Compare). Ohne Antwort (`undefined`) gilt der Standard-Mock (Standardzweig `main`). */
+async function tickTimedOut(branch: (cmd: string[]) => { out: string; code?: number } | undefined) {
+  return tickIssue(withIssue("working", []), { respond: (cmd) => {
+    if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? "sf-a-b-7\n" : "" };
+    if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify([{
+      Config: { Labels: { "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build" }, Env: [] },
+      State: { Running: true, StartedAt: new Date(Date.now() - 100 * 60000).toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
+    if (cmd[0] === "gh" && cmd[1] === "api" && (/\/(git\/ref\/heads\/factory\/7|compare\/)/.test(String(cmd[2])) || cmd[4] === ".default_branch")) return branch(cmd);
+    return undefined;
+  } });
+}
+const failedOf = (cs: Call[]) => comments(cs).find((b) => b.includes("software-factory:failed:build")) ?? "";
+const isRef = (cmd: string[]) => String(cmd[2]).includes("/git/ref/");
+const isCompare = (cmd: string[]) => String(cmd[2]).includes("/compare/");
+const isDefaultBranch = (cmd: string[]) => cmd[4] === ".default_branch";
+const fails = (out: string) => ({ out, code: 1 });
+
+/** Der Abbruch selbst läuft vollständig durch: Label, Aufräumen, kein finish:error. */
+function assertFinished(r: Awaited<ReturnType<typeof tickTimedOut>>) {
+  assert.ok(r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:failed")), "Label wie bisher gesetzt");
+  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm" && x.cmd.includes("-f") && x.cmd.includes("sf-a-b-7")), "Container aufgeräumt");
+  assert.ok(!r.logs.some((l) => l.includes("finish:error")));
+}
+
+test("Zeitlimit im Durchlauf: Abbruch-Kommentar nennt Head-SHA, Commits über main und den Fortsetzungs-Satz", async () => {
+  const r = await tickTimedOut((cmd) => isCompare(cmd)
+    ? (cmd[2] === "repos/a/b/compare/main...factory/7" ? { out: "4\n" } : fails("falscher Vergleich"))
+    : isRef(cmd) ? { out: "9f8e7d6c5b4a\n" } : undefined);
+  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill" && x.cmd[2] === "sf-a-b-7"));
+  const text = failedOf(r.calls);
+  assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."));
+  assert.ok(text.includes("`9f8e7d6c5b4a`"), text);
+  assert.ok(text.includes("4 Commits über main"), text);
+  assert.ok(text.includes("Ein Kommentar setzt auf demselben Branch fort"));
+});
+
+test("Zeitlimit im Durchlauf: vergleicht gegen den Standardzweig des Repos statt fest gegen main", async () => {
+  const r = await tickTimedOut((cmd) => isDefaultBranch(cmd)
+    ? (cmd[2] === "repos/a/b" ? { out: "trunk\n" } : fails("falsches Repo"))
+    : isCompare(cmd)
+      ? (cmd[2] === "repos/a/b/compare/trunk...factory/7" ? { out: "3\n" } : fails("falscher Vergleich"))
+      : { out: "9f8e7d6c5b4a\n" });
+  const text = failedOf(r.calls);
+  assert.ok(text.includes("`9f8e7d6c5b4a`"), text);
+  assert.ok(text.includes("3 Commits über trunk"), text);
+  assert.ok(!text.includes("über main"));
+  assertFinished(r);
+});
+
+test("Zeitlimit im Durchlauf, Ref nicht vorhanden: Hinweis im Kommentar, Abbruch läuft vollständig durch", async () => {
+  const r = await tickTimedOut((cmd) => isRef(cmd) ? fails("gh: Not Found (HTTP 404)") : isCompare(cmd) ? { out: "4\n" } : undefined);
+  const text = failedOf(r.calls);
+  assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."), text);
+  assert.ok(text.includes("Der gesicherte Stand von `factory/7` konnte nicht gelesen werden"), text);
+  assert.ok(!text.includes("Commits über main"));
+  assertFinished(r);
+});
+
+for (const [label, branch] of [
+  ["Vergleich schlägt fehl", (cmd: string[]) => isCompare(cmd) ? fails("gh: Server Error (HTTP 502)") : isRef(cmd) ? { out: "9f8e7d6c5b4a\n" } : undefined],
+  ["Standardzweig nicht ermittelbar", (cmd: string[]) => isDefaultBranch(cmd) ? fails("gh: Server Error (HTTP 502)") : isRef(cmd) ? { out: "9f8e7d6c5b4a\n" } : { out: "4\n" }],
+] as const) {
+  test(`Zeitlimit im Durchlauf, Commit-Zahl nicht lesbar (${label}): Head-SHA trotzdem im Kommentar, Abbruch läuft durch`, async () => {
+    const r = await tickTimedOut(branch);
+    const text = failedOf(r.calls);
+    assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."), text);
+    assert.ok(text.includes("`factory/7` steht auf dem Remote auf `9f8e7d6c5b4a`"), text);
+    assert.ok(text.includes("Die Zahl der Commits über dem Standardzweig konnte nicht gelesen werden"), text);
+    assert.ok(text.includes("HTTP 502"), text);
+    assert.ok(!text.includes("Commits über main"));
+    assertFinished(r);
+  });
+}
+
+test("Andere Abbruchgründe fragen den Stand nicht ab und bleiben unverändert", async () => {
+  const r = await finishRun("build", { "status.json": '{"status":"working"}' }, 1);
+  assert.ok(!r.failedComment.includes("Commits über main"));
+  assert.ok(!r.failedComment.includes("Ungesicherte Arbeit"));
+  assert.ok(!calls.some((x) => x.cmd[1] === "api" && String(x.cmd[2]).includes("/compare/")));
+});
 
 test("Neuer Auftrag mit OpenAI-Auswahl: Bestätigung vor dem ersten Lauf, Auswahl im Runner-Zustand, Job mit PROVIDER=openai", async () => {
   const r = await tickIssue(withIssue("new", [], "Bitte bauen\n\nfactory-provider: openai\nfactory-model: gpt-6.2-sol"), { config: trustedCfg() });
@@ -2604,6 +2722,7 @@ import { loadConfig, runCostLimit } from "./main.ts";
 const runArgsWith = (extra: Partial<Config>, sel?: { provider: "claude" | "openai"; model?: string }) =>
   dockerRunArgs(cfg({ model: "opus", workflow: "pocock", containerMemory: "3g", ...extra }), {
     name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", dir: "/data/jobs/a__b__7", scen: "/data/scenarios/a__b__7", image: "img:1",
+    startedAt: fixedStart,
   }, sel as any, { CLAUDE_CODE_OAUTH_TOKEN: "t" }).args;
 
 test("#55 aus: ohne maxRunCostUsd bekommt der Container keine Grenze (docker-Argumente unverändert)", () => {
@@ -3831,4 +3950,45 @@ test("Ausstehender Zugangswechsel einer Abnahme verbraucht keinen Wiederholungsv
   assert.equal(h.labels()?.["sf.phase"], "accept");
   assert.equal(issueState(h.conf.dataDir).lostRetries, undefined);
   assert.deepEqual(failedMarkers(calls), []);
+});
+
+// ---------- #108: FACTORY_DEADLINE (Start + jobTimeoutMinutes) für jeden Agent-Lauf ----------
+
+import { jobDeadline } from "./main.ts";
+
+test("#108 Frist: Start plus Minuten als ISO-Zeit in UTC, unabhängig von der lokalen Zeitzone des Starts", () => {
+  assert.equal(jobDeadline(new Date("2026-12-12T10:00:00Z"), 180), "2026-12-12T13:00:00.000Z");
+  assert.equal(jobDeadline(new Date("2026-12-12T11:00:00+01:00"), 180), "2026-12-12T13:00:00.000Z");
+  assert.equal(jobDeadline(new Date("2026-12-12T05:30:00-04:30"), 90), "2026-12-12T11:30:00.000Z");
+});
+
+test("#108 docker run: jede Phase, Claude wie OpenAI, bekommt -e FACTORY_DEADLINE=<Start + jobTimeoutMinutes>", () => {
+  const startedAt = new Date("2026-12-12T10:00:00Z");
+  for (const sel of [{ provider: "claude" as const }, { provider: "openai" as const, model: "gpt-6.2-sol" }]) {
+    for (const phase of ["check", "build", "accept"] as const) {
+      const { args } = dockerRunArgs(cfg({ model: "opus", jobTimeoutMinutes: 180, ...openaiCfg() }), {
+        name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", dir: "/d", scen: "/s", image: "img:1", startedAt,
+      }, sel, { CLAUDE_CODE_OAUTH_TOKEN: "t" });
+      const i = args.indexOf("FACTORY_DEADLINE=2026-12-12T13:00:00.000Z");
+      assert.ok(i > 0 && args[i - 1] === "-e" && i < args.indexOf("img:1"), `${sel.provider}/${phase}: ${args.join(" ")}`);
+      assert.equal(args.filter((a) => a.startsWith("FACTORY_DEADLINE")).length, 1);
+    }
+  }
+});
+
+test("#108 Start im Takt: docker run trägt FACTORY_DEADLINE = Startzeitpunkt + jobTimeoutMinutes", async () => {
+  resetNetState();
+  const saved = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = "t";
+  const before = Date.now();
+  const r = await tickWithNet(() => netOut("200"), { status: "working", marker: "approved:check" }).finally(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = saved;
+  });
+  const after = Date.now();
+  const [start] = jobStarts(r.calls);
+  assert.ok(start, "ein Job wurde gestartet");
+  const deadline = start.cmd.find((a) => a.startsWith("FACTORY_DEADLINE="))!.slice("FACTORY_DEADLINE=".length);
+  assert.match(deadline, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  const t = Date.parse(deadline) - r.config.jobTimeoutMinutes * 60_000;
+  assert.ok(t >= before && t <= after, `${deadline} liegt nicht ${r.config.jobTimeoutMinutes} Minuten nach dem Start`);
 });

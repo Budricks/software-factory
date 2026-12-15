@@ -886,6 +886,11 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   }
 }
 
+/** Frist eines Agent-Laufs (#108): Startzeitpunkt plus `minutes`, als ISO-Zeit in UTC. */
+export function jobDeadline(start: Date, minutes: number): string {
+  return new Date(start.getTime() + minutes * 60_000).toISOString();
+}
+
 /**
  * Argumente für `docker run` eines Agent-Laufs und zusätzliche Werte für die Prozessumgebung des docker-Aufrufs.
  * Anbieterspezifisches (Modell, Zugang, Container-Optionen) kommt aus dem Anbietervertrag (provider.ts).
@@ -893,7 +898,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
  */
 export function dockerRunArgs(
   cfg: Config,
-  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string },
+  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string; startedAt?: Date },
   sel: ProviderSelection = DEFAULT_SELECTION,
   env: Env = process.env,
   entry?: AccessEntry,
@@ -908,6 +913,9 @@ export function dockerRunArgs(
   // Kostengrenze je Lauf (#55), nur für Claude-Läufe; ohne gültige Grenze kein Argument (Lauf wie bisher)
   const costLimit = runCostLimit(cfg).limit;
   const costEnv = sel.provider === "claude" && costLimit !== null ? ["-e", `FACTORY_MAX_RUN_COST_USD=${costLimit}`] : [];
+  // Frist des Laufs (#108) für jede Phase und jeden Anbieter; Startzeit für Tests injizierbar, sonst jetzt (= docker run),
+  // gemessen mit Date.now() wie die Zeitlimit-Prüfung im Takt
+  const deadlineEnv = ["-e", `FACTORY_DEADLINE=${jobDeadline(job.startedAt ?? new Date(Date.now()), cfg.jobTimeoutMinutes)}`];
   return {
     args: [
       "run", "-d", "--name", name,
@@ -917,7 +925,7 @@ export function dockerRunArgs(
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
-      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv, ...costEnv,
+      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv, ...costEnv, ...deadlineEnv,
       "-e", "GH_TOKEN", ...p.env.flatMap((e) => ["-e", e]), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
       "-v", `${dir}:/work`, ...scenarioMount,
       job.image,
@@ -933,7 +941,7 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
     return "Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).";
   }
   let head = "";
-  try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim(); } catch {}
+  try { head = await remoteBranchSha(repo, `factory/${issue}`); } catch {}
   if (!head) return `Der Branch \`factory/${issue}\` wurde nicht gepusht.`;
   if (verify.sha !== head) return `Die Checks liefen auf \`${String(verify.sha).slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
   if (prUrl) {
@@ -975,6 +983,57 @@ async function knownSecrets(cfg: Config): Promise<string[]> {
   try { cascade = accessCascade(cfg); } catch {}
   for (const e of cascade ?? []) values.push((readJobFile(e.keyFile ?? e.oauthTokenFile, 64_000) ?? "").split(/\r?\n/)[0]);
   return values.filter((v) => v.trim());
+}
+
+/**
+ * Gesicherter Stand von `factory/<nummer>` auf dem Remote: Head-SHA und Commits über dem Standardzweig `base`;
+ * nur der Head-SHA, wenn die Commit-Zahl nicht lesbar war (`aheadError`); oder warum der Stand gar nicht gelesen werden konnte.
+ */
+export type BranchState =
+  | { head: string; base: string; ahead: number }
+  | { head: string; aheadError: string }
+  | { error: string };
+
+const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 200);
+
+/** Grund für den Abbruch wegen Zeitlimit: nennt den gesicherten Stand und wie es weitergeht (#94). */
+export function timeoutReason(minutes: number, issue: number, state: BranchState): string {
+  const branch = `\`factory/${issue}\``;
+  const saved = "error" in state
+    ? `Der gesicherte Stand von ${branch} konnte nicht gelesen werden (${oneLine(state.error)}).`
+    : "aheadError" in state
+      ? `Gesicherter Stand: ${branch} steht auf dem Remote auf \`${state.head}\`. Die Zahl der Commits über dem Standardzweig konnte nicht gelesen werden (${oneLine(state.aheadError)}).`
+      : `Gesicherter Stand: ${branch} steht auf dem Remote auf \`${state.head}\`, ${state.ahead} Commits über ${state.base}.`;
+  return `Zeitlimit von ${minutes} Minuten überschritten.\n\n${saved}\n\n` +
+    "Ungesicherte Arbeit bleibt im Job-Ordner erhalten. Ein Kommentar setzt auf demselben Branch fort.";
+}
+
+/** SHA, auf dem `<branch>` im Repo auf dem Remote steht (leer, wenn GitHub nichts liefert). Wirft bei Fehlern von gh. */
+async function remoteBranchSha(repo: string, branch: string): Promise<string> {
+  return (await gh(["api", `repos/${repo}/git/ref/heads/${branch}`, "--jq", ".object.sha"])).trim();
+}
+
+/**
+ * Liest Head-SHA von `factory/<nummer>` auf dem Remote und die Commits über dem Standardzweig des Repos.
+ * Wirft nie: Scheitert die Ref-Abfrage, kommt `error`; scheitert nur Standardzweig oder Compare, bleibt der Head-SHA mit `aheadError`.
+ */
+async function branchState(repo: string, issue: number): Promise<BranchState> {
+  let head: string;
+  try {
+    head = await remoteBranchSha(repo, `factory/${issue}`);
+  } catch (e) {
+    return { error: String((e as Error)?.message ?? e) };
+  }
+  if (!/^[0-9a-f]{7,64}$/.test(head)) return { error: "unerwartete Antwort von GitHub" };
+  try {
+    const base = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
+    if (!base) return { head, aheadError: "Standardzweig nicht ermittelbar" };
+    const ahead = (await gh(["api", `repos/${repo}/compare/${base}...factory/${issue}`, "--jq", ".ahead_by"])).trim();
+    if (!/^\d+$/.test(ahead)) return { head, aheadError: "unerwartete Antwort von GitHub" };
+    return { head, base, ahead: Number(ahead) };
+  } catch (e) {
+    return { head, aheadError: String((e as Error)?.message ?? e) };
+  }
 }
 
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
@@ -1732,7 +1791,7 @@ async function tickOnce(cfg: Config) {
         log("job:timeout", { repo: c.repo, issue: c.issue, minutes: Math.round(minutes) });
         await docker(["kill", c.name]).catch(() => {});
         await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
-          `Zeitlimit von ${cfg.jobTimeoutMinutes} Minuten überschritten.`);
+          timeoutReason(cfg.jobTimeoutMinutes, c.issue, await branchState(c.repo, c.issue)));
       }
     } catch (e) {
       log("finish:error", { repo: c.repo, issue: c.issue, error: String(e) });
