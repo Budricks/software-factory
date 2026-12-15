@@ -31,6 +31,25 @@ test("Phasenanweisungen setzen keine Claude-Slash-Commands, Skills oder Sub-Agen
   assert.deepEqual([...order].sort((a, b) => a - b), order);
 });
 
+// Entwurfs-Vorgabe (#117): Verlangt das Issue einen Entwurfs-PR und ist der PR keiner, ist das ein blockierender Befund.
+test("Abnahme-Anweisungen: nicht-Entwurf bei verlangtem Entwurfs-PR ist blockierender Befund, ohne Vorgabe kein Befund", () => {
+  const abnahme = (f: string) => readFileSync(f, "utf8").split('## Phase „Abnahme"')[1]?.split(/^## /m)[0] ?? "";
+  const sections: [string, string][] = [
+    ["playbooks/factory.md", abnahme(join(REPO_ROOT, "playbooks", "factory.md"))],
+    ["workflows/pocock/playbook.md", abnahme(join(REPO_ROOT, "workflows", "pocock", "playbook.md"))],
+    ["image/openai/accept.md", readFileSync(join(DIR, "accept.md"), "utf8")],
+  ];
+  for (const [file, text] of sections) {
+    assert.match(text, /Label `nur-entwurf`/, file);
+    assert.match(text, /„Entwurfs-PR“/, file);
+    assert.match(text, /„PR ist ein Entwurf“/, file);
+    assert.match(text, /gh pr view <url> --json isDraft/, file);
+    assert.match(text, /\*\*blockierende(r)? Befund\*\*/, file);
+    assert.match(text, /nie `accepted`[^.]*`rework`[^.]*`unresolved`/, file);
+    assert.match(text, /Ohne (diese )?Vorgabe ist ein bereiter PR kein Befund/, file);
+  }
+});
+
 test("Dockerfile kopiert die OpenAI-Anweisungen neben den Entrypoint", () => {
   assert.match(readFileSync(join(REPO_ROOT, "image", "Dockerfile"), "utf8"), /COPY image\/openai\/ \/factory\/openai\//);
 });
