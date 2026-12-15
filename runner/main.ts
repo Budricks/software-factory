@@ -985,28 +985,54 @@ async function knownSecrets(cfg: Config): Promise<string[]> {
   return values.filter((v) => v.trim());
 }
 
-/** Gesicherter Stand von `factory/<nummer>` auf dem Remote, oder warum er nicht gelesen werden konnte. */
-export type BranchState = { head: string; ahead: number } | { error: string };
+/**
+ * Gesicherter Stand von `factory/<nummer>` auf dem Remote: Head-SHA und Commits über dem Standardzweig `base`;
+ * nur der Head-SHA, wenn die Commit-Zahl nicht lesbar war (`aheadError`); oder warum der Stand gar nicht gelesen werden konnte.
+ */
+export type BranchState =
+  | { head: string; base: string; ahead: number }
+  | { head: string; aheadError: string }
+  | { error: string };
+
+const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 200);
 
 /** Grund für den Abbruch wegen Zeitlimit: nennt den gesicherten Stand und wie es weitergeht (#94). */
 export function timeoutReason(minutes: number, issue: number, state: BranchState): string {
   const branch = `\`factory/${issue}\``;
   const saved = "error" in state
-    ? `Der gesicherte Stand von ${branch} konnte nicht gelesen werden (${state.error.replace(/\s+/g, " ").trim().slice(0, 200)}).`
-    : `Gesicherter Stand: ${branch} steht auf dem Remote auf \`${state.head}\`, ${state.ahead} Commits über main.`;
+    ? `Der gesicherte Stand von ${branch} konnte nicht gelesen werden (${oneLine(state.error)}).`
+    : "aheadError" in state
+      ? `Gesicherter Stand: ${branch} steht auf dem Remote auf \`${state.head}\`. Die Zahl der Commits über dem Standardzweig konnte nicht gelesen werden (${oneLine(state.aheadError)}).`
+      : `Gesicherter Stand: ${branch} steht auf dem Remote auf \`${state.head}\`, ${state.ahead} Commits über ${state.base}.`;
   return `Zeitlimit von ${minutes} Minuten überschritten.\n\n${saved}\n\n` +
     "Ungesicherte Arbeit bleibt im Job-Ordner erhalten. Ein Kommentar setzt auf demselben Branch fort.";
 }
 
-/** Liest Head-SHA und Commits über main von `factory/<nummer>` auf dem Remote. Wirft nie: Fehler kommen als `error` zurück. */
+/** SHA, auf dem `<branch>` im Repo auf dem Remote steht (leer, wenn GitHub nichts liefert). Wirft bei Fehlern von gh. */
+async function remoteBranchSha(repo: string, branch: string): Promise<string> {
+  return (await gh(["api", `repos/${repo}/git/ref/heads/${branch}`, "--jq", ".object.sha"])).trim();
+}
+
+/**
+ * Liest Head-SHA von `factory/<nummer>` auf dem Remote und die Commits über dem Standardzweig des Repos.
+ * Wirft nie: Scheitert die Ref-Abfrage, kommt `error`; scheitert nur Standardzweig oder Compare, bleibt der Head-SHA mit `aheadError`.
+ */
 async function branchState(repo: string, issue: number): Promise<BranchState> {
+  let head: string;
   try {
-    const head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim();
-    const ahead = (await gh(["api", `repos/${repo}/compare/main...factory/${issue}`, "--jq", ".ahead_by"])).trim();
-    if (!/^[0-9a-f]{7,64}$/.test(head) || !/^\d+$/.test(ahead)) return { error: "unerwartete Antwort von GitHub" };
-    return { head, ahead: Number(ahead) };
+    head = await remoteBranchSha(repo, `factory/${issue}`);
   } catch (e) {
     return { error: String((e as Error)?.message ?? e) };
+  }
+  if (!/^[0-9a-f]{7,64}$/.test(head)) return { error: "unerwartete Antwort von GitHub" };
+  try {
+    const base = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
+    if (!base) return { head, aheadError: "Standardzweig nicht ermittelbar" };
+    const ahead = (await gh(["api", `repos/${repo}/compare/${base}...factory/${issue}`, "--jq", ".ahead_by"])).trim();
+    if (!/^\d+$/.test(ahead)) return { head, aheadError: "unerwartete Antwort von GitHub" };
+    return { head, base, ahead: Number(ahead) };
+  } catch (e) {
+    return { head, aheadError: String((e as Error)?.message ?? e) };
   }
 }
 

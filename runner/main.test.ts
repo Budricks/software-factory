@@ -824,12 +824,13 @@ test("Zeitüberschreitung wird als Fehlschlag mit Grund erfasst", async () => {
 
 import { timeoutReason } from "./main.ts";
 
-test("Zeitlimit-Grund nennt Head-SHA von factory/<nummer>, Commits über main und wie es weitergeht", () => {
-  const text = timeoutReason(180, 529, { head: "1a2b3c4d5e6f", ahead: 6 });
+test("Zeitlimit-Grund nennt Head-SHA von factory/<nummer>, Commits über dem Standardzweig und wie es weitergeht", () => {
+  const text = timeoutReason(180, 529, { head: "1a2b3c4d5e6f", base: "trunk", ahead: 6 });
   assert.ok(text.startsWith("Zeitlimit von 180 Minuten überschritten."));
   assert.ok(text.includes("`factory/529`"));
   assert.ok(text.includes("`1a2b3c4d5e6f`"));
-  assert.ok(text.includes("6 Commits über main"));
+  assert.ok(text.includes("6 Commits über trunk"), text);
+  assert.ok(!text.includes("über main"));
   assert.ok(text.includes("Ungesicherte Arbeit bleibt im Job-Ordner erhalten"));
   assert.ok(text.includes("Ein Kommentar setzt auf demselben Branch fort"));
 });
@@ -840,6 +841,15 @@ test("Zeitlimit-Grund: Stand nicht lesbar wird benannt, Fortsetzungs-Satz bleibt
   assert.ok(text.includes("Der gesicherte Stand von `factory/7` konnte nicht gelesen werden"));
   assert.ok(text.includes("HTTP 404"));
   assert.ok(text.includes("Ungesicherte Arbeit bleibt im Job-Ordner erhalten"));
+});
+
+test("Zeitlimit-Grund: Head-SHA bekannt, Commit-Zahl nicht lesbar: SHA steht drin, mit Hinweis", () => {
+  const text = timeoutReason(90, 7, { head: "9f8e7d6c5b4a", aheadError: "gh: Server Error (HTTP 502)" });
+  assert.ok(text.includes("`factory/7` steht auf dem Remote auf `9f8e7d6c5b4a`"), text);
+  assert.ok(text.includes("Die Zahl der Commits über dem Standardzweig konnte nicht gelesen werden"), text);
+  assert.ok(text.includes("HTTP 502"));
+  assert.ok(!text.includes("Der gesicherte Stand von"));
+  assert.ok(text.includes("Ein Kommentar setzt auf demselben Branch fort"));
 });
 
 test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () => {
@@ -1264,23 +1274,35 @@ const envOf = (start: Call | undefined, name: string) => {
   return i < 0 ? undefined : a[i].slice(name.length + 1);
 };
 
-/** Ein Durchlauf, in dem der Bau-Container für #7 das Zeitlimit (90 Minuten) überschritten hat; `branch` beantwortet die Stand-Abfragen. */
+/** Ein Durchlauf, in dem der Bau-Container für #7 das Zeitlimit (90 Minuten) überschritten hat; `branch` beantwortet die Stand-Abfragen
+ * (Ref von factory/7, Standardzweig, Compare). Ohne Antwort (`undefined`) gilt der Standard-Mock (Standardzweig `main`). */
 async function tickTimedOut(branch: (cmd: string[]) => { out: string; code?: number } | undefined) {
   return tickIssue(withIssue("working", []), { respond: (cmd) => {
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? "sf-a-b-7\n" : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify([{
       Config: { Labels: { "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build" }, Env: [] },
       State: { Running: true, StartedAt: new Date(Date.now() - 100 * 60000).toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
-    if (cmd[0] === "gh" && cmd[1] === "api" && /\/(git\/ref\/heads\/factory\/7|compare\/)/.test(String(cmd[2]))) return branch(cmd);
+    if (cmd[0] === "gh" && cmd[1] === "api" && (/\/(git\/ref\/heads\/factory\/7|compare\/)/.test(String(cmd[2])) || cmd[4] === ".default_branch")) return branch(cmd);
     return undefined;
   } });
 }
 const failedOf = (cs: Call[]) => comments(cs).find((b) => b.includes("software-factory:failed:build")) ?? "";
+const isRef = (cmd: string[]) => String(cmd[2]).includes("/git/ref/");
+const isCompare = (cmd: string[]) => String(cmd[2]).includes("/compare/");
+const isDefaultBranch = (cmd: string[]) => cmd[4] === ".default_branch";
+const fails = (out: string) => ({ out, code: 1 });
+
+/** Der Abbruch selbst läuft vollständig durch: Label, Aufräumen, kein finish:error. */
+function assertFinished(r: Awaited<ReturnType<typeof tickTimedOut>>) {
+  assert.ok(r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:failed")), "Label wie bisher gesetzt");
+  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm" && x.cmd.includes("-f") && x.cmd.includes("sf-a-b-7")), "Container aufgeräumt");
+  assert.ok(!r.logs.some((l) => l.includes("finish:error")));
+}
 
 test("Zeitlimit im Durchlauf: Abbruch-Kommentar nennt Head-SHA, Commits über main und den Fortsetzungs-Satz", async () => {
-  const r = await tickTimedOut((cmd) => String(cmd[2]).includes("/compare/")
-    ? (cmd[2] === "repos/a/b/compare/main...factory/7" ? { out: "4\n" } : { out: "falscher Vergleich", code: 1 })
-    : { out: "9f8e7d6c5b4a\n" });
+  const r = await tickTimedOut((cmd) => isCompare(cmd)
+    ? (cmd[2] === "repos/a/b/compare/main...factory/7" ? { out: "4\n" } : fails("falscher Vergleich"))
+    : isRef(cmd) ? { out: "9f8e7d6c5b4a\n" } : undefined);
   assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill" && x.cmd[2] === "sf-a-b-7"));
   const text = failedOf(r.calls);
   assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."));
@@ -1289,19 +1311,41 @@ test("Zeitlimit im Durchlauf: Abbruch-Kommentar nennt Head-SHA, Commits über ma
   assert.ok(text.includes("Ein Kommentar setzt auf demselben Branch fort"));
 });
 
+test("Zeitlimit im Durchlauf: vergleicht gegen den Standardzweig des Repos statt fest gegen main", async () => {
+  const r = await tickTimedOut((cmd) => isDefaultBranch(cmd)
+    ? (cmd[2] === "repos/a/b" ? { out: "trunk\n" } : fails("falsches Repo"))
+    : isCompare(cmd)
+      ? (cmd[2] === "repos/a/b/compare/trunk...factory/7" ? { out: "3\n" } : fails("falscher Vergleich"))
+      : { out: "9f8e7d6c5b4a\n" });
+  const text = failedOf(r.calls);
+  assert.ok(text.includes("`9f8e7d6c5b4a`"), text);
+  assert.ok(text.includes("3 Commits über trunk"), text);
+  assert.ok(!text.includes("über main"));
+  assertFinished(r);
+});
+
+test("Zeitlimit im Durchlauf, Ref nicht vorhanden: Hinweis im Kommentar, Abbruch läuft vollständig durch", async () => {
+  const r = await tickTimedOut((cmd) => isRef(cmd) ? fails("gh: Not Found (HTTP 404)") : isCompare(cmd) ? { out: "4\n" } : undefined);
+  const text = failedOf(r.calls);
+  assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."), text);
+  assert.ok(text.includes("Der gesicherte Stand von `factory/7` konnte nicht gelesen werden"), text);
+  assert.ok(!text.includes("Commits über main"));
+  assertFinished(r);
+});
+
 for (const [label, branch] of [
-  ["Ref nicht vorhanden", (cmd: string[]) => String(cmd[2]).includes("/git/ref/") ? { out: "gh: Not Found (HTTP 404)", code: 1 } : { out: "4\n" }],
-  ["Vergleich schlägt fehl", (cmd: string[]) => String(cmd[2]).includes("/compare/") ? { out: "gh: Server Error (HTTP 502)", code: 1 } : { out: "9f8e7d6c5b4a\n" }],
+  ["Vergleich schlägt fehl", (cmd: string[]) => isCompare(cmd) ? fails("gh: Server Error (HTTP 502)") : isRef(cmd) ? { out: "9f8e7d6c5b4a\n" } : undefined],
+  ["Standardzweig nicht ermittelbar", (cmd: string[]) => isDefaultBranch(cmd) ? fails("gh: Server Error (HTTP 502)") : isRef(cmd) ? { out: "9f8e7d6c5b4a\n" } : { out: "4\n" }],
 ] as const) {
-  test(`Zeitlimit im Durchlauf, Stand nicht lesbar (${label}): Hinweis im Kommentar, Abbruch läuft vollständig durch`, async () => {
+  test(`Zeitlimit im Durchlauf, Commit-Zahl nicht lesbar (${label}): Head-SHA trotzdem im Kommentar, Abbruch läuft durch`, async () => {
     const r = await tickTimedOut(branch);
     const text = failedOf(r.calls);
     assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."), text);
-    assert.ok(text.includes("Der gesicherte Stand von `factory/7` konnte nicht gelesen werden"), text);
+    assert.ok(text.includes("`factory/7` steht auf dem Remote auf `9f8e7d6c5b4a`"), text);
+    assert.ok(text.includes("Die Zahl der Commits über dem Standardzweig konnte nicht gelesen werden"), text);
+    assert.ok(text.includes("HTTP 502"), text);
     assert.ok(!text.includes("Commits über main"));
-    assert.ok(r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:failed")), "Label wie bisher gesetzt");
-    assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm" && x.cmd.includes("-f") && x.cmd.includes("sf-a-b-7")), "Container aufgeräumt");
-    assert.ok(!r.logs.some((l) => l.includes("finish:error")));
+    assertFinished(r);
   });
 }
 
