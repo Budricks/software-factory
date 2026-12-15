@@ -1715,6 +1715,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       return issuePage(list.slice(offset, offset + 100).map((i) => materialize(repo, i)), offset + 100 < list.length ? String(offset + 100) : null);
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) return { out: "[]" };
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("merged") ? [] : [{ number: 1, url: "https://x/pull/1", state: "OPEN" }]) };
     return boardRespond(cmd);
   };
   /** Ein Durchlauf oder mehrere gleichzeitig laufende */
@@ -3743,4 +3744,91 @@ test("Zuordnung Label → Phase: checking/working/accepting; ohne Label der letz
   assert.equal(lostPhase(undefined, afterCheck), "check", "Rückfall auf den letzten Marker");
   assert.equal(lostPhase(undefined, claimedOnly), "build", "zuletzt build");
   assert.equal(lostPhase("checking", issue([claimedBot, bot("<!-- software-factory:question:build -->\n?")]) as any), "check", "Label vor Marker");
+});
+
+// ---------- Verlorene Abnahme an eigenem Merkmal erkennen (#105) ----------
+
+const acceptReady = (n = 1): FakeIssue["comments"] => [claimedBot, bot("<!-- software-factory:approved:check -->\nok"),
+  ...Array.from({ length: n - 1 }, () => [bot("<!-- software-factory:accepting:build -->\nPR"), bot("<!-- software-factory:rework:accept -->\nBefunde")]).flat(),
+  bot("<!-- software-factory:accepting:build -->\nPR")];
+const stateFile = (dataDir: string) => join(dataDir, "state", "a__b__7.json");
+const issueState = (dataDir: string) => { try { return JSON.parse(readFileSync(stateFile(dataDir), "utf8")); } catch { return {}; } };
+/** Legt den Zustand von a/b#7 an, standardmäßig mit gesetztem Abnahme-Merkmal */
+const seedState = (dataDir: string, state: object = { acceptRunning: true }) => {
+  mkdirSync(join(dataDir, "state"), { recursive: true });
+  writeFileSync(stateFile(dataDir), JSON.stringify(state));
+};
+
+test("Verlorene Abnahme (Merkmal gesetzt, kein Container): ein Neustart, danach failed:accept und kein weiterer Start", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "accepting", comments: acceptReady() }] }, [], { maxParallel: 2 });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"], "reguläre Abnahme startet");
+  s.containers.delete(s.name({ repo: "a/b", issue: 7 })); // verloren (z. B. Server-Neustart)
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"], "ein automatischer Neustart");
+  assert.equal(issueState(s.conf.dataDir).lostRetries, 1);
+  s.containers.delete(s.name({ repo: "a/b", issue: 7 })); // wieder verloren
+  await s.ticks();
+  assert.deepEqual(failedMarkers(calls), ["failed:accept"]);
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"], "kein dritter Start");
+});
+
+test("Abnahme nach accepting:build zählt nicht als verloren, auch nicht nach Rückgaben; reguläres Ende löscht das Merkmal", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "accepting", comments: acceptReady() }] }, [], { maxParallel: 2 });
+  const i = s.issues["a/b"][0];
+  for (const round of [1, 2, 3]) {
+    i.status = "accepting";
+    i.comments = acceptReady(round);
+    await s.ticks();
+    assert.equal(s.w.starts.length, round, `Abnahme-Runde ${round} startet`);
+    assert.deepEqual(failedMarkers(calls), []);
+    assert.equal(issueState(s.conf.dataDir).lostRetries, undefined, "kein Wiederholungsversuch verbraucht");
+    assert.equal(issueState(s.conf.dataDir).acceptRunning, true, "Merkmal beim Start gesetzt");
+    // Reguläres Ende mit Rückgabe an die Entwicklung; der Bau (hier übersprungen) meldet danach wieder accepting:build
+    const j = s.containers.get(s.name({ repo: "a/b", issue: 7 }))!;
+    j.running = false;
+    writeFileSync(join(s.conf.dataDir, "jobs", "a__b__7", "status.json"), '{"status":"working"}');
+    writeFileSync(join(s.conf.dataDir, "jobs", "a__b__7", "claude.jsonl"), result());
+    i.status = "review";
+    await s.ticks();
+    assert.equal(issueState(s.conf.dataDir).acceptRunning, undefined, "finish() löscht das Merkmal");
+  }
+  assert.equal(s.w.starts.length, 3);
+});
+
+test("Fehlgeschlagene Abnahme löscht das Merkmal, der Wiederholungszähler bleibt", async () => {
+  const dataDir = tmp();
+  seedState(dataDir, { lostRetries: 1, acceptRunning: true });
+  respond = (cmd) => cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view"
+    ? { out: JSON.stringify({ ...issue([]), labels: [{ name: "factory:accepting" }] }) } : { out: "" };
+  try { await quiet(() => finishRun("accept", { "claude.jsonl": result() }, 1, undefined, { config: { dataDir } })); } finally { respond = null; }
+  assert.deepEqual(issueState(dataDir), { lostRetries: 1 });
+});
+
+test("Startfehler einer verlorenen Abnahme verbraucht keinen Wiederholungsversuch", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "accepting", comments: acceptReady() }] }, [], { maxParallel: 2 });
+  seedState(s.conf.dataDir);
+  s.w.failStart = () => true;
+  await s.ticks();
+  await s.ticks();
+  assert.equal(s.w.starts.length, 2, "Start versucht");
+  assert.deepEqual(issueState(s.conf.dataDir), { acceptRunning: true }, "kein Versuch verbraucht, Merkmal bleibt");
+  assert.deepEqual(failedMarkers(calls), []);
+  s.w.failStart = () => false;
+  await s.ticks();
+  assert.deepEqual(s.running(), ["a/b#7"]);
+  assert.deepEqual(issueState(s.conf.dataDir), { acceptRunning: true, lostRetries: 1 }, "erst der gelungene Neustart zählt");
+});
+
+test("Ausstehender Zugangswechsel einer Abnahme verbraucht keinen Wiederholungsversuch", async () => {
+  const h = cascadeWorld({ status: "accepting", comments: acceptReady() });
+  seedState(h.conf.dataDir);
+  writeFileSync(join(h.conf.dataDir, "state", "a__b__7.access.json"), JSON.stringify({
+    active: { id: "anthropic-key-1", provider: "claude" }, pending: { phase: "accept", mode: "new", from: "anthropic-key-1", reason: "budget" } }));
+  await h.ticks();
+  assert.equal(h.labels()?.["sf.phase"], "accept");
+  assert.equal(issueState(h.conf.dataDir).lostRetries, undefined);
+  assert.deepEqual(failedMarkers(calls), []);
 });
