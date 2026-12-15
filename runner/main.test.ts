@@ -1074,9 +1074,12 @@ test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbra
 
 import { dockerRunArgs } from "./main.ts";
 
+/** Feste Startzeit, damit FACTORY_DEADLINE (#108) vorhersagbar ist: 10:00 UTC + 90 Minuten (jobTimeoutMinutes aus cfg). */
+const fixedStart = new Date("2026-12-12T10:00:00Z");
 const runArgs = (phase: "check" | "build" | "accept", env: Record<string, string | undefined>) =>
   dockerRunArgs(cfg({ model: "opus", workflow: "pocock", containerMemory: "3g" }), {
     name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", dir: "/data/jobs/a__b__7", scen: "/data/scenarios/a__b__7", image: "img:1",
+    startedAt: fixedStart,
   }, undefined, env);
 
 test("Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-Naht", () => {
@@ -1087,6 +1090,7 @@ test("Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-N
     "--memory", "3g", "--memory-swap", "3g", "--pids-limit", "4096", "--shm-size", "1g",
     "-e", "REPO=a/b", "-e", "ISSUE=7", "-e", "BRANCH=factory/7",
     "-e", "MODEL=opus", "-e", "WORKFLOW=pocock", "-e", "PHASE=build", "-e", "MODE=new",
+    "-e", "FACTORY_DEADLINE=2026-12-12T11:30:00.000Z",
     "-e", "GH_TOKEN", "-e", "CLAUDE_CODE_OAUTH_TOKEN",
     "-v", "/data/jobs/a__b__7:/work",
     "img:1",
@@ -2674,6 +2678,7 @@ import { loadConfig, runCostLimit } from "./main.ts";
 const runArgsWith = (extra: Partial<Config>, sel?: { provider: "claude" | "openai"; model?: string }) =>
   dockerRunArgs(cfg({ model: "opus", workflow: "pocock", containerMemory: "3g", ...extra }), {
     name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", dir: "/data/jobs/a__b__7", scen: "/data/scenarios/a__b__7", image: "img:1",
+    startedAt: fixedStart,
   }, sel as any, { CLAUDE_CODE_OAUTH_TOKEN: "t" }).args;
 
 test("#55 aus: ohne maxRunCostUsd bekommt der Container keine Grenze (docker-Argumente unverändert)", () => {
@@ -3901,4 +3906,45 @@ test("Ausstehender Zugangswechsel einer Abnahme verbraucht keinen Wiederholungsv
   assert.equal(h.labels()?.["sf.phase"], "accept");
   assert.equal(issueState(h.conf.dataDir).lostRetries, undefined);
   assert.deepEqual(failedMarkers(calls), []);
+});
+
+// ---------- #108: FACTORY_DEADLINE (Start + jobTimeoutMinutes) für jeden Agent-Lauf ----------
+
+import { jobDeadline } from "./main.ts";
+
+test("#108 Frist: Start plus Minuten als ISO-Zeit in UTC, unabhängig von der lokalen Zeitzone des Starts", () => {
+  assert.equal(jobDeadline(new Date("2026-12-12T10:00:00Z"), 180), "2026-12-12T13:00:00.000Z");
+  assert.equal(jobDeadline(new Date("2026-12-12T11:00:00+01:00"), 180), "2026-12-12T13:00:00.000Z");
+  assert.equal(jobDeadline(new Date("2026-12-12T05:30:00-04:30"), 90), "2026-12-12T11:30:00.000Z");
+});
+
+test("#108 docker run: jede Phase, Claude wie OpenAI, bekommt -e FACTORY_DEADLINE=<Start + jobTimeoutMinutes>", () => {
+  const startedAt = new Date("2026-12-12T10:00:00Z");
+  for (const sel of [{ provider: "claude" as const }, { provider: "openai" as const, model: "gpt-6.2-sol" }]) {
+    for (const phase of ["check", "build", "accept"] as const) {
+      const { args } = dockerRunArgs(cfg({ model: "opus", jobTimeoutMinutes: 180, ...openaiCfg() }), {
+        name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", dir: "/d", scen: "/s", image: "img:1", startedAt,
+      }, sel, { CLAUDE_CODE_OAUTH_TOKEN: "t" });
+      const i = args.indexOf("FACTORY_DEADLINE=2026-12-12T13:00:00.000Z");
+      assert.ok(i > 0 && args[i - 1] === "-e" && i < args.indexOf("img:1"), `${sel.provider}/${phase}: ${args.join(" ")}`);
+      assert.equal(args.filter((a) => a.startsWith("FACTORY_DEADLINE")).length, 1);
+    }
+  }
+});
+
+test("#108 Start im Takt: docker run trägt FACTORY_DEADLINE = Startzeitpunkt + jobTimeoutMinutes", async () => {
+  resetNetState();
+  const saved = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = "t";
+  const before = Date.now();
+  const r = await tickWithNet(() => netOut("200"), { status: "working", marker: "approved:check" }).finally(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = saved;
+  });
+  const after = Date.now();
+  const [start] = jobStarts(r.calls);
+  assert.ok(start, "ein Job wurde gestartet");
+  const deadline = start.cmd.find((a) => a.startsWith("FACTORY_DEADLINE="))!.slice("FACTORY_DEADLINE=".length);
+  assert.match(deadline, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  const t = Date.parse(deadline) - r.config.jobTimeoutMinutes * 60_000;
+  assert.ok(t >= before && t <= after, `${deadline} liegt nicht ${r.config.jobTimeoutMinutes} Minuten nach dem Start`);
 });
