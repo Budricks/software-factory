@@ -898,7 +898,7 @@ export function jobDeadline(start: Date, minutes: number): string {
  */
 export function dockerRunArgs(
   cfg: Config,
-  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string },
+  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string; startedAt?: Date },
   sel: ProviderSelection = DEFAULT_SELECTION,
   env: Env = process.env,
   entry?: AccessEntry,
@@ -913,6 +913,8 @@ export function dockerRunArgs(
   // Kostengrenze je Lauf (#55), nur für Claude-Läufe; ohne gültige Grenze kein Argument (Lauf wie bisher)
   const costLimit = runCostLimit(cfg).limit;
   const costEnv = sel.provider === "claude" && costLimit !== null ? ["-e", `FACTORY_MAX_RUN_COST_USD=${costLimit}`] : [];
+  // Frist des Laufs (#108) für jede Phase und jeden Anbieter; Startzeit für Tests injizierbar, sonst jetzt (= docker run)
+  const deadlineEnv = ["-e", `FACTORY_DEADLINE=${jobDeadline(job.startedAt ?? new Date(), cfg.jobTimeoutMinutes)}`];
   return {
     args: [
       "run", "-d", "--name", name,
@@ -922,7 +924,7 @@ export function dockerRunArgs(
       ...agentLimits(cfg),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
-      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv, ...costEnv,
+      "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv, ...costEnv, ...deadlineEnv,
       "-e", "GH_TOKEN", ...p.env.flatMap((e) => ["-e", e]), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
       "-v", `${dir}:/work`, ...scenarioMount,
       job.image,
