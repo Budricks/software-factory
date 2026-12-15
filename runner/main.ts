@@ -940,16 +940,24 @@ export const DRAFT_LABEL = "nur-entwurf";
 /**
  * Verlangt das Issue einen Entwurfs-PR? Labels als Namen oder wie von `gh … --json labels` (`{ name }`).
  * Verlässlich ist das Label `nur-entwurf`; als Rückfall zählt der Wortlaut „Entwurfs-PR“ bzw. „PR ist ein Entwurf“,
- * aber nur im Ziel- bzw. „Fertig, wenn“-Abschnitt. Ein Abschnitt beginnt mit einer Markdown-Überschrift oder einer
- * Zeile, die fett beginnt (`**Ziel**`, `**Fertig, wenn (…)**`), und reicht bis zum nächsten Abschnittsbeginn.
+ * aber nur im Ziel- bzw. „Fertig, wenn“-Abschnitt (auch „Ziele“). Ein Abschnitt beginnt mit einer Markdown-Überschrift oder einer
+ * Zeile, die fett beginnt (`**Ziel**`, `**Fertig, wenn (…)**`, `**Nicht Teil davon:** …`), und reicht bis zum nächsten Abschnittsbeginn.
+ * Zeilen in Code-Blöcken (``` bzw. ~~~) zählen weder als Abschnittsbeginn noch als Wortlaut.
  */
 export function draftRequired(labels: (string | { name?: string })[], body: string): boolean {
   if (labels.some((l) => (typeof l === "string" ? l : l?.name) === DRAFT_LABEL)) return true;
-  let inGoal = false;
+  let inDraftSection = false;
+  let fence: string | null = null;
   for (const line of (body ?? "").split(/\r?\n/)) {
+    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length && /^\s{0,3}[`~]+\s*$/.test(line)) fence = null;
+      continue;
+    }
+    if (marker) { fence = marker; continue; }
     const start = /^\s{0,3}#{1,6}\s+(.*)$/.exec(line) ?? /^\s{0,3}\*\*(.+?)\*\*/.exec(line);
-    if (start) inGoal = /^(ziel|fertig,?\s+wenn)\b/i.test(start[1].trim());
-    if (inGoal && /Entwurfs-PR|PR ist ein Entwurf/i.test(line)) return true;
+    if (start) inDraftSection = /^(ziele?|fertig,?\s+wenn)(?![\p{L}\p{N}])/iu.test(start[1].trim());
+    if (inDraftSection && /Entwurfs-PR|PR ist ein Entwurf/i.test(line)) return true;
   }
   return false;
 }
@@ -964,7 +972,10 @@ export function draftProblem(required: boolean, isDraft: boolean | null): string
   return "Das Issue verlangt einen Entwurfs-PR, der Pull Request ist aber bereit gemeldet (kein Entwurf). Er muss Entwurf bleiben (`gh pr ready --undo`).";
 }
 
-/** Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün und ist die Spec unverändert? */
+/**
+ * Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün, ist die Spec unverändert
+ * und ist der PR ein Entwurf, falls das Issue einen Entwurfs-PR verlangt (`checkDraft`)?
+ */
 async function checkBuild(repo: string, issue: number, dir: string, prUrl?: string): Promise<string | null> {
   const verify = readJobJson(join(dir, "verify.json"));
   if (!verify || verify.ok !== true || !Array.isArray(verify.results) || verify.results.length === 0) {
@@ -981,16 +992,28 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
       if (spec) return `Der Pull Request ändert die Spec \`${spec.trim()}\`. Die Spec ist der Vertrag und darf nur vom Menschen geändert werden.`;
     } catch {}
   }
-  // Entwurfs-Vorgabe (#115): Issue nicht lesbar = keine erkennbare Vorgabe; Draft-Status nicht lesbar bei Vorgabe = Problem
-  let required = false;
+  return checkDraft(repo, issue, prUrl);
+}
+
+/**
+ * Entwurfs-Vorgabe (#115) als harte Prüfung: Verlangt das Issue einen Entwurfs-PR, muss der PR Entwurf sein.
+ * Ist das Issue nicht lesbar, ist die Vorgabe unbekannt → Problem (nie stillschweigend bestanden).
+ * `run` ist `gh`-artig (Argumente → stdout) und in Tests ersetzbar.
+ */
+export async function checkDraft(
+  repo: string, issue: number, prUrl?: string, run: (args: string[]) => Promise<string> = gh,
+): Promise<string | null> {
+  let required: boolean;
   try {
-    const iss = JSON.parse(await gh(["issue", "view", String(issue), "-R", repo, "--json", "labels,body"]));
+    const iss = JSON.parse(await run(["issue", "view", String(issue), "-R", repo, "--json", "labels,body"]));
     required = draftRequired(Array.isArray(iss.labels) ? iss.labels : [], String(iss.body ?? ""));
-  } catch {}
+  } catch {
+    return `Das Issue #${issue} ist nicht lesbar, daher ist unklar, ob es einen Entwurfs-PR verlangt. Bitte prüfen, ob der PR Entwurf bleiben muss.`;
+  }
   if (!required) return null;
   let isDraft: boolean | null = null;
   try {
-    const pr = JSON.parse(await gh(["pr", "view", prUrl || `factory/${issue}`, "-R", repo, "--json", "isDraft"]));
+    const pr = JSON.parse(await run(["pr", "view", prUrl || `factory/${issue}`, "-R", repo, "--json", "isDraft"]));
     if (typeof pr.isDraft === "boolean") isDraft = pr.isDraft;
   } catch {}
   return draftProblem(required, isDraft);

@@ -73,6 +73,8 @@ Danach beendest du die Arbeit.
    - Bei sichtbaren Änderungen: Dev-Server starten (`.factory/setup.json` → `dev`), Screenshots mit `factory-screenshot`.
    - Committen, pushen, dann `factory-verify`. Schlägt etwas fehl: zurück zur Umsetzung (maximal drei Runden). Bleibt es rot: `factory-report failed "<was nicht grün wird und warum>"`.
 4. **Pull Request** gegen den Standard-Branch: `gh pr create --base "$FACTORY_DEFAULT_BRANCH" --head <branch> --title "<Typ>(<PROJ-ID oder #nummer>): <Titel>" --body-file <datei>`
+   Entwurfs-Vorgabe prüfen: `gh issue view $ISSUE -R "$REPO" --json labels,body`. Das Issue verlangt einen Entwurfs-PR, wenn es das Label `nur-entwurf` trägt oder (Rückfall) im Ziel- bzw. „Fertig, wenn“-Abschnitt der Wortlaut „Entwurfs-PR“ bzw. „PR ist ein Entwurf“ steht.
+   Mit dieser Vorgabe legst du den PR mit `--draft` an; kein `gh pr ready`, der PR bleibt Entwurf.
    Der PR-Text enthält in dieser Reihenfolge:
    1. `Closes #<nummer>`
    2. **Spec:** Link zur `spec.md` (bei Features)
@@ -82,7 +84,7 @@ Danach beendest du die Arbeit.
    6. **Checks** (Inhalt aus `/work/verify.md`)
    7. **Screenshots** (Ausgabe von `factory-screenshot`), falls es sichtbare Änderungen gibt
    8. **Einschätzung**: `Sicher` oder `Bitte genau prüfen` mit Begründung in 1–2 Sätzen
-5. `factory-report built "<Zusammenfassung in 1–2 Sätzen>" --pr <url>` und beenden. Danach prüft ein unabhängiger Agent dein Ergebnis.
+5. `factory-report built "<Zusammenfassung in 1–2 Sätzen>" --pr <url>` und beenden. Danach prüft ein unabhängiger Agent dein Ergebnis. Du meldest `built` auch mit Entwurfs-PR.
    Der Runner übernimmt `built` nur, wenn `factory-verify` grün war **auf genau dem gepushten Commit** und der PR die Spec nicht verändert. Nach jedem weiteren Commit also erneut `factory-verify`.
 
 **Ehrlich einschätzen:** `Sicher` nur, wenn du gebaut hast, was die Spec verlangt, alle Checks grün sind und du es selbst gesehen hast. Sonst `Bitte genau prüfen` und warum.
@@ -100,7 +102,7 @@ Zwischenstände meldest du in dieser Phase nicht. Am Ende meldest du genau einma
 1. Lies die Spec (`spec.md` im Feature-Ordner) und die Testszenarien unter `/scenarios/scenarios.md`. Fehlen die Szenarien, leite sie selbst aus den Akzeptanzkriterien ab und vermerke das im Bericht.
 2. Du bist auf dem Branch des Pull Requests. Führe `factory-verify` aus.
    **Abbild-Tickets** (die Spec verlangt die Prüfung eines Container-Abbilds genau nach Digest; Studio-Prüfweg siehe `docs/studio-image-check.md` in software-factory): Führe `factory-image-check $ISSUE` aus und werte nur dessen Ergebnis als Beleg. Du startest selbst keine Container und kein Studio-Skript. Exit 0 → dieses Szenario ist bestanden. Fehlt der Beleg oder ist er ungültig oder rot (Exit 1 oder 2), ist das Szenario nicht bestanden; übernimm die Meldung des Befehls als Diagnose in den Bericht. Ein fehlender oder ungültiger Beleg zählt nie als bestanden. Verlangt die Spec zusätzlich den Nachweis-3-Beleg (Läufer-Prüfung, Marke `<!-- software-factory:nachweis-3 -->`), führe ebenso `factory-nachweis3-check $ISSUE` aus; es gilt dieselbe Regel.
-   **Entwurfs-Vorgabe**: Verlangt das Issue einen Entwurfs-PR (Label `nur-entwurf`, siehe `gh issue view $ISSUE --json labels`; Rückfall: Wortlaut „Entwurfs-PR“ bzw. „PR ist ein Entwurf“ im Ziel- bzw. Fertig-wenn-Abschnitt), prüfe den Draft-Status selbst mit `gh pr view <url> --json isDraft`. Ist der PR kein Entwurf (`isDraft` ist `false`), ist das ein **blockierender Befund**: nie `accepted` melden, sondern `rework` (in der letzten Runde `unresolved`). Ohne diese Vorgabe ist ein bereiter PR kein Befund.
+   **Entwurfs-Vorgabe**: Verlangt das Issue einen Entwurfs-PR (lies Labels und Issue-Text mit `gh issue view $ISSUE -R "$REPO" --json labels,body`: Label `nur-entwurf`; Rückfall: Wortlaut „Entwurfs-PR“ bzw. „PR ist ein Entwurf“ im Issue-Text, im Ziel- bzw. „Fertig, wenn“-Abschnitt), prüfe den Draft-Status selbst mit `gh pr view <url> --json isDraft`. Ist der PR kein Entwurf (`isDraft` ist `false`), ist das ein **blockierender Befund**: nie `accepted` melden, sondern `rework` (in der letzten Runde `unresolved`). Ohne diese Vorgabe ist ein bereiter PR kein Befund.
 3. Starte die App (`.factory/setup.json` → `dev`) auf einem freien Port und teste **jedes Szenario selbst im Browser** (Playwright-Skript mit Node, Chromium ist installiert). Halte wichtige Zustände mit `factory-screenshot` fest.
 4. Prüfe zusätzlich kurz auf Offensichtliches: Konsolenfehler, kaputte Darstellung auf 375px, Eingaben, die die App zum Absturz bringen.
 5. Schreibe den **Abnahmebericht** in eine Datei: pro Szenario ✅ / ❌ mit einem Satz Begründung, gefundene Probleme mit Schritten zum Nachstellen, Checks, Screenshots.
