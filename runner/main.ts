@@ -913,8 +913,9 @@ export function dockerRunArgs(
   // Kostengrenze je Lauf (#55), nur für Claude-Läufe; ohne gültige Grenze kein Argument (Lauf wie bisher)
   const costLimit = runCostLimit(cfg).limit;
   const costEnv = sel.provider === "claude" && costLimit !== null ? ["-e", `FACTORY_MAX_RUN_COST_USD=${costLimit}`] : [];
-  // Frist des Laufs (#108) für jede Phase und jeden Anbieter; Startzeit für Tests injizierbar, sonst jetzt (= docker run)
-  const deadlineEnv = ["-e", `FACTORY_DEADLINE=${jobDeadline(job.startedAt ?? new Date(), cfg.jobTimeoutMinutes)}`];
+  // Frist des Laufs (#108) für jede Phase und jeden Anbieter; Startzeit für Tests injizierbar, sonst jetzt (= docker run),
+  // gemessen mit Date.now() wie die Zeitlimit-Prüfung im Takt
+  const deadlineEnv = ["-e", `FACTORY_DEADLINE=${jobDeadline(job.startedAt ?? new Date(Date.now()), cfg.jobTimeoutMinutes)}`];
   return {
     args: [
       "run", "-d", "--name", name,
