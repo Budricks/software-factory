@@ -351,6 +351,11 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
     [Dauer und Schrittzahl](#dauer-und-schrittzahl)); `null`, sobald ein Schritt mit Ergebniszeile das Feld nicht kennt (im Bau zählten
     fehlende Runden früher als 0). Dazu `cliComplete`: `false`, sobald eine der Summen `null` ist, ein Schritt keine Ergebniszeile hat
     oder unlesbare Zeilen übersprungen wurden; die Summen sind dann eine Untergrenze bzw. unbekannt.
+  - **Wanduhr und Wartezeit je Schritt (#112):** Die Schrittzeile trägt `wallMs` (Ende minus Start des Claude-Aufrufs in ms, `null`,
+    wenn die Uhr nicht lesbar war) und `rounds` (Zahl der Ergebniszeilen, 0 ohne Ergebniszeile). Die Gesamtzeile trägt `steps_wall_ms`
+    (Summe der `wallMs`), `wait_ms` (Summe je Schritt von max(0, `wallMs` − `duration_ms`), die Wartezeit zwischen Runden) und `steps`:
+    je Schritt `{step, wallMs, durationMs, rounds}`, nur Schrittname und Zahlen. Fehlt ein Wert, ist das Feld `null`, nie 0
+    (`wait_ms` z. B. schon, wenn ein Schritt keine `duration_ms` kennt). Gilt für Bau und Einzelaufruf.
   - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
     (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`, `unreadableLines` = unlesbare Zeilen übersprungen, siehe
     unten; `truncated` = nur der Runner: `claude.jsonl` bzw. eine Zeile nur gekürzt gelesen, siehe Zeitlimit-Abbruch; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).

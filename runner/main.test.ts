@@ -2775,7 +2775,10 @@ function budgetRun(results: { line: object | string; more?: (object | string)[];
     "factory-report": 'printf "%s\\0" "$@" >> "$FACTORY_WORK/reports"; printf "\\n" >> "$FACTORY_WORK/reports"\n' +
       'case "$1" in question) s=question ;; *) s=working ;; esac; printf \'{"status":"%s"}\' "$s" > "$FACTORY_WORK/status.json"',
     claude: 'n=$(( $(cat "$FACTORY_WORK/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/count"\n' +
-      'printf "%s\\n" "$@" > "$FACTORY_WORK/args-$n"; cat "$FACTORY_WORK/stream-$n" 2>/dev/null; exit $(cat "$FACTORY_WORK/code-$n" 2>/dev/null || echo 0)',
+      'printf "%s\\n" "$@" > "$FACTORY_WORK/args-$n"\n' +
+      // Zeile „#pause <Sekunden>“: künstliche Pause zwischen zwei Ergebniszeilen (#112), wird nicht ausgegeben
+      'while IFS= read -r l; do case "$l" in "#pause "*) sleep "${l#"#pause "}" ;; *) printf "%s\\n" "$l" ;; esac; done < "$FACTORY_WORK/stream-$n" 2>/dev/null\n' +
+      'exit $(cat "$FACTORY_WORK/code-$n" 2>/dev/null || echo 0)',
   })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
   const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
     PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
@@ -2944,7 +2947,9 @@ test("#86 Einzelaufruf im Entrypoint: Ergebniszeile ohne Kosten und Runden bleib
 test("#86 Einzelaufruf im Entrypoint ohne Ergebniszeile: keine Gesamtzeile, Kosten bleiben unbekannt statt 0", async () => {
   const r = budgetRun([{ line: { type: "system", subtype: "init" }, code: 1 }], { WORKFLOW: "starter-kit", PHASE: "check" });
   const last = JSON.parse(r.stream.trim().split("\n").at(-1)!);
-  assert.deepEqual(last, { type: "factory-step", step: "aufruf", reported: null });
+  // Bisherige Felder unverändert; dazu Wanduhr und Runden (#112): Wanduhr bekannt, 0 Ergebniszeilen
+  assert.equal(typeof last.wallMs, "number");
+  assert.deepEqual(last, { type: "factory-step", step: "aufruf", reported: null, wallMs: last.wallMs, rounds: 0 });
   const f = await finishRun("check", { "status.json": '{"status":"working"}', "claude.jsonl": r.stream }, 1);
   assert.equal(f.metric.costUsd, null);
   assert.equal(f.metric.usageComplete, false);
@@ -3096,7 +3101,8 @@ test("#88 Budgetabbruch wird trotz unlesbarer Zeile erkannt", () => {
 test("#88 ohne unlesbare Zeilen: Schritt- und Gesamtzeilen bitgleich wie bisher (kein neues Feld, keine Lücke); Leerzeilen zählen nicht", () => {
   const r = budgetRun([{ line: cum(1, 100), more: [""] }, { line: cum(1, 100) }, { line: cum(1, 100) }]);
   const lines = r.stream.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  for (const s of lines.filter((l) => l.type === "factory-step")) assert.deepEqual(Object.keys(s), ["type", "step", "reported"]);
+  // Keine Feldangabe „unreadable“; wallMs und rounds kommen seit #112 immer dazu
+  for (const s of lines.filter((l) => l.type === "factory-step")) assert.deepEqual(Object.keys(s), ["type", "step", "reported", "wallMs", "rounds"]);
   assert.deepEqual(lines.at(-1).usageGaps, []);
 });
 
@@ -3991,4 +3997,94 @@ test("#108 Start im Takt: docker run trägt FACTORY_DEADLINE = Startzeitpunkt + 
   assert.match(deadline, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
   const t = Date.parse(deadline) - r.config.jobTimeoutMinutes * 60_000;
   assert.ok(t >= before && t <= after, `${deadline} liegt nicht ${r.config.jobTimeoutMinutes} Minuten nach dem Start`);
+});
+
+// ---------- #112: Wanduhr und Runden je Schritt, Wartezeit zwischen Runden ----------
+
+/** Ergebniszeile einer Runde mit Dauer in Millisekunden */
+const round112 = (ms: number, extra: Record<string, unknown> = {}) => ({ type: "result", subtype: "success", result: secretResult,
+  num_turns: 1, duration_ms: ms, total_cost_usd: 0.1, modelUsage: modelUsage(10, 1), ...extra });
+const linesOf = (stream: string) => stream.trim().split("\n").map((l) => JSON.parse(l));
+
+test("#112 Bau: zwei Ergebniszeilen mit Pause dazwischen → rounds 2, wait_ms > 0, Schrittliste in der Gesamtzeile", () => {
+  const r = budgetRun([{ line: round112(10), more: ["#pause 0.6", round112(20)] }, { line: round112(5) }, { line: round112(5) }]);
+  assert.equal(r.code, 0, r.out);
+  const lines = linesOf(r.stream);
+  const steps = lines.filter((l) => l.type === "factory-step");
+  assert.equal(steps.length, 3);
+  assert.equal(steps[0].rounds, 2);
+  assert.ok(steps[0].wallMs >= 600, `wallMs ${steps[0].wallMs}`);
+  assert.equal(steps[1].rounds, 1);
+  const total = lines.at(-1);
+  assert.ok(total.wait_ms >= 600 - 30, `wait_ms ${total.wait_ms}`);
+  assert.equal(total.steps_wall_ms, steps.reduce((s, x) => s + x.wallMs, 0));
+  assert.deepEqual(total.steps.map((s: Record<string, unknown>) => Object.keys(s)), Array(3).fill(["step", "wallMs", "durationMs", "rounds"]));
+  assert.deepEqual(total.steps.map((s: Record<string, unknown>) => [s.step, s.durationMs, s.rounds]),
+    [["to-tickets", 30, 2], ["implement-spec", 5, 1], ["finish", 5, 1]]);
+  assert.deepEqual(total.steps.map((s: Record<string, unknown>) => s.wallMs), steps.map((s) => s.wallMs));
+});
+
+test("#112 Einzelaufruf: eine Ergebniszeile → rounds 1, wait_ms ≈ 0 (nur Prozess-Overhead), dieselben Felder wie im Bau", () => {
+  const r = budgetRun([{ line: round112(5) }], { WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(r.code, 0, r.out);
+  const lines = linesOf(r.stream);
+  const step = lines.find((l) => l.type === "factory-step");
+  assert.equal(step.step, "aufruf");
+  assert.equal(step.rounds, 1);
+  assert.equal(typeof step.wallMs, "number");
+  const total = lines.at(-1);
+  assert.equal(total.steps_wall_ms, step.wallMs);
+  assert.equal(typeof total.wait_ms, "number");
+  assert.ok(total.wait_ms >= 0 && total.wait_ms < 500, `wait_ms ${total.wait_ms}`);
+  assert.deepEqual(total.steps, [{ step: "aufruf", wallMs: step.wallMs, durationMs: 5, rounds: 1 }]);
+});
+
+test("#112 fehlende duration_ms in einer Ergebniszeile → durationMs des Schritts und wait_ms null, steps_wall_ms bleibt bekannt", () => {
+  const noDuration = round112(10);
+  delete (noDuration as Record<string, unknown>).duration_ms;
+  for (const env of [{}, { WORKFLOW: "starter-kit", PHASE: "check" }]) {
+    const r = budgetRun([{ line: round112(10), more: [noDuration] }, { line: round112(5) }, { line: round112(5) }], env);
+    assert.equal(r.code, 0, r.out);
+    const lines = linesOf(r.stream);
+    const steps = lines.filter((l) => l.type === "factory-step");
+    assert.equal(steps[0].rounds, 2);
+    const total = lines.at(-1);
+    assert.equal(total.wait_ms, null);
+    assert.equal(total.steps[0].durationMs, null);
+    assert.equal(total.steps[0].rounds, 2);
+    assert.equal(typeof total.steps_wall_ms, "number");
+    assert.equal(total.steps_wall_ms, steps.reduce((s, x) => s + x.wallMs, 0));
+  }
+});
+
+test("#112 Schritt ohne Ergebniszeile: rounds 0, wallMs bekannt, durationMs und wait_ms null (nie 0)", () => {
+  const r = budgetRun([{ line: round112(10) }, { line: { type: "system", subtype: "init" } }, { line: round112(5) }]);
+  const lines = linesOf(r.stream);
+  const steps = lines.filter((l) => l.type === "factory-step");
+  assert.equal(steps[1].rounds, 0);
+  assert.equal(typeof steps[1].wallMs, "number");
+  const total = lines.at(-1);
+  assert.deepEqual(total.steps[1], { step: "implement-spec", wallMs: steps[1].wallMs, durationMs: null, rounds: 0 });
+  assert.equal(total.wait_ms, null);
+  assert.equal(typeof total.steps_wall_ms, "number");
+});
+
+test("#112 neue Felder der Schritt- und Gesamtzeile tragen nur Zahlen und Schrittnamen, keinen Ergebnistext", () => {
+  const r = budgetRun([{ line: round112(10), more: ["#pause 0.1", round112(20)] }, { line: round112(5) }, { line: round112(5) }]);
+  const lines = linesOf(r.stream);
+  assert.ok(r.stream.includes(secretResult), "Ergebnistext steht im Protokoll (Gegenprobe)");
+  for (const s of lines.filter((l) => l.type === "factory-step")) {
+    assert.equal(typeof s.wallMs, "number");
+    assert.equal(typeof s.rounds, "number");
+  }
+  const total = lines.at(-1);
+  const fresh = { steps_wall_ms: total.steps_wall_ms, wait_ms: total.wait_ms, steps: total.steps };
+  assert.ok(!JSON.stringify(fresh).includes(secretResult));
+  for (const s of total.steps) {
+    assert.deepEqual(Object.keys(s), ["step", "wallMs", "durationMs", "rounds"]);
+    assert.ok(["to-tickets", "implement-spec", "finish"].includes(s.step));
+    for (const k of ["wallMs", "durationMs", "rounds"]) assert.equal(typeof s[k], "number", k);
+  }
+  assert.equal(typeof total.steps_wall_ms, "number");
+  assert.equal(typeof total.wait_ms, "number");
 });

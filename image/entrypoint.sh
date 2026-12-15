@@ -258,6 +258,9 @@ run_claude() {
     >> "$WORK_DIR/claude.jsonl" 2>> "$WORK_DIR/claude.err" < /dev/null
 }
 
+# Uhrzeit in Millisekunden seit 1970 (leer, wenn die Uhr nicht lesbar ist)
+now_ms() { date +%s%3N 2>/dev/null; }
+
 # Ein Schritt: ein Claude-Aufruf plus eine Schrittzeile in claude.jsonl (Bau im Workflow pocock bzw. Einzelaufruf „aufruf“).
 # Die Schrittzeile {"type":"factory-step","step":…,"reported":…} trägt die Ergebniszeile dieses Aufrufs
 # (null, wenn der Aufruf keine geliefert hat). Daraus bildet die Gesamtzeile Summen und die Lückenangabe je Schritt.
@@ -269,12 +272,17 @@ run_claude() {
 # Ergebniszeilen des Schritts (#90), null, sobald eine Ergebniszeile das Feld nicht als Zahl meldet (nie stillschweigend zu klein).
 # Unlesbare Zeilen (#88) werden übersprungen; ihre Anzahl steht dann als "unreadable" in der Schrittzeile (nie ihr Inhalt),
 # ohne unlesbare Zeilen fehlt das Feld (Schrittzeile wie bisher).
+# Wanduhr und Runden (#112): wallMs ist Ende minus Start des Claude-Aufrufs in Millisekunden (null, wenn die Uhr nicht lesbar war),
+# rounds die Zahl der Ergebniszeilen dieses Aufrufs (0 ohne Ergebniszeile). Beides steht neben "reported", nur Zahlen.
 run_step() {
-  local step="$1" from code bad
+  local step="$1" from code bad start end wall=null
   from=$(wc -l < "$WORK_DIR/claude.jsonl")
+  start=$(now_ms)
   run_claude "$2"; code=$?
+  end=$(now_ms)
+  if [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]]; then wall=$((end - start)); fi
   bad=$(tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | unreadable_lines 2>/dev/null || echo 0)
-  tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jsonl | jq -s -c --arg step "$step" --argjson bad "${bad:-0}" \
+  tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jsonl | jq -s -c --arg step "$step" --argjson bad "${bad:-0}" --argjson wall "$wall" \
     '[.[] | select(.type == "result")] as $r
     | def rounds(f): if any($r[]; (f | type) != "number") then null else $r | map(f) | add end;
     (reduce ($r[] | select(.total_cost_usd | type == "number")) as $x (null;
@@ -283,11 +291,13 @@ run_step() {
         | if . == null or $top == null then .
           else del(.total_cost_usd, .modelUsage, .usage)
             + ($top | with_entries(select(.key == "total_cost_usd" or .key == "modelUsage" or .key == "usage"))) end
-        | if . == null then . else .duration_ms = rounds(.duration_ms) | .num_turns = rounds(.num_turns) end)}
+        | if . == null then . else .duration_ms = rounds(.duration_ms) | .num_turns = rounds(.num_turns) end),
+        wallMs: $wall, rounds: ($r | length)}
       + (if $bad > 0 then {unreadable: $bad} else {} end)' \
     >> "$WORK_DIR/claude.jsonl" 2>/dev/null \
-    || jq -n -c --arg step "$step" --argjson bad "${bad:-0}" \
-      '{type: "factory-step", step: $step, reported: null} + (if $bad > 0 then {unreadable: $bad} else {} end)' >> "$WORK_DIR/claude.jsonl"
+    || jq -n -c --arg step "$step" --argjson bad "${bad:-0}" --argjson wall "$wall" \
+      '{type: "factory-step", step: $step, reported: null, wallMs: $wall, rounds: null}
+        + (if $bad > 0 then {unreadable: $bad} else {} end)' >> "$WORK_DIR/claude.jsonl"
   return $code
 }
 
@@ -307,6 +317,9 @@ run_step() {
 # Argument „aufruf“ (Einzelaufruf): Fehlen Kosten, sind sie unbekannt (null) statt 0; der Bau zählt sie unverändert als 0
 # (Runden sind seit #90 in beiden Fällen null, wenn sie fehlen). costComplete (#89): false, sobald ein Schritt keine Kosten geliefert hat (keine
 # Ergebniszeile oder kein total_cost_usd) oder unlesbare Zeilen übersprungen wurden; total_cost_usd ist dann nur eine Untergrenze.
+# Wanduhr der Schritte (#112): steps_wall_ms ist die Summe der wallMs aller Schritte, wait_ms die Summe je Schritt von
+# max(0, wallMs − duration_ms), also die Wartezeit zwischen Runden (Hintergrund-Agenten oder -Befehle). steps listet je Schritt
+# {step, wallMs, durationMs, rounds}, nur Schrittname und Zahlen, nie Inhalte. Fehlt ein Wert, ist das Feld null, nie 0.
 write_total() {
   jsonl "$WORK_DIR/claude.jsonl" | jq -s -c --arg cut "$BUDGET_STOP" --arg call "${1:-}" 'def total(f): map(f) | if length == 0 or any(. == null) then null else add end;
     def models: if (.modelUsage | type) == "object" and (.modelUsage | length) > 0 then [.modelUsage[]] else null end;
@@ -331,7 +344,12 @@ write_total() {
         | select(.missing | length > 0)],
       costComplete: ($steps | all((.reported.total_cost_usd | type) == "number" and (.unreadable // 0) == 0)),
       cliComplete: ($steps | all((.reported.duration_ms | type) == "number" and (.reported.num_turns | type) == "number"
-        and (.unreadable // 0) == 0))}' >> "$WORK_DIR/claude.jsonl" 2>/dev/null
+        and (.unreadable // 0) == 0))}
+    + ([$steps[] | {step: (.step | strings // null), wallMs: (.wallMs | numbers // null),
+        durationMs: (.reported.duration_ms | numbers // null), rounds: (.rounds | numbers // null)}] as $w
+      | {steps_wall_ms: ($w | total(.wallMs)),
+        wait_ms: ($w | total(if .wallMs == null or .durationMs == null then null else [.wallMs - .durationMs, 0] | max end)),
+        steps: $w})' >> "$WORK_DIR/claude.jsonl" 2>/dev/null
 }
 
 # Hat der Agent schon einen Endstand gemeldet (Rückfrage, Fehlschlag …)? Dann keinen weiteren Schritt starten.
