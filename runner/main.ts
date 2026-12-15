@@ -990,6 +990,18 @@ export function timeoutReason(minutes: number, issue: number, state: BranchState
     "Ungesicherte Arbeit bleibt im Job-Ordner erhalten. Ein Kommentar setzt auf demselben Branch fort.";
 }
 
+/** Liest Head-SHA und Commits über main von `factory/<nummer>` auf dem Remote. Wirft nie: Fehler kommen als `error` zurück. */
+async function branchState(repo: string, issue: number): Promise<BranchState> {
+  try {
+    const head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim();
+    const ahead = (await gh(["api", `repos/${repo}/compare/main...factory/${issue}`, "--jq", ".ahead_by"])).trim();
+    if (!/^[0-9a-f]{7,64}$/.test(head) || !/^\d+$/.test(ahead)) return { error: "unerwartete Antwort von GitHub" };
+    return { head, ahead: Number(ahead) };
+  } catch (e) {
+    return { error: String((e as Error)?.message ?? e) };
+  }
+}
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
@@ -1745,7 +1757,7 @@ async function tickOnce(cfg: Config) {
         log("job:timeout", { repo: c.repo, issue: c.issue, minutes: Math.round(minutes) });
         await docker(["kill", c.name]).catch(() => {});
         await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
-          `Zeitlimit von ${cfg.jobTimeoutMinutes} Minuten überschritten.`);
+          timeoutReason(cfg.jobTimeoutMinutes, c.issue, await branchState(c.repo, c.issue)));
       }
     } catch (e) {
       log("finish:error", { repo: c.repo, issue: c.issue, error: String(e) });

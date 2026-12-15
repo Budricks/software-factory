@@ -1260,6 +1260,54 @@ const envOf = (start: Call | undefined, name: string) => {
   return i < 0 ? undefined : a[i].slice(name.length + 1);
 };
 
+/** Ein Durchlauf, in dem der Bau-Container für #7 das Zeitlimit (90 Minuten) überschritten hat; `branch` beantwortet die Stand-Abfragen. */
+async function tickTimedOut(branch: (cmd: string[]) => { out: string; code?: number } | undefined) {
+  return tickIssue(withIssue("working", []), { respond: (cmd) => {
+    if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? "sf-a-b-7\n" : "" };
+    if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify([{
+      Config: { Labels: { "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build" }, Env: [] },
+      State: { Running: true, StartedAt: new Date(Date.now() - 100 * 60000).toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
+    if (cmd[0] === "gh" && cmd[1] === "api" && /\/(git\/ref\/heads\/factory\/7|compare\/)/.test(String(cmd[2]))) return branch(cmd);
+    return undefined;
+  } });
+}
+const failedOf = (cs: Call[]) => comments(cs).find((b) => b.includes("software-factory:failed:build")) ?? "";
+
+test("Zeitlimit im Durchlauf: Abbruch-Kommentar nennt Head-SHA, Commits über main und den Fortsetzungs-Satz", async () => {
+  const r = await tickTimedOut((cmd) => String(cmd[2]).includes("/compare/")
+    ? (cmd[2] === "repos/a/b/compare/main...factory/7" ? { out: "4\n" } : { out: "falscher Vergleich", code: 1 })
+    : { out: "9f8e7d6c5b4a\n" });
+  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill" && x.cmd[2] === "sf-a-b-7"));
+  const text = failedOf(r.calls);
+  assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."));
+  assert.ok(text.includes("`9f8e7d6c5b4a`"), text);
+  assert.ok(text.includes("4 Commits über main"), text);
+  assert.ok(text.includes("Ein Kommentar setzt auf demselben Branch fort"));
+});
+
+for (const [label, branch] of [
+  ["Ref nicht vorhanden", (cmd: string[]) => String(cmd[2]).includes("/git/ref/") ? { out: "gh: Not Found (HTTP 404)", code: 1 } : { out: "4\n" }],
+  ["Vergleich schlägt fehl", (cmd: string[]) => String(cmd[2]).includes("/compare/") ? { out: "gh: Server Error (HTTP 502)", code: 1 } : { out: "9f8e7d6c5b4a\n" }],
+] as const) {
+  test(`Zeitlimit im Durchlauf, Stand nicht lesbar (${label}): Hinweis im Kommentar, Abbruch läuft vollständig durch`, async () => {
+    const r = await tickTimedOut(branch);
+    const text = failedOf(r.calls);
+    assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."), text);
+    assert.ok(text.includes("Der gesicherte Stand von `factory/7` konnte nicht gelesen werden"), text);
+    assert.ok(!text.includes("Commits über main"));
+    assert.ok(r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:failed")), "Label wie bisher gesetzt");
+    assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm" && x.cmd.includes("-f") && x.cmd.includes("sf-a-b-7")), "Container aufgeräumt");
+    assert.ok(!r.logs.some((l) => l.includes("finish:error")));
+  });
+}
+
+test("Andere Abbruchgründe fragen den Stand nicht ab und bleiben unverändert", async () => {
+  const r = await finishRun("build", { "status.json": '{"status":"working"}' }, 1);
+  assert.ok(!r.failedComment.includes("Commits über main"));
+  assert.ok(!r.failedComment.includes("Ungesicherte Arbeit"));
+  assert.ok(!calls.some((x) => x.cmd[1] === "api" && String(x.cmd[2]).includes("/compare/")));
+});
+
 test("Neuer Auftrag mit OpenAI-Auswahl: Bestätigung vor dem ersten Lauf, Auswahl im Runner-Zustand, Job mit PROVIDER=openai", async () => {
   const r = await tickIssue(withIssue("new", [], "Bitte bauen\n\nfactory-provider: openai\nfactory-model: gpt-6.2-sol"), { config: trustedCfg() });
   const posted = comments(r.calls);
