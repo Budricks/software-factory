@@ -351,6 +351,12 @@ die gesamte Ausgabe **einschließlich** Reasoning, `reasoningTokens` ist ein Ant
     [Dauer und Schrittzahl](#dauer-und-schrittzahl)); `null`, sobald ein Schritt mit Ergebniszeile das Feld nicht kennt (im Bau zählten
     fehlende Runden früher als 0). Dazu `cliComplete`: `false`, sobald eine der Summen `null` ist, ein Schritt keine Ergebniszeile hat
     oder unlesbare Zeilen übersprungen wurden; die Summen sind dann eine Untergrenze bzw. unbekannt.
+  - **Wanduhr und Wartezeit je Schritt (#112):** Die Schrittzeile trägt `wallMs` (Ende minus Start des Claude-Aufrufs in ms, `null`,
+    wenn die Uhr nicht lesbar war oder zurückgesprungen ist) und `rounds` (Zahl der Ergebniszeilen, 0 ohne Ergebniszeile, `null`,
+    wenn die Auswertung des Schritts scheitert und nur die Ersatzzeile geschrieben wird: unbekannt ist nicht 0). Die Gesamtzeile trägt `steps_wall_ms`
+    (Summe der `wallMs`), `wait_ms` (Summe je Schritt von max(0, `wallMs` − `duration_ms`), die Wartezeit zwischen Runden) und `steps`:
+    je Schritt `{step, wallMs, durationMs, rounds}`, nur Schrittname und Zahlen. Fehlt ein Wert, ist das Feld `null`, nie 0
+    (`wait_ms` z. B. schon, wenn ein Schritt keine `duration_ms` kennt). Gilt für Bau und Einzelaufruf.
   - Die Gesamtzeile führt dazu `usageGaps`: je Schritt ohne vollständige Verbrauchsangabe den Schrittnamen und die fehlenden Feldnamen
     (`result` = Schritt ohne Ergebniszeile, `modelUsage`, `modelUsage.<feld>`, `unreadableLines` = unlesbare Zeilen übersprungen, siehe
     unten; `truncated` = nur der Runner: `claude.jsonl` bzw. eine Zeile nur gekürzt gelesen, siehe Zeitlimit-Abbruch; `usage`/`usage.<feld>` nur aus älteren Gesamtzeilen).
@@ -449,6 +455,18 @@ Ende (500 KB) nicht bis zum Anfang, ist die Summe eine Untergrenze.
 
 Die Log-Zeile `job:finished` nennt beides gerundet als `cliDurationMinutes` (bisher `cliMinutes`) und `wallMinutes`, dazu `turns` und
 `cliComplete`.
+
+Aufteilung der Wanduhr (#113), in `job:finished` und `metrics.jsonl`, aus der Gesamtzeile des Entrypoints, gerundet auf Minuten wie oben:
+
+| Feld | Bedeutung |
+|---|---|
+| `stepsWallMinutes` | Summe der Wanduhr aller Schritte (`steps_wall_ms`) |
+| `waitMinutes` | Wartezeit zwischen Runden (`wait_ms`), z. B. auf Hintergrund-Agenten |
+| `outsideStepsMinutes` | Wanduhr des Containers minus Schritt-Wanduhr (Setup vor dem ersten, Zeit nach dem letzten Schritt), nie negativ |
+| `maxRounds` | höchste Rundenzahl (`rounds`) eines Schritts; `null`, sobald ein Schritt `rounds: null` hat |
+
+Fehlt ein Wert (ältere Gesamtzeile ohne diese Felder, keine Gesamtzeile etwa nach Zeitlimit-Abbruch, `wait_ms` null, Wanduhr unbekannt),
+ist das Feld `null`, nie 0. `runs/*.json` bleibt unverändert.
 
 ## Phasen mit OpenAI (#11)
 

@@ -751,7 +751,9 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
   // … plus Verbrauchsausweis (#10); ohne gemeldeten Verbrauch und ohne Preistabelle: unbekannt
   const { t, ...metric } = r.metric;
   assert.deepEqual(metric, { repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", exitCode: 0, seconds: 300, turns: 4, cliComplete: true, costUsd: 0.25, model: "opus",
-    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costComplete: true, costEstimateUsd: null });
+    provider: "claude", requestedModel: "opus", reportedModel: null, job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z", usage: null, usageComplete: false, costComplete: true, costEstimateUsd: null,
+    // Aufteilung der Wanduhr (#113): ohne Gesamtzeile des Entrypoints unbekannt
+    stepsWallMinutes: null, waitMinutes: null, outsideStepsMinutes: null, maxRounds: null });
   const dataDir = join(r.dir, "..", "..");
   const runsDir = join(dataDir, "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
@@ -764,7 +766,8 @@ test("Claude-Lauf: Metrikzeile, Runs-Datei und Log wie vor der Anbieter-Naht", a
     usageGaps: [{ step: "aufruf", missing: ["modelUsage"] }] });
   const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
   assert.deepEqual({ ...fin, t: undefined }, { t: undefined, event: "job:finished", repo: "a/b", issue: 7, phase: "accept", exitCode: 0,
-    status: "review", problem: null, cliDurationMinutes: 3, wallMinutes: 5, turns: 4, cliComplete: true, costUsd: 0.25 });
+    status: "review", problem: null, cliDurationMinutes: 3, wallMinutes: 5, turns: 4, cliComplete: true, costUsd: 0.25,
+    stepsWallMinutes: null, waitMinutes: null, outsideStepsMinutes: null, maxRounds: null });
 });
 
 test("Claude-Lauf: Verbrauch normalisiert, gemeldetes Modell, gemeldete Kosten getrennt von der Schätzung", async () => {
@@ -793,7 +796,7 @@ test("OpenAI-Lauf: Anbieter, angefordertes und gemeldetes Modell, Verbrauch und 
     model: "gpt-test", provider: "openai", requestedModel: "gpt-test", reportedModel: "gpt-test-2026-05-01", job: "a/b#7", runId: "sf-a-b-7@2026-11-11T10:00:00Z",
     usage: { inputTokens: 1200, cachedInputTokens: 1000, cacheWriteTokens: null, outputTokens: 300, reasoningTokens: 200, totalTokens: 1500 }, usageComplete: true,
     // OpenAI meldet keine Kosten: unbekannt, also nicht vollständig (#89)
-    costComplete: false, costEstimateUsd: null });
+    costComplete: false, costEstimateUsd: null, stepsWallMinutes: null, waitMinutes: null, outsideStepsMinutes: null, maxRounds: null });
   const runsDir = join(r.dir, "..", "..", "runs");
   const runs = JSON.parse(readFileSync(join(runsDir, readdirSync(runsDir)[0]), "utf8"));
   assert.equal(runs.provider, "openai");
@@ -2759,7 +2762,8 @@ test("#55 ungültiger Wert: nie als Grenze verwendet, sondern gemeldet", () => {
 });
 
 /** Echter Entrypoint mit gefälschtem claude (protokolliert Argumente je Aufruf) und factory-report (schreibt status.json). */
-function budgetRun(results: { line: object | string; more?: (object | string)[]; code?: number }[], env: Record<string, string> = {}) {
+function budgetRun(results: { line: object | string; more?: (object | string)[]; code?: number }[], env: Record<string, string> = {},
+  bins: Record<string, string> = {}) {
   const work = tmp();
   const bin = join(work, "bin");
   mkdirSync(bin);
@@ -2775,7 +2779,11 @@ function budgetRun(results: { line: object | string; more?: (object | string)[];
     "factory-report": 'printf "%s\\0" "$@" >> "$FACTORY_WORK/reports"; printf "\\n" >> "$FACTORY_WORK/reports"\n' +
       'case "$1" in question) s=question ;; *) s=working ;; esac; printf \'{"status":"%s"}\' "$s" > "$FACTORY_WORK/status.json"',
     claude: 'n=$(( $(cat "$FACTORY_WORK/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/count"\n' +
-      'printf "%s\\n" "$@" > "$FACTORY_WORK/args-$n"; cat "$FACTORY_WORK/stream-$n" 2>/dev/null; exit $(cat "$FACTORY_WORK/code-$n" 2>/dev/null || echo 0)',
+      'printf "%s\\n" "$@" > "$FACTORY_WORK/args-$n"\n' +
+      // Zeile „#pause <Sekunden>“: künstliche Pause zwischen zwei Ergebniszeilen (#112), wird nicht ausgegeben
+      'while IFS= read -r l; do case "$l" in "#pause "*) sleep "${l#"#pause "}" ;; *) printf "%s\\n" "$l" ;; esac; done < "$FACTORY_WORK/stream-$n" 2>/dev/null\n' +
+      'exit $(cat "$FACTORY_WORK/code-$n" 2>/dev/null || echo 0)',
+    ...bins,
   })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
   const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
     PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
@@ -2944,7 +2952,9 @@ test("#86 Einzelaufruf im Entrypoint: Ergebniszeile ohne Kosten und Runden bleib
 test("#86 Einzelaufruf im Entrypoint ohne Ergebniszeile: keine Gesamtzeile, Kosten bleiben unbekannt statt 0", async () => {
   const r = budgetRun([{ line: { type: "system", subtype: "init" }, code: 1 }], { WORKFLOW: "starter-kit", PHASE: "check" });
   const last = JSON.parse(r.stream.trim().split("\n").at(-1)!);
-  assert.deepEqual(last, { type: "factory-step", step: "aufruf", reported: null });
+  // Bisherige Felder unverändert; dazu Wanduhr und Runden (#112): Wanduhr bekannt, 0 Ergebniszeilen
+  assert.equal(typeof last.wallMs, "number");
+  assert.deepEqual(last, { type: "factory-step", step: "aufruf", reported: null, wallMs: last.wallMs, rounds: 0 });
   const f = await finishRun("check", { "status.json": '{"status":"working"}', "claude.jsonl": r.stream }, 1);
   assert.equal(f.metric.costUsd, null);
   assert.equal(f.metric.usageComplete, false);
@@ -3093,10 +3103,11 @@ test("#88 Budgetabbruch wird trotz unlesbarer Zeile erkannt", () => {
   assert.equal(JSON.parse(r.stream.trim().split("\n").at(-1)!).is_error, false);
 });
 
-test("#88 ohne unlesbare Zeilen: Schritt- und Gesamtzeilen bitgleich wie bisher (kein neues Feld, keine Lücke); Leerzeilen zählen nicht", () => {
+test("#88 ohne unlesbare Zeilen: kein Feld unreadable in Schritt- und Gesamtzeilen, keine Lücke; Leerzeilen zählen nicht", () => {
   const r = budgetRun([{ line: cum(1, 100), more: [""] }, { line: cum(1, 100) }, { line: cum(1, 100) }]);
   const lines = r.stream.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  for (const s of lines.filter((l) => l.type === "factory-step")) assert.deepEqual(Object.keys(s), ["type", "step", "reported"]);
+  // Keine Feldangabe „unreadable“; wallMs und rounds kommen seit #112 immer dazu
+  for (const s of lines.filter((l) => l.type === "factory-step")) assert.deepEqual(Object.keys(s), ["type", "step", "reported", "wallMs", "rounds"]);
   assert.deepEqual(lines.at(-1).usageGaps, []);
 });
 
@@ -3991,4 +4002,200 @@ test("#108 Start im Takt: docker run trägt FACTORY_DEADLINE = Startzeitpunkt + 
   assert.match(deadline, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
   const t = Date.parse(deadline) - r.config.jobTimeoutMinutes * 60_000;
   assert.ok(t >= before && t <= after, `${deadline} liegt nicht ${r.config.jobTimeoutMinutes} Minuten nach dem Start`);
+});
+
+// ---------- #112: Wanduhr und Runden je Schritt, Wartezeit zwischen Runden ----------
+
+/** Ergebniszeile einer Runde mit Dauer in Millisekunden */
+const round112 = (ms: number, extra: Record<string, unknown> = {}) => ({ type: "result", subtype: "success", result: secretResult,
+  num_turns: 1, duration_ms: ms, total_cost_usd: 0.1, modelUsage: modelUsage(10, 1), ...extra });
+const linesOf = (stream: string) => stream.trim().split("\n").map((l) => JSON.parse(l));
+
+test("#112 Bau: zwei Ergebniszeilen mit Pause dazwischen → rounds 2, wait_ms > 0, Schrittliste in der Gesamtzeile", () => {
+  const r = budgetRun([{ line: round112(10), more: ["#pause 0.6", round112(20)] }, { line: round112(5) }, { line: round112(5) }]);
+  assert.equal(r.code, 0, r.out);
+  const lines = linesOf(r.stream);
+  const steps = lines.filter((l) => l.type === "factory-step");
+  assert.equal(steps.length, 3);
+  assert.equal(steps[0].rounds, 2);
+  assert.ok(steps[0].wallMs >= 600, `wallMs ${steps[0].wallMs}`);
+  assert.equal(steps[1].rounds, 1);
+  const total = lines.at(-1);
+  assert.ok(total.wait_ms >= 600 - 30, `wait_ms ${total.wait_ms}`);
+  assert.equal(total.steps_wall_ms, steps.reduce((s, x) => s + x.wallMs, 0));
+  assert.deepEqual(total.steps.map((s: Record<string, unknown>) => Object.keys(s)), Array(3).fill(["step", "wallMs", "durationMs", "rounds"]));
+  assert.deepEqual(total.steps.map((s: Record<string, unknown>) => [s.step, s.durationMs, s.rounds]),
+    [["to-tickets", 30, 2], ["implement-spec", 5, 1], ["finish", 5, 1]]);
+  assert.deepEqual(total.steps.map((s: Record<string, unknown>) => s.wallMs), steps.map((s) => s.wallMs));
+});
+
+test("#112 Einzelaufruf: eine Ergebniszeile → rounds 1, wait_ms ≈ 0 (nur Prozess-Overhead), dieselben Felder wie im Bau", () => {
+  const r = budgetRun([{ line: round112(5) }], { WORKFLOW: "starter-kit", PHASE: "check" });
+  assert.equal(r.code, 0, r.out);
+  const lines = linesOf(r.stream);
+  const step = lines.find((l) => l.type === "factory-step");
+  assert.equal(step.step, "aufruf");
+  assert.equal(step.rounds, 1);
+  assert.equal(typeof step.wallMs, "number");
+  const total = lines.at(-1);
+  assert.equal(total.steps_wall_ms, step.wallMs);
+  assert.equal(typeof total.wait_ms, "number");
+  assert.ok(total.wait_ms >= 0 && total.wait_ms < 500, `wait_ms ${total.wait_ms}`);
+  assert.deepEqual(total.steps, [{ step: "aufruf", wallMs: step.wallMs, durationMs: 5, rounds: 1 }]);
+});
+
+test("#112 fehlende duration_ms in einer Ergebniszeile → durationMs des Schritts und wait_ms null, steps_wall_ms bleibt bekannt", () => {
+  const noDuration = round112(10);
+  delete (noDuration as Record<string, unknown>).duration_ms;
+  for (const env of [{}, { WORKFLOW: "starter-kit", PHASE: "check" }]) {
+    const r = budgetRun([{ line: round112(10), more: [noDuration] }, { line: round112(5) }, { line: round112(5) }], env);
+    assert.equal(r.code, 0, r.out);
+    const lines = linesOf(r.stream);
+    const steps = lines.filter((l) => l.type === "factory-step");
+    assert.equal(steps[0].rounds, 2);
+    const total = lines.at(-1);
+    assert.equal(total.wait_ms, null);
+    assert.equal(total.steps[0].durationMs, null);
+    assert.equal(total.steps[0].rounds, 2);
+    assert.equal(typeof total.steps_wall_ms, "number");
+    assert.equal(total.steps_wall_ms, steps.reduce((s, x) => s + x.wallMs, 0));
+  }
+});
+
+test("#112 Schritt ohne Ergebniszeile: rounds 0, wallMs bekannt, durationMs und wait_ms null (nie 0)", () => {
+  const r = budgetRun([{ line: round112(10) }, { line: { type: "system", subtype: "init" } }, { line: round112(5) }]);
+  const lines = linesOf(r.stream);
+  const steps = lines.filter((l) => l.type === "factory-step");
+  assert.equal(steps[1].rounds, 0);
+  assert.equal(typeof steps[1].wallMs, "number");
+  const total = lines.at(-1);
+  assert.deepEqual(total.steps[1], { step: "implement-spec", wallMs: steps[1].wallMs, durationMs: null, rounds: 0 });
+  assert.equal(total.wait_ms, null);
+  assert.equal(typeof total.steps_wall_ms, "number");
+});
+
+test("#112 Uhr springt zurück (Ende vor Start): wallMs null statt negativ, steps_wall_ms und wait_ms null", () => {
+  // Gefälschtes date: jeder Aufruf liefert eine Sekunde früher als der vorige (Uhrsprung während des Schritts)
+  const date = 'n=$(( $(cat "$FACTORY_WORK/clock" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/clock"; echo $(( 2000000000000 - n * 1000 ))';
+  const r = budgetRun([{ line: round112(5) }], { WORKFLOW: "starter-kit", PHASE: "check" }, { date });
+  assert.equal(r.code, 0, r.out);
+  const lines = linesOf(r.stream);
+  const step = lines.find((l) => l.type === "factory-step");
+  assert.equal(step.wallMs, null);
+  assert.equal(step.rounds, 1);
+  const total = lines.at(-1);
+  assert.equal(total.steps_wall_ms, null);
+  assert.equal(total.wait_ms, null);
+  assert.deepEqual(total.steps, [{ step: "aufruf", wallMs: null, durationMs: 5, rounds: 1 }]);
+});
+
+test("#112 neue Felder der Schritt- und Gesamtzeile tragen nur Zahlen und Schrittnamen, keinen Ergebnistext", () => {
+  const r = budgetRun([{ line: round112(10), more: ["#pause 0.1", round112(20)] }, { line: round112(5) }, { line: round112(5) }]);
+  const lines = linesOf(r.stream);
+  assert.ok(r.stream.includes(secretResult), "Ergebnistext steht im Protokoll (Gegenprobe)");
+  for (const s of lines.filter((l) => l.type === "factory-step")) {
+    assert.equal(typeof s.wallMs, "number");
+    assert.equal(typeof s.rounds, "number");
+  }
+  const total = lines.at(-1);
+  const fresh = { steps_wall_ms: total.steps_wall_ms, wait_ms: total.wait_ms, steps: total.steps };
+  assert.ok(!JSON.stringify(fresh).includes(secretResult));
+  for (const s of total.steps) {
+    assert.deepEqual(Object.keys(s), ["step", "wallMs", "durationMs", "rounds"]);
+    assert.ok(["to-tickets", "implement-spec", "finish"].includes(s.step));
+    for (const k of ["wallMs", "durationMs", "rounds"]) assert.equal(typeof s[k], "number", k);
+  }
+  assert.equal(typeof total.steps_wall_ms, "number");
+  assert.equal(typeof total.wait_ms, "number");
+});
+
+// ---------- #113: Schritt-Wanduhr, Wartezeit, Zeit außerhalb der Schritte und maxRounds im Runner ----------
+
+const FIELDS113 = ["stepsWallMinutes", "waitMinutes", "outsideStepsMinutes", "maxRounds"];
+/** Objekt ohne die vier neuen Felder, in der ursprünglichen Reihenfolge */
+const without113 = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([k]) => !FIELDS113.includes(k)));
+/** Gesamtzeile eines Protokolls ersetzen (letzte Zeile) */
+const withTotal = (stream: string, change: (total: Record<string, any>) => Record<string, unknown>) => {
+  const lines = stream.trim().split("\n");
+  return [...lines.slice(0, -1), JSON.stringify(change(JSON.parse(lines.at(-1)!)))].join("\n") + "\n";
+};
+
+test("#113 durchgehend: echter Entrypoint → job:finished und metrics.jsonl tragen die vier Felder, alte Felder bitgleich", async () => {
+  const r = budgetRun([{ line: round112(10), more: ["#pause 0.6", round112(20)] }, { line: round112(5) }, { line: round112(5) }]);
+  assert.equal(r.code, 0, r.out);
+  const total = linesOf(r.stream).at(-1);
+  assert.equal(total.subtype, "factory-total");
+  const f = await finishLogged("build", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream });
+  // Container 5 Minuten, Schritte nur Bruchteile einer Sekunde: gerundet 0 Minuten, aber bekannt (Zahl, nicht null)
+  const expected = { stepsWallMinutes: 0, waitMinutes: 0, outsideStepsMinutes: 5, maxRounds: 2 };
+  for (const o of [f.fin, f.metric]) {
+    assert.deepEqual(Object.fromEntries(FIELDS113.map((k) => [k, o[k]])), expected);
+    assert.deepEqual(Object.keys(o).slice(-4), FIELDS113, "neue Felder stehen hinten");
+  }
+  // Alte Felder bitgleich: derselbe Lauf mit einer Gesamtzeile ohne die neuen Felder ergibt ohne die vier Felder dieselbe Zeile
+  const old = withTotal(r.stream, ({ steps_wall_ms, wait_ms, steps, ...rest }) => rest);
+  const g = await finishLogged("build", { "status.json": '{"status":"approved"}', "claude.jsonl": old });
+  assert.equal(JSON.stringify(without113({ ...f.fin, t: 0 })), JSON.stringify(without113({ ...g.fin, t: 0 })));
+  const { t: _t1, ...m1 } = f.metric, { t: _t2, ...m2 } = g.metric;
+  assert.equal(JSON.stringify(without113(m1)), JSON.stringify(without113(m2)));
+  // Nur Zahlen, kein Ergebnistext
+  for (const o of [f.fin, f.metric]) for (const k of FIELDS113) assert.equal(typeof o[k], "number", k);
+  assert.ok(!JSON.stringify(FIELDS113.map((k) => f.metric[k])).includes(secretResult));
+});
+
+test("#113 Rundung wie die Minutenfelder; außerhalb der Schritte nie negativ", async () => {
+  const r = budgetRun([{ line: round112(10), more: [round112(20)] }, { line: round112(5) }, { line: round112(5) }]);
+  // 2,5 min Schritte, 1,4 min Wartezeit, Container 5 min → außerhalb 2,5 min → 3 (Math.round wie wallMinutes)
+  const big = withTotal(r.stream, (t) => ({ ...t, steps_wall_ms: 150_000, wait_ms: 84_000,
+    steps: [{ step: "a", wallMs: 1, durationMs: 1, rounds: 1 }, { step: "b", wallMs: 1, durationMs: 1, rounds: 4 }, { step: "c", wallMs: 1, durationMs: null, rounds: 0 }] }));
+  const f = await finishLogged("build", { "status.json": '{"status":"approved"}', "claude.jsonl": big });
+  assert.deepEqual(Object.fromEntries(FIELDS113.map((k) => [k, f.fin[k]])), { stepsWallMinutes: 3, waitMinutes: 1, outsideStepsMinutes: 3, maxRounds: 4 });
+  assert.deepEqual(Object.fromEntries(FIELDS113.map((k) => [k, f.metric[k]])), { stepsWallMinutes: 3, waitMinutes: 1, outsideStepsMinutes: 3, maxRounds: 4 });
+  // Schritte länger als der Container (Uhrabweichung): 0 statt negativ
+  const over = withTotal(r.stream, (t) => ({ ...t, steps_wall_ms: 400_000 }));
+  const g = await finishLogged("build", { "status.json": '{"status":"approved"}', "claude.jsonl": over });
+  assert.equal(g.fin.outsideStepsMinutes, 0);
+  assert.equal(g.metric.outsideStepsMinutes, 0);
+});
+
+test("#113 alte Gesamtzeile, keine Gesamtzeile, wait_ms null oder Wanduhr unbekannt → null, nie 0", async () => {
+  const r = budgetRun([{ line: round112(10), more: [round112(20)] }, { line: round112(5) }, { line: round112(5) }]);
+  const nulls = { stepsWallMinutes: null, waitMinutes: null, outsideStepsMinutes: null, maxRounds: null };
+  const pick = (o: Record<string, unknown>) => Object.fromEntries(FIELDS113.map((k) => [k, o[k]]));
+  // Alte Gesamtzeile ohne die neuen Felder
+  const old = withTotal(r.stream, ({ steps_wall_ms, wait_ms, steps, ...rest }) => rest);
+  // Keine Gesamtzeile (z. B. Zeitlimit-Abbruch): nur Schrittzeilen
+  const cutOff = r.stream.trim().split("\n").slice(0, -1).join("\n") + "\n";
+  for (const stream of [old, cutOff]) {
+    const f = await finishLogged("build", { "status.json": '{"status":"approved"}', "claude.jsonl": stream });
+    assert.deepEqual(pick(f.fin), nulls);
+    assert.deepEqual(pick(f.metric), nulls);
+  }
+  // Einzelaufruf ohne Entrypoint-Gesamtzeile (bloße Ergebniszeile)
+  const single = await finishLogged("check", { "status.json": '{"status":"approved"}', "claude.jsonl": result({ duration_ms: 1000 }) });
+  assert.deepEqual(pick(single.fin), nulls);
+  assert.deepEqual(pick(single.metric), nulls);
+  // wait_ms null: nur waitMinutes null, der Rest bekannt
+  const noWait = withTotal(r.stream, (t) => ({ ...t, wait_ms: null }));
+  const w = await finishLogged("build", { "status.json": '{"status":"approved"}', "claude.jsonl": noWait });
+  assert.equal(w.fin.waitMinutes, null);
+  assert.equal(w.metric.waitMinutes, null);
+  assert.equal(w.fin.stepsWallMinutes, 0);
+  assert.equal(w.fin.maxRounds, 2);
+  // Ein Schritt ohne bekannte Runden: maxRounds unbekannt
+  const noRounds = withTotal(r.stream, (t) => ({ ...t, steps: [...t.steps.slice(0, -1), { ...t.steps.at(-1), rounds: null }] }));
+  const n = await finishLogged("build", { "status.json": '{"status":"approved"}', "claude.jsonl": noRounds });
+  assert.equal(n.fin.maxRounds, null);
+  // Wanduhr unbekannt: outsideStepsMinutes null, stepsWallMinutes bleibt bekannt
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  let u;
+  try { u = await finishRun("build", { "status.json": '{"status":"approved"}', "claude.jsonl": r.stream }, 0, undefined, { container: { finishedAt: "" } }); }
+  finally { console.log = orig; }
+  const fin = logs.map((l) => JSON.parse(l)).find((l) => l.event === "job:finished");
+  assert.equal(fin.wallMinutes, null);
+  assert.equal(fin.outsideStepsMinutes, null);
+  assert.equal(u.metric.outsideStepsMinutes, null);
+  assert.equal(fin.stepsWallMinutes, 0);
 });

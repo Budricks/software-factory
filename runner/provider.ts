@@ -39,6 +39,13 @@ export type RunResult = {
   durationMs: number | null;
   /** false: turns bzw. durationMs sind nur eine Untergrenze oder unbekannt (#90). Fehlt: vollständig, sofern bekannt */
   cliComplete?: boolean;
+  /**
+   * Aufteilung der Wanduhr laut Gesamtzeile des Entrypoints (#113): Summe der Schritt-Wanduhren (steps_wall_ms), Wartezeit
+   * zwischen Runden (wait_ms) und höchste Rundenzahl eines Schritts. Fehlt (bzw. null): unbekannt, etwa ohne Gesamtzeile.
+   */
+  stepsWallMs?: number | null;
+  waitMs?: number | null;
+  maxRounds?: number | null;
   usage: Usage | null;
   /** false: usage ist nur eine Untergrenze (ein Teil des Laufs ohne Verbrauchsangabe). Fehlt: vollständig, sofern usage bekannt */
   usageComplete?: boolean;
@@ -216,6 +223,12 @@ export type Provider = {
 };
 
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+/** Höchste Rundenzahl über die Schrittliste der Gesamtzeile (#113); keine Liste oder ein Schritt ohne Rundenzahl: unbekannt */
+function maxRounds(steps: unknown): number | null {
+  if (!Array.isArray(steps) || !steps.length) return null;
+  const rounds = steps.map((s) => num(s?.rounds));
+  return rounds.some((x) => x === null) ? null : Math.max(...(rounds as number[]));
+}
 
 const LIMIT = /\busage(?:_| )limit(?:_| )reached\b|\byou['’]ve hit your limit\b/i;
 const BUDGET = /\bcredit balance is too low\b/i;
@@ -362,6 +375,7 @@ const claude: Provider = {
       durationMs,
       ...(cliComplete || (turns === null && durationMs === null) ? {} : { cliComplete: false }),
       costUsd: num(r.total_cost_usd),
+      ...(total ? { stepsWallMs: num(r.steps_wall_ms), waitMs: num(r.wait_ms), maxRounds: maxRounds(r.steps) } : {}),
       usage: total ? fromClaudeUsage(r.usage) : call?.usage ?? null,
       ...(gaps?.length ? { usageGaps: gaps, usageComplete: false } : {}),
       ...(costComplete ? {} : { costComplete: false }),
