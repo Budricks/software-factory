@@ -941,7 +941,7 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
     return "Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).";
   }
   let head = "";
-  try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim(); } catch {}
+  try { head = await remoteBranchSha(repo, `factory/${issue}`); } catch {}
   if (!head) return `Der Branch \`factory/${issue}\` wurde nicht gepusht.`;
   if (verify.sha !== head) return `Die Checks liefen auf \`${String(verify.sha).slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
   if (prUrl) {
