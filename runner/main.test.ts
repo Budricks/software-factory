@@ -4199,3 +4199,45 @@ test("#113 alte Gesamtzeile, keine Gesamtzeile, wait_ms null oder Wanduhr unbeka
   assert.equal(u.metric.outsideStepsMinutes, null);
   assert.equal(fin.stepsWallMinutes, 0);
 });
+
+// ---------- Entwurfs-Vorgabe (#115) ----------
+
+test("#115 draftProblem: Vorgabe + PR bereit → problem; Entwurfs-PR → null; ohne Vorgabe → null, auch bei bereitem PR", async () => {
+  const { draftProblem } = await import("./main.ts");
+  const problem = draftProblem(true, false);
+  assert.ok(problem);
+  assert.match(problem!, /Entwurfs-PR/);
+  assert.match(problem!, /bereit/);
+  assert.equal(draftProblem(true, true), null);
+  assert.equal(draftProblem(false, false), null);
+  assert.equal(draftProblem(false, true), null);
+});
+
+test("#115 draftProblem: Draft-Status nicht lesbar bei Vorgabe → problem; ohne Vorgabe egal", async () => {
+  const { draftProblem } = await import("./main.ts");
+  assert.match(draftProblem(true, null) ?? "", /Entwurf/);
+  assert.equal(draftProblem(false, null), null);
+});
+
+test("#115 draftRequired: Label nur-entwurf allein genügt; ohne Label und Wortlaut keine Vorgabe", async () => {
+  const { draftRequired } = await import("./main.ts");
+  assert.equal(draftRequired(["factory", "nur-entwurf"], ""), true);
+  assert.equal(draftRequired([{ name: "nur-entwurf" }], "**Ziel**\nEin Feature."), true);
+  assert.equal(draftRequired(["factory"], "**Ziel**\nEin Feature.\n\n**Fertig, wenn**\n- [ ] Tests grün"), false);
+});
+
+test("#115 draftRequired: Wortlaut im Ziel- bzw. Fertig-wenn-Abschnitt genügt (Überschrift oder fette Zeile)", async () => {
+  const { draftRequired } = await import("./main.ts");
+  assert.equal(draftRequired([], "**Problem**\nX\n\n**Ziel**\nNichts live: Ziel ist Branch und Entwurfs-PR, gemergt wird nur von Thomas."), true);
+  assert.equal(draftRequired([], "## Problem\nX\n\n## Fertig, wenn\n- [ ] Der PR ist ein Entwurf; gemergt wird nur von Thomas."), true);
+  assert.equal(draftRequired([], "**Fertig, wenn (rot vor grün)**\n- [ ] PR ist ein Entwurf"), true);
+  assert.equal(draftRequired([], "### Ziel\n\nBranch und Entwurfs-PR."), true);
+});
+
+test("#115 draftRequired: derselbe Wortlaut nur in anderen Abschnitten (z. B. Problem) löst keine Vorgabe aus", async () => {
+  const { draftRequired } = await import("./main.ts");
+  assert.equal(draftRequired([], "Entwurfs-PR ganz oben ohne Abschnitt.\n\n**Ziel**\nEin Feature."), false);
+  assert.equal(draftRequired([], "**Problem**\nBei #163 wurde ein Entwurfs-PR verlangt, der PR ist ein Entwurf geblieben?\n\n**Ziel**\nEin Feature.\n\n**Fertig, wenn**\n- [ ] Tests grün"), false);
+  assert.equal(draftRequired([], "## Ziel\nEin Feature.\n\n## Hintergrund\nFrüher gab es einen Entwurfs-PR."), false);
+  assert.equal(draftRequired([], "**Ziel**\nEin Feature.\n\n**Nicht Teil davon:** Bestehende PRs zurück auf Entwurfs-PR setzen."), false);
+});
