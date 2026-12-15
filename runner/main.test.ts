@@ -2762,7 +2762,8 @@ test("#55 ungültiger Wert: nie als Grenze verwendet, sondern gemeldet", () => {
 });
 
 /** Echter Entrypoint mit gefälschtem claude (protokolliert Argumente je Aufruf) und factory-report (schreibt status.json). */
-function budgetRun(results: { line: object | string; more?: (object | string)[]; code?: number }[], env: Record<string, string> = {}) {
+function budgetRun(results: { line: object | string; more?: (object | string)[]; code?: number }[], env: Record<string, string> = {},
+  bins: Record<string, string> = {}) {
   const work = tmp();
   const bin = join(work, "bin");
   mkdirSync(bin);
@@ -2782,6 +2783,7 @@ function budgetRun(results: { line: object | string; more?: (object | string)[];
       // Zeile „#pause <Sekunden>“: künstliche Pause zwischen zwei Ergebniszeilen (#112), wird nicht ausgegeben
       'while IFS= read -r l; do case "$l" in "#pause "*) sleep "${l#"#pause "}" ;; *) printf "%s\\n" "$l" ;; esac; done < "$FACTORY_WORK/stream-$n" 2>/dev/null\n' +
       'exit $(cat "$FACTORY_WORK/code-$n" 2>/dev/null || echo 0)',
+    ...bins,
   })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
   const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
     PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
@@ -3101,7 +3103,7 @@ test("#88 Budgetabbruch wird trotz unlesbarer Zeile erkannt", () => {
   assert.equal(JSON.parse(r.stream.trim().split("\n").at(-1)!).is_error, false);
 });
 
-test("#88 ohne unlesbare Zeilen: Schritt- und Gesamtzeilen bitgleich wie bisher (kein neues Feld, keine Lücke); Leerzeilen zählen nicht", () => {
+test("#88 ohne unlesbare Zeilen: kein Feld unreadable in Schritt- und Gesamtzeilen, keine Lücke; Leerzeilen zählen nicht", () => {
   const r = budgetRun([{ line: cum(1, 100), more: [""] }, { line: cum(1, 100) }, { line: cum(1, 100) }]);
   const lines = r.stream.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   // Keine Feldangabe „unreadable“; wallMs und rounds kommen seit #112 immer dazu
@@ -4070,6 +4072,21 @@ test("#112 Schritt ohne Ergebniszeile: rounds 0, wallMs bekannt, durationMs und 
   assert.deepEqual(total.steps[1], { step: "implement-spec", wallMs: steps[1].wallMs, durationMs: null, rounds: 0 });
   assert.equal(total.wait_ms, null);
   assert.equal(typeof total.steps_wall_ms, "number");
+});
+
+test("#112 Uhr springt zurück (Ende vor Start): wallMs null statt negativ, steps_wall_ms und wait_ms null", () => {
+  // Gefälschtes date: jeder Aufruf liefert eine Sekunde früher als der vorige (Uhrsprung während des Schritts)
+  const date = 'n=$(( $(cat "$FACTORY_WORK/clock" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/clock"; echo $(( 2000000000000 - n * 1000 ))';
+  const r = budgetRun([{ line: round112(5) }], { WORKFLOW: "starter-kit", PHASE: "check" }, { date });
+  assert.equal(r.code, 0, r.out);
+  const lines = linesOf(r.stream);
+  const step = lines.find((l) => l.type === "factory-step");
+  assert.equal(step.wallMs, null);
+  assert.equal(step.rounds, 1);
+  const total = lines.at(-1);
+  assert.equal(total.steps_wall_ms, null);
+  assert.equal(total.wait_ms, null);
+  assert.deepEqual(total.steps, [{ step: "aufruf", wallMs: null, durationMs: 5, rounds: 1 }]);
 });
 
 test("#112 neue Felder der Schritt- und Gesamtzeile tragen nur Zahlen und Schrittnamen, keinen Ergebnistext", () => {

@@ -272,26 +272,28 @@ now_ms() { date +%s%3N 2>/dev/null; }
 # Ergebniszeilen des Schritts (#90), null, sobald eine Ergebniszeile das Feld nicht als Zahl meldet (nie stillschweigend zu klein).
 # Unlesbare Zeilen (#88) werden übersprungen; ihre Anzahl steht dann als "unreadable" in der Schrittzeile (nie ihr Inhalt),
 # ohne unlesbare Zeilen fehlt das Feld (Schrittzeile wie bisher).
-# Wanduhr und Runden (#112): wallMs ist Ende minus Start des Claude-Aufrufs in Millisekunden (null, wenn die Uhr nicht lesbar war),
-# rounds die Zahl der Ergebniszeilen dieses Aufrufs (0 ohne Ergebniszeile). Beides steht neben "reported", nur Zahlen.
+# Wanduhr und Runden (#112): wallMs ist Ende minus Start des Claude-Aufrufs in Millisekunden (null, wenn die Uhr nicht lesbar war
+# oder zurückgesprungen ist, also Ende vor Start), rounds die Zahl der Ergebniszeilen dieses Aufrufs (0 ohne Ergebniszeile, null,
+# wenn die Auswertung scheitert und nur die Ersatzzeile geschrieben wird: unbekannt ist nicht 0). Beides steht neben "reported", nur Zahlen.
 run_step() {
   local step="$1" from code bad start end wall=null
   from=$(wc -l < "$WORK_DIR/claude.jsonl")
   start=$(now_ms)
   run_claude "$2"; code=$?
   end=$(now_ms)
-  if [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]]; then wall=$((end - start)); fi
+  # Wanduhr (date) statt monotoner Uhr: Ein Uhrsprung kann Ende vor Start legen; eine negative Dauer gilt als unbekannt (null)
+  if [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]] && (( end >= start )); then wall=$((end - start)); fi
   bad=$(tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | unreadable_lines 2>/dev/null || echo 0)
   tail -n +"$((from + 1))" "$WORK_DIR/claude.jsonl" | jsonl | jq -s -c --arg step "$step" --argjson bad "${bad:-0}" --argjson wall "$wall" \
     '[.[] | select(.type == "result")] as $r
-    | def rounds(f): if any($r[]; (f | type) != "number") then null else $r | map(f) | add end;
+    | def summeRunden(f): if any($r[]; (f | type) != "number") then null else $r | map(f) | add end;
     (reduce ($r[] | select(.total_cost_usd | type == "number")) as $x (null;
         if . == null or $x.total_cost_usd >= .total_cost_usd then $x else . end)) as $top
     | {type: "factory-step", step: $step, reported: ($r | last
         | if . == null or $top == null then .
           else del(.total_cost_usd, .modelUsage, .usage)
             + ($top | with_entries(select(.key == "total_cost_usd" or .key == "modelUsage" or .key == "usage"))) end
-        | if . == null then . else .duration_ms = rounds(.duration_ms) | .num_turns = rounds(.num_turns) end),
+        | if . == null then . else .duration_ms = summeRunden(.duration_ms) | .num_turns = summeRunden(.num_turns) end),
         wallMs: $wall, rounds: ($r | length)}
       + (if $bad > 0 then {unreadable: $bad} else {} end)' \
     >> "$WORK_DIR/claude.jsonl" 2>/dev/null \

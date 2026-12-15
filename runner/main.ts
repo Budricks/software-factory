@@ -1111,7 +1111,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   };
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
-    cliDurationMinutes: result.durationMs === null ? null : Math.round(result.durationMs / 60000),
+    cliDurationMinutes: minutes(result.durationMs),
     wallMinutes: wallSeconds === null ? null : Math.round(wallSeconds / 60),
     turns: result.turns, cliComplete, costUsd: result.costUsd, ...wallSplit,
   });
