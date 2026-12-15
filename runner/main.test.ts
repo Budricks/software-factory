@@ -4241,3 +4241,48 @@ test("#115 draftRequired: derselbe Wortlaut nur in anderen Abschnitten (z. B. Pr
   assert.equal(draftRequired([], "## Ziel\nEin Feature.\n\n## Hintergrund\nFrüher gab es einen Entwurfs-PR."), false);
   assert.equal(draftRequired([], "**Ziel**\nEin Feature.\n\n**Nicht Teil davon:** Bestehende PRs zurück auf Entwurfs-PR setzen."), false);
 });
+
+// ---------- Review #107 ----------
+
+test("#107 checkDraft: Issue nicht lesbar → Problem statt stillschweigend bestanden", async () => {
+  const { checkDraft } = await import("./main.ts");
+  const fakeGh = async (args: string[]) => {
+    if (args[0] === "issue") throw new Error("gh: not found");
+    return JSON.stringify({ isDraft: false });
+  };
+  const problem = await checkDraft("o/r", 7, "https://x/pull/1", fakeGh);
+  assert.ok(problem);
+  assert.match(problem!, /Issue/);
+  assert.match(problem!, /nicht lesbar/);
+});
+
+test("#107 checkDraft: Vorgabe + bereiter PR → Problem; Entwurf → null; ohne Vorgabe → null ohne PR-Abfrage", async () => {
+  const { checkDraft } = await import("./main.ts");
+  const calls: string[][] = [];
+  const fake = (issue: object, pr: object) => async (args: string[]) => {
+    calls.push(args);
+    return JSON.stringify(args[0] === "issue" ? issue : pr);
+  };
+  assert.match((await checkDraft("o/r", 7, "u", fake({ labels: [{ name: "nur-entwurf" }], body: "" }, { isDraft: false }))) ?? "", /bereit/);
+  assert.equal(await checkDraft("o/r", 7, "u", fake({ labels: [{ name: "nur-entwurf" }], body: "" }, { isDraft: true })), null);
+  calls.length = 0;
+  assert.equal(await checkDraft("o/r", 7, "u", fake({ labels: [], body: "**Ziel**\nX" }, { isDraft: false })), null);
+  assert.equal(calls.some((a) => a[0] === "pr"), false);
+});
+
+test("#107 draftRequired: Zeilen in Code-Blöcken zählen weder als Überschrift noch als Wortlaut", async () => {
+  const { draftRequired } = await import("./main.ts");
+  assert.equal(draftRequired([], "**Ziel**\nEin Feature.\n\n```\n## Fertig, wenn\nPR ist ein Entwurf\n```\n"), false);
+  assert.equal(draftRequired([], "## Ziel\nEin Feature.\n~~~md\nBranch und Entwurfs-PR\n~~~\n"), false);
+  // Code-Block mit Abschnittsüberschrift beendet den Ziel-Abschnitt nicht
+  assert.equal(draftRequired([], "## Ziel\n```\n# kein Abschnitt\n```\nBranch und Entwurfs-PR."), true);
+  // nach dem Code-Block wird wieder normal erkannt
+  assert.equal(draftRequired([], "```\n**Problem**\n```\n## Fertig, wenn\n- [ ] PR ist ein Entwurf"), true);
+});
+
+test("#107 draftRequired: Plural-Überschrift „Ziele“ zählt als Ziel-Abschnitt", async () => {
+  const { draftRequired } = await import("./main.ts");
+  assert.equal(draftRequired([], "## Ziele\n- Branch und Entwurfs-PR"), true);
+  assert.equal(draftRequired([], "**Ziele**\n- Der PR ist ein Entwurf."), true);
+  assert.equal(draftRequired([], "## Zielgruppe\nEntwurfs-PR-Leser"), false);
+});

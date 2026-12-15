@@ -41,6 +41,7 @@ test("Abnahme-Anweisungen: nicht-Entwurf bei verlangtem Entwurfs-PR ist blockier
   ];
   for (const [file, text] of sections) {
     assert.match(text, /Label `nur-entwurf`/, file);
+    assert.match(text, /gh issue view \$ISSUE -R "\$REPO" --json labels,body/, file);
     assert.match(text, /„Entwurfs-PR“/, file);
     assert.match(text, /„PR ist ein Entwurf“/, file);
     assert.match(text, /gh pr view <url> --json isDraft/, file);
@@ -146,5 +147,25 @@ test("Abschluss-Prompts knüpfen gh pr ready an die Entwurfs-Vorgabe des Issues 
     assert.match(t, /`built` auch (mit|bei) Entwurfs-PR/, f);
     // ohne Vorgabe: wie bisher gh pr ready
     assert.match(t, /Ohne (diese )?Vorgabe[^\n]*`gh pr ready <url>/, f);
+  }
+});
+
+test("Bau-Prompts ohne pocock legen den PR bei Entwurfs-Vorgabe mit --draft an (#107)", () => {
+  const bau = readFileSync(join(REPO_ROOT, "playbooks", "factory.md"), "utf8").split('## Phase „Bau"')[1]?.split(/^## /m)[0] ?? "";
+  const prompts = {
+    "playbooks/factory.md": bau,
+    "image/openai/build.md": readFileSync(join(DIR, "build.md"), "utf8"),
+  };
+  for (const [f, t] of Object.entries(prompts)) {
+    assert.match(t, /gh issue view \$ISSUE -R "?\$REPO"? --json labels,body/, f);
+    assert.match(t, /`nur-entwurf`/, f);
+    assert.match(t, /„Entwurfs-PR“/, f);
+    assert.match(t, /„PR ist ein Entwurf“/, f);
+    assert.match(t, /Fertig, wenn/, f);
+    // mit Vorgabe: als Entwurf anlegen, nie bereit melden, trotzdem built
+    assert.match(t, /Mit dieser Vorgabe[^\n]*`--draft`/, f);
+    assert.match(t, /kein `gh pr ready`/, f);
+    assert.match(t, /PR bleibt (ein )?Entwurf/, f);
+    assert.match(t, /`built` auch (mit|bei) Entwurfs-PR/, f);
   }
 });
