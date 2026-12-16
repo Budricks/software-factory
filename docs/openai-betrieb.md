@@ -248,7 +248,7 @@ Nicht `factory-rollout` verwenden: Das zieht per `git pull` den jeweils neuesten
    ```
 4. Job-Image neu bauen:
    ```bash
-   docker build -t software-factory-job:latest -f image/Dockerfile .
+   docker build --build-arg FACTORY_REVISION=$(git rev-parse HEAD) -t software-factory-job:latest -f image/Dockerfile .
    ```
    Danach **Pflicht: Lesbarkeitsprüfung als pwuser** (Anlass: Plattenrechte 600/700 im Arbeitsbaum, Git zeigt nur das x-Bit). Auf dem Server prüfst du das gebaute Image direkt mit `docker run`: ohne Netz, schreibgeschützt, ohne Capabilities, als `pwuser`. Die Probe ist dieselbe wie im Check `nichts-unlesbar-fuer-pwuser` der Prüfdatei `checks/51.json`, der zweite Aufruf entspricht `factory-report-unbekannter-stand`. Der Studio-Prüfweg (`scripts/studio-image-check.sh`) gilt hier nicht: Er braucht den Docker-Kontext des Mac Studio und ein `linux/arm64`-Abbild und wird auf dem Server nie grün ([Anlass und Einzelheiten](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser)).
    ```bash
@@ -316,7 +316,7 @@ OpenAI-Aufträge** starten keinen weiteren Lauf mehr (die festgehaltene Auswahl 
 2. Warten, bis keine Aufträge laufen.
 3. ```bash
    cd /opt/software-factory && git checkout <VORIGER-COMMIT>
-   docker build -t software-factory-job:latest -f image/Dockerfile .
+   docker build --build-arg FACTORY_REVISION=$(git rev-parse HEAD) -t software-factory-job:latest -f image/Dockerfile .
    ```
    Auch hier vor dem Neustart **Pflicht: Lesbarkeitsprüfung als pwuser,** mit denselben zwei Aufrufen wie in Schritt A.4. Sie hängen nicht vom ausgecheckten Stand ab: Die Probe steht hier im Text (wie in `checks/51.json` auf `main`), eine Prüfdatei aus `<VORIGER-COMMIT>` braucht es nicht, dort fehlt `checks/51.json` womöglich. Einzelheiten: [Anleitung](studio-image-check.md#pflicht-nach-jedem-image-bau-lesbarkeit-als-pwuser).
    ```bash

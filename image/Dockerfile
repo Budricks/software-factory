@@ -55,5 +55,11 @@ RUN git clone -q https://github.com/mattpocock/skills /tmp/mps \
 # Claude wartet im Druckmodus auf Hintergrund-Agenten statt sie nach 10 Minuten abzubrechen (Abbruch PROJ-1, Budricks/entscheidungs-eingang#2, 29.11.2026). Die Job-Zeitgrenze der Factory bleibt der Schutz.
 ENV CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0
 
+# Bau-Commit der Factory als OCI-Label (#120). Bau mit --build-arg FACTORY_REVISION=$(git rev-parse HEAD); ohne Argument
+# steht "unbekannt". Der Runner vergleicht das Label beim Start mit seinem Code-Stand (runner:started, runner:warning).
+# Bewusst am Ende, damit ein neuer Commit die Schichten darüber nicht neu baut.
+ARG FACTORY_REVISION=unbekannt
+LABEL org.opencontainers.image.revision=$FACTORY_REVISION
+
 WORKDIR /work
 ENTRYPOINT ["/factory/entrypoint.sh"]

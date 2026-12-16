@@ -57,7 +57,7 @@ fi
 docker pull -q caddy:2-alpine >/dev/null
 
 say "Job-Image bauen (dauert beim ersten Mal ein paar Minuten)"
-docker build -q -t software-factory-job:latest -f image/Dockerfile . >/dev/null
+docker build -q --build-arg FACTORY_REVISION=$(git rev-parse HEAD) -t software-factory-job:latest -f image/Dockerfile . >/dev/null
 echo "  ✓ software-factory-job:latest"
 echo "  Pflicht vor dem ersten Job: Lesbarkeitsprüfung des Images als pwuser per docker run (siehe docs/hostinger-vps-setup.md, Schritt 3)"
 
@@ -70,7 +70,7 @@ cat > /usr/local/bin/factory-improve <<'EOT'
 touch /var/lib/software-factory/improve-requested && echo "Verbesserungs-Lauf angefordert. Fortschritt: journalctl -u software-factory -f"
 EOT
 chmod +x /usr/local/bin/factory-improve
-printf '#!/bin/sh\n# Neue Version der Factory übernehmen (z. B. nach dem Merge eines Verbesserungs-PRs)\nset -e\ncd %s && git pull --ff-only && docker build -q -t software-factory-job:latest -f image/Dockerfile . >/dev/null && systemctl restart software-factory && echo "Factory aktualisiert: $(git log -1 --format=%%s)"\n' "$FACTORY_DIR" > /usr/local/bin/factory-rollout
+printf '#!/bin/sh\n# Neue Version der Factory übernehmen (z. B. nach dem Merge eines Verbesserungs-PRs)\nset -e\ncd %s && git pull --ff-only && docker build -q --build-arg FACTORY_REVISION=$(git rev-parse HEAD) -t software-factory-job:latest -f image/Dockerfile . >/dev/null && systemctl restart software-factory && echo "Factory aktualisiert: $(git log -1 --format=%%s)"\n' "$FACTORY_DIR" > /usr/local/bin/factory-rollout
 chmod +x /usr/local/bin/factory-rollout
 
 say "Runner als Dienst einrichten"
