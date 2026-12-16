@@ -292,9 +292,17 @@ vor einer Erhöhung prüfen.
 Beim Start schreibt der Runner genau einmal (nicht in jedem Takt) die Zeile `runner:started` ins Log. Neben Login, Repos
 und `maxParallel` stehen dort diese Felder (Zusammenstellung in `runner/startinfo.ts`):
 
-- `codeCommit`: die volle Commit-SHA des Checkouts, in dem der Runner-Code liegt (nicht das Arbeitsverzeichnis), gelesen nur lesend mit `git rev-parse HEAD`, ohne `git fetch` und ohne Vergleich mit `origin/main`.
-- `codeDirty`: `true`, wenn `git status --porcelain` in diesem Checkout ungespeicherte Änderungen zeigt, sonst `false`.
-- `codeInfoError`: nur vorhanden, wenn die git-Abfrage scheitert (kein git, kein Repo, fremder Besitzer); dann stehen `codeCommit` und `codeDirty` auf `null`, der Grund ist eine kurze Zeile ohne Pfade, URLs und Zugangsdaten, und der Runner startet trotzdem.
-- `imageId`: die Image-ID des Job-Images `image` aus der Config, wie sie `docker image inspect --format '{{.Id}}'` beim Start einmal liefert.
-- `imageInfoError`: nur vorhanden, wenn das Image fehlt oder die Docker-Abfrage scheitert; dann steht `imageId` auf `null`, der Grund ist eine kurze Zeile ohne Pfade und Zugangsdaten, und der Runner startet trotzdem.
+- `codeCommit`: die volle Commit-SHA des Checkouts, in dem der Runner-Code liegt (nicht das Arbeitsverzeichnis),
+  gelesen nur lesend mit `git --no-optional-locks rev-parse HEAD`, ohne `git fetch` und ohne Vergleich mit `origin/main`.
+- `codeDirty`: `true`, wenn `git --no-optional-locks status --porcelain` in diesem Checkout Änderungen zeigt, sonst
+  `false`. Auch unverfolgte neue Dateien zählen als Änderung.
+- `codeInfoError`: nur vorhanden, wenn die git-Abfrage scheitert (kein git, kein Repo, fremder Besitzer); dann stehen
+  `codeCommit` und `codeDirty` auf `null`, der Grund ist eine kurze Zeile ohne Pfade, URLs und Zugangsdaten (gemeinsame
+  Schwärzungsmuster aus `runner/protocol.ts`), und der Runner startet trotzdem.
+- `imageId`: die Image-ID des Job-Images `image` aus der Config, wie sie `docker image inspect --format '{{.Id}}'` beim
+  Start einmal liefert.
+- `imageInfoError`: nur vorhanden, wenn die Docker-Abfrage scheitert; dann steht `imageId` auf `null`, der Grund ist eine
+  kurze Zeile ohne Pfade und Zugangsdaten, und der Runner startet trotzdem. Hinweis: Schon vorher im Start liest der
+  Runner die Container-UID mit `docker run … <image> id -u` und braucht dafür das Image. Fehlt es ganz, bricht der Start
+  dort ab, bevor `imageInfoError` erscheinen kann.
 - `maxParallelPerRepo`: das beim Start geltende Projektlimit aus der Config, `null`, wenn es nicht gesetzt ist.

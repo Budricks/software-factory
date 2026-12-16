@@ -1,6 +1,8 @@
 // Startangaben des Runners für die Zeile `runner:started`: welcher Code geladen ist, mit welchem Job-Image die Jobs starten
 // und welche Parallelität je Repo gilt. Läuft genau einmal beim Start. git und docker kommen von außen (im Test gefälscht).
 
+import { redactPatterns } from "./protocol.ts";
+
 /** Aufrufe, die die Startangaben brauchen. Fehler kommen als geworfener Error mit Meldung. */
 export type StartInfoIo = {
   git: (args: string[]) => Promise<string>;
@@ -24,13 +26,15 @@ export type StartInfo = {
   maxParallelPerRepo: number | null;
 };
 
-/** Kürzt eine Fehlermeldung auf eine Zeile ohne URLs, Pfade und Zugangsdaten. */
-export function shortReason(message: string): string {
+/** Kürzt eine Fehlermeldung auf eine Zeile ohne URLs und Pfade; Zugangsdaten schwärzen die gemeinsamen Muster
+ * (`redactPatterns`, protocol.ts). */
+function shortReason(message: string): string {
   const line = message.split("\n").map((l) => l.trim()).find((l) => l) ?? "";
-  const cleaned = line
+  const cleaned = redactPatterns(line)
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
     .replace(/\S*@\S+/g, "<…>")
     .replace(/(^|[\s'"(=:])(?:~|\.{0,2})\/[^\s'"]*/g, "$1<pfad>")
+    // Strenger als die gemeinsamen Muster: auch gekürzte Token (die verlangen Mindestlängen)
     .replace(/\b(?:gh[pousr]_|github_pat_|sk-)\S+/g, "<…>");
   const s = cleaned || "unbekannter Fehler";
   return s.length > 200 ? `${s.slice(0, 199)}…` : s;
@@ -41,11 +45,14 @@ const reason = (e: unknown) => shortReason(e instanceof Error ? e.message : Stri
 type CodeInfo = Pick<StartInfo, "codeCommit" | "codeDirty" | "codeInfoError">;
 type ImageInfo = Pick<StartInfo, "imageId" | "imageInfoError">;
 
+/** Streng lesend: `status` frischt sonst nebenbei den Index auf und nimmt dafür die Index-Sperre */
+const GIT_READ = ["--no-optional-locks", "-C"];
+
 async function codeInfo(codeDir: string, git: StartInfoIo["git"]): Promise<CodeInfo> {
   try {
-    const head = (await git(["-C", codeDir, "rev-parse", "HEAD"])).trim();
+    const head = (await git([...GIT_READ, codeDir, "rev-parse", "HEAD"])).trim();
     if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) throw new Error("rev-parse HEAD lieferte keine Commit-SHA");
-    const status = await git(["-C", codeDir, "status", "--porcelain"]);
+    const status = await git([...GIT_READ, codeDir, "status", "--porcelain"]);
     return { codeCommit: head, codeDirty: status.trim() !== "" };
   } catch (e) {
     return { codeCommit: null, codeDirty: null, codeInfoError: reason(e) };

@@ -18,6 +18,10 @@ const realGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
 const IMAGE_ID = "sha256:4f1c2a7e9b3d5c6e8f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f506";
 const fakeDocker: StartInfoIo["docker"] = async () => `${IMAGE_ID}\n`;
 
+/** git-Attrappe: sauberer Checkout auf Commit SHA */
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const fakeGit: StartInfoIo["git"] = async (args) => args.includes("rev-parse") ? `${SHA}\n` : "";
+
 /** Frischer Test-Checkout mit einem Commit; liefert Ordner und bekannte SHA. */
 function checkout() {
   const dir = mkdtempSync(join(tmpdir(), "startinfo-"));
@@ -76,30 +80,31 @@ test("Fehlschlagender git-Aufruf: Fehler ohne Zugangsdaten und Pfade, kein Abbru
   for (const a of calls) assert.ok(!a.includes("fetch"));
 });
 
-test("Nur lesende git-Aufrufe im Code-Ordner: rev-parse HEAD und status --porcelain", async () => {
+test("Nur lesende git-Aufrufe im Code-Ordner ohne optionale Sperren: rev-parse HEAD und status --porcelain", async () => {
   const calls: string[][] = [];
   const io: StartInfoIo = {
     docker: fakeDocker,
     git: async (args) => {
       calls.push(args);
-      return args.includes("rev-parse") ? "0123456789abcdef0123456789abcdef01234567\n" : "";
+      return fakeGit(args);
     },
   };
   const info = await startInfo({}, "/code", io);
-  assert.deepEqual(calls, [["-C", "/code", "rev-parse", "HEAD"], ["-C", "/code", "status", "--porcelain"]]);
-  assert.equal(info.codeCommit, "0123456789abcdef0123456789abcdef01234567");
+  assert.deepEqual(calls, [
+    ["--no-optional-locks", "-C", "/code", "rev-parse", "HEAD"],
+    ["--no-optional-locks", "-C", "/code", "status", "--porcelain"],
+  ]);
+  assert.equal(info.codeCommit, SHA);
   assert.equal(info.codeDirty, false);
 });
 
 test("maxParallelPerRepo steht mit gesetztem Wert und als null, wenn er in der Config fehlt", async () => {
-  const io: StartInfoIo = { docker: fakeDocker, git: async (args) => args.includes("rev-parse") ? "0123456789abcdef0123456789abcdef01234567\n" : "" };
+  const io: StartInfoIo = { docker: fakeDocker, git: fakeGit };
   assert.equal((await startInfo({ maxParallelPerRepo: 2 }, "/code", io)).maxParallelPerRepo, 2);
   const absent = await startInfo({}, "/code", io);
   assert.equal(absent.maxParallelPerRepo, null);
   assert.ok("maxParallelPerRepo" in absent);
 });
-
-const fakeGit: StartInfoIo["git"] = async (args) => args.includes("rev-parse") ? "0123456789abcdef0123456789abcdef01234567\n" : "";
 
 test("imageId entspricht exakt der Ausgabe von docker image inspect für cfg.image, genau ein Aufruf", async () => {
   const calls: string[][] = [];
@@ -108,7 +113,7 @@ test("imageId entspricht exakt der Ausgabe von docker image inspect für cfg.ima
   assert.deepEqual(calls, [["image", "inspect", "--format", "{{.Id}}", "factory-job:latest"]]);
   assert.equal(info.imageId, IMAGE_ID);
   assert.equal(info.imageInfoError, undefined);
-  assert.equal(info.codeCommit, "0123456789abcdef0123456789abcdef01234567");
+  assert.equal(info.codeCommit, SHA);
 });
 
 test("Fehlendes Image: imageId null, imageInfoError ohne Pfade und Zugangsdaten, Code-Felder und maxParallelPerRepo bleiben", async () => {
@@ -121,7 +126,7 @@ test("Fehlendes Image: imageId null, imageInfoError ohne Pfade und Zugangsdaten,
   assert.ok("imageId" in info);
   assert.match(info.imageInfoError!, /No such image/);
   assert.doesNotMatch(info.imageInfoError!, /ghp_abc123geheim|\/root\/\.docker/);
-  assert.equal(info.codeCommit, "0123456789abcdef0123456789abcdef01234567");
+  assert.equal(info.codeCommit, SHA);
   assert.equal(info.codeDirty, false);
   assert.equal(info.codeInfoError, undefined);
   assert.equal(info.maxParallelPerRepo, 3);
@@ -133,4 +138,25 @@ test("git scheitert, Docker nicht: imageId kommt trotzdem", async () => {
   assert.equal(info.codeCommit, null);
   assert.equal(info.imageId, IMAGE_ID);
   assert.equal(info.imageInfoError, undefined);
+});
+
+test("Unverfolgte neue Datei ergibt codeDirty true", async () => {
+  const { dir } = checkout();
+  writeFileSync(join(dir, "neu.txt"), "neu\n");
+  const info = await startInfo({}, dir, { git: realGit, docker: fakeDocker });
+  assert.equal(info.codeDirty, true);
+});
+
+test("Fehlergrund schwärzt Zugangsdaten nach den gemeinsamen Mustern (Schlüssel=Wert, Bearer-JWT)", async () => {
+  const failWith = (message: string): StartInfoIo => ({
+    git: fakeGit,
+    docker: async () => { throw new Error(message); },
+  });
+  const keyed = await startInfo({ image: "x" }, "/code", failWith("Fehler beim Abruf: token=abc123secret abgelehnt"));
+  assert.match(keyed.imageInfoError!, /Fehler beim Abruf/);
+  assert.doesNotMatch(keyed.imageInfoError!, /abc123secret/);
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcDEF123ghi";
+  const bearer = await startInfo({ image: "x" }, "/code", failWith(`denied: Authorization: Bearer ${jwt}`));
+  assert.match(bearer.imageInfoError!, /denied/);
+  assert.doesNotMatch(bearer.imageInfoError!, /eyJhbGciOiJIUzI1NiJ9|abcDEF123ghi/);
 });
