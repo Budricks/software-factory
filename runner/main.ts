@@ -2018,8 +2018,12 @@ async function main() {
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
   await initBoard(cfg);
-  // Einmal beim Start: Code-Stand des eigenen Checkouts (Ordner dieser Datei, nicht das Arbeitsverzeichnis), nur lesend
-  const info = await startInfo(cfg, import.meta.dirname, { git: (args) => run(["git", ...args], { timeoutMs: 30_000 }) });
+  // Einmal beim Start: Code-Stand des eigenen Checkouts (Ordner dieser Datei, nicht das Arbeitsverzeichnis), nur lesend,
+  // und die Image-ID des Job-Images
+  const info = await startInfo(cfg, import.meta.dirname, {
+    git: (args) => run(["git", ...args], { timeoutMs: 30_000 }),
+    docker: (args) => docker(args, undefined, 30_000),
+  });
   log("runner:started", {
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",

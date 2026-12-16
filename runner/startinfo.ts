@@ -1,14 +1,14 @@
-// Startangaben des Runners für die Zeile `runner:started`: welcher Code geladen ist und welche Parallelität je Repo gilt.
-// Läuft genau einmal beim Start. git kommt von außen (im Test gegen einen Test-Checkout oder gefälscht).
-// Die Naht ist für weitere Startangaben gedacht (z. B. Image-ID über einen zusätzlichen Docker-Aufruf in `StartInfoIo`).
+// Startangaben des Runners für die Zeile `runner:started`: welcher Code geladen ist, mit welchem Job-Image die Jobs starten
+// und welche Parallelität je Repo gilt. Läuft genau einmal beim Start. git und docker kommen von außen (im Test gefälscht).
 
 /** Aufrufe, die die Startangaben brauchen. Fehler kommen als geworfener Error mit Meldung. */
 export type StartInfoIo = {
   git: (args: string[]) => Promise<string>;
+  docker: (args: string[]) => Promise<string>;
 };
 
 /** Was aus der Config in die Startangaben geht */
-export type StartInfoConfig = { maxParallelPerRepo?: number };
+export type StartInfoConfig = { image?: string; maxParallelPerRepo?: number };
 
 export type StartInfo = {
   /** Volle SHA des eigenen Checkouts, null wenn nicht lesbar */
@@ -17,6 +17,10 @@ export type StartInfo = {
   codeDirty: boolean | null;
   /** Kurzer Grund, warum codeCommit/codeDirty fehlen (ohne Pfade und Zugangsdaten) */
   codeInfoError?: string;
+  /** Image-ID von `cfg.image` laut `docker image inspect`, null wenn nicht lesbar */
+  imageId: string | null;
+  /** Kurzer Grund, warum imageId fehlt (ohne Pfade und Zugangsdaten) */
+  imageInfoError?: string;
   maxParallelPerRepo: number | null;
 };
 
@@ -32,15 +36,37 @@ export function shortReason(message: string): string {
   return s.length > 200 ? `${s.slice(0, 199)}…` : s;
 }
 
-/** Liest Commit und Änderungsstand des Checkouts `codeDir` (nur lesend, ohne Netz). Wirft nie. */
+const reason = (e: unknown) => shortReason(e instanceof Error ? e.message : String(e));
+
+type CodeInfo = Pick<StartInfo, "codeCommit" | "codeDirty" | "codeInfoError">;
+type ImageInfo = Pick<StartInfo, "imageId" | "imageInfoError">;
+
+async function codeInfo(codeDir: string, git: StartInfoIo["git"]): Promise<CodeInfo> {
+  try {
+    const head = (await git(["-C", codeDir, "rev-parse", "HEAD"])).trim();
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) throw new Error("rev-parse HEAD lieferte keine Commit-SHA");
+    const status = await git(["-C", codeDir, "status", "--porcelain"]);
+    return { codeCommit: head, codeDirty: status.trim() !== "" };
+  } catch (e) {
+    return { codeCommit: null, codeDirty: null, codeInfoError: reason(e) };
+  }
+}
+
+async function imageInfo(image: string | undefined, docker: StartInfoIo["docker"]): Promise<ImageInfo> {
+  try {
+    if (!image) throw new Error("kein Image in der Config");
+    const id = (await docker(["image", "inspect", "--format", "{{.Id}}", image])).trim();
+    if (!id) throw new Error("docker image inspect lieferte keine ID");
+    return { imageId: id };
+  } catch (e) {
+    return { imageId: null, imageInfoError: reason(e) };
+  }
+}
+
+/** Liest Commit und Änderungsstand des Checkouts `codeDir` (nur lesend, ohne Netz) und die Image-ID von `cfg.image`.
+ * Beide Teile scheitern unabhängig voneinander. Wirft nie. */
 export async function startInfo(cfg: StartInfoConfig, codeDir: string, io: StartInfoIo): Promise<StartInfo> {
   const maxParallelPerRepo = typeof cfg.maxParallelPerRepo === "number" ? cfg.maxParallelPerRepo : null;
-  try {
-    const head = (await io.git(["-C", codeDir, "rev-parse", "HEAD"])).trim();
-    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) throw new Error("rev-parse HEAD lieferte keine Commit-SHA");
-    const status = await io.git(["-C", codeDir, "status", "--porcelain"]);
-    return { codeCommit: head, codeDirty: status.trim() !== "", maxParallelPerRepo };
-  } catch (e) {
-    return { codeCommit: null, codeDirty: null, codeInfoError: shortReason(e instanceof Error ? e.message : String(e)), maxParallelPerRepo };
-  }
+  const [code, image] = await Promise.all([codeInfo(codeDir, io.git), imageInfo(cfg.image, io.docker)]);
+  return { ...code, ...image, maxParallelPerRepo };
 }

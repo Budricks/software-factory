@@ -295,4 +295,6 @@ und `maxParallel` stehen dort diese Felder (Zusammenstellung in `runner/startinf
 - `codeCommit`: die volle Commit-SHA des Checkouts, in dem der Runner-Code liegt (nicht das Arbeitsverzeichnis), gelesen nur lesend mit `git rev-parse HEAD`, ohne `git fetch` und ohne Vergleich mit `origin/main`.
 - `codeDirty`: `true`, wenn `git status --porcelain` in diesem Checkout ungespeicherte Änderungen zeigt, sonst `false`.
 - `codeInfoError`: nur vorhanden, wenn die git-Abfrage scheitert (kein git, kein Repo, fremder Besitzer); dann stehen `codeCommit` und `codeDirty` auf `null`, der Grund ist eine kurze Zeile ohne Pfade, URLs und Zugangsdaten, und der Runner startet trotzdem.
+- `imageId`: die Image-ID des Job-Images `image` aus der Config, wie sie `docker image inspect --format '{{.Id}}'` beim Start einmal liefert.
+- `imageInfoError`: nur vorhanden, wenn das Image fehlt oder die Docker-Abfrage scheitert; dann steht `imageId` auf `null`, der Grund ist eine kurze Zeile ohne Pfade und Zugangsdaten, und der Runner startet trotzdem.
 - `maxParallelPerRepo`: das beim Start geltende Projektlimit aus der Config, `null`, wenn es nicht gesetzt ist.
