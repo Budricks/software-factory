@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { DockerfileRejected, projectImage } from "./image.ts";
-import { startInfo } from "./startinfo.ts";
+import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
@@ -2030,6 +2030,9 @@ async function main() {
     containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
     ...info,
   });
+  // Nur Hinweis, keine Startsperre: Job-Image aus einem anderen Commit gebaut als der geladene Runner-Code
+  const mismatch = revisionWarning(info);
+  if (mismatch) log("runner:warning", mismatch);
   // Sofort sichtbar machen, ob Container Netz haben (gesperrt wird erst vor dem jeweiligen Job-Start)
   if (cfg.netCheck?.enabled !== false) {
     const n = await probeContainerNetwork(cfg);

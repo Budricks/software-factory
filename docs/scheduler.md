@@ -306,3 +306,11 @@ und `maxParallel` stehen dort diese Felder (Zusammenstellung in `runner/startinf
   Runner die Container-UID mit `docker run … <image> id -u` und braucht dafür das Image. Fehlt es ganz, bricht der Start
   dort ab, bevor `imageInfoError` erscheinen kann.
 - `maxParallelPerRepo`: das beim Start geltende Projektlimit aus der Config, `null`, wenn es nicht gesetzt ist.
+- `imageRevision`: das Label `org.opencontainers.image.revision` des Job-Images, also der Commit, aus dem es gebaut
+  wurde (Bau mit `--build-arg FACTORY_REVISION=$(git rev-parse HEAD)`, ohne Argument steht `unbekannt`). Gelesen in
+  derselben `docker image inspect`-Abfrage wie `imageId`; `null`, wenn das Image oder das Label nicht lesbar ist.
+
+Sind `codeCommit` und `imageRevision` beide bekannt und verschieden, folgt direkt danach eine Zeile `runner:warning` mit
+`codeCommit`, `imageRevision` und dem Satz „Job-Image stammt aus einem anderen Stand als der Runner-Code“. Der Runner
+startet trotzdem normal; die Abhilfe ist ein neuer Image-Bau aus dem geladenen Stand (z. B. `factory-rollout`). Bei
+`unbekannt`, leerem Label oder `null` gibt es keine Warnung.
