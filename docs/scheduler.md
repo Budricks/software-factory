@@ -286,3 +286,13 @@ vor einer Erhöhung prüfen.
   einzelne Läufe von Hand stoppen (`docker stop sf-…`). Der Runner wertet sie dann wie einen mit Fehler beendeten Lauf
   aus (`factory:failed`); weiter geht es wie nach jedem Fehler mit einem Kommentar am Issue, sobald wieder Platz frei
   ist. Deshalb nur im Notfall.
+
+### Startzeile `runner:started`
+
+Beim Start schreibt der Runner genau einmal (nicht in jedem Takt) die Zeile `runner:started` ins Log. Neben Login, Repos
+und `maxParallel` stehen dort diese Felder (Zusammenstellung in `runner/startinfo.ts`):
+
+- `codeCommit`: die volle Commit-SHA des Checkouts, in dem der Runner-Code liegt (nicht das Arbeitsverzeichnis), gelesen nur lesend mit `git rev-parse HEAD`, ohne `git fetch` und ohne Vergleich mit `origin/main`.
+- `codeDirty`: `true`, wenn `git status --porcelain` in diesem Checkout ungespeicherte Änderungen zeigt, sonst `false`.
+- `codeInfoError`: nur vorhanden, wenn die git-Abfrage scheitert (kein git, kein Repo, fremder Besitzer); dann stehen `codeCommit` und `codeDirty` auf `null`, der Grund ist eine kurze Zeile ohne Pfade, URLs und Zugangsdaten, und der Runner startet trotzdem.
+- `maxParallelPerRepo`: das beim Start geltende Projektlimit aus der Config, `null`, wenn es nicht gesetzt ist.
