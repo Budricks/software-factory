@@ -1,5 +1,6 @@
 // Startangaben des Runners für die Zeile `runner:started`: welcher Code geladen ist, mit welchem Job-Image die Jobs starten
-// (samt dessen Bau-Commit) und welche Parallelität je Repo gilt. Läuft genau einmal beim Start. git und docker kommen von außen (im Test gefälscht).
+// (samt dessen Bau-Commit) und welche Parallelität je Repo gilt. Läuft genau einmal beim Start. git und docker kommen
+// von außen (im Test gefälscht).
 
 import { redactPatterns } from "./protocol.ts";
 

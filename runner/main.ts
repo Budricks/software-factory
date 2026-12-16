@@ -2031,8 +2031,8 @@ async function main() {
     ...info,
   });
   // Nur Hinweis, keine Startsperre: Job-Image aus einem anderen Commit gebaut als der geladene Runner-Code
-  const revWarning = revisionWarning(info);
-  if (revWarning) log("runner:warning", revWarning);
+  const mismatch = revisionWarning(info);
+  if (mismatch) log("runner:warning", mismatch);
   // Sofort sichtbar machen, ob Container Netz haben (gesperrt wird erst vor dem jeweiligen Job-Start)
   if (cfg.netCheck?.enabled !== false) {
     const n = await probeContainerNetwork(cfg);
