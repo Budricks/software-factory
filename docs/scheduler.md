@@ -295,7 +295,8 @@ und `maxParallel` stehen dort diese Felder (Zusammenstellung in `runner/startinf
 - `codeCommit`: die volle Commit-SHA des Checkouts, in dem der Runner-Code liegt (nicht das Arbeitsverzeichnis),
   gelesen nur lesend mit `git --no-optional-locks rev-parse HEAD`, ohne `git fetch` und ohne Vergleich mit `origin/main`.
 - `codeDirty`: `true`, wenn `git --no-optional-locks status --porcelain` in diesem Checkout Änderungen zeigt, sonst
-  `false`. Auch unverfolgte neue Dateien zählen als Änderung.
+  `false`. Auch unverfolgte neue Dateien zählen als Änderung. Ausgenommen sind nur die Betriebsordner des Runners
+  `.local/`, `config/` und `data/` an der Repo-Wurzel (in `.gitignore`), alles andere Unverfolgte zählt weiter.
 - `codeInfoError`: nur vorhanden, wenn die git-Abfrage scheitert (kein git, kein Repo, fremder Besitzer); dann stehen
   `codeCommit` und `codeDirty` auf `null`, der Grund ist eine kurze Zeile ohne Pfade, URLs und Zugangsdaten (gemeinsame
   Schwärzungsmuster aus `runner/protocol.ts`), und der Runner startet trotzdem.
