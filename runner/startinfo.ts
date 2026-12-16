@@ -1,5 +1,5 @@
 // Startangaben des Runners für die Zeile `runner:started`: welcher Code geladen ist, mit welchem Job-Image die Jobs starten
-// und welche Parallelität je Repo gilt. Läuft genau einmal beim Start. git und docker kommen von außen (im Test gefälscht).
+// (samt dessen Bau-Commit) und welche Parallelität je Repo gilt. Läuft genau einmal beim Start. git und docker kommen von außen (im Test gefälscht).
 
 import { redactPatterns } from "./protocol.ts";
 
@@ -23,6 +23,9 @@ export type StartInfo = {
   imageId: string | null;
   /** Kurzer Grund, warum imageId fehlt (ohne Pfade und Zugangsdaten) */
   imageInfoError?: string;
+  /** Label `org.opencontainers.image.revision` von `cfg.image` (Bau-Commit, `unbekannt` ohne Build-Argument),
+   * null wenn das Image oder das Label nicht lesbar ist */
+  imageRevision: string | null;
   maxParallelPerRepo: number | null;
 };
 
@@ -43,7 +46,12 @@ function shortReason(message: string): string {
 const reason = (e: unknown) => shortReason(e instanceof Error ? e.message : String(e));
 
 type CodeInfo = Pick<StartInfo, "codeCommit" | "codeDirty" | "codeInfoError">;
-type ImageInfo = Pick<StartInfo, "imageId" | "imageInfoError">;
+type ImageInfo = Pick<StartInfo, "imageId" | "imageInfoError" | "imageRevision">;
+
+const REVISION_LABEL = "org.opencontainers.image.revision";
+/** Eine Abfrage für ID und Label; ID und Commit-SHA enthalten kein Leerzeichen, der Rest der Zeile ist das Label.
+ * `with` hält die Abfrage auch bei einem Image ganz ohne Labels fehlerfrei (dann bleibt die ID lesbar). */
+const IMAGE_FORMAT = `{{.Id}} {{with .Config.Labels}}{{index . "${REVISION_LABEL}"}}{{end}}`;
 
 /** Streng lesend: `status` frischt sonst nebenbei den Index auf und nimmt dafür die Index-Sperre */
 const GIT_READ = ["--no-optional-locks", "-C"];
@@ -62,15 +70,31 @@ async function codeInfo(codeDir: string, git: StartInfoIo["git"]): Promise<CodeI
 async function imageInfo(image: string | undefined, docker: StartInfoIo["docker"]): Promise<ImageInfo> {
   try {
     if (!image) throw new Error("kein Image in der Config");
-    const id = (await docker(["image", "inspect", "--format", "{{.Id}}", image])).trim();
+    const out = (await docker(["image", "inspect", "--format", IMAGE_FORMAT, image])).trim();
+    const space = out.search(/\s/);
+    const id = space < 0 ? out : out.slice(0, space);
     if (!id) throw new Error("docker image inspect lieferte keine ID");
-    return { imageId: id };
+    // Fehlendes Label: docker schreibt nichts oder `<no value>`
+    const label = space < 0 ? "" : out.slice(space).trim();
+    return { imageId: id, imageRevision: label && label !== "<no value>" ? label : null };
   } catch (e) {
-    return { imageId: null, imageInfoError: reason(e) };
+    return { imageId: null, imageRevision: null, imageInfoError: reason(e) };
   }
 }
 
-/** Liest Commit und Änderungsstand des Checkouts `codeDir` (nur lesend, ohne Netz) und die Image-ID von `cfg.image`.
+/** Wert, der keinen Stand nennt: Image ohne Build-Argument, fehlendes Label oder nicht lesbar */
+const unknownRevision = (v: string | null) => v === null || v === "" || v === "unbekannt" || v === "<no value>";
+
+/** Inhalt der Zeile `runner:warning`, wenn Job-Image und Runner-Code aus verschiedenen bekannten Ständen stammen, sonst
+ * null. Nur Hinweis: Der Start läuft in jedem Fall weiter. */
+export function revisionWarning(info: Pick<StartInfo, "codeCommit" | "imageRevision">):
+  { warning: string; codeCommit: string; imageRevision: string } | null {
+  const { codeCommit, imageRevision } = info;
+  if (unknownRevision(codeCommit) || unknownRevision(imageRevision) || codeCommit === imageRevision) return null;
+  return { warning: "Job-Image stammt aus einem anderen Stand als der Runner-Code", codeCommit: codeCommit!, imageRevision: imageRevision! };
+}
+
+/** Liest Commit und Änderungsstand des Checkouts `codeDir` (nur lesend, ohne Netz) sowie Image-ID und Revisions-Label von `cfg.image`.
  * Beide Teile scheitern unabhängig voneinander. Wirft nie. */
 export async function startInfo(cfg: StartInfoConfig, codeDir: string, io: StartInfoIo): Promise<StartInfo> {
   const maxParallelPerRepo = typeof cfg.maxParallelPerRepo === "number" ? cfg.maxParallelPerRepo : null;

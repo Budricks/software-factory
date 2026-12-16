@@ -7,7 +7,7 @@ import { execFileSync, execFile } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startInfo, type StartInfoIo } from "./startinfo.ts";
+import { revisionWarning, startInfo, type StartInfoIo } from "./startinfo.ts";
 
 /** Echtes git (nur für den frisch angelegten Test-Checkout) */
 const realGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
@@ -17,6 +17,9 @@ const realGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
 /** Docker-Attrappe: liefert eine feste Image-ID */
 const IMAGE_ID = "sha256:4f1c2a7e9b3d5c6e8f0a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f506";
 const fakeDocker: StartInfoIo["docker"] = async () => `${IMAGE_ID}\n`;
+
+/** Format der einen docker-Abfrage: Image-ID und Revisions-Label, durch Leerzeichen getrennt */
+const IMAGE_FORMAT = '{{.Id}} {{with .Config.Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}';
 
 /** git-Attrappe: sauberer Checkout auf Commit SHA */
 const SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -110,7 +113,7 @@ test("imageId entspricht exakt der Ausgabe von docker image inspect für cfg.ima
   const calls: string[][] = [];
   const io: StartInfoIo = { git: fakeGit, docker: async (args) => { calls.push(args); return `${IMAGE_ID}\n`; } };
   const info = await startInfo({ image: "factory-job:latest", maxParallelPerRepo: 2 }, "/code", io);
-  assert.deepEqual(calls, [["image", "inspect", "--format", "{{.Id}}", "factory-job:latest"]]);
+  assert.deepEqual(calls, [["image", "inspect", "--format", IMAGE_FORMAT, "factory-job:latest"]]);
   assert.equal(info.imageId, IMAGE_ID);
   assert.equal(info.imageInfoError, undefined);
   assert.equal(info.codeCommit, SHA);
@@ -159,4 +162,59 @@ test("Fehlergrund schwärzt Zugangsdaten nach den gemeinsamen Mustern (Schlüsse
   const bearer = await startInfo({ image: "x" }, "/code", failWith(`denied: Authorization: Bearer ${jwt}`));
   assert.match(bearer.imageInfoError!, /denied/);
   assert.doesNotMatch(bearer.imageInfoError!, /eyJhbGciOiJIUzI1NiJ9|abcDEF123ghi/);
+});
+
+// --- imageRevision und runner:warning (#120) ---
+
+const OTHER = "fedcba9876543210fedcba9876543210fedcba98";
+/** Docker-Attrappe mit Revisions-Label `label` (wie docker es nach dem Format ausgibt) */
+const dockerWithLabel = (label: string): StartInfoIo["docker"] => async () => `${IMAGE_ID} ${label}\n`;
+const WARN_SATZ = "Job-Image stammt aus einem anderen Stand als der Runner-Code";
+
+test("Image-Revision gleich Code-Commit: imageRevision gesetzt, keine Warnung", async () => {
+  const info = await startInfo({ image: "factory-job:latest" }, "/code", { git: fakeGit, docker: dockerWithLabel(SHA) });
+  assert.equal(info.imageRevision, SHA);
+  assert.equal(info.imageId, IMAGE_ID);
+  assert.equal(revisionWarning(info), null);
+});
+
+test("Image-Revision verschieden vom Code-Commit: runner:warning mit beiden SHAs und dem festen Satz", async () => {
+  const info = await startInfo({ image: "factory-job:latest" }, "/code", { git: fakeGit, docker: dockerWithLabel(OTHER) });
+  assert.equal(info.imageRevision, OTHER);
+  assert.equal(info.imageId, IMAGE_ID);
+  assert.deepEqual(revisionWarning(info), { warning: WARN_SATZ, codeCommit: SHA, imageRevision: OTHER });
+});
+
+test("Image-Revision unbekannt: Feld steht, keine Warnung", async () => {
+  const info = await startInfo({ image: "factory-job:latest" }, "/code", { git: fakeGit, docker: dockerWithLabel("unbekannt") });
+  assert.equal(info.imageRevision, "unbekannt");
+  assert.equal(revisionWarning(info), null);
+});
+
+test("Label fehlt (leer oder <no value>): imageRevision null, imageId bleibt, keine Warnung", async () => {
+  for (const label of ["", "<no value>"]) {
+    const info = await startInfo({ image: "factory-job:latest" }, "/code", { git: fakeGit, docker: dockerWithLabel(label) });
+    assert.equal(info.imageRevision, null, `Label ${JSON.stringify(label)}`);
+    assert.ok("imageRevision" in info);
+    assert.equal(info.imageId, IMAGE_ID);
+    assert.equal(revisionWarning(info), null);
+  }
+});
+
+test("Image nicht lesbar oder Code-Commit null: keine Warnung, imageRevision null bzw. gesetzt", async () => {
+  const noImage = await startInfo({ image: "x" }, "/code", { git: fakeGit, docker: async () => { throw new Error("No such image: x"); } });
+  assert.equal(noImage.imageRevision, null);
+  assert.ok("imageRevision" in noImage);
+  assert.equal(revisionWarning(noImage), null);
+  const noCode = await startInfo({ image: "x" }, "/code", { git: async () => { throw new Error("fatal: not a git repository"); }, docker: dockerWithLabel(OTHER) });
+  assert.equal(noCode.codeCommit, null);
+  assert.equal(noCode.imageRevision, OTHER);
+  assert.equal(revisionWarning(noCode), null);
+});
+
+test("revisionWarning: unbekannt/leer/null auf einer Seite ergibt nie eine Warnung", () => {
+  for (const imageRevision of ["unbekannt", "", "<no value>", null]) {
+    assert.equal(revisionWarning({ codeCommit: SHA, imageRevision }), null, String(imageRevision));
+  }
+  assert.equal(revisionWarning({ codeCommit: null, imageRevision: OTHER }), null);
 });
