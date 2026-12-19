@@ -6,10 +6,9 @@
 // Hier stehen nur reine Entscheidungen und Texte, damit sie ohne GitHub und Docker testbar sind.
 
 import type { ErrorKind } from "./provider.ts";
-import { hasCommandLine } from "./command.ts";
+import { hasCommandLine, RESUME_COMMAND } from "./command.ts";
 
 export const PAUSED_STAGE = "paused";
-export const RESUME_COMMAND = "factory-resume";
 
 type Phase = "check" | "build" | "accept";
 type Comment = { author: { login: string } | null; body: string; createdAt: string };

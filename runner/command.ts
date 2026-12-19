@@ -3,6 +3,9 @@
 // (runner/pause.ts), `factory-change` startet im Review einen Änderungswunsch, `factory-retry` nach einem
 // Fehlschlag einen erneuten Versuch. Rückfragen und Ablehnungen beantwortet man weiter mit normalem Text.
 
+/** Fortsetzung eines pausierten Auftrags (Status `paused`, runner/pause.ts). */
+export const RESUME_COMMAND = "factory-resume";
+
 /** Änderungswunsch zum offenen PR im Status `review`. */
 export const CHANGE_COMMAND = "factory-change";
 

@@ -1277,12 +1277,13 @@ test("Fortsetzung bereits protokolliert, Start aber gescheitert: nächster Durch
 const reviewMarker = () => c("alex", "<!-- software-factory:review:accept -->\nfertig");
 const inReview = (...later: any[]) => withIssue("review", [reviewMarker(), ...later]);
 const ignoredComments = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "kommentar-ohne-befehl");
+const noStatusChange = (r: { calls: Call[] }) => !r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit");
 
 test("Review: berechtigter Kommentar ohne `factory-change` startet keinen Lauf und wird einmal je Kommentar protokolliert", async () => {
   const i = inReview(human("Danke, sieht gut aus"));
   const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
   assert.equal(jobStarts(r.calls).length, 0);
-  assert.ok(!r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit"), "Status bleibt review");
+  assert.ok(noStatusChange(r), "Status bleibt review");
   assert.equal(factoryComments(r.calls).length, 0);
   const logged = ignoredComments(r.logs);
   assert.equal(logged.length, 1);
@@ -1308,11 +1309,29 @@ test("Review: eigene Zeile `factory-change` (Leerraum erlaubt) startet den Bau i
   assert.equal(ignoredComments(r.logs).length, 0);
 });
 
+test("Review: `factory-change` ohne offenen PR startet nichts und wird einmal je Kommentar als befehl-ohne-pr protokolliert", async () => {
+  const noOpenPr = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list" ? { out: "[]" } : undefined;
+  const withoutPr = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "befehl-ohne-pr");
+  const i = inReview(human("Bitte die Farbe ändern.\nfactory-change"));
+  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.ok(noStatusChange(r), "Status bleibt review");
+  assert.equal(factoryComments(r.calls).length, 0);
+  assert.equal(ignoredComments(r.logs).length, 0);
+  const logged = withoutPr(r.logs);
+  assert.equal(logged.length, 1);
+  assert.deepEqual([logged[0].repo, logged[0].issue, logged[0].by], ["a/b", 7, "chefin"]);
+  assert.ok(logged[0].at);
+  const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
+  assert.equal(jobStarts(again.calls).length, 0);
+  assert.equal(withoutPr(again.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+});
+
 test("Review: `factory-change` im Fließtext, `factory-retry` oder die Zeile einer nicht berechtigten Person starten nichts", async () => {
   for (const later of [human("Bitte factory-change ausführen"), human("factory-retry"), c("fremd", "factory-change")]) {
     const r = await tickIssue(inReview(later), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
     assert.equal(jobStarts(r.calls).length, 0, later.body);
-    assert.ok(!r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit"), later.body);
+    assert.ok(noStatusChange(r), later.body);
     assert.equal(ignoredComments(r.logs).length, later.author.login === "fremd" ? 0 : 1, later.body);
   }
 });
@@ -1331,7 +1350,6 @@ test("Rückfrage und Ablehnung: normaler Text startet wie bisher einen Lauf im M
 
 const failedMarker = () => c("alex", "<!-- software-factory:failed:check -->\nkaputt");
 const inFailed = (...later: any[]) => withIssue("failed", [failedMarker(), ...later]);
-const noStatusChange = (r: { calls: Call[] }) => !r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit");
 
 test("Fehlschlag: berechtigter Kommentar ohne `factory-retry` startet keinen Lauf und wird einmal je Kommentar protokolliert", async () => {
   const i = inFailed(human("Bitte nochmal"));

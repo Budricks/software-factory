@@ -57,10 +57,9 @@ gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
 MARK="<!-- software-factory:$STATUS:$PHASE -->"
 [ "$STAGE" = "rework" ] && MARK="<!-- software-factory:rework:$PHASE -->"
 comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
-# Ohne eigene Zeile factory-change löst ein Kommentar im Review nichts aus (runner/command.ts, #131)
-change_line() { echo; echo '```'; echo "factory-change"; echo '```'; }
-# Ebenso in failed: nur die eigene Zeile factory-retry startet einen neuen Versuch (#142)
-retry_line() { echo; echo '```'; echo "factory-retry"; echo '```'; }
+# Befehlszeile als eigener Codeblock (runner/command.ts, #131): im Review löst nur factory-change einen
+# Änderungswunsch aus, in failed nur factory-retry einen neuen Versuch (#142)
+command_line() { echo; echo '```'; echo "$1"; echo '```'; }
 
 case "$STAGE" in
   approved)
@@ -79,7 +78,7 @@ case "$STAGE" in
     { echo "$MARK"; echo "### 👀 Abnahme bestanden, bereit zum Review: $PR_URL"; echo; echo "$SUMMARY";
       [ -n "$REPORT" ] && { echo; echo "$REPORT"; }
       echo; echo "_Review und Merge machst du. Für einen Änderungswunsch schreib ihn hier ins Issue, mit dieser eigenen Zeile im Kommentar:_"
-      change_line; } | comment
+      command_line factory-change; } | comment
     if [ -n "$REPORT" ]; then
       PR_NR="${PR_URL##*/}"
       { echo "<!-- software-factory:acceptance -->"; echo "### ✅ Unabhängige Abnahme"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true
@@ -88,7 +87,7 @@ case "$STAGE" in
     REPORT=$(cat "$BODY_FILE")
     { echo "$MARK"; echo "### ⚠️ Abnahme nicht bestanden, du entscheidest: $PR_URL"; echo; echo "$SUMMARY"; echo; echo "$REPORT"; echo;
       echo "_Die Factory hat die Befunde nach mehreren Runden nicht beheben können. Prüf den PR selbst: PR schließen oder einen Änderungswunsch hier ins Issue schreiben, mit dieser eigenen Zeile im Kommentar:_"
-      change_line; } | comment
+      command_line factory-change; } | comment
     PR_NR="${PR_URL##*/}"
     { echo "<!-- software-factory:acceptance -->"; echo "### ⚠️ Unabhängige Abnahme: nicht bestanden"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true ;;
   rework)
@@ -96,7 +95,7 @@ case "$STAGE" in
   failed)
     { echo "$MARK"; echo "### ⚠️ Die Factory kommt nicht weiter"; echo; echo "$SUMMARY"; echo;
       echo "_Für einen neuen Versuch schreib einen Kommentar mit einem Hinweis und dieser eigenen Zeile:_"
-      retry_line; } | comment ;;
+      command_line factory-retry; } | comment ;;
 esac
 
 jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" \

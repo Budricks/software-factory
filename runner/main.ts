@@ -1658,16 +1658,26 @@ export function lostPhase(status: string | undefined, issue: Issue): Phase {
 const commentKey = (c: Comment) => `${c.author?.login ?? ""}@${c.createdAt}`;
 
 /**
- * Kein stilles Verwerfen (#131): Kommentare, die ohne die nötige Befehlszeile nichts auslösen, kommen als
- * `kommentar-ohne-befehl` ins runner.log, je Kommentar nur einmal (gemerkt im Issue-Zustand, nicht bei jedem Durchlauf).
+ * Kein stilles Verwerfen (#131): Kommentare, die nichts auslösen, kommen als `event` ins runner.log, je Kommentar
+ * nur einmal (gemerkt im Issue-Zustand, nicht bei jedem Durchlauf).
  */
-function logCommentsWithoutCommand(cfg: Config, repo: string, n: number, status: string, comments: Comment[]) {
+function logCommentsOnce(cfg: Config, repo: string, n: number, event: string, fields: Record<string, unknown>, comments: Comment[]) {
   const s = getState(cfg, repo, n);
   const seen = new Set(s.ignoredComments ?? []);
   const fresh = comments.filter((c) => !seen.has(commentKey(c)));
   if (!fresh.length) return;
-  for (const c of fresh) log("kommentar-ohne-befehl", { repo, issue: n, status, by: c.author?.login ?? null, at: c.createdAt });
+  for (const c of fresh) log(event, { repo, issue: n, ...fields, by: c.author?.login ?? null, at: c.createdAt });
   setState(cfg, repo, n, { ...s, ignoredComments: [...seen, ...fresh.map(commentKey)] });
+}
+
+/**
+ * Enthält ein Kommentar die Befehlszeile `command` (runner/command.ts)? Wenn nicht, kommen die Kommentare als
+ * `kommentar-ohne-befehl` ins runner.log (je Kommentar einmal).
+ */
+function commandGiven(cfg: Config, repo: string, n: number, status: string, humanSince: Comment[], command: string): boolean {
+  if (humanSince.some((c) => hasCommandLine(c.body, command))) return true;
+  logCommentsOnce(cfg, repo, n, "kommentar-ohne-befehl", { status }, humanSince);
+  return false;
 }
 
 /** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
@@ -1753,7 +1763,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     let lost = false;
     let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
-    const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
+    const humanSince = humanCommentsSinceFactory(cfg, issue);
+    const answered = humanSince.length > 0;
     if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
@@ -1772,22 +1783,20 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (answered && current === "failed") {
       // Nur eine eigene Zeile `factory-retry` einer berechtigten Person startet einen neuen Versuch (runner/command.ts)
-      const since = humanCommentsSinceFactory(cfg, issue);
-      if (since.some((c) => hasCommandLine(c.body, RETRY_COMMAND))) { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
-      else logCommentsWithoutCommand(cfg, repo, issue.number, current, since);
+      if (commandGiven(cfg, repo, issue.number, current, humanSince, RETRY_COMMAND)) { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
     }
     else if (current === "paused") {
       // Nur ein ausdrückliches `factory-resume` einer berechtigten Person setzt fort (runner/pause.ts)
-      const d = decidePaused(humanCommentsSinceFactory(cfg, issue), marker);
+      const d = decidePaused(humanSince, marker);
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
     else if (answered && current === "review") {
       // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
-      const since = humanCommentsSinceFactory(cfg, issue);
-      if (since.some((c) => hasCommandLine(c.body, CHANGE_COMMAND))) {
+      if (commandGiven(cfg, repo, issue.number, current, humanSince, CHANGE_COMMAND)) {
         prUrl = (await findPr(repo, issue.number, "open"))?.url;
         if (prUrl) { phase = "build"; mode = "change-request"; }
-      } else logCommentsWithoutCommand(cfg, repo, issue.number, current, since);
+        else logCommentsOnce(cfg, repo, issue.number, "befehl-ohne-pr", {}, humanSince.filter((c) => hasCommandLine(c.body, CHANGE_COMMAND)));
+      }
     }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};
