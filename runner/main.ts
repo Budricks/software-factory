@@ -182,7 +182,8 @@ const MIN_CONTAINER_CPUS = 0.01;
 /**
  * CPU-Grenze je Job-Container aus der Config (#134). Nicht gesetzt: keine Grenze, keine Warnung.
  * Alles außer einer Zahl von 0.01 bis zur CPU-Zahl des Docker-Hosts wird nie als Grenze verwendet,
- * sondern als Warnung gemeldet (Grenze aus). Ist die CPU-Zahl des Hosts unbekannt, gilt nur die Untergrenze.
+ * sondern als Warnung gemeldet (Grenze aus). Ist die CPU-Zahl des Hosts unbekannt, ist der Bereich nicht
+ * prüfbar: Grenze ebenfalls aus, damit ein zu großer Wert nicht jeden Start scheitern lässt (#130).
  */
 export function cpuLimit(cfg: Config, hostCpus: number | null = HOST_CPUS): { cpus: number | null; warning: string | null } {
   const v: unknown = cfg.containerCpus;
@@ -190,9 +191,11 @@ export function cpuLimit(cfg: Config, hostCpus: number | null = HOST_CPUS): { cp
   if (!isPositiveNumber(v)) {
     return { cpus: null, warning: "`containerCpus` ist keine positive Zahl und wird ignoriert: Die Job-Container haben keine CPU-Grenze." };
   }
-  if (v < MIN_CONTAINER_CPUS || (hostCpus !== null && v > hostCpus)) {
-    const range = hostCpus === null ? `mindestens ${MIN_CONTAINER_CPUS}` : `von ${MIN_CONTAINER_CPUS} bis ${hostCpus} (der Docker-Host hat ${hostCpus} CPUs)`;
-    return { cpus: null, warning: `\`containerCpus\` = ${v} liegt außerhalb des Bereichs, den Docker annimmt (${range}), und wird ignoriert: Die Job-Container haben keine CPU-Grenze.` };
+  if (hostCpus === null) {
+    return { cpus: null, warning: "`containerCpus` wird ignoriert, weil die CPU-Zahl des Docker-Hosts unbekannt ist (docker info): Die Job-Container haben keine CPU-Grenze." };
+  }
+  if (v < MIN_CONTAINER_CPUS || v > hostCpus) {
+    return { cpus: null, warning: `\`containerCpus\` = ${v} liegt außerhalb des Bereichs, den Docker annimmt (von ${MIN_CONTAINER_CPUS} bis ${hostCpus}, der Docker-Host hat ${hostCpus} CPUs), und wird ignoriert: Die Job-Container haben keine CPU-Grenze.` };
   }
   return { cpus: v, warning: null };
 }
@@ -2050,6 +2053,9 @@ async function showWaitReasons(cfg: Config, waiting: { candidate: StartCandidate
 
 async function main() {
   const once = process.argv.includes("--once");
+  // Obergrenze für containerCpus (#130), vor dem ersten Laden der Config; unbekannt: Grenze aus
+  setHostCpus(await hostCpusFrom((args) => docker(args, undefined, 30_000)));
+  if (HOST_CPUS === null) log("runner:warning", { warning: "CPU-Zahl des Docker-Hosts unbekannt (docker info): `containerCpus` wird nicht verwendet." });
   let cfg = loadConfig();
   const accessError = getProvider("claude").checkAccess(process.env);
   if (accessError && !accessCascade(cfg)) {
@@ -2060,9 +2066,6 @@ async function main() {
     log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
   }
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
-  // Obergrenze für containerCpus (#130); unbekannt: nur die Untergrenze wird geprüft
-  setHostCpus(await hostCpusFrom((args) => docker(args, undefined, 30_000)));
-  if (HOST_CPUS === null) log("runner:warning", { warning: "CPU-Zahl des Docker-Hosts unbekannt (docker info): `containerCpus` wird nur nach unten geprüft." });
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
   await initBoard(cfg);
   // Einmal beim Start: Code-Stand des eigenen Checkouts (Ordner dieser Datei, nicht das Arbeitsverzeichnis), nur lesend,

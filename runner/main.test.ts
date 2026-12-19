@@ -4392,7 +4392,8 @@ test("#107 draftRequired: Plural-Überschrift „Ziele“ zählt als Ziel-Abschn
 
 import { cpuLimit, hostCpusFrom, setHostCpus } from "./main.ts";
 
-test("#134 gesetzt: docker run bekommt --cpus und FACTORY_CPUS mit demselben Wert, kein --cpuset-cpus", () => {
+test("#134 gesetzt: docker run bekommt --cpus und FACTORY_CPUS mit demselben Wert, kein --cpuset-cpus", (t) => {
+  setHostCpus(8); t.after(() => setHostCpus(null));
   for (const [value, text] of [[2, "2"], [1.5, "1.5"]] as const) {
     const args = runArgsWith({ containerCpus: value });
     const i = args.indexOf("--cpus");
@@ -4442,9 +4443,13 @@ test("#130 Wertebereich: unter 0.01 oder über der CPU-Zahl des Docker-Hosts →
     assert.match(cpuLimit(cfg({ containerCpus: 64 })).warning ?? "", /8 CPUs/, "Warnung nennt die CPU-Zahl des Hosts");
     for (const ok of [0.01, 1, 8]) assert.deepEqual(cpuLimit(cfg({ containerCpus: ok })), { cpus: ok, warning: null }, String(ok));
   } finally { setHostCpus(null); }
-  // CPU-Zahl des Hosts unbekannt: nur die Untergrenze greift
-  assert.equal(cpuLimit(cfg({ containerCpus: 0.001 })).cpus, null);
-  assert.equal(cpuLimit(cfg({ containerCpus: 64 })).cpus, 64);
+  // CPU-Zahl des Hosts unbekannt: Bereich nicht prüfbar → Grenze aus mit Warnung (kein endloses job:start-failed)
+  for (const v of [0.001, 1, 64]) {
+    const r = cpuLimit(cfg({ containerCpus: v }));
+    assert.equal(r.cpus, null, String(v));
+    assert.match(r.warning ?? "", /docker info/, String(v));
+  }
+  assert.deepEqual(cpuLimit(cfg()), { cpus: null, warning: null }, "nicht gesetzt: auch ohne Host-Zahl keine Warnung");
 });
 
 test("#130 loadConfig meldet containerCpus über der Host-CPU-Zahl als config:warning", () => {
@@ -4466,7 +4471,8 @@ test("#130 hostCpusFrom liest NCPU aus docker info, sonst unbekannt", async () =
   assert.equal(await hostCpusFrom(async () => { throw new Error("kein docker"); }), null);
 });
 
-test("#134 Improve-Lauf nutzt dieselbe CPU-Grenze", async () => {
+test("#134 Improve-Lauf nutzt dieselbe CPU-Grenze", async (t) => {
+  setHostCpus(8); t.after(() => setHostCpus(null));
   const dataDir = tmp();
   writeFileSync(join(dataDir, "improve-requested"), "");
   await tickRepos({ "a/b": [] }, [], { maxParallel: 2, factoryRepo: "x/factory", dataDir, containerCpus: 3 });

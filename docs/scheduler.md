@@ -286,7 +286,8 @@ Das optionale Feld `containerCpus` begrenzt jeden Agent- und Improve-Container (
   als Grenze verwendet; der Runner meldet ihn beim Laden der Config im Log (`config:warning`), die Container laufen dann
   ohne Grenze. Docker selbst lehnt `--cpus` außerhalb dieses Bereichs ab; ohne die Prüfung scheiterte jeder Job- und
   Improve-Start mit `job:start-failed`. Die CPU-Zahl liest der Runner einmal beim Start mit
-  `docker info --format '{{.NCPU}}'`. Ist sie nicht lesbar (`runner:warning`), prüft er nur die Untergrenze.
+  `docker info --format '{{.NCPU}}'`. Ist sie nicht lesbar (`runner:warning`), ist der Bereich nicht prüfbar und
+  die Grenze bleibt ebenfalls aus (`config:warning`).
 - **Empfehlung:** **aus** (nicht gesetzt), bis ein Nachweislauf am Host zeigt, dass die Grenze hilft (siehe unten).
   Danach `1`, solange ein Repo `fileParallelism: false` hat (z. B. entscheidungs-eingang); größere Werte bringen
   solchen Repos keine Vitest-Worker, weil `factory-verify` die Worker-Zahl nie erhöht. `--cpus` ist eine Zeitquote:
