@@ -4441,7 +4441,16 @@ test("#130 Wertebereich: unter 0.01 oder über der CPU-Zahl des Docker-Hosts →
       assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), `${bad}: ${args.join(" ")}`);
     }
     assert.match(cpuLimit(cfg({ containerCpus: 64 })).warning ?? "", /8 CPUs/, "Warnung nennt die CPU-Zahl des Hosts");
-    for (const ok of [0.01, 1, 8]) assert.deepEqual(cpuLimit(cfg({ containerCpus: ok })), { cpus: ok, warning: null }, String(ok));
+    // Docker lehnt mehr als 9 Nachkommastellen ab („value is too precise“), z. B. aus Kerne ÷ maxParallel (8/3)
+    for (const tooPrecise of [2.6666666666666665, 1.0000000001]) {
+      const r = cpuLimit(cfg({ containerCpus: tooPrecise }));
+      assert.equal(r.cpus, null, String(tooPrecise));
+      assert.match(r.warning ?? "", /containerCpus/, String(tooPrecise));
+      assert.match(r.warning ?? "", /9 Nachkommastellen/, String(tooPrecise));
+      const args = runArgsWith({ containerCpus: tooPrecise });
+      assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), `${tooPrecise}: ${args.join(" ")}`);
+    }
+    for (const ok of [0.01, 1, 8, 2.5, 1.123456789]) assert.deepEqual(cpuLimit(cfg({ containerCpus: ok })), { cpus: ok, warning: null }, String(ok));
   } finally { setHostCpus(null); }
   // CPU-Zahl des Hosts unbekannt: Bereich nicht prüfbar → Grenze aus mit Warnung (kein endloses job:start-failed)
   for (const v of [0.001, 1, 64]) {

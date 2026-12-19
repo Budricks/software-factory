@@ -277,14 +277,15 @@ Das optionale Feld `containerCpus` begrenzt jeden Agent- und Improve-Container (
 { "containerCpus": 1 }
 ```
 
-- **Gesetzt** (Zahl von `0.01` bis zur CPU-Zahl des Docker-Hosts, Kommazahl erlaubt wie bei `docker run --cpus`): Der Runner startet den Container mit
+- **Gesetzt** (Zahl von `0.01` bis zur CPU-Zahl des Docker-Hosts, Kommazahl mit höchstens 9 Nachkommastellen wie bei `docker run --cpus`): Der Runner startet den Container mit
   `--cpus <wert>` und gibt ihm den Wert als Umgebungsvariable `FACTORY_CPUS=<wert>` mit. `factory-verify` leitet
   daraus die Zahl der Test-Worker ab, statt sie aus cgroup-Dateien zu raten (siehe „Worker-Grenze in factory-verify“).
 - **Nicht gesetzt:** keine CPU-Grenze und keine Variable, `docker run` wie bisher. Die Factory setzt keine Vorgabe,
   das entscheidet der Betreiber.
-- **Ungültig** (0, negativ, keine Zahl, unter `0.01` oder über der CPU-Zahl des Docker-Hosts bzw. der VM): wird nie
-  als Grenze verwendet; der Runner meldet ihn beim Laden der Config im Log (`config:warning`), die Container laufen dann
-  ohne Grenze. Docker selbst lehnt `--cpus` außerhalb dieses Bereichs ab; ohne die Prüfung scheiterte jeder Job- und
+- **Ungültig** (0, negativ, keine Zahl, unter `0.01`, über der CPU-Zahl des Docker-Hosts bzw. der VM oder mehr als
+  9 Nachkommastellen wie `2.6666666666666665` aus `8/3`): wird nie als Grenze verwendet; der Runner meldet ihn beim
+  Laden der Config im Log (`config:warning`), die Container laufen dann ohne Grenze. Docker selbst lehnt `--cpus`
+  außerhalb dieses Bereichs und mit mehr als 9 Nachkommastellen ab („value is too precise“); ohne die Prüfung scheiterte jeder Job- und
   Improve-Start mit `job:start-failed`. Die CPU-Zahl liest der Runner einmal beim Start mit
   `docker info --format '{{.NCPU}}'`. Ist sie nicht lesbar (`runner:warning`), ist der Bereich nicht prüfbar und
   die Grenze bleibt ebenfalls aus (`config:warning`).

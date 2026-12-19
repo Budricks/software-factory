@@ -342,7 +342,10 @@ Voraussetzung: Der Host darf mindestens 6 Plätze fahren (`maxParallel ≥ 6`, B
 (`runner:started` nennt die `imageRevision`). Kommandos für den Docker-Host der Factory; auf dem Mac Studio vor jedes
 `docker` `--host "unix://$HOME/.colima/factory/docker.sock"` setzen (wie im [Belastungsbericht](belastungsbericht.md)).
 
-1. **CPU-Grenze setzen** (Profil 8 Plätze auf 8 Kernen → `1`; allgemein Kerne ÷ `maxParallel`, mindestens 1):
+1. **CPU-Grenze setzen:** `containerCpus` ist bis zu diesem Nachweislauf **aus**. Für den Lauf und danach gilt `1`,
+   solange ein Repo `fileParallelism: false` hat (z. B. entscheidungs-eingang); kein errechneter Wert wie Kerne ÷
+   `maxParallel` (`8/3` ergibt `2.6666666666666665`, das Docker mit „value is too precise“ ablehnt; der Runner
+   ignoriert solche Werte mit `config:warning`):
 
    ```bash
    CFG=/etc/software-factory/config.json

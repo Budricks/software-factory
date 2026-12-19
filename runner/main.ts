@@ -42,8 +42,9 @@ export type Config = {
   dataDir: string;
   containerMemory: string;
   /**
-   * CPU-Grenze je Job-Container (#134), wie `docker run --cpus` (Kommazahl erlaubt). Gesetzt: Agent- und Improve-Läufe bekommen
-   * `--cpus <wert>` und die Umgebungsvariable `FACTORY_CPUS=<wert>`. Nicht gesetzt: keine Grenze (bisheriges Verhalten).
+   * CPU-Grenze je Job-Container (#134), wie `docker run --cpus` (0.01 bis CPU-Zahl des Docker-Hosts, höchstens
+   * 9 Nachkommastellen). Gesetzt: Agent- und Improve-Läufe bekommen `--cpus <wert>` und die Umgebungsvariable
+   * `FACTORY_CPUS=<wert>`. Nicht gesetzt: keine Grenze (bisheriges Verhalten).
    * Ungültige Werte werden nie verwendet, sondern beim Laden gemeldet. Beschreibung: docs/scheduler.md, „CPU-Grenze je Container“.
    */
   containerCpus?: number;
@@ -176,20 +177,28 @@ export async function hostCpusFrom(dockerFn: (args: string[]) => Promise<string>
   } catch { return null; }
 }
 
-// Docker nimmt --cpus nur zwischen 0.01 und der CPU-Zahl des Hosts an, sonst scheitert jeder Start (#130)
+// Docker nimmt --cpus nur zwischen 0.01 und der CPU-Zahl des Hosts an und mit höchstens 9 Nachkommastellen
+// („value is too precise“), sonst scheitert jeder Start (#130)
 const MIN_CONTAINER_CPUS = 0.01;
+const MAX_CPUS_DECIMALS = 9;
+
+/** Nachkommastellen, wie der Wert an `docker run --cpus` geht (`String(v)`). */
+const decimalPlaces = (v: number) => (String(v).split(".")[1] ?? "").length;
 
 /**
  * CPU-Grenze je Job-Container aus der Config (#134). Nicht gesetzt: keine Grenze, keine Warnung.
- * Alles außer einer Zahl von 0.01 bis zur CPU-Zahl des Docker-Hosts wird nie als Grenze verwendet,
- * sondern als Warnung gemeldet (Grenze aus). Ist die CPU-Zahl des Hosts unbekannt, ist der Bereich nicht
- * prüfbar: Grenze ebenfalls aus, damit ein zu großer Wert nicht jeden Start scheitern lässt (#130).
+ * Alles außer einer Zahl mit höchstens 9 Nachkommastellen von 0.01 bis zur CPU-Zahl des Docker-Hosts wird
+ * nie als Grenze verwendet, sondern als Warnung gemeldet (Grenze aus). Ist die CPU-Zahl des Hosts unbekannt,
+ * ist der Bereich nicht prüfbar: Grenze ebenfalls aus, damit ein zu großer Wert nicht jeden Start scheitern lässt (#130).
  */
 export function cpuLimit(cfg: Config, hostCpus: number | null = HOST_CPUS): { cpus: number | null; warning: string | null } {
   const v: unknown = cfg.containerCpus;
   if (v === undefined) return { cpus: null, warning: null };
   if (!isPositiveNumber(v)) {
     return { cpus: null, warning: "`containerCpus` ist keine positive Zahl und wird ignoriert: Die Job-Container haben keine CPU-Grenze." };
+  }
+  if (decimalPlaces(v) > MAX_CPUS_DECIMALS) {
+    return { cpus: null, warning: `\`containerCpus\` = ${v} hat mehr als ${MAX_CPUS_DECIMALS} Nachkommastellen, die Docker nicht annimmt („value is too precise“), und wird ignoriert: Die Job-Container haben keine CPU-Grenze.` };
   }
   if (hostCpus === null) {
     return { cpus: null, warning: "`containerCpus` wird ignoriert, weil die CPU-Zahl des Docker-Hosts unbekannt ist (docker info): Die Job-Container haben keine CPU-Grenze." };

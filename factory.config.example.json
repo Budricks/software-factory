@@ -9,7 +9,7 @@
   "pollSeconds": 60,
   "jobTimeoutMinutes": 90,
   "containerMemory": "3g",
-  "_containerCpus": "Optional: CPU-Grenze je Job-Container wie docker run --cpus (Zahl von 0.01 bis zur CPU-Zahl des Docker-Hosts, Kommazahl erlaubt, z. B. 1 oder 1.5; sonst config:warning und keine Grenze). Gesetzt: Agent- und Improve-Container bekommen --cpus und FACTORY_CPUS. Nicht gesetzt: keine Grenze. Empfehlung: aus lassen bis zu einem Nachweislauf am Host; danach 1, solange ein Repo fileParallelism: false hat (zum Aktivieren als \"containerCpus\": 1 eintragen). Siehe docs/scheduler.md, CPU-Grenze je Container",
+  "_containerCpus": "Optional: CPU-Grenze je Job-Container wie docker run --cpus (Zahl von 0.01 bis zur CPU-Zahl des Docker-Hosts, Kommazahl mit höchstens 9 Nachkommastellen, z. B. 1 oder 1.5; sonst config:warning und keine Grenze). Gesetzt: Agent- und Improve-Container bekommen --cpus und FACTORY_CPUS. Nicht gesetzt: keine Grenze. Empfehlung: aus lassen bis zu einem Nachweislauf am Host; danach 1, solange ein Repo fileParallelism: false hat (zum Aktivieren als \"containerCpus\": 1 eintragen). Siehe docs/scheduler.md, CPU-Grenze je Container",
   "allowedUsers": [],
   "project": {
     "owner": "DEIN-GITHUB-NAME",
