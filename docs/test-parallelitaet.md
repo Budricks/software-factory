@@ -1,13 +1,17 @@
-# Test-Parallelität im Job-Container: Messbericht „vorher“
+# Test-Parallelität im Job-Container: Messbericht „vorher“ und „nachher“
 
-Stand: 2026-12-19 · Ticket #133 (Spec #130) · Zielrepo `Budricks/entscheidungs-eingang` auf `a50c294`
+Stand: 2026-12-19 · Tickets #133 (vorher) und #136 (nachher), Spec #130 · Zielrepo `Budricks/entscheidungs-eingang` auf `a50c294`
 (Klon unter `/tmp`, nicht verändert) · Rohdaten: [`test-parallelitaet-messung.json`](test-parallelitaet-messung.json)
 
 > **Messgrenze.** Gemessen wurde in **einem** Factory-Baucontainer, ohne Docker. Eine `--cpus`-Grenze ließ sich
 > hier weder setzen noch messen. Was `os.availableParallelism()` unter `--cpus` liefert, ist aus der libuv-Quelle
 > belegt. Die Betreiber-Messung dazu steht in Abschnitt 3. Nebenlast auf dem Host (Load 3,5–5,2) war nicht kontrollierbar.
 
-## Ergebnis auf einen Blick
+> **Nachher (#136):** Tabelle vorher/nachher in [Abschnitt 8](#8-nachher-factory-verify-mit-worker-grenze-136),
+> Nachweislauf bei mindestens 6 belegten Plätzen und Betreiber-Anleitung in
+> [Abschnitt 9](#9-nachweislauf-bei-mindestens-6-belegten-plätzen-betreiber-anleitung).
+
+## Ergebnis auf einen Blick (vorher)
 
 | | Wert im Baucontainer | Kommando |
 |---|---|---|
@@ -203,3 +207,187 @@ Zielrepo ist also Absicht.
    Nur eine CPU-Quote je Container begrenzt den ganzen Prozessbaum: Chromium, Next-Server, `next build`, `tsc`,
    Agent. Sie wirkt dank libuv 1.52.1 auch auf jede `availableParallelism()`-Vorgabe, etwa bei Vitest ohne
    `fileParallelism: false`. `--cpuset-cpus` nicht allein verwenden (siehe Spec #130).
+
+## 8. Nachher: `factory-verify` mit Worker-Grenze (#136)
+
+Gemessen am 2026-12-19 im selben Baucontainer wie vorher (8 CPUs sichtbar, `cpu.max` = `max`, kein Docker) auf
+`entscheidungs-eingang` `a50c294`, mit derselben Zählweise (Abschnitt 4, `scripts/worker-zaehlung.ts`, 25 ms Takt).
+Gemessen wurde **`factory-verify` selbst** (`image/bin/factory-verify` aus `factory/130`, Stand #135), nicht nur der
+Testbefehl. Damit ein Lauf in die Zeit passt, lief er in einem lokalen Klon `/tmp/ee-fv` mit einem lokalen,
+**nicht gepushten** Commit, der in `.factory/setup.json` nur den Check `test` behält und dessen Ausgabe in eine Datei
+schreibt: `"test": "npm test > \"$FACTORY_WORK/test.log\" 2>&1"`. Der Testbefehl selbst (`npm test`) ist unverändert.
+
+```bash
+gh repo clone Budricks/entscheidungs-eingang /tmp/ee-fv && cd /tmp/ee-fv && git checkout a50c294 && npm ci
+jq '.checks = {"test": "npm test > \"$FACTORY_WORK/test.log\" 2>&1"}' .factory/setup.json > /tmp/s.json \
+  && mv /tmp/s.json .factory/setup.json && git commit -qam "Messung: nur test-Check (lokal)"
+SF=/pfad/zu/software-factory
+# a) zugeteilt 1 CPU (empfohlenes Profil 8 Plätze auf 8 Kernen, containerCpus 1)
+mkdir -p /tmp/m/fv1 && FACTORY_CPUS=1 FACTORY_WORK=/tmp/m/fv1 node --experimental-strip-types $SF/scripts/worker-zaehlung.ts \
+  --intervall 25 --max-sekunden 540 -- bash $SF/image/bin/factory-verify /tmp/ee-fv > /tmp/m/fv1.json
+# b) ohne CPU-Grenze (containerCpus nicht gesetzt): Z aus nproc
+mkdir -p /tmp/m/fv8 && env -u FACTORY_CPUS FACTORY_WORK=/tmp/m/fv8 node --experimental-strip-types $SF/scripts/worker-zaehlung.ts \
+  --intervall 25 --max-sekunden 540 -- bash $SF/image/bin/factory-verify /tmp/ee-fv > /tmp/m/fv8.json
+jq '.zaehlung.rollen["vitest-worker"]' /tmp/m/fv1.json /tmp/m/fv8.json; jq .parallelitaet /tmp/m/fv1/verify.json /tmp/m/fv8/verify.json
+grep -c "Test timed out" /tmp/m/fv1/test.log /tmp/m/fv8/test.log
+```
+
+### Tabelle vorher / nachher
+
+| | CPUs gesehen | CPUs zugeteilt (`Z`, Quelle) | Worker vorher | Worker nachher | Kommando |
+|---|---|---|---|---|---|
+| **Vitest**, Profil 8 Plätze (`containerCpus: 1`) | 8 (`nproc`, `availableParallelism`, `os.cpus`) | **1** (`FACTORY_CPUS`, hier als Variable gesetzt; eine `--cpus`-Quote war im Baucontainer nicht setzbar) | 1 gleichzeitig (Messung 2), 188 nacheinander | **1** gleichzeitig (Messung 2), 188 nacheinander; `VITEST_MAX_WORKERS=1` | a) oben |
+| **Vitest**, ohne CPU-Grenze | 8 | **8** (`sichtbar`, `nproc`) | 1 gleichzeitig, 188 nacheinander | **7** gleichzeitig (Messung 9, siehe Messartefakt Abschnitt 4), 188 verschieden; `VITEST_MAX_WORKERS=7` | b) oben |
+| **Playwright**, beide Fälle | 8 (`os.cpus().length`) | wie oben, wird von Playwright nicht gelesen | 1 Worker (`workers: 1`), bis 7 Chromium | **1** Worker (`using 1 worker`), bis 7 Chromium, 1 Next-Server; unverändert, `factory-verify` setzt nichts | Abschnitt 8, Playwright |
+
+Ergebnisse der beiden `factory-verify`-Läufe (Rohdaten in `test-parallelitaet-messung.json`, Läufe `nachher-*`):
+
+| Lauf | `verify.json` `parallelitaet` | Dauer `npm test` | Testdateien rot | **Zeitüberschreitungen** |
+|---|---|---|---|---|
+| a) `FACTORY_CPUS=1` | `cpus 1`, `FACTORY_CPUS`, `vitestMaxWorkers "1"`, `abgeleitet` | 211 s | 9 = 8 × `zsh` fehlt + 1 Messartefakt | **0** |
+| b) ohne Grenze | `cpus 8`, `sichtbar`, `vitestMaxWorkers "7"`, `abgeleitet` | 67 s | 20 = 8 × `zsh` + 1 Messartefakt + 11 mit Fehlschlägen | **14** (`Test timed out in 5000ms`) |
+
+- Die 8 roten `ausrollen*`-Dateien sind dieselben wie vorher: `zsh` fehlt im Baucontainer, das `.factory/Dockerfile`
+  des Zielrepos bringt es im Betrieb mit.
+- **Messartefakt:** `proj10-sicherheit.test.ts` prüft, dass `git diff` gegen `main` keine geschützte Datei zeigt, und
+  schlägt hier nur wegen des lokalen Mess-Commits an `.factory/setup.json` fehl. Im echten Lauf gibt es diesen Commit nicht.
+- **a) ist der empfohlene Betrieb** (8 Plätze, `containerCpus: 1`): 1 Worker wie vorher, keine Zeitüberschreitung.
+  `factory-verify` erhöht hier nichts, es macht den bisherigen Wert nur ausdrücklich.
+- **b) belegt die Warnung aus [docs/scheduler.md](scheduler.md#worker-grenze-in-factory-verify):** Ohne CPU-Grenze
+  leitet `factory-verify` 7 Worker ab. `VITEST_MAX_WORKERS` überschreibt `fileParallelism: false`, die Testdateien
+  laufen parallel und **14 Tests reißen die 5-s-Grenze** (u. a. `durchstich-a3`, `uebernahme`, wie im Befund von #130),
+  schon in einem einzelnen Lauf ohne weitere Plätze. Für entscheidungs-eingang ist ein Betrieb ohne `containerCpus`
+  mit `factory-verify` aus #135 deshalb **schlechter als vorher**. `containerCpus` muss gesetzt sein, bevor mehrere
+  Plätze laufen (bei 2 Plätzen auf 8 Kernen `4` → 3 Worker; das ist nicht gemessen und kann in diesem Repo ebenfalls
+  Fehlschläge auslösen, im Zweifel `1` setzen).
+- Keine Testzeitgrenze wurde angehoben, kein Test übersprungen (die 222 `skipped` sind dieselben wie vorher,
+  sie kommen aus den `zsh`-Dateien), kein Check abgeschwächt: `factory-verify` setzt nur die Umgebungsvariable.
+
+### Playwright nachher
+
+`factory-verify` setzt für Playwright nichts (es gibt keine Variable, Abschnitt 6) und ändert den Befehl nicht.
+Stichprobe 180 s mit `FACTORY_CPUS=1`, wieder über `factory-verify` mit nur dem Check
+`"e2e": "npm run test:e2e > \"$FACTORY_WORK/e2e.log\" 2>&1"` (lokaler Mess-Commit, `.next` aus dem Build vorhanden):
+
+```bash
+mkdir -p /tmp/m/pw1 && FACTORY_CPUS=1 FACTORY_WORK=/tmp/m/pw1 node --experimental-strip-types $SF/scripts/worker-zaehlung.ts \
+  --intervall 200 --max-sekunden 180 -- bash $SF/image/bin/factory-verify /tmp/ee-fv1 > /tmp/m/pw1.json
+jq '.zaehlung.rollen | map_values(.gleichzeitigMax)' /tmp/m/pw1.json; grep -E 'using|✘' /tmp/m/pw1/e2e.log
+```
+
+Ergebnis: `Running 660 tests using 1 worker`, gleichzeitig 1 `playwright-worker`, bis 7 `browser`, 1 `webserver`,
+wie vorher. In 180 s 148 Tests grün, 0 rot, **0 Zeitüberschreitungen**. Ohne CPU-Grenze ist das Ergebnis für
+Playwright dasselbe, weil keine Variable gelesen wird (Abschnitt 6); deshalb nur ein Lauf.
+
+## 9. Nachweislauf bei mindestens 6 belegten Plätzen, Betreiber-Anleitung
+
+### Warum nicht aus dem Bau-Lauf
+
+Der Nachweis verlangt `factory-verify` auf entscheidungs-eingang in einem Job-Container, während mindestens 6 Plätze
+belegt sind, mit `--cpus`-Grenze aus `containerCpus`. Das lässt sich aus einem Bau-Lauf nicht herstellen:
+
+- Im Job-Container gibt es **kein Docker**. Weitere Job-Container, `--cpus` und `FACTORY_CPUS` vom Runner lassen sich
+  hier weder starten noch setzen. Die cgroup dieses Containers hat `cpu.max = max`.
+- Die **Belegung der Plätze** steuert der Runner auf dem Host, nicht ein Lauf. Produktiv gilt `maxParallel: 2`
+  ([scheduler.md](scheduler.md#aktuelle-werte-produktiv-und-in-factoryconfigexamplejson)); mehr Plätze verlangen
+  erst den Belastungsnachweis und die Freigabe des Betreibers (Zielprofil 8 / 2).
+- Die **Nebenlast** auf dem Host ist von hier nicht kontrollierbar (Load 3–12 während der Messungen).
+
+### Annäherung im Baucontainer (kein Nachweis)
+
+**Das ist eine Annäherung, kein Nachweis:** Sie läuft ohne `--cpus`-Quote, ohne Agenten, Build und Browser in den
+anderen „Plätzen“ und mit unkontrollierter Nebenlast auf dem Host.
+
+Sechs `factory-verify`-Läufe gleichzeitig, je in einem eigenen lokalen Klon (`/tmp/ee-fv1` … `/tmp/ee-fv6`, Mess-Commit
+wie in Abschnitt 8) mit `FACTORY_CPUS=1`, also `VITEST_MAX_WORKERS=1` je Lauf:
+
+```bash
+for i in 1 2 3 4 5 6; do mkdir -p /tmp/m/par/w$i
+  (cd /tmp/ee-fv$i && FACTORY_CPUS=1 FACTORY_WORK=/tmp/m/par/w$i node --experimental-strip-types $SF/scripts/worker-zaehlung.ts \
+     --intervall 100 --max-sekunden 450 -- bash $SF/image/bin/factory-verify /tmp/ee-fv$i > /tmp/m/par/w$i.json) &
+done; wait
+for i in 1 2 3 4 5 6; do grep -E '^ +Tests |Duration' /tmp/m/par/w$i/test.log; grep -c 'Test timed out' /tmp/m/par/w$i/test.log; done
+```
+
+| | je Lauf | Bemerkung |
+|---|---|---|
+| Vitest-Worker gleichzeitig | 1 (Messung 2) | 182–186 verschiedene je Lauf (100 ms Takt), zusammen 6 Forks auf 8 sichtbaren Kernen |
+| Dauer `npm test` | 416–426 s | einzeln 211 s (Abschnitt 8 a) |
+| **Zeitüberschreitungen** (`Test timed out in 5000ms`) | **5–9**, zusammen 43 | dazu in 3 Läufen `Hook timed out in 10000ms` in `backfill.test.ts` (18 Tests übersprungen) |
+| Load (1 min) | bis 16,5 auf 8 Kernen | Host-Nebenlast eingeschlossen |
+
+Am häufigsten betroffen: `uebernahme.test.ts` (11×) und `durchstich-a3.test.ts` (10×), dieselben Dateien wie im
+Befund von #130. **Folgerung:** Die Worker-Grenze allein verhindert die Zeitüberschreitungen bei 6 gleichzeitigen Läufen
+nicht. Die Last kommt nicht aus vielen Workern (es ist je Lauf nur einer), sondern aus dem Prozessbaum je Lauf
+(Vitest-Hauptprozess mit bis zu 34 Threads, Fork, Datenbank) und der Nebenlast. Eine `--cpus 1`-Quote verteilt die
+Kerne gerecht, macht aber keinen Lauf schneller. Ob entscheidungs-eingang unter echter Vollbelegung mit
+`containerCpus: 1` ohne Zeitüberschreitung bleibt, ist **offen** und nur mit dem Nachweislauf unten zu klären.
+Bleibt er rot, ist das ein Befund für eine Folge-Entscheidung außerhalb dieser Spec (z. B. Last je Lauf im Zielrepo
+senken); Testzeitgrenzen anheben bleibt ausgeschlossen, die Zahl der Plätze bleibt 8.
+
+### Betreiber-Anleitung: Nachweislauf auf dem echten Host
+
+Voraussetzung: Der Host darf mindestens 6 Plätze fahren (`maxParallel ≥ 6`, Belastungsnachweis und Freigabe nach
+[scheduler.md, Zielprofil 8 / 2](scheduler.md#zielprofil-8--2)), und das Job-Image enthält #134 und #135
+(`runner:started` nennt die `imageRevision`). Kommandos für den Docker-Host der Factory; auf dem Mac Studio vor jedes
+`docker` `--host "unix://$HOME/.colima/factory/docker.sock"` setzen (wie im [Belastungsbericht](belastungsbericht.md)).
+
+1. **CPU-Grenze setzen** (Profil 8 Plätze auf 8 Kernen → `1`; allgemein Kerne ÷ `maxParallel`, mindestens 1):
+
+   ```bash
+   CFG=/etc/software-factory/config.json
+   jq '.containerCpus = 1' "$CFG" > /tmp/c && mv /tmp/c "$CFG" && chmod 600 "$CFG"
+   systemctl restart software-factory        # nicht zwingend, die Config wird je Durchlauf neu gelesen
+   journalctl -u software-factory -n 50 | grep -E 'runner:started|config:warning'   # kein config:warning zu containerCpus
+   ```
+
+2. **Belegung bestätigen:** mindestens 6 laufende Job-Container, jeder mit 1 CPU und `FACTORY_CPUS=1`.
+
+   ```bash
+   docker ps --filter label=software-factory=1 --filter status=running --format '{{.Names}}' | tee /tmp/belegt.txt | wc -l   # ≥ 6
+   for c in $(cat /tmp/belegt.txt); do
+     echo "$c $(docker inspect "$c" --format 'NanoCpus={{.HostConfig.NanoCpus}}') $(docker inspect "$c" --format '{{json .Config.Env}}' | grep -o 'FACTORY_CPUS=[^"]*')"
+   done   # erwartet je Zeile NanoCpus=1000000000 FACTORY_CPUS=1
+   uptime   # Load festhalten
+   ```
+
+   Laufen weniger als 6, warten, bis genug Aufträge laufen, oder Läufe auf Issues anstoßen. Container, die vor der
+   Änderung gestartet sind, haben noch keine Grenze (`NanoCpus=0`); sie zählen für die Belegung, aber erst nach ihrem
+   Ende ist die Belegung vollständig begrenzt.
+
+3. **`factory-verify` auf entscheidungs-eingang in einem Job-Container mit denselben Grenzen** starten, solange die
+   Belegung aus Schritt 2 besteht. Das Projekt-Image von entscheidungs-eingang (mit `zsh` aus `.factory/Dockerfile`)
+   nimmt man von einem laufenden oder früheren Container des Repos, sonst das Basis-Image:
+
+   ```bash
+   IMG=$(docker ps -a --filter label=sf.repo=Budricks/entscheidungs-eingang --format '{{.Image}}' | head -1)
+   IMG=${IMG:-software-factory-job:latest}
+   MEM=$(jq -r .containerMemory /etc/software-factory/config.json)
+   OUT=$HOME/nachweis-130-$(date +%Y%m%d-%H%M%S); mkdir -m 777 "$OUT"
+   GH_TOKEN=$(gh auth token) docker run --rm --name sf-nachweis-130 \
+     --cpus 1 -e FACTORY_CPUS=1 --memory "$MEM" --memory-swap "$MEM" --pids-limit 4096 --shm-size 1g \
+     -e GH_TOKEN -v "$OUT:/work" --entrypoint bash "$IMG" -lc '
+       gh repo clone Budricks/entscheidungs-eingang /work/repo && cd /work/repo &&
+       bash -lc "$(jq -r .install .factory/setup.json)" &&
+       factory-verify; echo "factory-verify Exit $?"' 2>&1 | tee "$OUT/ausgabe.log"
+   ```
+
+   Während des Laufs in einem zweiten Terminal die Belegung erneut prüfen (Schritt 2, `wc -l` ≥ 6, der
+   Nachweis-Container zählt nicht mit, da er kein `software-factory`-Label trägt).
+
+4. **Ergebnis prüfen:**
+
+   ```bash
+   jq '{ok, parallelitaet, checks: [.results[] | {name, exit}]}' "$OUT/verify.json"
+   jq -r '.results[].tail' "$OUT/verify.json" | grep -cE 'Test timed out|Timeout .* exceeded'   # erwartet 0
+   grep -E 'CPUs: |bestanden|fehlgeschlagen' "$OUT/ausgabe.log"
+   ```
+
+   Bestanden, wenn `ok: true`, `parallelitaet` `{"cpus": 1, "cpuQuelle": "FACTORY_CPUS", "vitestMaxWorkers": "1", …}`
+   und keine Zeitüberschreitung. Da `retries: 0` (Playwright) und keine Vitest-Wiederholungen gesetzt sind, wäre jede
+   Zeitüberschreitung ein roter Check; `ok: true` schließt sie also aus.
+
+5. **Festhalten** als Kommentar an Spec #130 (bzw. dem Folge-Issue), mit: Datum, Host, `imageRevision`, Ausgabe von
+   Schritt 2 (Containerliste, `NanoCpus`, `uptime`), Ausgabe von Schritt 4, Dauer je Check. Bei Rot: Name der Tests
+   mit Zeitüberschreitung und Load. Die Einstellung `containerCpus` bleibt gesetzt; der Rückweg ist
+   `jq 'del(.containerCpus)'` auf dieselbe Datei.
