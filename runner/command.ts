@@ -34,6 +34,14 @@ export const missingCommandHint = (status: "review" | "failed"): string => statu
   : `ℹ️ Dieser Kommentar startet keinen neuen Versuch.\n\n` +
     commandFooter("Für einen neuen Versuch schreib einen Kommentar mit dieser eigenen Zeile (Hinweise gern als Text dazu):", RETRY_COMMAND);
 
+/**
+ * Antwort der Factory im Status `review`, wenn es keinen offenen Pull Request mehr gibt (z. B. ohne Merge geschlossen):
+ * `factory-change` liefe ins Leere, deshalb kein Rat dazu. Kein Lauf, kein Statuswechsel.
+ */
+export const noOpenPrHint = (): string =>
+  `ℹ️ Kein offener Pull Request – PR wieder öffnen oder neues Issue anlegen.\n\n` +
+  `_Ohne offenen Pull Request startet die Factory keinen Änderungswunsch, auch nicht mit \`${CHANGE_COMMAND}\`._`;
+
 /** Enthält der Kommentar den Befehl als eigene Zeile (Leerraum drumherum erlaubt)? */
 export const hasCommandLine = (body: string, command: string): boolean =>
   body.split(/\r?\n/).some((line) => line.trim() === command);

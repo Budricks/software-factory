@@ -1277,6 +1277,8 @@ test("Fortsetzung bereits protokolliert, Start aber gescheitert: nächster Durch
 const reviewMarker = () => c("alex", "<!-- software-factory:review:accept -->\nfertig");
 const inReview = (...later: any[]) => withIssue("review", [reviewMarker(), ...later]);
 const ignoredComments = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "kommentar-ohne-befehl");
+const HINT = "<!-- software-factory:hinweis -->";
+const hints = (cs: Call[]) => comments(cs).filter((b) => b.startsWith(HINT));
 const noStatusChange = (r: { calls: Call[] }) => !r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit");
 
 test("Review: berechtigter Kommentar ohne `factory-change` startet keinen Lauf und wird einmal je Kommentar protokolliert", async () => {
@@ -1309,22 +1311,67 @@ test("Review: eigene Zeile `factory-change` (Leerraum erlaubt) startet den Bau i
   assert.equal(ignoredComments(r.logs).length, 0);
 });
 
-test("Review: `factory-change` ohne offenen PR startet nichts und wird einmal je Kommentar als befehl-ohne-pr protokolliert", async () => {
-  const noOpenPr = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list" ? { out: "[]" } : undefined;
-  const withoutPr = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "befehl-ohne-pr");
+const NO_PR_HINT = "Kein offener Pull Request – PR wieder öffnen oder neues Issue anlegen";
+const noOpenPr = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list" ? { out: "[]" } : undefined;
+const withoutPr = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "befehl-ohne-pr");
+
+test("Review ohne offenen PR: `factory-change` startet nichts, bekommt genau einen Hinweis „Kein offener Pull Request“ und wird einmal als befehl-ohne-pr protokolliert", async () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
   const i = inReview(human("Bitte die Farbe ändern.\nfactory-change"));
-  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
+  const r = await tickIssue(i, { config: trustedCfg(), env, respond: noOpenPr });
   assert.equal(jobStarts(r.calls).length, 0);
   assert.ok(noStatusChange(r), "Status bleibt review");
-  assert.equal(factoryComments(r.calls).length, 0);
+  const posted = hints(r.calls);
+  assert.equal(factoryComments(r.calls).length, 1, "nur der Hinweis");
+  assert.equal(posted.length, 1);
+  assert.ok(posted[0].includes(NO_PR_HINT), posted[0]);
+  assert.ok(!hasCommandLine(posted[0], "factory-change"), "kein Rat zu factory-change ohne offenen PR");
+  assert.match(posted[0], /<!-- zu: chefin@2026-11-11T10:00:00Z -->/);
   assert.equal(ignoredComments(r.logs).length, 0);
   const logged = withoutPr(r.logs);
   assert.equal(logged.length, 1);
   assert.deepEqual([logged[0].repo, logged[0].issue, logged[0].by], ["a/b", 7, "chefin"]);
   assert.ok(logged[0].at);
-  const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
-  assert.equal(jobStarts(again.calls).length, 0);
-  assert.equal(withoutPr(again.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+  // Weitere Durchläufe (gemerkter Zustand bzw. Hinweis im Issue): kein zweiter Hinweis, kein zweiter Eintrag
+  const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env, respond: noOpenPr });
+  const withHint = inReview(human("Bitte die Farbe ändern.\nfactory-change"), bot(posted[0]));
+  const fresh = await tickIssue(withHint, { config: trustedCfg(), env, respond: noOpenPr });
+  for (const run of [again, fresh]) {
+    assert.equal(jobStarts(run.calls).length, 0);
+    assert.equal(comments(run.calls).length, 0, "kein zweiter Hinweis für denselben Kommentar");
+    assert.equal(withoutPr(run.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+    assert.ok(noStatusChange(run));
+  }
+  // Ein neuer Befehl bekommt wieder genau einen Hinweis
+  const next = inReview(human("Bitte die Farbe ändern.\nfactory-change"), bot(posted[0]), { ...human("factory-change"), createdAt: "2026-11-11T11:00:00Z" });
+  const third = await tickIssue(next, { config: trustedCfg(), state: again.state, env, respond: noOpenPr });
+  assert.equal(hints(third.calls).length, 1);
+  assert.match(hints(third.calls)[0], /<!-- zu: chefin@2026-11-11T11:00:00Z -->/);
+  assert.equal(withoutPr(third.logs).length, 1);
+});
+
+test("Review ohne offenen PR: Kommentar ohne Befehl bekommt den Hinweis „Kein offener Pull Request“ statt des factory-change-Hinweises", async () => {
+  const r = await tickIssue(inReview(human("Danke, sieht gut aus")), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.ok(noStatusChange(r));
+  const posted = hints(r.calls);
+  assert.equal(posted.length, 1);
+  assert.ok(posted[0].includes(NO_PR_HINT), posted[0]);
+  assert.ok(!hasCommandLine(posted[0], "factory-change"));
+  assert.equal(ignoredComments(r.logs).length, 1);
+  assert.equal(withoutPr(r.logs).length, 0);
+  // Nicht berechtigte Personen bekommen auch hier keinen Hinweis
+  const foreign = await tickIssue(inReview(c("fremd", "factory-change")), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
+  assert.equal(comments(foreign.calls).length, 0);
+});
+
+test("Review ohne offenen PR: der Hinweis zählt nicht als Factory-Meldung; ist der PR wieder offen, startet der Befehl danach den Änderungswunsch", async () => {
+  const hint = bot(`${HINT}\n<!-- zu: chefin@2026-11-11T09:00:00Z -->\n${NO_PR_HINT}`);
+  const r = await tickIssue(inReview({ ...human("Erst ein Gedanke"), createdAt: "2026-11-11T09:00:00Z" }, hint, human("factory-change")),
+    { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  const start = jobStarts(r.calls)[0];
+  assert.ok(start?.cmd.includes("sf.mode=change-request"), "Job gestartet");
+  assert.equal(hints(r.calls).length, 0);
 });
 
 test("Review: `factory-change` im Fließtext, `factory-retry` oder die Zeile einer nicht berechtigten Person starten nichts", async () => {
@@ -1392,8 +1439,6 @@ test("Prompt im Modus retry nennt den Auslöser `factory-retry`", () => {
 
 // ---------- Hinweis bei einem Kommentar ohne Befehlszeile (#131, Änderungswunsch zum PR #143) ----------
 
-const HINT = "<!-- software-factory:hinweis -->";
-const hints = (cs: Call[]) => comments(cs).filter((b) => b.startsWith(HINT));
 
 for (const [status, make, command] of [["review", inReview, "factory-change"], ["failed", inFailed, "factory-retry"]] as const) {
   test(`Hinweis (${status}): Kommentar ohne Befehlszeile bekommt genau einmal einen Hinweis auf \`${command}\`, ohne Lauf und Statuswechsel`, async () => {

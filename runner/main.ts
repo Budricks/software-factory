@@ -14,7 +14,7 @@ import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
-import { CHANGE_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, RETRY_COMMAND, retryFooter } from "./command.ts";
+import { CHANGE_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
@@ -1680,24 +1680,32 @@ function logCommentsOnce(cfg: Config, repo: string, n: number, event: string, fi
 const HINT_FOR = "<!-- zu: ";
 
 /**
+ * Antwortet einmal je Kommentar mit einem Hinweis (HINT_MARK, zählt nicht als Factory-Meldung) und schreibt je Kommentar
+ * das Ereignis aus `eventOf` ins runner.log. Einmal heißt: weder schon protokolliert noch in einem Hinweis im Issue genannt.
+ */
+async function hintOnce(cfg: Config, repo: string, issue: Issue, comments: Comment[], text: string,
+  eventOf: (c: Comment) => { event: string; fields: Record<string, unknown> }) {
+  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
+    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
+  const fresh = unseenComments(cfg, repo, issue.number, comments.filter((c) => !hinted.has(commentKey(c))));
+  if (!fresh.length) return;
+  // Erst der Hinweis, dann das Merken: Scheitert der Kommentar, versucht es der nächste Durchlauf erneut.
+  try {
+    await comment(repo, issue.number, "hinweis", `${HINT_FOR}${fresh.map(commentKey).join(" ")} -->\n${text}`);
+  } catch (e) {
+    log("hinweis:error", { repo, issue: issue.number, error: redact(String(e)) });
+    return;
+  }
+  for (const c of fresh) { const { event, fields } = eventOf(c); logCommentsOnce(cfg, repo, issue.number, event, fields, [c]); }
+}
+
+/**
  * Enthält ein Kommentar die Befehlszeile `command` (runner/command.ts)? Wenn nicht, antwortet die Factory einmal je
- * Kommentar mit einem Hinweis auf die Befehlszeile (HINT_MARK, zählt nicht als Factory-Meldung) und schreibt
- * `kommentar-ohne-befehl` ins runner.log. Einmal heißt: weder schon protokolliert noch in einem Hinweis im Issue genannt.
+ * Kommentar mit einem Hinweis auf die Befehlszeile und schreibt `kommentar-ohne-befehl` ins runner.log.
  */
 async function commandGiven(cfg: Config, repo: string, issue: Issue, status: "review" | "failed", humanSince: Comment[], command: string): Promise<boolean> {
   if (humanSince.some((c) => hasCommandLine(c.body, command))) return true;
-  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
-    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
-  const fresh = unseenComments(cfg, repo, issue.number, humanSince.filter((c) => !hinted.has(commentKey(c))));
-  if (!fresh.length) return false;
-  // Erst der Hinweis, dann das Merken: Scheitert der Kommentar, versucht es der nächste Durchlauf erneut.
-  try {
-    await comment(repo, issue.number, "hinweis", `${HINT_FOR}${fresh.map(commentKey).join(" ")} -->\n${missingCommandHint(status)}`);
-  } catch (e) {
-    log("hinweis:error", { repo, issue: issue.number, error: redact(String(e)) });
-    return false;
-  }
-  logCommentsOnce(cfg, repo, issue.number, "kommentar-ohne-befehl", { status }, fresh);
+  await hintOnce(cfg, repo, issue, humanSince, missingCommandHint(status), () => ({ event: "kommentar-ohne-befehl", fields: { status } }));
   return false;
 }
 
@@ -1812,12 +1820,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
     else if (answered && current === "review") {
-      // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
-      if (await commandGiven(cfg, repo, issue, current, humanSince, CHANGE_COMMAND)) {
-        prUrl = (await findPr(repo, issue.number, "open"))?.url;
-        if (prUrl) { phase = "build"; mode = "change-request"; }
-        else logCommentsOnce(cfg, repo, issue.number, "befehl-ohne-pr", {}, humanSince.filter((c) => hasCommandLine(c.body, CHANGE_COMMAND)));
+      // Erst der offene PR (#144): Ohne ihn liefe `factory-change` ins Leere, also eigener Hinweis statt Rat zum Befehl.
+      prUrl = (await findPr(repo, issue.number, "open"))?.url;
+      if (!prUrl) {
+        await hintOnce(cfg, repo, issue, humanSince, noOpenPrHint(), (c) => hasCommandLine(c.body, CHANGE_COMMAND)
+          ? { event: "befehl-ohne-pr", fields: {} } : { event: "kommentar-ohne-befehl", fields: { status: current } });
       }
+      // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
+      else if (await commandGiven(cfg, repo, issue, current, humanSince, CHANGE_COMMAND)) { phase = "build"; mode = "change-request"; }
     }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};
