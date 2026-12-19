@@ -1389,12 +1389,37 @@ test("Review ohne offenen PR: Kommentar ohne Befehl bekommt den Hinweis „Kein 
 });
 
 test("Review ohne offenen PR: der Hinweis zählt nicht als Factory-Meldung; ist der PR wieder offen, startet der Befehl danach den Änderungswunsch", async () => {
-  const hint = bot(`${HINT}\n<!-- zu: chefin@2026-11-11T09:00:00Z -->\n${NO_PR_HINT}`);
-  const r = await tickIssue(inReview({ ...human("Erst ein Gedanke"), createdAt: "2026-11-11T09:00:00Z" }, hint, human("factory-change")),
-    { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  // Hinweis ohne zu-Zeile nach einem Kommentar: setzt den Stand nicht zurück, der Kommentar davor bekommt genau einen Hinweis
+  const hint = bot(`${HINT}\n${NO_PR_HINT}`);
+  const before = inReview(human("Erst ein Gedanke"), hint);
+  const first = await tickIssue(before, { config: trustedCfg(), env, respond: noOpenPr });
+  const second = await tickIssue(before, { config: trustedCfg(), state: first.state, env, respond: noOpenPr });
+  const all = across(first, second);
+  assert.equal(hints(all.calls).length, 1);
+  assert.ok(hints(all.calls)[0].includes(NO_PR_HINT));
+  assert.equal(ignoredComments(all.logs).length, 1);
+  assert.equal(jobStarts(all.calls).length, 0);
+  // PR wieder offen: der Befehl nach dem Hinweis startet den Änderungswunsch
+  const named = bot(`${HINT}\n<!-- zu: chefin@2026-11-11T09:00:00Z -->\n${NO_PR_HINT}`);
+  const r = await tickIssue(inReview({ ...human("Erst ein Gedanke"), createdAt: "2026-11-11T09:00:00Z" }, named, human("factory-change")),
+    { config: trustedCfg(), env });
   const start = jobStarts(r.calls)[0];
   assert.ok(start?.cmd.includes("sf.mode=change-request"), "Job gestartet");
   assert.equal(hints(r.calls).length, 0);
+});
+
+test("Review: bereits beantworteter Kommentar ohne Befehl fragt den PR nicht in jedem Durchlauf ab", async () => {
+  const prQueries = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "list" && x.cmd.includes("open"));
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  for (const respond of [undefined, noOpenPr]) {
+    const i = inReview(human("Danke, sieht gut aus"));
+    const r = await tickIssue(i, { config: trustedCfg(), env, respond });
+    assert.equal(prQueries(r.calls).length, 1);
+    const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env, respond });
+    assert.equal(prQueries(again.calls).length, 0);
+    assert.equal(comments(again.calls).length, 0);
+  }
 });
 
 test("Review: `factory-change` im Fließtext, `factory-retry` oder die Zeile einer nicht berechtigten Person starten nichts", async () => {
@@ -1570,6 +1595,29 @@ for (const [status, make, command] of [["review", inReview, "factory-change"], [
     }
   });
 
+  test(`Hinweis (${status}): zählt nicht als Factory-Meldung, auch ohne Befehl (#147): genau ein neuer Hinweis, ein gemerkter Kommentar`, async () => {
+    // Ein Hinweis ohne zu-Zeile beantwortet den Kommentar davor nicht und setzt den Stand nicht zurück
+    const hint = bot(`${HINT}\nHinweis`);
+    const noCommand = make(human("Erst ein Gedanke"), hint);
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+    const first = await tickIssue(noCommand, { config: trustedCfg(), env });
+    const second = await tickIssue(noCommand, { config: trustedCfg(), state: first.state, env });
+    const all = across(first, second);
+    assert.equal(jobStarts(all.calls).length, 0);
+    const posted = hints(all.calls);
+    assert.equal(posted.length, 1, "genau ein neuer Hinweis");
+    assert.ok(hasCommandLine(posted[0], command), posted[0]);
+    assert.match(posted[0], /<!-- zu: chefin@2026-11-11T10:00:00Z -->/);
+    assert.equal(ignoredComments(all.logs).length, 1);
+    assert.deepEqual(second.state?.ignoredComments, ["chefin@2026-11-11T10:00:00Z"]);
+    // Danach der Befehl: Lauf wie ohne Hinweis, Phase aus der letzten echten Meldung (failed:check → check)
+    const withCommand = make(human("Erst ein Gedanke"), hint, bot(posted[0]), { ...human(command), createdAt: "2026-11-11T11:00:00Z" });
+    const third = await tickIssue(withCommand, { config: trustedCfg(), state: second.state, env });
+    const start = jobStarts(third.calls)[0];
+    assert.ok(start?.cmd.includes(status === "review" ? "sf.phase=build" : "sf.phase=check"), "Job gestartet");
+    assert.equal(hints(third.calls).length, 0);
+  });
+
   test(`Hinweis (${status}): zählt nicht als Factory-Meldung, Kommentar und Befehl danach starten den Lauf wie ohne Hinweis`, async () => {
     const hint = bot(`${HINT}\nHinweis`);
     const r = await tickIssue(make(human("Erst ein Gedanke"), hint, human(command)),
@@ -1580,20 +1628,6 @@ for (const [status, make, command] of [["review", inReview, "factory-change"], [
     // Phase aus der letzten echten Meldung, nicht aus dem Hinweis (failed:check → check)
     if (status === "failed") assert.ok(start.cmd.includes("sf.phase=check"));
     assert.equal(hints(r.calls).length, 0);
-    // Ohne Befehl (#147): Ein Hinweis ohne zu-Zeile beantwortet den Kommentar davor nicht und setzt den Stand nicht zurück
-    // → genau ein neuer Hinweis über alle Durchläufe, genau ein gemerkter Kommentar.
-    const noCommand = make(human("Erst ein Gedanke"), hint);
-    const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
-    const first = await tickIssue(noCommand, { config: trustedCfg(), env });
-    const second = await tickIssue(noCommand, { config: trustedCfg(), state: first.state, env });
-    const all = [first, second];
-    assert.equal(all.flatMap((x) => jobStarts(x.calls)).length, 0);
-    const posted = all.flatMap((x) => hints(x.calls));
-    assert.equal(posted.length, 1, "genau ein neuer Hinweis");
-    assert.ok(hasCommandLine(posted[0], command), posted[0]);
-    assert.match(posted[0], /<!-- zu: chefin@2026-11-11T10:00:00Z -->/);
-    assert.equal(all.flatMap((x) => ignoredComments(x.logs)).length, 1);
-    assert.deepEqual(second.state?.ignoredComments, ["chefin@2026-11-11T10:00:00Z"]);
   });
 }
 

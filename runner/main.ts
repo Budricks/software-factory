@@ -394,7 +394,7 @@ type IssuePage = {
   pageInfo: PageInfo;
 };
 
-// Folgeseiten der Kommentare (#144): Ab 100 Kommentaren sähe der Runner sonst neue Kommentare und Befehle nicht mehr.
+// Folgeseiten der Kommentare (#148): Ab 100 Kommentaren sähe der Runner sonst neue Kommentare und Befehle nicht mehr.
 const ISSUE_COMMENTS_QUERY = `query FactoryIssueComments($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     issue(number: $number) {
@@ -403,7 +403,7 @@ const ISSUE_COMMENTS_QUERY = `query FactoryIssueComments($owner: String!, $repo:
   }
 }`;
 
-const validPage = (page: CommentPage | undefined): page is CommentPage =>
+const isCommentPage = (page: CommentPage | undefined): page is CommentPage =>
   Array.isArray(page?.nodes) && typeof page.pageInfo?.hasNextPage === "boolean";
 
 /** Alle Kommentare eines Issues in zeitlicher Reihenfolge: erste Seite aus der Issue-Liste, Folgeseiten nur bei Bedarf. */
@@ -419,7 +419,7 @@ async function allComments(owner: string, name: string, n: number, first: Commen
       "-f", `owner=${owner}`, "-f", `repo=${name}`, "-F", `number=${n}`, "-f", `endCursor=${cursor}`]));
     const next: CommentPage | undefined = response.data?.repository?.issue?.comments;
     // Keine Teilmenge: Fehlt eine Folgeseite, gilt das Issue wie eine fehlende Issue-Seite als unvollständig.
-    if (response.errors?.length || !validPage(next)) throw new Error("Unvollständige GitHub-Kommentar-Seite");
+    if (response.errors?.length || !isCommentPage(next)) throw new Error("Unvollständige GitHub-Kommentar-Seite");
     comments.push(...next.nodes);
     page = next;
   }
@@ -437,7 +437,7 @@ async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
     const page: IssuePage | undefined = response.data?.repository?.issues;
     // Keine Teilmenge zur Vergabe freigeben, wenn eine Folgeseite oder die Cursor-Angabe fehlt.
     if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean" ||
-      !page.nodes.every((i) => validPage(i.comments))) {
+      !page.nodes.every((i) => isCommentPage(i.comments))) {
       throw new Error("Unvollständige GitHub-Issue-Seite");
     }
     for (const { labels, comments, ...issue } of page.nodes) {
@@ -1714,15 +1714,20 @@ function logCommentsOnce(cfg: Config, repo: string, n: number, event: string, fi
 /** Zeile im Hinweis mit den Kommentaren, die er beantwortet (Schlüssel aus `commentKey`, durch Leerzeichen getrennt). */
 const HINT_FOR = "<!-- zu: ";
 
+/** Kommentare, die weder protokolliert noch in einem Hinweis im Issue genannt sind (noch ohne Antwort der Factory). */
+function unanswered(cfg: Config, repo: string, issue: Issue, comments: Comment[]): Comment[] {
+  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
+    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
+  return unseenComments(cfg, repo, issue.number, comments.filter((c) => !hinted.has(commentKey(c))));
+}
+
 /**
  * Antwortet einmal je Kommentar mit einem Hinweis (HINT_MARK, zählt nicht als Factory-Meldung) und schreibt je Kommentar
  * das Ereignis aus `eventOf` ins runner.log. Einmal heißt: weder schon protokolliert noch in einem Hinweis im Issue genannt.
  */
 async function hintOnce(cfg: Config, repo: string, issue: Issue, comments: Comment[], text: string,
   eventOf: (c: Comment) => { event: string; fields: Record<string, unknown> }) {
-  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
-    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
-  const fresh = unseenComments(cfg, repo, issue.number, comments.filter((c) => !hinted.has(commentKey(c))));
+  const fresh = unanswered(cfg, repo, issue, comments);
   if (!fresh.length) return;
   // Erst der Hinweis, dann das Merken: Scheitert der Kommentar, versucht es der nächste Durchlauf erneut.
   try {
@@ -1854,8 +1859,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       const d = decidePaused(humanSince, marker);
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
-    else if (answered && current === "review") {
-      // Erst der offene PR (#144): Ohne ihn liefe `factory-change` ins Leere, also eigener Hinweis statt Rat zum Befehl.
+    else if (answered && current === "review" &&
+      (humanSince.some((c) => hasCommandLine(c.body, CHANGE_COMMAND)) || unanswered(cfg, repo, issue, humanSince).length)) {
+      // Erst der offene PR (#146): Ohne ihn liefe `factory-change` ins Leere, also eigener Hinweis statt Rat zum Befehl.
+      // Nur bei einem Befehl oder einem noch unbeantworteten Kommentar, sonst kein PR-Abruf je Durchlauf.
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (!prUrl) {
         await hintOnce(cfg, repo, issue, humanSince, noOpenPrHint(), (c) => hasCommandLine(c.body, CHANGE_COMMAND)

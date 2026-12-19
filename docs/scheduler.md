@@ -35,6 +35,8 @@ Hinweis ist keine Statusmeldung und setzt den Stand „Kommentare seit der letzt
 er nennt in einer verborgenen Zeile `<!-- zu: … -->` die beantworteten Kommentare und erscheint nicht im Prompt des Agenten).
 Gibt es im Review keinen offenen PR mehr (z. B. ohne Merge geschlossen), lautet der Hinweis stattdessen „Kein offener Pull Request – PR wieder öffnen
 oder neues Issue anlegen“, auch auf eine Zeile `factory-change` (Ereignis `befehl-ohne-pr` im runner.log, einmal je Kommentar).
+Der Runner liest alle Kommentare eines Issues, auch über 100 hinaus (Folgeseiten per GraphQL nur bei Bedarf); fehlt eine Folgeseite,
+bleibt das Repo in diesem Durchlauf wie bei einer fehlenden Issue-Seite ohne Vergabe.
 Eine Befehlszeile zählt auch im Codeblock (```), wie bei `factory-resume`; die Meldungen der Factory zeigen sie dort zum Kopieren.
 Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne Befehlszeile. Die interne Fortsetzung über die Zugangs-Kaskade braucht keinen Kommentar, außer der Auftrag steht inzwischen auf `factory:failed` (z. B. Dockerfile nach `factory-resume` abgelehnt): dann setzt erst `factory-retry` fort.
 
