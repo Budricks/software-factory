@@ -1284,7 +1284,7 @@ test("Review: berechtigter Kommentar ohne `factory-change` startet keinen Lauf u
   const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
   assert.equal(jobStarts(r.calls).length, 0);
   assert.ok(noStatusChange(r), "Status bleibt review");
-  assert.equal(factoryComments(r.calls).length, 0);
+  assert.equal(factoryComments(r.calls).length, 1, "nur der Hinweis auf die Befehlszeile");
   const logged = ignoredComments(r.logs);
   assert.equal(logged.length, 1);
   assert.equal(logged[0].repo, "a/b");
@@ -1356,7 +1356,7 @@ test("Fehlschlag: berechtigter Kommentar ohne `factory-retry` startet keinen Lau
   const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
   assert.equal(jobStarts(r.calls).length, 0);
   assert.ok(noStatusChange(r), "Status bleibt failed");
-  assert.equal(factoryComments(r.calls).length, 0);
+  assert.equal(factoryComments(r.calls).length, 1, "nur der Hinweis auf die Befehlszeile");
   const logged = ignoredComments(r.logs);
   assert.equal(logged.length, 1);
   assert.equal(logged[0].status, "failed");
@@ -1388,6 +1388,120 @@ test("Prompt im Modus retry nennt den Auslöser `factory-retry`", () => {
   const prompt = buildPrompt(cfg(), "a/b", issue([]) as any, "build", "retry");
   const modus = prompt.split("\n").find((l) => l.startsWith("- Modus:")) ?? "";
   assert.match(modus, /`factory-retry`/);
+});
+
+// ---------- Hinweis bei einem Kommentar ohne Befehlszeile (#131, Änderungswunsch zum PR #143) ----------
+
+const HINT = "<!-- software-factory:hinweis -->";
+const hints = (cs: Call[]) => comments(cs).filter((b) => b.startsWith(HINT));
+
+for (const [status, make, command] of [["review", inReview, "factory-change"], ["failed", inFailed, "factory-retry"]] as const) {
+  test(`Hinweis (${status}): Kommentar ohne Befehlszeile bekommt genau einmal einen Hinweis auf \`${command}\`, ohne Lauf und Statuswechsel`, async () => {
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+    const i = make(human("Danke, sieht gut aus"));
+    const r = await tickIssue(i, { config: trustedCfg(), env });
+    assert.equal(jobStarts(r.calls).length, 0);
+    assert.ok(noStatusChange(r));
+    const posted = hints(r.calls);
+    assert.equal(posted.length, 1);
+    assert.ok(hasCommandLine(posted[0], command), posted[0]);
+    // Nächster Durchlauf mit demselben Zustand: kein zweiter Hinweis
+    const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env });
+    assert.equal(comments(again.calls).length, 0);
+    // Steht der Hinweis schon im Issue, kommt auch ohne gemerkten Zustand keiner mehr
+    const withHint = make(human("Danke, sieht gut aus"), bot(posted[0]));
+    const fresh = await tickIssue(withHint, { config: trustedCfg(), env });
+    assert.equal(comments(fresh.calls).length, 0);
+    assert.equal(jobStarts(fresh.calls).length, 0);
+    // Ein neuer Kommentar ohne Befehl bekommt wieder genau einen Hinweis
+    const next = make(human("Danke, sieht gut aus"), bot(posted[0]), { ...human("Noch etwas"), createdAt: "2026-11-11T11:00:00Z" });
+    const third = await tickIssue(next, { config: trustedCfg(), state: again.state, env });
+    assert.equal(hints(third.calls).length, 1);
+    assert.equal(jobStarts(third.calls).length, 0);
+  });
+
+  test(`Hinweis (${status}): kein Hinweis bei Befehlszeile und keiner bei nicht berechtigten Personen`, async () => {
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+    const withCommand = await tickIssue(make(human(`Bitte so\n${command}`)), { config: trustedCfg(), env });
+    assert.equal(hints(withCommand.calls).length, 0);
+    assert.equal(jobStarts(withCommand.calls).length, 1);
+    for (const body of ["Danke", command]) {
+      const foreign = await tickIssue(make(c("fremd", body)), { config: trustedCfg(), env });
+      assert.equal(comments(foreign.calls).length, 0, body);
+      assert.equal(jobStarts(foreign.calls).length, 0, body);
+    }
+  });
+
+  test(`Hinweis (${status}): zählt nicht als Factory-Meldung, Kommentar und Befehl danach starten den Lauf wie ohne Hinweis`, async () => {
+    const hint = bot(`${HINT}\nHinweis`);
+    const r = await tickIssue(make(human("Erst ein Gedanke"), hint, human(command)),
+      { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+    const start = jobStarts(r.calls)[0];
+    assert.ok(start, "Job gestartet");
+    assert.ok(start.cmd.includes(status === "review" ? "sf.mode=change-request" : "sf.mode=retry"));
+    // Phase aus der letzten echten Meldung, nicht aus dem Hinweis (failed:check → check)
+    if (status === "failed") assert.ok(start.cmd.includes("sf.phase=check"));
+    assert.equal(hints(r.calls).length, 0);
+  });
+}
+
+// ---------- Ganzer Zyklus: Befehl → Lauf → Marker → weitere Durchläufe ohne zweiten Start (#131) ----------
+
+for (const [status, marker, command, mode] of [
+  ["review", "review:accept", "factory-change", "change-request"], ["failed", "failed:build", "factory-retry", "retry"]] as const) {
+  test(`Zyklus (${status}): \`${command}\` startet genau einen Lauf, nach der nächsten Meldung kein zweiter Start`, async () => {
+    const s = world({ "a/b": [{ number: 7, status, comments: [bot(`<!-- software-factory:${marker} -->\nfertig`)] }] }, [], { maxParallel: 1, ...trustedCfg() });
+    const i = s.issues["a/b"][0];
+    await s.ticks(2);
+    assert.deepEqual(s.w.starts, [], "ohne Befehl kein Start");
+    i.comments!.push(human(`Bitte so\n${command}`));
+    await s.ticks();
+    assert.deepEqual(s.w.starts, ["a/b#7"]);
+    assert.equal(s.containers.get(s.name({ repo: "a/b", issue: 7 }))?.labels?.["sf.mode"], mode);
+    await s.ticks(); // Lauf noch aktiv: kein zweiter Start
+    assert.equal(s.w.starts.length, 1);
+    // Lauf beendet, die Factory hat ihre nächste Meldung geschrieben (der Befehl liegt jetzt davor)
+    s.containers.delete(s.name({ repo: "a/b", issue: 7 }));
+    i.status = status;
+    i.comments!.push(bot(`<!-- software-factory:${marker} -->\nwieder fertig`));
+    await s.ticks();
+    await s.ticks();
+    assert.equal(s.w.starts.length, 1, "kein zweiter Start ohne neuen Befehl");
+    assert.equal(ghWrites(calls).filter(({ cmd }) => cmd[2] === "comment").length, 0, "auch kein Hinweis");
+  });
+}
+
+// ---------- Anstehender Zugangswechsel in failed (Kaskade, Pause, factory-resume, Dockerfile abgelehnt) ----------
+
+test("Kaskade: abgelehntes Dockerfile nach factory-resume → failed; anstehender Wechsel startet erst nach `factory-retry`", async (t) => {
+  t.after(() => { dockerfileRespond = null; });
+  const h = cascadeWorld();
+  for (const { id } of h.cascade) markAccess(h.conf, id, "budget");
+  await h.ticks();
+  assert.equal(h.i.status, "paused");
+  assert.equal(h.w.starts.length, 0);
+  markAccess(h.conf, "anthropic-key-1", null);
+  h.i.comments = [bot("<!-- software-factory:paused:check -->\nAlle erschöpft"), human("factory-resume")];
+  dockerfileRespond = dockerfileOf("a/b", MULTI_STAGE);
+  await h.ticks();
+  assert.equal(h.i.status, "failed");
+  assert.equal(h.w.starts.length, 0);
+  const failedComment = comments(calls).find((b) => b.includes("software-factory:failed:check"));
+  assert.ok(failedComment, "failed:check gemeldet");
+  h.i.comments.push(bot(failedComment!));
+  dockerfileRespond = null; // auch mit korrigiertem Dockerfile startet ohne Befehl nichts
+  await h.ticks();
+  await h.ticks();
+  assert.equal(h.w.starts.length, 0, "kein Start ohne factory-retry");
+  assert.equal(h.i.status, "failed");
+  assert.equal(comments(calls).length, 0, "keine weitere Meldung");
+  h.i.comments.push(human("Dockerfile korrigiert\nfactory-retry"));
+  await h.ticks();
+  assert.equal(h.w.starts.length, 1);
+  assert.equal(h.labels()?.["sf.phase"], "check");
+  assert.equal(h.labels()?.["sf.access"], "anthropic-key-1");
+  await h.ticks();
+  assert.equal(h.w.starts.length, 1, "kein zweiter Start");
 });
 
 // ---------- Keine Zugangswerte in Issue, Log und Runs-Datei (synthetischer OpenAI-Schlüssel) ----------
@@ -4061,7 +4175,7 @@ import { lostJob, lostPhase } from "./main.ts";
 
 const failedMarkers = (cs: Call[]) => comments(cs).map((b) => b.match(/<!-- software-factory:(failed:\w+) -->/)?.[1]).filter(Boolean);
 
-test("Zweimal verlorener Prüf-Lauf (letzter Marker nur claimed) meldet failed:check, ein Kommentar danach startet die Prüfung", async () => {
+test("Zweimal verlorener Prüf-Lauf (letzter Marker nur claimed) meldet failed:check, `factory-retry` danach startet die Prüfung", async () => {
   const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
   const lost = await tickIssue(withIssue("checking", [claimedBot]), { config: trustedCfg(), state: { lostRetries: 1 }, env });
   assert.equal(jobStarts(lost.calls).length, 0, "kein dritter Start");

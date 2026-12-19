@@ -219,11 +219,11 @@ Innerhalb einer Minute übernimmt die Factory. Den Fortschritt siehst du auf dem
 | **Freigegeben** | Wartet auf einen freien Platz | – |
 | **In Arbeit** | Ein zweiter Agent entwickelt: Architektur, Umsetzung, Tests | – |
 | **Abnahme** | Ein dritter, unabhängiger Agent testet die Szenarien im Browser. Der Entwickler-Agent hat sie nie gesehen. Findet er Fehler, geht es zurück in die Arbeit (höchstens zweimal). Ist es danach immer noch nicht bestanden, landet der PR mit dem deutlichen Hinweis „Abnahme nicht bestanden“ bei dir | – |
-| **Review** | Pull Request mit Belegen und Vorschau ist fertig | Prüfen und mergen |
+| **Review** | Pull Request mit Belegen und Vorschau ist fertig | Prüfen und mergen. Für einen Änderungswunsch im Issue kommentieren, mit der eigenen Zeile `factory-change` |
 | **Fertig** | Gemergt | – |
-| **Fehlgeschlagen** | Technisch hängen geblieben | Im Issue kommentieren, dann versucht die Factory es erneut |
+| **Fehlgeschlagen** | Technisch hängen geblieben | Im Issue kommentieren, mit der eigenen Zeile `factory-retry`, dann versucht die Factory es erneut |
 
-Bei jeder Rückfrage, Ablehnung oder Fehlermeldung genügt ein Kommentar im Issue. Die Factory sieht ihn beim nächsten Durchlauf und macht weiter.
+Bei Rückfrage oder Ablehnung genügt ein Kommentar; nach Fehlschlag braucht es `factory-retry`, im Review für Änderungswünsche `factory-change`. Die Befehlszeile steht als eigene Zeile im Kommentar, Text davor oder danach ist erlaubt. Eine Befehlszeile zählt auch im Codeblock (```), wie bei `factory-resume`; die Meldungen der Factory zeigen sie dort zum Kopieren. Ein Kommentar ohne die Zeile startet nichts; die Factory antwortet darauf einmal mit einem kurzen Hinweis, welche Zeile fehlt. Die Factory sieht den Kommentar beim nächsten Durchlauf und macht weiter.
 
 **Bugs** brauchen keine Spec: Leg ein Issue mit dem Label `factory` an und beschreib, was falsch ist und was du stattdessen erwartest.
 
@@ -336,7 +336,7 @@ Höhere Werte (Zielprofil `maxParallel: 8` / `maxParallelPerRepo: 2`) erst nach 
 | `config:error … Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY` | Schritt 4 wiederholen, dann `systemctl restart software-factory` |
 | Beim Token-Einfügen landet ein Teil als Befehl in der Shell | Der Token wurde umgebrochen. `history -c` ausführen (löscht den Rest aus dem Verlauf), dann Schritt 4 mit Strg+D wiederholen |
 | `board:error` in den Logs | `gh auth refresh -s project`, dann `systemctl restart software-factory` |
-| Status **Fehlgeschlagen** | Der Fehler steht als Kommentar im Issue. Ursache beheben, dann im Issue kommentieren |
+| Status **Fehlgeschlagen** | Der Fehler steht als Kommentar im Issue. Ursache beheben, dann im Issue kommentieren, mit der eigenen Zeile `factory-retry` |
 | Vorschau lädt nicht | Nach jedem neuen Stand braucht sie 1–2 Minuten. Ist schon eine Vorschau aktiv (`preview.max`), bekommt der PR keine weitere. Mit Domain: Zeigt die Subdomain auf den Server und sind Port 80 und 443 offen? |
 | Claude-Limit erreicht | Die Läufe schlagen fehl, bis dein Limit zurückgesetzt ist. `maxParallel` senken oder auf API-Key umsteigen |
 | Neue Version der Factory holen | `factory-rollout`, danach Pflicht-Lesbarkeitsprüfung per `docker run` als `pwuser` ([Abschnitt 11](#11-messen-und-verbessern)) |

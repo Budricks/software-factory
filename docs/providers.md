@@ -209,7 +209,7 @@ Dasselbe gilt für eine schon vorhandene Datei `{ "provider": "claude" }` ohne M
 **Ablehnung ohne Fallback.** Ungültige Werte, Widersprüche, unbekannte Anbieter, nicht freigegebene Modelle oder ein fehlender Zugang
 (bei OpenAI: Zugangsdatei fehlt, ist nicht lesbar, leer, ein Symlink oder hat Rechte offener als 0600) führen **vor** jedem Container-Start zu einem Fehlerkommentar
 (`failed:<phase>` plus Marke `<!-- software-factory:provider:error -->`) und dem Status „Fehlgeschlagen“. Die Factory weicht nie auf Claude aus.
-Angabe korrigieren (falsche Zeilen bearbeiten oder löschen) und einen Kommentar schreiben; solange noch kein Lauf begonnen hat, wird die
+Angabe korrigieren (falsche Zeilen bearbeiten oder löschen) und einen Kommentar mit der eigenen Zeile `factory-retry` schreiben; solange noch kein Lauf begonnen hat, wird die
 Auswahl dann neu ausgewertet. Eine schon festgehaltene Auswahl wird bei jedem Start erneut gegen Allowlist und Zugang geprüft.
 
 **Im Job.** Bei OpenAI bekommt der Container `-e PROVIDER=openai`, `-e MODEL=<modell>`, `-e OPENAI_API_KEY` (nur der Name) und das
@@ -298,7 +298,7 @@ Diese Tests werden in der normalen Testumgebung übersprungen und laufen mit `im
   normaler Fehlschlag. Mit [Zugangs-Kaskade](#zugangs-kaskade) wechselt die Factory bei Guthaben- und Nutzungslimitfehlern auch von
   Claude zum nächsten verfügbaren Zugang. Sind alle Zugänge erschöpft, pausiert der Auftrag unabhängig vom letzten Anbieter.
 - **Korrektur einer abgelehnten Auswahl:** Die abgelehnte Angabe steht weiter im Issue und würde wieder gelesen. Den alten Kommentar
-  (bzw. die Zeilen im Issue-Text) **bearbeiten oder löschen** und danach einen neuen Kommentar schreiben; nur eine zusätzliche
+  (bzw. die Zeilen im Issue-Text) **bearbeiten oder löschen** und danach einen neuen Kommentar mit der eigenen Zeile `factory-retry` schreiben; nur eine zusätzliche
   richtige Angabe ergibt einen Widerspruch.
 - **Prüftore erkennen, verhindern nicht:** Siehe „Phasen mit OpenAI“; für Claude-Läufe gibt es sie noch nicht.
 

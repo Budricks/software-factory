@@ -56,7 +56,8 @@ beim Erststart Vorrang; bei Erschöpfung übernimmt die Kaskade auch für Folgep
 Labels oder neue Standardmodelle (`model`, `openai.defaultModel`) überschreiben die festgehaltene Auswahl nicht.
 Einen Änderungswunsch im Review startet nur ein Kommentar mit der eigenen Zeile `factory-change`, einen neuen Versuch nach
 einem Fehlschlag (`factory:failed`) nur `factory-retry`, eine Fortsetzung nach Pause nur `factory-resume`; gewöhnliche Kommentare
-im Review oder nach Fehlschlag lösen keinen Lauf aus (Ereignis `kommentar-ohne-befehl` im runner.log). Antworten auf Rückfrage
+im Review oder nach Fehlschlag lösen keinen Lauf aus (Ereignis `kommentar-ohne-befehl` im runner.log, dazu einmal je Kommentar ein
+Hinweis der Factory auf die fehlende Zeile). Eine Befehlszeile zählt auch im Codeblock (```), wie bei `factory-resume`; die Meldungen der Factory zeigen sie dort zum Kopieren. Antworten auf Rückfrage
 oder Ablehnung bleiben normaler Text, eine Befehlszeile braucht es dort nicht.
 Quelle der Wahrheit ist die Datei des Runners (`state/<repo>__<n>.provider.json`, nie im Job-Container sichtbar). Der Bestätigungskommentar
 zählt nur, wenn die Datei fehlt und er vor dem ersten Lauf liegt. Altaufträge ohne festgehaltenes Modell laufen wie bisher mit dem

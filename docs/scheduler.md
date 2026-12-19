@@ -29,8 +29,11 @@ Zuordnung: `jobKind(phase, mode)` in `runner/scheduler.ts`; die Werte stehen in 
 Startfähig wird ein Auftrag im Review (`factory:review`, offener PR) nur durch einen Kommentar einer berechtigten Person
 mit der eigenen Zeile `factory-change`; ein fehlgeschlagener Auftrag (`factory:failed`) nur mit `factory-retry`, ein
 pausierter (`factory:paused`) nur mit `factory-resume` (Erkennung in `runner/command.ts`). Gewöhnliche Kommentare im Review
-oder nach Fehlschlag starten nichts, der Runner schreibt sie einmal je Kommentar als `kommentar-ohne-befehl` ins runner.log.
-Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne Befehlszeile. Die interne Fortsetzung über die Zugangs-Kaskade braucht keinen Kommentar.
+oder nach Fehlschlag starten nichts, der Runner schreibt sie einmal je Kommentar als `kommentar-ohne-befehl` ins runner.log
+und antwortet einmal je Kommentar mit einem Hinweis auf die fehlende Zeile (Marker `<!-- software-factory:hinweis -->`; der
+Hinweis ist keine Statusmeldung und setzt den Stand „Kommentare seit der letzten Factory-Meldung“ nicht zurück, so entsteht keine Schleife).
+Eine Befehlszeile zählt auch im Codeblock (```), wie bei `factory-resume`; die Meldungen der Factory zeigen sie dort zum Kopieren.
+Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne Befehlszeile. Die interne Fortsetzung über die Zugangs-Kaskade braucht keinen Kommentar, außer der Auftrag steht inzwischen auf `factory:failed` (z. B. Dockerfile nach `factory-resume` abgelehnt): dann setzt erst `factory-retry` fort.
 
 ### Begründung
 
