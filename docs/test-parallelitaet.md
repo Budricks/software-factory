@@ -187,8 +187,8 @@ Zielrepo ist also Absicht.
 
 1. **`VITEST_MAX_WORKERS` setzen**, abgeleitet aus den zugeteilten CPUs `Z`:
    `VITEST_MAX_WORKERS = max(1, floor(Z) − 1)`. Das entspricht Vitests eigener Vorgabe.
-   `Z` kommt aus der CPU-Zahl, die der Läufer mitgibt (#134). Fehlt sie, gilt die Quote aus `cpu.max`, sonst
-   `os.availableParallelism()`. Die Variable ist nachweislich wirksam. **Vorsicht:** Sie überschreibt
+   `Z` ist `FACTORY_CPUS`, das der Läufer bei gesetztem `containerCpus` mitgibt (#134, Kommazahl möglich).
+   Fehlt die Variable, gilt die Quote aus `cpu.max`, sonst `os.availableParallelism()`. Die Variable ist nachweislich wirksam. **Vorsicht:** Sie überschreibt
    `fileParallelism: false`. Bei `Z ≥ 3` würde sie in entscheidungs-eingang die Parallelität **erhöhen**
    (von 1 auf `Z − 1`). Bei 8 Plätzen auf 8 vCPU ist `Z = 1` → 1, das passt. #135 muss entscheiden, ob
    `factory-verify` die Variable bei `Z ≥ 3` nur setzt, wenn das Repo keinen sequenziellen Lauf verlangt,
