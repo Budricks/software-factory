@@ -190,12 +190,15 @@ Zielrepo ist also Absicht.
 ## 7. Empfehlung für `factory-verify` (#135)
 
 > Umgesetzt in #135 wie unten empfohlen, mit bewusst in Kauf genommener Erhöhung bei `Z ≥ 3` (offen benannt):
-> siehe [docs/scheduler.md](scheduler.md), „Worker-Grenze in factory-verify“.
+> siehe [docs/scheduler.md](scheduler.md), „Worker-Grenze in factory-verify“. Nach dem Review gilt zusätzlich:
+> Die Variable wird **nur bei einer CPU-Zuteilung** gesetzt (`FACTORY_CPUS` oder `cpu.max`-Quote). Ohne Zuteilung
+> (Quelle `sichtbar`) bleibt sie ungesetzt, und die Repo-Config gilt (Grund: Lauf b in Abschnitt 8).
 
 1. **`VITEST_MAX_WORKERS` setzen**, abgeleitet aus den zugeteilten CPUs `Z`:
    `VITEST_MAX_WORKERS = max(1, floor(Z) − 1)`. Das entspricht Vitests eigener Vorgabe.
    `Z` ist `FACTORY_CPUS`, das der Läufer bei gesetztem `containerCpus` mitgibt (#134, Kommazahl möglich).
-   Fehlt die Variable, gilt die Quote aus `cpu.max`, sonst `os.availableParallelism()`. Die Variable ist nachweislich wirksam. **Vorsicht:** Sie überschreibt
+   Fehlt die Variable, gilt die Quote aus `cpu.max`. Ohne beides (nur sichtbare CPUs) wird nichts gesetzt.
+   Die Variable ist nachweislich wirksam. **Vorsicht:** Sie überschreibt
    `fileParallelism: false`. Bei `Z ≥ 3` würde sie in entscheidungs-eingang die Parallelität **erhöhen**
    (von 1 auf `Z − 1`). Bei 8 Plätzen auf 8 vCPU ist `Z = 1` → 1, das passt. #135 muss entscheiden, ob
    `factory-verify` die Variable bei `Z ≥ 3` nur setzt, wenn das Repo keinen sequenziellen Lauf verlangt,
@@ -237,10 +240,10 @@ grep -c "Test timed out" /tmp/m/fv1/test.log /tmp/m/fv8/test.log
 | | CPUs gesehen | CPUs zugeteilt (`Z`, Quelle) | Worker vorher | Worker nachher | Kommando |
 |---|---|---|---|---|---|
 | **Vitest**, Profil 8 Plätze (`containerCpus: 1`) | 8 (`nproc`, `availableParallelism`, `os.cpus`) | **1** (`FACTORY_CPUS`, hier als Variable gesetzt; eine `--cpus`-Quote war im Baucontainer nicht setzbar) | 1 gleichzeitig (Messung 2), 188 nacheinander | **1** gleichzeitig (Messung 2), 188 nacheinander; `VITEST_MAX_WORKERS=1` | a) oben |
-| **Vitest**, ohne CPU-Grenze | 8 | **8** (`sichtbar`, `nproc`) | 1 gleichzeitig, 188 nacheinander | **7** gleichzeitig (Messung 9, siehe Messartefakt Abschnitt 4), 188 verschieden; `VITEST_MAX_WORKERS=7` | b) oben |
+| **Vitest**, ohne CPU-Grenze | 8 | **8** (`sichtbar`, `nproc`) | 1 gleichzeitig, 188 nacheinander | **7** gleichzeitig (Messung 9, siehe Messartefakt Abschnitt 4), 188 verschieden; `VITEST_MAX_WORKERS=7` (Stand vor der Review-Korrektur; jetzt ohne Zuteilung nicht gesetzt → Repo-Config, 1 Worker) | b) oben |
 | **Playwright**, beide Fälle | 8 (`os.cpus().length`) | wie oben, wird von Playwright nicht gelesen | 1 Worker (`workers: 1`), bis 7 Chromium | **1** Worker (`using 1 worker`), bis 7 Chromium, 1 Next-Server; unverändert, `factory-verify` setzt nichts | Abschnitt 8, Playwright |
 
-Ergebnisse der beiden `factory-verify`-Läufe (Rohdaten in `test-parallelitaet-messung.json`, Läufe `nachher-*`):
+Ergebnisse der beiden `factory-verify`-Läufe (Rohdaten in `test-parallelitaet-messung.json`, Läufe `nachher-*`; Stand #135 vor der Review-Korrektur, `vitestMaxWorkers` damals als Text):
 
 | Lauf | `verify.json` `parallelitaet` | Dauer `npm test` | Testdateien rot | **Zeitüberschreitungen** |
 |---|---|---|---|---|
@@ -253,13 +256,17 @@ Ergebnisse der beiden `factory-verify`-Läufe (Rohdaten in `test-parallelitaet-m
   schlägt hier nur wegen des lokalen Mess-Commits an `.factory/setup.json` fehl. Im echten Lauf gibt es diesen Commit nicht.
 - **a) ist der empfohlene Betrieb** (8 Plätze, `containerCpus: 1`): 1 Worker wie vorher, keine Zeitüberschreitung.
   `factory-verify` erhöht hier nichts, es macht den bisherigen Wert nur ausdrücklich.
-- **b) belegt die Warnung aus [docs/scheduler.md](scheduler.md#worker-grenze-in-factory-verify):** Ohne CPU-Grenze
-  leitet `factory-verify` 7 Worker ab. `VITEST_MAX_WORKERS` überschreibt `fileParallelism: false`, die Testdateien
+- **b) zeigt den Stand vor der Review-Korrektur:** Ohne CPU-Grenze
+  leitete `factory-verify` damals 7 Worker ab. `VITEST_MAX_WORKERS` überschreibt `fileParallelism: false`, die Testdateien
   laufen parallel und **14 Tests reißen die 5-s-Grenze** (u. a. `durchstich-a3`, `uebernahme`, wie im Befund von #130),
   schon in einem einzelnen Lauf ohne weitere Plätze. Für entscheidungs-eingang ist ein Betrieb ohne `containerCpus`
-  mit `factory-verify` aus #135 deshalb **schlechter als vorher**. `containerCpus` muss gesetzt sein, bevor mehrere
-  Plätze laufen (bei 2 Plätzen auf 8 Kernen `4` → 3 Worker; das ist nicht gemessen und kann in diesem Repo ebenfalls
-  Fehlschläge auslösen, im Zweifel `1` setzen).
+  mit jenem Stand **schlechter als vorher**. **Korrigiert:** `factory-verify` setzt `VITEST_MAX_WORKERS` nur noch bei
+  einer CPU-Zuteilung (`FACTORY_CPUS` oder `cpu.max`-Quote). Ohne Zuteilung meldet es `Z` (Quelle `sichtbar`), setzt
+  die Variable aber nicht (`vitestMaxWorkers: null`, `vitestQuelle: "nicht-gesetzt"`); entscheidungs-eingang läuft dann
+  mit seiner Config wie vorher mit 1 Worker. Lauf b wurde danach nicht neu gemessen; das Ergebnis folgt aus Abschnitt 6
+  (ohne Variable gewinnt `fileParallelism: false`). Offen bleibt: Bei einer Zuteilung `Z ≥ 3` (2 Plätze auf 8 Kernen,
+  `containerCpus: 4` → 3 Worker) erhöht die Variable die Parallelität weiterhin; das ist nicht gemessen und kann in
+  diesem Repo Fehlschläge auslösen, im Zweifel `containerCpus: 1` setzen.
 - Keine Testzeitgrenze wurde angehoben, kein Test übersprungen (die 222 `skipped` sind dieselben wie vorher,
   sie kommen aus den `zsh`-Dateien), kein Check abgeschwächt: `factory-verify` setzt nur die Umgebungsvariable.
 
@@ -383,7 +390,7 @@ Voraussetzung: Der Host darf mindestens 6 Plätze fahren (`maxParallel ≥ 6`, B
    grep -E 'CPUs: |bestanden|fehlgeschlagen' "$OUT/ausgabe.log"
    ```
 
-   Bestanden, wenn `ok: true`, `parallelitaet` `{"cpus": 1, "cpuQuelle": "FACTORY_CPUS", "vitestMaxWorkers": "1", …}`
+   Bestanden, wenn `ok: true`, `parallelitaet` `{"cpus": 1, "cpuQuelle": "FACTORY_CPUS", "vitestMaxWorkers": 1, …}`
    und keine Zeitüberschreitung. Da `retries: 0` (Playwright) und keine Vitest-Wiederholungen gesetzt sind, wäre jede
    Zeitüberschreitung ein roter Check; `ok: true` schließt sie also aus.
 

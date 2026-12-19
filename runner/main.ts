@@ -149,7 +149,7 @@ export function loadConfig(path = CONFIG_PATH): Config {
     containerMemory: "3g", maxReworks: 2, ...c,
   };
   accessCascade(cfg);
-  for (const { warning } of [runCostLimit(cfg), containerCpus(cfg)]) if (warning) log("config:warning", { message: warning });
+  for (const { warning } of [runCostLimit(cfg), cpuLimit(cfg)]) if (warning) log("config:warning", { message: warning });
   return cfg;
 }
 
@@ -168,7 +168,7 @@ export function runCostLimit(cfg: Config): { limit: number | null; warning: stri
  * CPU-Grenze je Job-Container aus der Config (#134). Nicht gesetzt: keine Grenze, keine Warnung.
  * Alles außer einer positiven, endlichen Zahl wird nie als Grenze verwendet, sondern als Warnung gemeldet (Grenze aus).
  */
-export function containerCpus(cfg: Config): { cpus: number | null; warning: string | null } {
+export function cpuLimit(cfg: Config): { cpus: number | null; warning: string | null } {
   const v: unknown = cfg.containerCpus;
   if (v === undefined) return { cpus: null, warning: null };
   if (isPositiveNumber(v)) return { cpus: v, warning: null };
@@ -770,7 +770,7 @@ const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, 
 // Grenzen je Agent- bzw. Improve-Container. Mit CPU-Grenze (#134) erfährt der Container die Zahl zusätzlich als FACTORY_CPUS,
 // damit factory-verify sie nicht aus cgroup-Dateien raten muss. Bewusst kein --cpuset-cpus (überlappende Kerne bei vielen Plätzen).
 const agentLimits = (cfg: Config) => {
-  const { cpus } = containerCpus(cfg);
+  const { cpus } = cpuLimit(cfg);
   return ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g",
     ...(cpus === null ? [] : ["--cpus", String(cpus), "-e", `FACTORY_CPUS=${cpus}`])];
 };
