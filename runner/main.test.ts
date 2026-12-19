@@ -4429,7 +4429,7 @@ test("#134 ungültiger Wert: nie als Grenze verwendet, beim Laden der Config gem
   assert.match(warn?.message ?? "", /keine positive Zahl/);
 });
 
-test("#130 Wertebereich: unter 0.01 oder über der CPU-Zahl des Docker-Hosts → Warnung, Grenze aus", () => {
+test("#130 Wertebereich: unter 0.01, über der CPU-Zahl des Docker-Hosts oder mehr als 9 Nachkommastellen → Warnung, Grenze aus", () => {
   setHostCpus(8);
   try {
     for (const bad of [0.001, 1e-7, 0.009, 64, 8.5]) {

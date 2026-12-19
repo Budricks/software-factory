@@ -182,7 +182,8 @@ export async function hostCpusFrom(dockerFn: (args: string[]) => Promise<string>
 const MIN_CONTAINER_CPUS = 0.01;
 const MAX_CPUS_DECIMALS = 9;
 
-/** Nachkommastellen, wie der Wert an `docker run --cpus` geht (`String(v)`). */
+/** Nachkommastellen, wie der Wert an `docker run --cpus` geht (`String(v)`). Exponentschreibweise (unter 1e-6, ab 1e21)
+ * zählt hier nicht richtig, liegt aber immer außerhalb des Bereichs und wird dort abgewiesen. */
 const decimalPlaces = (v: number) => (String(v).split(".")[1] ?? "").length;
 
 /**
