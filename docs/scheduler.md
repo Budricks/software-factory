@@ -341,6 +341,38 @@ Betreiber die Grenze über `containerCpus` (wirkt auf `Z`). Die Pfade der Quelle
 `FACTORY_CGROUP_CPU_MAX` (Datei statt `/sys/fs/cgroup/cpu.max`) und `FACTORY_SICHTBARE_CPUS` (Zahl statt `nproc`).
 Tests: `runner/main.test.ts`, Abschnitt „factory-verify“.
 
+### Plätze, CPUs je Container und Test-Worker
+
+Die drei Größen hängen in einer Kette zusammen; der Betreiber stellt nur die ersten beiden ein:
+
+| Größe | Eingestellt über | Wirkung |
+|---|---|---|
+| Plätze | `maxParallel` (Entscheidung: **8**, außerhalb dieses Abschnitts) | so viele Job-Container laufen gleichzeitig |
+| CPUs je Container `Z` | `containerCpus` → `docker run --cpus Z` und `FACTORY_CPUS=Z` | Zeitquote für den ganzen Prozessbaum (Tests, Browser, Build, Agent) |
+| Vitest-Worker | abgeleitet in `factory-verify`: `VITEST_MAX_WORKERS = max(1, ⌊Z⌋ − 1)` | gleichzeitige Test-Forks je Container |
+| Playwright-Worker | Config des Zielrepos (keine Variable) | unverändert; gebremst nur über die CPU-Quote |
+
+**Empfohlene Werte:**
+
+| Profil | `containerCpus` | `VITEST_MAX_WORKERS` | Playwright |
+|---|---|---|---|
+| 8 Plätze auf 8 Kernen (Zielprofil) | `1` | `1` | Repo-Config (entscheidungs-eingang: `workers: 1`) |
+| 2 Plätze auf 8 Kernen (heute) | `4` (Kerne ÷ Plätze), bei Repos mit sequenziellem Lauf besser `1` | `3` bzw. `1` | Repo-Config |
+| ohne `containerCpus` | **nicht empfohlen** | `nproc − 1`, bei 8 Kernen `7` | Repo-Config |
+
+Gemessen in [docs/test-parallelitaet.md, Abschnitt 8](test-parallelitaet.md#8-nachher-factory-verify-mit-worker-grenze-136):
+Mit `FACTORY_CPUS=1` lief `factory-verify` auf entscheidungs-eingang mit 1 Vitest-Worker und **ohne
+Zeitüberschreitung**. Ohne CPU-Grenze leitete es 7 Worker ab, die Testdateien liefen trotz `fileParallelism: false`
+parallel, und **14 Tests rissen die 5-s-Grenze** schon in einem einzelnen Lauf. Darum gilt: `containerCpus` setzen,
+**bevor** mehr als ein Platz läuft; ohne Grenze ist `factory-verify` für Repos mit sequenziellem Lauf schlechter als
+vor #135.
+
+Der Nachweislauf bei mindestens 6 belegten Plätzen ist aus einem Bau-Lauf nicht herstellbar (kein Docker im
+Job-Container, Belegung steuert der Runner). Begründung, Annäherung und die **Betreiber-Anleitung** mit Kommandos
+stehen in [docs/test-parallelitaet.md, Abschnitt 9](test-parallelitaet.md#9-nachweislauf-bei-mindestens-6-belegten-plätzen-betreiber-anleitung).
+Die Begrenzung hebt keine Testzeitgrenze an, überspringt keine Tests und schwächt keinen Pflicht-Check ab; sie setzt
+nur `--cpus` und eine Umgebungsvariable.
+
 ### Rückweg
 
 1. In `/etc/software-factory/config.json` `maxParallel` wieder auf `2` setzen und `maxParallelPerRepo` entfernen
