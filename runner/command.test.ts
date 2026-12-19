@@ -6,10 +6,11 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CHANGE_COMMAND, hasCommandLine } from "./command.ts";
+import { CHANGE_COMMAND, hasCommandLine, RETRY_COMMAND } from "./command.ts";
 
 test("Befehl zählt nur als eigene Zeile, Leerraum drumherum erlaubt", () => {
   assert.equal(CHANGE_COMMAND, "factory-change");
+  assert.equal(RETRY_COMMAND, "factory-retry");
   assert.equal(hasCommandLine("factory-change", "factory-change"), true);
   assert.equal(hasCommandLine("Bitte die Farbe ändern.\r\n  factory-change \t\nDanke", "factory-change"), true);
   assert.equal(hasCommandLine("Bitte factory-change machen", "factory-change"), false);
@@ -38,4 +39,10 @@ test("Meldung bei Review nennt `factory-change` als eigene Zeile", () => {
     assert.match(body, /^<!-- software-factory:review:accept -->/, stage);
     assert.ok(hasCommandLine(body, CHANGE_COMMAND), `${stage}: ${body}`);
   }
+});
+
+test("Meldung bei Fehlschlag nennt `factory-retry` als eigene Zeile", () => {
+  const body = report("failed");
+  assert.match(body, /^<!-- software-factory:failed:accept -->/);
+  assert.ok(hasCommandLine(body, RETRY_COMMAND), body);
 });

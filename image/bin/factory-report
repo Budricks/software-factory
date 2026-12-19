@@ -59,6 +59,8 @@ MARK="<!-- software-factory:$STATUS:$PHASE -->"
 comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
 # Ohne eigene Zeile factory-change löst ein Kommentar im Review nichts aus (runner/command.ts, #131)
 change_line() { echo; echo '```'; echo "factory-change"; echo '```'; }
+# Ebenso in failed: nur die eigene Zeile factory-retry startet einen neuen Versuch (#142)
+retry_line() { echo; echo '```'; echo "factory-retry"; echo '```'; }
 
 case "$STAGE" in
   approved)
@@ -93,7 +95,8 @@ case "$STAGE" in
     { echo "$MARK"; echo "### 🔁 Abnahme nicht bestanden, zurück in die Entwicklung"; echo; echo "$SUMMARY"; echo; cat "$BODY_FILE"; } | comment ;;
   failed)
     { echo "$MARK"; echo "### ⚠️ Die Factory kommt nicht weiter"; echo; echo "$SUMMARY"; echo;
-      echo "_Schreib einen Kommentar mit einem Hinweis, dann versucht sie es erneut._"; } | comment ;;
+      echo "_Für einen neuen Versuch schreib einen Kommentar mit einem Hinweis und dieser eigenen Zeile:_"
+      retry_line; } | comment ;;
 esac
 
 jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" \

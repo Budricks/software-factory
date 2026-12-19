@@ -14,7 +14,7 @@ import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
-import { CHANGE_COMMAND, hasCommandLine } from "./command.ts";
+import { CHANGE_COMMAND, hasCommandLine, RETRY_COMMAND, retryFooter } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
@@ -120,7 +120,7 @@ const STATUS: Record<string, { name: string; color: string; description: string 
   accepting: { name: "Abnahme", color: "BLUE", description: "Ein unabhängiger Agent testet den Pull Request" },
   review: { name: "Review", color: "PINK", description: "PR und Vorschau sind bereit, du bist dran" },
   done: { name: "Fertig", color: "GREEN", description: "Gemergt" },
-  failed: { name: "Fehlgeschlagen", color: "RED", description: "Technisch hängen geblieben, Kommentar startet neuen Versuch" },
+  failed: { name: "Fehlgeschlagen", color: "RED", description: "Technisch hängen geblieben, neuer Versuch nur mit factory-retry" },
   paused: { name: "Pausiert", color: "YELLOW", description: "Guthaben/Kontingent beim Anbieter erschöpft, weiter nur mit factory-resume" },
 };
 const STEPS: Record<string, string> = { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" };
@@ -843,7 +843,8 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     answer: "Fortsetzung nach einer Antwort des Menschen (siehe letzte Kommentare)",
     "change-request": `Änderungswunsch zum offenen PR ${prUrl ?? ""}, ausgelöst durch einen Kommentar mit der eigenen Zeile \`${CHANGE_COMMAND}\`. ` +
       `Der Wunsch steht in den Kommentaren seit der letzten Factory-Meldung. Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`,
-    retry: "Erneuter Versuch nach einem Fehler (siehe letzte Kommentare für Hinweise)",
+    retry: `Erneuter Versuch nach einem Fehler (nach einem Fehlschlag ausgelöst durch einen Kommentar mit der eigenen Zeile \`${RETRY_COMMAND}\`; ` +
+      `siehe letzte Kommentare für Hinweise)`,
     rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
   };
   // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
@@ -1304,7 +1305,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     await comment(c.repo, c.issue, `failed:${c.phase}`,
       `### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet\n\n**Grund:** ${problem}\n\n` +
       (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
-      `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`);
+      retryFooter("Für einen neuen Versuch schreib einen Kommentar mit einem Hinweis und dieser eigenen Zeile:"));
   }
   await docker(["rm", "-f", c.name]).catch(() => {});
 }
@@ -1676,7 +1677,8 @@ export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Ph
   await setStage(repo, issue, "failed");
   await syncBoard(cfg, issue.url, "failed");
   await comment(repo, issue.number, `failed:${phase}`,
-    `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`);
+    `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n` +
+    retryFooter("Für einen neuen Versuch schreib einen Kommentar mit dieser eigenen Zeile:"));
   setState(cfg, repo, issue.number, {});
   return false;
 }
@@ -1768,7 +1770,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
-    else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
+    else if (answered && current === "failed") {
+      // Nur eine eigene Zeile `factory-retry` einer berechtigten Person startet einen neuen Versuch (runner/command.ts)
+      const since = humanCommentsSinceFactory(cfg, issue);
+      if (since.some((c) => hasCommandLine(c.body, RETRY_COMMAND))) { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
+      else logCommentsWithoutCommand(cfg, repo, issue.number, current, since);
+    }
     else if (current === "paused") {
       // Nur ein ausdrückliches `factory-resume` einer berechtigten Person setzt fort (runner/pause.ts)
       const d = decidePaused(humanCommentsSinceFactory(cfg, issue), marker);
@@ -1866,7 +1873,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         return rejectStart(`${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl`,
           `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
           `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
-          `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
+          retryFooter("Korrigiere die Angabe (bzw. den Zugang) und schreib dann einen Kommentar mit dieser eigenen Zeile, dann versucht die Factory es erneut:"));
       }
       const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
       if (lost && !(await lostJob(cfg, repo, issue, lostPhase(current, issue)))) return false;
@@ -1890,12 +1897,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
         }
         // Dauerhaft abgelehntes Projekt-Dockerfile: ohne Änderung an der Datei gelingt der Start nie. Einmal als failed
-        // melden (wie die abgelehnte Anbieterwahl); erst ein menschlicher Kommentar macht das Ticket wieder zum Kandidaten.
+        // melden (wie die abgelehnte Anbieterwahl); erst `factory-retry` einer berechtigten Person macht das Ticket wieder zum Kandidaten.
         if (e instanceof DockerfileRejected) {
           log("image:rejected", { repo, issue: issue.number, error: redact(e.message) });
           return rejectStart("### ⚠️ Projekt-Dockerfile",
             `**Grund:** ${redact(e.message)}\n\nForm und Regeln: \`docs/projekt-image.md\` in der Software Factory.\n\n` +
-            `_Korrigiere \`.factory/Dockerfile\` auf dem Standard-Branch und schreib dann einen Kommentar, dann versucht die Factory es erneut._`);
+            retryFooter("Korrigiere `.factory/Dockerfile` auf dem Standard-Branch und schreib dann einen Kommentar mit dieser eigenen Zeile, dann versucht die Factory es erneut:"));
         }
         throw e;
       }

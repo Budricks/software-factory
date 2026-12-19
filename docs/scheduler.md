@@ -27,9 +27,10 @@ Die kleinste Wartemarke startet zuerst; bei Gleichstand die kleinere Issue-Numme
 Zuordnung: `jobKind(phase, mode)` in `runner/scheduler.ts`; die Werte stehen in `HEAD_START_MINUTES`.
 
 Startfähig wird ein Auftrag im Review (`factory:review`, offener PR) nur durch einen Kommentar einer berechtigten Person
-mit der eigenen Zeile `factory-change`; ein pausierter Auftrag (`factory:paused`) nur mit `factory-resume`
-(Erkennung in `runner/command.ts`). Gewöhnliche Kommentare im Review starten nichts, der Runner schreibt sie einmal je
-Kommentar als `kommentar-ohne-befehl` ins runner.log. Antworten auf Rückfrage oder Ablehnung bleiben normaler Text.
+mit der eigenen Zeile `factory-change`; ein fehlgeschlagener Auftrag (`factory:failed`) nur mit `factory-retry`, ein
+pausierter (`factory:paused`) nur mit `factory-resume` (Erkennung in `runner/command.ts`). Gewöhnliche Kommentare im Review
+oder nach Fehlschlag starten nichts, der Runner schreibt sie einmal je Kommentar als `kommentar-ohne-befehl` ins runner.log.
+Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne Befehlszeile. Die interne Fortsetzung über die Zugangs-Kaskade braucht keinen Kommentar.
 
 ### Begründung
 
@@ -427,7 +428,7 @@ nur `--cpus` und eine Umgebungsvariable.
 - Beim Senken von 8 auf 2 kann es also bis zu einer Joblaufzeit (typisch 20–90 Minuten, höchstens
   `jobTimeoutMinutes`) dauern, bis tatsächlich nur noch 2 Läufe aktiv sind. Ist das zu lang (z. B. bei Speicherdruck),
   einzelne Läufe von Hand stoppen (`docker stop sf-…`). Der Runner wertet sie dann wie einen mit Fehler beendeten Lauf
-  aus (`factory:failed`); weiter geht es wie nach jedem Fehler mit einem Kommentar am Issue, sobald wieder Platz frei
+  aus (`factory:failed`); weiter geht es wie nach jedem Fehler mit einem Kommentar mit der eigenen Zeile `factory-retry`, sobald wieder Platz frei
   ist. Deshalb nur im Notfall.
 
 ### Startzeile `runner:started`

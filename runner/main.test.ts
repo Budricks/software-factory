@@ -14,6 +14,7 @@ import {
 
 import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access.ts";
 import { getProvider } from "./provider.ts";
+import { hasCommandLine, RETRY_COMMAND } from "./command.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -818,6 +819,7 @@ test("Bau ohne Prüfergebnis gilt nicht als gebaut", async () => {
   const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "claude.jsonl": result() });
   assert.equal(r.metric.status, "failed");
   assert.ok(r.failedComment.includes("Pflicht-Checks"));
+  assert.ok(hasCommandLine(r.failedComment, RETRY_COMMAND), r.failedComment);
 });
 
 test("Bau mit grünen Checks auf einem älteren Commit gilt nicht als gebaut", async () => {
@@ -1325,6 +1327,51 @@ test("Rückfrage und Ablehnung: normaler Text startet wie bisher einen Lauf im M
   }
 });
 
+// ---------- Neustart nach Fehlschlag nur mit Befehlszeile `factory-retry` (#142) ----------
+
+const failedMarker = () => c("alex", "<!-- software-factory:failed:check -->\nkaputt");
+const inFailed = (...later: any[]) => withIssue("failed", [failedMarker(), ...later]);
+const noStatusChange = (r: { calls: Call[] }) => !r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit");
+
+test("Fehlschlag: berechtigter Kommentar ohne `factory-retry` startet keinen Lauf und wird einmal je Kommentar protokolliert", async () => {
+  const i = inFailed(human("Bitte nochmal"));
+  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.ok(noStatusChange(r), "Status bleibt failed");
+  assert.equal(factoryComments(r.calls).length, 0);
+  const logged = ignoredComments(r.logs);
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0].status, "failed");
+  assert.equal(logged[0].by, "chefin");
+  const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.equal(jobStarts(again.calls).length, 0);
+  assert.equal(ignoredComments(again.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+});
+
+test("Fehlschlag: eigene Zeile `factory-retry` startet einen Lauf im Modus retry in der Phase aus dem letzten Marker", async () => {
+  const r = await tickIssue(inFailed(human("Hinweis: Port 8080 nehmen.\n factory-retry ")),
+    { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  const start = jobStarts(r.calls)[0];
+  assert.ok(start, "Job gestartet");
+  assert.ok(start.cmd.includes("sf.phase=check") && start.cmd.includes("sf.mode=retry"));
+  assert.equal(ignoredComments(r.logs).length, 0);
+});
+
+test("Fehlschlag: `factory-change`, `factory-retry` im Fließtext oder die Zeile einer nicht berechtigten Person starten nichts", async () => {
+  for (const later of [human("factory-change"), human("Bitte factory-retry ausführen"), c("fremd", "factory-retry")]) {
+    const r = await tickIssue(inFailed(later), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+    assert.equal(jobStarts(r.calls).length, 0, later.body);
+    assert.ok(noStatusChange(r), later.body);
+    assert.equal(ignoredComments(r.logs).length, later.author.login === "fremd" ? 0 : 1, later.body);
+  }
+});
+
+test("Prompt im Modus retry nennt den Auslöser `factory-retry`", () => {
+  const prompt = buildPrompt(cfg(), "a/b", issue([]) as any, "build", "retry");
+  const modus = prompt.split("\n").find((l) => l.startsWith("- Modus:")) ?? "";
+  assert.match(modus, /`factory-retry`/);
+});
+
 // ---------- Keine Zugangswerte in Issue, Log und Runs-Datei (synthetischer OpenAI-Schlüssel) ----------
 
 const OAI_KEY = "sk-proj-TESTONLY-0123456789abcdefghijKLMNOP";
@@ -1586,7 +1633,7 @@ const PHASES: [string, any[], string, string][] = [
   ["working", [bot("<!-- software-factory:rework:accept -->\nBefunde")], "build", "rework"],
   ["accepting", [bot("<!-- software-factory:accepting:build -->\nPR")], "accept", "new"],
   ["question", [bot("<!-- software-factory:question:build -->\nFrage?"), human("Antwort")], "build", "answer"],
-  ["failed", [bot("<!-- software-factory:failed:check -->\nkaputt"), human("Nochmal")], "check", "retry"],
+  ["failed", [bot("<!-- software-factory:failed:check -->\nkaputt"), human("Nochmal\nfactory-retry")], "check", "retry"],
   ["review", [bot("<!-- software-factory:review:accept -->\nfertig"), human("Bitte Farbe ändern\nfactory-change")], "build", "change-request"],
 ];
 
@@ -1624,6 +1671,7 @@ test("Ungültige Auswahl: Fehlerkommentar und Status failed, kein Container-Star
     assert.equal(posted.length, 1);
     assert.match(posted[0], /^<!-- software-factory:failed:check -->\n<!-- software-factory:provider:error -->\n/);
     assert.match(posted[0], /Anbieterwahl/);
+    assert.ok(hasCommandLine(posted[0], RETRY_COMMAND), posted[0]);
     const edit = r.calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit").pop();
     assert.ok(edit?.cmd.includes("factory:failed"));
     assert.equal(r.selection, null);
@@ -2508,7 +2556,7 @@ test("#82 Dauerhafte Dockerfile-Ablehnung: einmal failed mit Kommentar, Platz ge
   assert.equal(written.length, 1, "genau ein Kommentar");
   assert.match(written[0], /<!-- software-factory:failed:build -->/);
   assert.match(written[0], /mehrstufig/, "Ablehnungsmeldung im Kommentar");
-  assert.match(written[0], /Kommentar/, "Hinweis: korrigieren und kommentieren");
+  assert.ok(hasCommandLine(written[0], RETRY_COMMAND), "Hinweis: korrigieren, dann `factory-retry`");
   const board = boardCalls(calls, "a/b", 7).filter((o) => o.startsWith("S:"));
   assert.equal(board.at(-1), "S:Fehlgeschlagen", String(board));
 
@@ -2522,8 +2570,8 @@ test("#82 Dauerhafte Dockerfile-Ablehnung: einmal failed mit Kommentar, Platz ge
   assert.ok(!s.w.logs.some((l) => l.event === "plan" && l.start.includes("a/b#7")));
   assert.equal(ghWrites(calls).filter(({ cmd }) => cmd.includes("a/b") && cmd[3] === "7").length, 0);
 
-  // Ein Mensch kommentiert (Dockerfile korrigiert): wie beim normalen Retry-Weg wieder Kandidat
-  s.issues["a/b"][0].comments.push(human("Dockerfile korrigiert"));
+  // Ein Mensch schreibt `factory-retry` (Dockerfile korrigiert): wie beim normalen Retry-Weg wieder Kandidat
+  s.issues["a/b"][0].comments.push(human("Dockerfile korrigiert\nfactory-retry"));
   dockerfileRespond = null;
   await s.ticks();
   assert.deepEqual(s.running(), ["a/b#7"]);
@@ -4001,7 +4049,8 @@ test("Zweimal verlorener Prüf-Lauf (letzter Marker nur claimed) meldet failed:c
   assert.equal(jobStarts(lost.calls).length, 0, "kein dritter Start");
   assert.deepEqual(failedMarkers(lost.calls), ["failed:check"]);
   const failedComment = comments(lost.calls).find((b) => b.includes("software-factory:failed:"))!;
-  const answered = await tickIssue(withIssue("failed", [claimedBot, bot(failedComment), human("Bitte nochmal")]),
+  assert.ok(hasCommandLine(failedComment, RETRY_COMMAND), failedComment);
+  const answered = await tickIssue(withIssue("failed", [claimedBot, bot(failedComment), human("Bitte nochmal\nfactory-retry")]),
     { config: trustedCfg({ dataDir: lost.config.dataDir }), env });
   const start = jobStarts(answered.calls)[0];
   assert.ok(start, "Job gestartet");
