@@ -14,7 +14,7 @@ import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
-import { CHANGE_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, RETRY_COMMAND, retryFooter } from "./command.ts";
+import { CHANGE_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
@@ -380,17 +380,51 @@ const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: Strin
       nodes {
         number title body url author { login } parent { number }
         labels(first: 100) { nodes { name } }
-        comments(first: 100) { nodes { author { login } body createdAt } }
+        comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt } }
         blockedBy(first: 50) { totalCount nodes { state } }
       }
     }
   }
 }`;
 
+type PageInfo = { hasNextPage: boolean; endCursor: string | null };
+type CommentPage = { nodes: Comment[]; pageInfo: PageInfo };
 type IssuePage = {
-  nodes: (Omit<Issue, "labels" | "comments"> & { labels: { nodes: Issue["labels"] }; comments: { nodes: Comment[] } })[];
-  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+  nodes: (Omit<Issue, "labels" | "comments"> & { labels: { nodes: Issue["labels"] }; comments: CommentPage })[];
+  pageInfo: PageInfo;
 };
+
+// Folgeseiten der Kommentare (#148): Ab 100 Kommentaren sähe der Runner sonst neue Kommentare und Befehle nicht mehr.
+const ISSUE_COMMENTS_QUERY = `query FactoryIssueComments($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt } }
+    }
+  }
+}`;
+
+const isCommentPage = (page: CommentPage | undefined): page is CommentPage =>
+  Array.isArray(page?.nodes) && typeof page.pageInfo?.hasNextPage === "boolean";
+
+/** Alle Kommentare eines Issues in zeitlicher Reihenfolge: erste Seite aus der Issue-Liste, Folgeseiten nur bei Bedarf. */
+async function allComments(owner: string, name: string, n: number, first: CommentPage): Promise<Comment[]> {
+  const comments = [...first.nodes];
+  const cursors = new Set<string>();
+  let page = first;
+  while (page.pageInfo.hasNextPage) {
+    const cursor = page.pageInfo.endCursor;
+    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Ungültiger GitHub-Kommentar-Cursor");
+    cursors.add(cursor);
+    const response = JSON.parse(await gh(["api", "graphql", "-f", `query=${ISSUE_COMMENTS_QUERY}`,
+      "-f", `owner=${owner}`, "-f", `repo=${name}`, "-F", `number=${n}`, "-f", `endCursor=${cursor}`]));
+    const next: CommentPage | undefined = response.data?.repository?.issue?.comments;
+    // Keine Teilmenge: Fehlt eine Folgeseite, gilt das Issue wie eine fehlende Issue-Seite als unvollständig.
+    if (response.errors?.length || !isCommentPage(next)) throw new Error("Unvollständige GitHub-Kommentar-Seite");
+    comments.push(...next.nodes);
+    page = next;
+  }
+  return comments;
+}
 
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
   const [owner, name] = repo.split("/");
@@ -402,11 +436,12 @@ async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
       "-f", `owner=${owner}`, "-f", `repo=${name}`, "-f", `label=${cfg.label}`, ...(cursor ? ["-f", `endCursor=${cursor}`] : [])]));
     const page: IssuePage | undefined = response.data?.repository?.issues;
     // Keine Teilmenge zur Vergabe freigeben, wenn eine Folgeseite oder die Cursor-Angabe fehlt.
-    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean" ||
+      !page.nodes.every((i) => isCommentPage(i.comments))) {
       throw new Error("Unvollständige GitHub-Issue-Seite");
     }
     for (const { labels, comments, ...issue } of page.nodes) {
-      issues.set(issue.number, { ...issue, labels: labels.nodes, comments: comments.nodes });
+      issues.set(issue.number, { ...issue, labels: labels.nodes, comments: await allComments(owner, name, issue.number, comments) });
     }
     if (!page.pageInfo.hasNextPage) return [...issues.values()];
     cursor = page.pageInfo.endCursor;
@@ -1679,25 +1714,38 @@ function logCommentsOnce(cfg: Config, repo: string, n: number, event: string, fi
 /** Zeile im Hinweis mit den Kommentaren, die er beantwortet (Schlüssel aus `commentKey`, durch Leerzeichen getrennt). */
 const HINT_FOR = "<!-- zu: ";
 
+/** Kommentare, die weder protokolliert noch in einem Hinweis im Issue genannt sind (noch ohne Antwort der Factory). */
+function unanswered(cfg: Config, repo: string, issue: Issue, comments: Comment[]): Comment[] {
+  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
+    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
+  return unseenComments(cfg, repo, issue.number, comments.filter((c) => !hinted.has(commentKey(c))));
+}
+
+/**
+ * Antwortet einmal je Kommentar mit einem Hinweis (HINT_MARK, zählt nicht als Factory-Meldung) und schreibt je Kommentar
+ * das Ereignis aus `eventOf` ins runner.log. Einmal heißt: weder schon protokolliert noch in einem Hinweis im Issue genannt.
+ */
+async function hintOnce(cfg: Config, repo: string, issue: Issue, comments: Comment[], text: string,
+  eventOf: (c: Comment) => { event: string; fields: Record<string, unknown> }) {
+  const fresh = unanswered(cfg, repo, issue, comments);
+  if (!fresh.length) return;
+  // Erst der Hinweis, dann das Merken: Scheitert der Kommentar, versucht es der nächste Durchlauf erneut.
+  try {
+    await comment(repo, issue.number, "hinweis", `${HINT_FOR}${fresh.map(commentKey).join(" ")} -->\n${text}`);
+  } catch (e) {
+    log("hinweis:error", { repo, issue: issue.number, error: redact(String(e)) });
+    return;
+  }
+  for (const c of fresh) { const { event, fields } = eventOf(c); logCommentsOnce(cfg, repo, issue.number, event, fields, [c]); }
+}
+
 /**
  * Enthält ein Kommentar die Befehlszeile `command` (runner/command.ts)? Wenn nicht, antwortet die Factory einmal je
- * Kommentar mit einem Hinweis auf die Befehlszeile (HINT_MARK, zählt nicht als Factory-Meldung) und schreibt
- * `kommentar-ohne-befehl` ins runner.log. Einmal heißt: weder schon protokolliert noch in einem Hinweis im Issue genannt.
+ * Kommentar mit einem Hinweis auf die Befehlszeile und schreibt `kommentar-ohne-befehl` ins runner.log.
  */
 async function commandGiven(cfg: Config, repo: string, issue: Issue, status: "review" | "failed", humanSince: Comment[], command: string): Promise<boolean> {
   if (humanSince.some((c) => hasCommandLine(c.body, command))) return true;
-  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
-    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
-  const fresh = unseenComments(cfg, repo, issue.number, humanSince.filter((c) => !hinted.has(commentKey(c))));
-  if (!fresh.length) return false;
-  // Erst der Hinweis, dann das Merken: Scheitert der Kommentar, versucht es der nächste Durchlauf erneut.
-  try {
-    await comment(repo, issue.number, "hinweis", `${HINT_FOR}${fresh.map(commentKey).join(" ")} -->\n${missingCommandHint(status)}`);
-  } catch (e) {
-    log("hinweis:error", { repo, issue: issue.number, error: redact(String(e)) });
-    return false;
-  }
-  logCommentsOnce(cfg, repo, issue.number, "kommentar-ohne-befehl", { status }, fresh);
+  await hintOnce(cfg, repo, issue, humanSince, missingCommandHint(status), () => ({ event: "kommentar-ohne-befehl", fields: { status } }));
   return false;
 }
 
@@ -1811,13 +1859,17 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       const d = decidePaused(humanSince, marker);
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
-    else if (answered && current === "review") {
-      // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
-      if (await commandGiven(cfg, repo, issue, current, humanSince, CHANGE_COMMAND)) {
-        prUrl = (await findPr(repo, issue.number, "open"))?.url;
-        if (prUrl) { phase = "build"; mode = "change-request"; }
-        else logCommentsOnce(cfg, repo, issue.number, "befehl-ohne-pr", {}, humanSince.filter((c) => hasCommandLine(c.body, CHANGE_COMMAND)));
+    else if (answered && current === "review" &&
+      (humanSince.some((c) => hasCommandLine(c.body, CHANGE_COMMAND)) || unanswered(cfg, repo, issue, humanSince).length)) {
+      // Erst der offene PR (#146): Ohne ihn liefe `factory-change` ins Leere, also eigener Hinweis statt Rat zum Befehl.
+      // Nur bei einem Befehl oder einem noch unbeantworteten Kommentar, sonst kein PR-Abruf je Durchlauf.
+      prUrl = (await findPr(repo, issue.number, "open"))?.url;
+      if (!prUrl) {
+        await hintOnce(cfg, repo, issue, humanSince, noOpenPrHint(), (c) => hasCommandLine(c.body, CHANGE_COMMAND)
+          ? { event: "befehl-ohne-pr", fields: {} } : { event: "kommentar-ohne-befehl", fields: { status: current } });
       }
+      // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
+      else if (await commandGiven(cfg, repo, issue, current, humanSince, CHANGE_COMMAND)) { phase = "build"; mode = "change-request"; }
     }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};

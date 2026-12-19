@@ -296,9 +296,18 @@ let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | n
 let dockerfileRespond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
 const ghField = (cmd: string[], key: string) => cmd.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
 const isOpenIssues = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryOpenIssues"));
+/** Kommentarseite wie bei GitHub: höchstens 100 ab `offset`, Cursor = Anzahl der bisher gelieferten Kommentare. */
+const commentPage = (all: unknown[], offset = 0) => ({
+  nodes: all.slice(offset, offset + 100),
+  pageInfo: { hasNextPage: offset + 100 < all.length, endCursor: offset + 100 < all.length ? String(offset + 100) : null },
+});
+const isIssueComments = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryIssueComments"));
+/** Antwort auf eine Folgeseite der Kommentare (`number` per -F, Cursor per -f endCursor). */
+const issueCommentsPage = (cmd: string[], all: unknown[]) =>
+  ({ out: JSON.stringify({ data: { repository: { issue: { comments: commentPage(all, Number(ghField(cmd, "endCursor"))) } } } }) });
 const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCursor: string | null = null) => ({
   out: JSON.stringify({ data: { repository: { issues: {
-    nodes: issues.map((i) => ({ ...i, labels: { nodes: i.labels }, comments: { nodes: i.comments } })),
+    nodes: issues.map((i) => ({ ...i, labels: { nodes: i.labels }, comments: commentPage(i.comments) })),
     pageInfo: { hasNextPage: endCursor !== null, endCursor },
   } } } }),
 });
@@ -1277,7 +1286,11 @@ test("Fortsetzung bereits protokolliert, Start aber gescheitert: nächster Durch
 const reviewMarker = () => c("alex", "<!-- software-factory:review:accept -->\nfertig");
 const inReview = (...later: any[]) => withIssue("review", [reviewMarker(), ...later]);
 const ignoredComments = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "kommentar-ohne-befehl");
+const HINT = "<!-- software-factory:hinweis -->";
+const hints = (cs: Call[]) => comments(cs).filter((b) => b.startsWith(HINT));
 const noStatusChange = (r: { calls: Call[] }) => !r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit");
+/** Aufrufe und Log-Zeilen mehrerer Durchläufe zusammen, damit Zusicherungen wie „genau einmal“ alle Durchläufe abdecken */
+const across = (...rs: { calls: Call[]; logs: string[] }[]) => ({ calls: rs.flatMap((r) => r.calls), logs: rs.flatMap((r) => r.logs) });
 
 test("Review: berechtigter Kommentar ohne `factory-change` startet keinen Lauf und wird einmal je Kommentar protokolliert", async () => {
   const i = inReview(human("Danke, sieht gut aus"));
@@ -1298,6 +1311,11 @@ test("Review: berechtigter Kommentar ohne `factory-change` startet keinen Lauf u
   const third = await tickIssue(next, { config: trustedCfg(), state: again.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
   assert.equal(jobStarts(third.calls).length, 0);
   assert.deepEqual(ignoredComments(third.logs).map((e) => e.at), ["2026-11-11T11:00:00Z"]);
+  const all = across(r, again, third);
+  assert.equal(jobStarts(all.calls).length, 0, "in keinem Durchlauf ein Lauf");
+  assert.ok(noStatusChange(all), "in keinem Durchlauf ein Statuswechsel");
+  assert.deepEqual(ignoredComments(all.logs).map((e) => e.at), [logged[0].at, "2026-11-11T11:00:00Z"], "je Kommentar genau ein Eintrag");
+  assert.equal(factoryComments(all.calls).length, 2, "je Kommentar genau ein Hinweis");
 });
 
 test("Review: eigene Zeile `factory-change` (Leerraum erlaubt) startet den Bau im Modus change-request", async () => {
@@ -1309,22 +1327,99 @@ test("Review: eigene Zeile `factory-change` (Leerraum erlaubt) startet den Bau i
   assert.equal(ignoredComments(r.logs).length, 0);
 });
 
-test("Review: `factory-change` ohne offenen PR startet nichts und wird einmal je Kommentar als befehl-ohne-pr protokolliert", async () => {
-  const noOpenPr = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list" ? { out: "[]" } : undefined;
-  const withoutPr = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "befehl-ohne-pr");
+const NO_PR_HINT = "Kein offener Pull Request – PR wieder öffnen oder neues Issue anlegen";
+const noOpenPr = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list" ? { out: "[]" } : undefined;
+const withoutPr = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "befehl-ohne-pr");
+
+test("Review ohne offenen PR: `factory-change` startet nichts, bekommt genau einen Hinweis „Kein offener Pull Request“ und wird einmal als befehl-ohne-pr protokolliert", async () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
   const i = inReview(human("Bitte die Farbe ändern.\nfactory-change"));
-  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
+  const r = await tickIssue(i, { config: trustedCfg(), env, respond: noOpenPr });
   assert.equal(jobStarts(r.calls).length, 0);
   assert.ok(noStatusChange(r), "Status bleibt review");
-  assert.equal(factoryComments(r.calls).length, 0);
+  const posted = hints(r.calls);
+  assert.equal(factoryComments(r.calls).length, 1, "nur der Hinweis");
+  assert.equal(posted.length, 1);
+  assert.ok(posted[0].includes(NO_PR_HINT), posted[0]);
+  assert.ok(!hasCommandLine(posted[0], "factory-change"), "kein Rat zu factory-change ohne offenen PR");
+  assert.match(posted[0], /<!-- zu: chefin@2026-11-11T10:00:00Z -->/);
   assert.equal(ignoredComments(r.logs).length, 0);
   const logged = withoutPr(r.logs);
   assert.equal(logged.length, 1);
   assert.deepEqual([logged[0].repo, logged[0].issue, logged[0].by], ["a/b", 7, "chefin"]);
   assert.ok(logged[0].at);
-  const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
-  assert.equal(jobStarts(again.calls).length, 0);
-  assert.equal(withoutPr(again.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+  // Weitere Durchläufe (gemerkter Zustand bzw. Hinweis im Issue): kein zweiter Hinweis, kein zweiter Eintrag
+  const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env, respond: noOpenPr });
+  const withHint = inReview(human("Bitte die Farbe ändern.\nfactory-change"), bot(posted[0]));
+  const fresh = await tickIssue(withHint, { config: trustedCfg(), env, respond: noOpenPr });
+  for (const run of [again, fresh]) {
+    assert.equal(jobStarts(run.calls).length, 0);
+    assert.equal(comments(run.calls).length, 0, "kein zweiter Hinweis für denselben Kommentar");
+    assert.equal(withoutPr(run.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+    assert.ok(noStatusChange(run));
+  }
+  // Ein neuer Befehl bekommt wieder genau einen Hinweis
+  const next = inReview(human("Bitte die Farbe ändern.\nfactory-change"), bot(posted[0]), { ...human("factory-change"), createdAt: "2026-11-11T11:00:00Z" });
+  const third = await tickIssue(next, { config: trustedCfg(), state: again.state, env, respond: noOpenPr });
+  assert.equal(hints(third.calls).length, 1);
+  assert.match(hints(third.calls)[0], /<!-- zu: chefin@2026-11-11T11:00:00Z -->/);
+  assert.equal(withoutPr(third.logs).length, 1);
+  // Über alle Durchläufe: je Befehl genau ein Hinweis und ein Eintrag, nie ein Lauf oder Statuswechsel
+  const all = across(r, again, fresh, third);
+  assert.equal(hints(all.calls).length, 2);
+  assert.equal(comments(all.calls).length, 2);
+  assert.equal(withoutPr(all.logs).length, 2);
+  assert.equal(jobStarts(all.calls).length, 0);
+  assert.ok(noStatusChange(all));
+});
+
+test("Review ohne offenen PR: Kommentar ohne Befehl bekommt den Hinweis „Kein offener Pull Request“ statt des factory-change-Hinweises", async () => {
+  const r = await tickIssue(inReview(human("Danke, sieht gut aus")), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.ok(noStatusChange(r));
+  const posted = hints(r.calls);
+  assert.equal(posted.length, 1);
+  assert.ok(posted[0].includes(NO_PR_HINT), posted[0]);
+  assert.ok(!hasCommandLine(posted[0], "factory-change"));
+  assert.equal(ignoredComments(r.logs).length, 1);
+  assert.equal(withoutPr(r.logs).length, 0);
+  // Nicht berechtigte Personen bekommen auch hier keinen Hinweis
+  const foreign = await tickIssue(inReview(c("fremd", "factory-change")), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
+  assert.equal(comments(foreign.calls).length, 0);
+});
+
+test("Review ohne offenen PR: der Hinweis zählt nicht als Factory-Meldung; ist der PR wieder offen, startet der Befehl danach den Änderungswunsch", async () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  // Hinweis ohne zu-Zeile nach einem Kommentar: setzt den Stand nicht zurück, der Kommentar davor bekommt genau einen Hinweis
+  const hint = bot(`${HINT}\n${NO_PR_HINT}`);
+  const before = inReview(human("Erst ein Gedanke"), hint);
+  const first = await tickIssue(before, { config: trustedCfg(), env, respond: noOpenPr });
+  const second = await tickIssue(before, { config: trustedCfg(), state: first.state, env, respond: noOpenPr });
+  const all = across(first, second);
+  assert.equal(hints(all.calls).length, 1);
+  assert.ok(hints(all.calls)[0].includes(NO_PR_HINT));
+  assert.equal(ignoredComments(all.logs).length, 1);
+  assert.equal(jobStarts(all.calls).length, 0);
+  // PR wieder offen: der Befehl nach dem Hinweis startet den Änderungswunsch
+  const named = bot(`${HINT}\n<!-- zu: chefin@2026-11-11T09:00:00Z -->\n${NO_PR_HINT}`);
+  const r = await tickIssue(inReview({ ...human("Erst ein Gedanke"), createdAt: "2026-11-11T09:00:00Z" }, named, human("factory-change")),
+    { config: trustedCfg(), env });
+  const start = jobStarts(r.calls)[0];
+  assert.ok(start?.cmd.includes("sf.mode=change-request"), "Job gestartet");
+  assert.equal(hints(r.calls).length, 0);
+});
+
+test("Review: bereits beantworteter Kommentar ohne Befehl fragt den PR nicht in jedem Durchlauf ab", async () => {
+  const prQueries = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "list" && x.cmd.includes("open"));
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  for (const respond of [undefined, noOpenPr]) {
+    const i = inReview(human("Danke, sieht gut aus"));
+    const r = await tickIssue(i, { config: trustedCfg(), env, respond });
+    assert.equal(prQueries(r.calls).length, 1);
+    const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env, respond });
+    assert.equal(prQueries(again.calls).length, 0);
+    assert.equal(comments(again.calls).length, 0);
+  }
 });
 
 test("Review: `factory-change` im Fließtext, `factory-retry` oder die Zeile einer nicht berechtigten Person starten nichts", async () => {
@@ -1364,6 +1459,11 @@ test("Fehlschlag: berechtigter Kommentar ohne `factory-retry` startet keinen Lau
   const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
   assert.equal(jobStarts(again.calls).length, 0);
   assert.equal(ignoredComments(again.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+  const all = across(r, again);
+  assert.equal(jobStarts(all.calls).length, 0);
+  assert.ok(noStatusChange(all), "in keinem Durchlauf ein Statuswechsel");
+  assert.equal(ignoredComments(all.logs).length, 1, "über beide Durchläufe genau ein Eintrag");
+  assert.equal(factoryComments(all.calls).length, 1, "über beide Durchläufe genau ein Hinweis");
 });
 
 test("Fehlschlag: eigene Zeile `factory-retry` startet einen Lauf im Modus retry in der Phase aus dem letzten Marker", async () => {
@@ -1384,6 +1484,64 @@ test("Fehlschlag: `factory-change`, `factory-retry` im Fließtext oder die Zeile
   }
 });
 
+// ---------- Mehr als 100 Kommentare: Folgeseiten nachladen (#148) ----------
+
+const at = (k: number) => new Date(Date.UTC(2026, 10, 11, 10) + k * 60_000).toISOString().replace(".000Z", "Z");
+/** `n` Kommentare einer nicht berechtigten Person (lösen nichts aus), fortlaufende Zeitstempel ab Minute `from`. */
+const filler = (n: number, from = 1) => Array.from({ length: n }, (_, k) => ({ ...c("fremd", `Kommentar ${from + k}`), createdAt: at(from + k) }));
+const commentQueries = (cs: Call[]) => cs.filter((x) => isIssueComments(x.cmd));
+
+test("Mehr als 100 Kommentare: der neueste Befehl bzw. die neueste Antwort nach Nr. 100 wird erkannt wie bei einem kurzen Issue", async () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  const cases = [
+    ["failed", failedMarker(), human("factory-retry"), "sf.mode=retry", "sf.phase=check"],
+    ["review", reviewMarker(), human("Bitte so\nfactory-change"), "sf.mode=change-request", "sf.phase=build"],
+    ["question", c("alex", "<!-- software-factory:question:build -->\nFrage?"), human("Hier die Antwort"), "sf.mode=answer", "sf.phase=build"],
+  ] as const;
+  for (const [status, marker, last, mode, phase] of cases) {
+    const all = [marker, ...filler(248), { ...last, createdAt: at(300) }]; // 250 Kommentare: drei Seiten
+    const r = await tickIssue(withIssue(status, all), { config: trustedCfg(), env });
+    const start = jobStarts(r.calls)[0];
+    assert.ok(start?.cmd.includes(mode) && start.cmd.includes(phase), status);
+    assert.deepEqual(commentQueries(r.calls).map((x) => [ghField(x.cmd, "number"), ghField(x.cmd, "endCursor")]), [["7", "100"], ["7", "200"]], status);
+    assert.equal(hints(r.calls).length, 0, status);
+  }
+});
+
+test("Mehr als 100 Kommentare: zeitliche Reihenfolge über die Seitengrenze, keine Doppelten", async () => {
+  // Nr. 100 und Nr. 101 von einer berechtigten Person ohne Befehl: ein Hinweis nennt beide genau einmal, in dieser Reihenfolge
+  const all = [reviewMarker(), ...filler(98), { ...human("Nr. 100"), createdAt: at(100) }, { ...human("Nr. 101"), createdAt: at(101) }];
+  const r = await tickIssue(withIssue("review", all), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  const posted = hints(r.calls);
+  assert.equal(posted.length, 1);
+  assert.match(posted[0], new RegExp(`<!-- zu: chefin@${at(100)} chefin@${at(101)} -->`));
+  assert.deepEqual(ignoredComments(r.logs).map((e) => e.at), [at(100), at(101)]);
+  assert.equal(commentQueries(r.calls).length, 1);
+});
+
+test("Höchstens 100 Kommentare: keine zusätzliche Abfrage, Verhalten unverändert", async () => {
+  const r = await tickIssue(inFailed(...filler(98), { ...human("factory-retry"), createdAt: at(200) }), // genau 100
+    { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.ok(jobStarts(r.calls)[0]?.cmd.includes("sf.mode=retry"));
+  assert.equal(commentQueries(r.calls).length, 0);
+});
+
+test("Mehr als 100 Kommentare: fehlende oder fehlerhafte Folgeseite startet nichts (keine Teilmenge)", async () => {
+  const i = inFailed(...filler(120), { ...human("factory-retry"), createdAt: at(200) });
+  for (const broken of [{ out: "HTTP 502", code: 1 }, { out: JSON.stringify({ data: { repository: { issue: null } } }) },
+    { out: JSON.stringify({ errors: [{ message: "x" }], data: { repository: { issue: { comments: commentPage([]) } } } }) }]) {
+    const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: (cmd) => isIssueComments(cmd) ? broken : undefined });
+    assert.equal(jobStarts(r.calls).length, 0, broken.out);
+    assert.equal(ghWrites(r.calls).length, 0, broken.out);
+    assert.ok(r.logs.some((l) => JSON.parse(l).event === "repo:error"), broken.out);
+  }
+  // Ein Cursor, der sich wiederholt, bricht ab statt endlos zu laden
+  const loop = { out: JSON.stringify({ data: { repository: { issue: { comments: { nodes: [], pageInfo: { hasNextPage: true, endCursor: "100" } } } } } }) };
+  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: (cmd) => isIssueComments(cmd) ? loop : undefined });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.equal(commentQueries(r.calls).length, 1);
+});
+
 test("Prompt im Modus retry nennt den Auslöser `factory-retry`", () => {
   const prompt = buildPrompt(cfg(), "a/b", issue([]) as any, "build", "retry");
   const modus = prompt.split("\n").find((l) => l.startsWith("- Modus:")) ?? "";
@@ -1392,8 +1550,6 @@ test("Prompt im Modus retry nennt den Auslöser `factory-retry`", () => {
 
 // ---------- Hinweis bei einem Kommentar ohne Befehlszeile (#131, Änderungswunsch zum PR #143) ----------
 
-const HINT = "<!-- software-factory:hinweis -->";
-const hints = (cs: Call[]) => comments(cs).filter((b) => b.startsWith(HINT));
 
 for (const [status, make, command] of [["review", inReview, "factory-change"], ["failed", inFailed, "factory-retry"]] as const) {
   test(`Hinweis (${status}): Kommentar ohne Befehlszeile bekommt genau einmal einen Hinweis auf \`${command}\`, ohne Lauf und Statuswechsel`, async () => {
@@ -1418,6 +1574,13 @@ for (const [status, make, command] of [["review", inReview, "factory-change"], [
     const third = await tickIssue(next, { config: trustedCfg(), state: again.state, env });
     assert.equal(hints(third.calls).length, 1);
     assert.equal(jobStarts(third.calls).length, 0);
+    // Über alle Durchläufe: je Kommentar genau ein Hinweis und ein Log-Eintrag, nie ein Lauf oder Statuswechsel
+    const all = across(r, again, fresh, third);
+    assert.equal(hints(all.calls).length, 2);
+    assert.equal(comments(all.calls).length, 2);
+    assert.equal(jobStarts(all.calls).length, 0);
+    assert.ok(noStatusChange(all));
+    assert.equal(ignoredComments(all.logs).length, 2);
   });
 
   test(`Hinweis (${status}): kein Hinweis bei Befehlszeile und keiner bei nicht berechtigten Personen`, async () => {
@@ -1430,6 +1593,29 @@ for (const [status, make, command] of [["review", inReview, "factory-change"], [
       assert.equal(comments(foreign.calls).length, 0, body);
       assert.equal(jobStarts(foreign.calls).length, 0, body);
     }
+  });
+
+  test(`Hinweis (${status}): zählt nicht als Factory-Meldung, auch ohne Befehl (#147): genau ein neuer Hinweis, ein gemerkter Kommentar`, async () => {
+    // Ein Hinweis ohne zu-Zeile beantwortet den Kommentar davor nicht und setzt den Stand nicht zurück
+    const hint = bot(`${HINT}\nHinweis`);
+    const noCommand = make(human("Erst ein Gedanke"), hint);
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+    const first = await tickIssue(noCommand, { config: trustedCfg(), env });
+    const second = await tickIssue(noCommand, { config: trustedCfg(), state: first.state, env });
+    const all = across(first, second);
+    assert.equal(jobStarts(all.calls).length, 0);
+    const posted = hints(all.calls);
+    assert.equal(posted.length, 1, "genau ein neuer Hinweis");
+    assert.ok(hasCommandLine(posted[0], command), posted[0]);
+    assert.match(posted[0], /<!-- zu: chefin@2026-11-11T10:00:00Z -->/);
+    assert.equal(ignoredComments(all.logs).length, 1);
+    assert.deepEqual(second.state?.ignoredComments, ["chefin@2026-11-11T10:00:00Z"]);
+    // Danach der Befehl: Lauf wie ohne Hinweis, Phase aus der letzten echten Meldung (failed:check → check)
+    const withCommand = make(human("Erst ein Gedanke"), hint, bot(posted[0]), { ...human(command), createdAt: "2026-11-11T11:00:00Z" });
+    const third = await tickIssue(withCommand, { config: trustedCfg(), state: second.state, env });
+    const start = jobStarts(third.calls)[0];
+    assert.ok(start?.cmd.includes(status === "review" ? "sf.phase=build" : "sf.phase=check"), "Job gestartet");
+    assert.equal(hints(third.calls).length, 0);
   });
 
   test(`Hinweis (${status}): zählt nicht als Factory-Meldung, Kommentar und Befehl danach starten den Lauf wie ohne Hinweis`, async () => {
@@ -1472,6 +1658,9 @@ for (const [status, make] of [["review", inReview], ["failed", inFailed]] as con
     const again = await tickIssue(i, { config: trustedCfg(), state: r.state ?? undefined, env });
     assert.equal(hints(again.calls).length, 1);
     assert.equal(ignoredComments(again.logs).length, 1);
+    const all = across(r, again);
+    assert.equal(ignoredComments(all.logs).length, 1, "über beide Durchläufe genau ein Eintrag");
+    assert.equal(jobStarts(all.calls).length, 0);
   });
 }
 
@@ -1501,10 +1690,11 @@ for (const [status, marker, command, mode] of [
     s.containers.delete(s.name({ repo: "a/b", issue: 7 }));
     i.status = status;
     i.comments!.push(bot(`<!-- software-factory:${marker} -->\nwieder fertig`));
+    const from = s.w.calls.length;
     await s.ticks();
     await s.ticks();
     assert.equal(s.w.starts.length, 1, "kein zweiter Start ohne neuen Befehl");
-    assert.equal(ghWrites(calls).filter(({ cmd }) => cmd[2] === "comment").length, 0, "auch kein Hinweis");
+    assert.equal(ghWrites(s.w.calls.slice(from)).filter(({ cmd }) => cmd[2] === "comment").length, 0, "auch kein Hinweis, in keinem der Durchläufe");
   });
 }
 
@@ -1527,11 +1717,12 @@ test("Kaskade: abgelehntes Dockerfile nach factory-resume → failed; anstehende
   assert.ok(failedComment, "failed:check gemeldet");
   h.i.comments.push(bot(failedComment!));
   dockerfileRespond = null; // auch mit korrigiertem Dockerfile startet ohne Befehl nichts
+  const from = h.w.calls.length;
   await h.ticks();
   await h.ticks();
   assert.equal(h.w.starts.length, 0, "kein Start ohne factory-retry");
   assert.equal(h.i.status, "failed");
-  assert.equal(comments(calls).length, 0, "keine weitere Meldung");
+  assert.equal(comments(h.w.calls.slice(from)).length, 0, "keine weitere Meldung, in keinem der Durchläufe");
   h.i.comments.push(human("Dockerfile korrigiert\nfactory-retry"));
   await h.ticks();
   assert.equal(h.w.starts.length, 1);
@@ -1624,6 +1815,7 @@ async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; 
     if (isNetProbe(cmd)) return netOut("200");
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: "" };
     if (isOpenIssues(cmd)) return issuePage([i]);
+    if (isIssueComments(cmd) && ghField(cmd, "number") === String(i.number ?? 7)) return issueCommentsPage(cmd, i.comments);
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: "[]" };
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("merged") ? [] : [{ number: 1, url: "https://x/pull/1", state: "OPEN" }]) };
     if (cmd[0] === "gh" && cmd[1] === "auth") return { out: "ghs_test\n" };
@@ -2162,6 +2354,8 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     failStop: false,
     startDespiteError: false,
     starts: [] as string[], kills: [] as string[], logs: [] as any[],
+    /** Aufrufe aller Durchläufe dieser Welt (`calls` hält nur den letzten); Abschnitt: `w.calls.slice(marke)` */
+    calls: [] as Call[],
   };
   const handler = (cmd: string[]): { out: string; code?: number } | undefined => {
     if (cmd[0] === "docker" && cmd[1] === "ps") {
@@ -2225,7 +2419,10 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     const orig = console.log;
     console.log = (s: string) => w.logs.push(JSON.parse(String(s)));
     calls.length = 0;
-    try { await withClaudeAccess(() => Promise.all(Array.from({ length: n }, () => tick(conf2)))); } finally { console.log = orig; respond = null; }
+    try { await withClaudeAccess(() => Promise.all(Array.from({ length: n }, () => tick(conf2)))); } finally {
+      console.log = orig; respond = null;
+      w.calls.push(...calls);
+    }
   };
   const running = () => [...containers.values()].filter((j) => j.running !== false).map((j) => `${j.repo}#${j.issue}`).sort();
   return { conf, containers, issues, name, w, ticks, running };
@@ -2277,7 +2474,7 @@ for (const [file, fixture, reason, text] of [
   assert.equal(h.labels()?.["sf.mode"], "new");
   assert.equal(h.i.status, "checking");
   assert.equal(accessMarks(h.conf).get("anthropic-key-1")?.reason, reason);
-  assert.ok(!calls.some((x) => x.cmd.includes("factory:failed")));
+  assert.ok(!h.w.calls.some((x) => x.cmd.includes("factory:failed")), "in keinem Durchlauf factory:failed");
   const notice = comments(calls).find((s) => s.startsWith(ACCESS_MARK));
   assert.match(notice ?? "", /`anthropic-key-1` → `anthropic-key-2`/);
   assert.match(notice ?? "", text);
@@ -2353,7 +2550,7 @@ test("Kaskade: echtes Pocock-Bauaggregat mit errors[] wechselt den Zugang ohne s
   assert.equal(h.labels()?.["sf.access"], "anthropic-key-2");
   assert.equal(h.labels()?.["sf.phase"], "build");
   assert.equal(accessMarks(h.conf).get("anthropic-key-1")?.reason, "budget");
-  assert.ok(!calls.some((x) => x.cmd.includes("factory:failed")));
+  assert.ok(!h.w.calls.some((x) => x.cmd.includes("factory:failed")), "in keinem Durchlauf factory:failed");
 });
 
 test("Kaskade: erst nach Erschöpfung des letzten Zugangs pausiert dieselbe Phase bis factory-resume", async () => {
@@ -2404,7 +2601,7 @@ test("Kaskade: bereits vor dem Erststart erschöpft → pausiert ohne vorgetäus
   await h.ticks();
   assert.equal(h.labels()?.["sf.access"], "openai");
   assert.equal(envOf(jobStarts(calls)[0], "MODEL"), "gpt-6.2-sol");
-  assert.doesNotMatch(comments(calls).join("\n"), /→/);
+  assert.doesNotMatch(comments(h.w.calls).join("\n"), /→/, "in keinem Durchlauf ein vorgetäuschter Wechsel");
 });
 
 test("Kaskade: vormarkierte Claude-Zugänge werden ohne fingierten Fehlversuch übersprungen", async () => {
@@ -2428,7 +2625,7 @@ test("Ohne access.cascade: Standard-Claude und Fehlerstatus wie bisher, keine Ma
   assert.equal(h.i.status, "failed");
   assert.equal(h.w.starts.length, 1);
   assert.equal(accessMarks(h.conf).size, 0);
-  assert.ok(!comments(calls).some((s) => s.startsWith(ACCESS_MARK)));
+  assert.ok(!comments(h.w.calls).some((s) => s.startsWith(ACCESS_MARK)), "in keinem Durchlauf ein Wechsel");
 });
 
 test("Störfall: schlägt ein Start fehl, ist der Platz im selben Durchlauf frei und der Auftrag kommt später wieder dran", async () => {
@@ -2468,6 +2665,7 @@ test("Störfall: ein fehlgeschlagener Start ändert weder Label noch Kommentar, 
   // Nächster Durchlauf: alle drei sind wieder normale Kandidaten mit gleicher Art und gleichem Wartebeginn
   await s.ticks();
   assert.equal(s.w.starts.length, 6);
+  assert.equal(ghWrites(s.w.calls).length, 0, "auch über beide Durchläufe kein Label-Wechsel, kein Kommentar");
   assert.deepEqual(s.issues["a/b"].map((i) => i.status), ["new", "approved", "working"]);
   assert.equal(readFileSync(join(s.conf.dataDir, "waiting-since.json"), "utf8"), waits);
   assert.equal(lostRetries(), 0);
@@ -4284,6 +4482,7 @@ test("Verlorene Abnahme (Merkmal gesetzt, kein Container): ein Neustart, danach 
   assert.equal(s.issues["a/b"][0].status, "failed");
   await s.ticks();
   assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"], "kein dritter Start");
+  assert.deepEqual(failedMarkers(s.w.calls), ["failed:accept"], "über alle Durchläufe genau eine Fehlermeldung");
 });
 
 test("Abnahme nach accepting:build zählt nicht als verloren, auch nicht nach Rückgaben; reguläres Ende löscht das Merkmal", async () => {
@@ -4307,6 +4506,7 @@ test("Abnahme nach accepting:build zählt nicht als verloren, auch nicht nach R�
     assert.equal(issueState(s.conf.dataDir).acceptRunning, undefined, "finish() löscht das Merkmal");
   }
   assert.equal(s.w.starts.length, 3);
+  assert.deepEqual(failedMarkers(s.w.calls), [], "in keinem Durchlauf als verloren gemeldet");
 });
 
 test("Fehlgeschlagene Abnahme löscht das Merkmal, der Wiederholungszähler bleibt", async () => {
@@ -4326,7 +4526,7 @@ test("Startfehler einer verlorenen Abnahme verbraucht keinen Wiederholungsversuc
   await s.ticks();
   assert.equal(s.w.starts.length, 2, "Start versucht");
   assert.deepEqual(issueState(s.conf.dataDir), { acceptRunning: true }, "kein Versuch verbraucht, Merkmal bleibt");
-  assert.deepEqual(failedMarkers(calls), []);
+  assert.deepEqual(failedMarkers(s.w.calls), [], "in keinem der beiden Durchläufe");
   s.w.failStart = () => false;
   await s.ticks();
   assert.deepEqual(s.running(), ["a/b#7"]);
