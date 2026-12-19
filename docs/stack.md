@@ -8,7 +8,7 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
   Keine npm-Abhängigkeiten, nur Bordmittel von Node/Bun. Spricht mit GitHub über die `gh`-CLI und mit Docker über die `docker`-CLI.
   - `runner/main.ts`: Hauptschleife, Phasen, Labels/Board, Container-Start und Auswertung
   - `runner/provider.ts`: Anbietervertrag (siehe [providers.md](providers.md)), Adapter für Claude und OpenAI
-  - `runner/selection.ts`: Anbieterwahl je Auftrag; `runner/pause.ts`: Pause bei Budgetfehlern; `runner/usage.ts`: Verbrauch und Kostenschätzung
+  - `runner/selection.ts`: Anbieterwahl je Auftrag; `runner/pause.ts`: Pause bei Budgetfehlern; `runner/command.ts`: Befehlszeilen `factory-resume`/`-change`/`-retry`; `runner/usage.ts`: Verbrauch und Kostenschätzung
   - `runner/guard.ts`: Prüftore für OpenAI-Läufe; `runner/limits.ts`: Grenzen eines OpenAI-Laufs aus der Config
   - `runner/image.ts`: Job-Image je Repo: liest `.factory/Dockerfile`, prüft/ersetzt das `FROM` und baut das Projekt-Image
     auf dem Basis-Image (Build-Argument `BASE`, siehe [projekt-image.md](projekt-image.md)); Docker/GitHub kommen als `ImageIo` von außen

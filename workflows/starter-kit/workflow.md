@@ -41,7 +41,7 @@ features/
 
 ## Status auf dem Board
 
-Neu → In Prüfung → (Rückfrage | Abgelehnt) → Freigegeben → In Arbeit (Schritt: Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig. Technische Fehler: Fehlgeschlagen (ein Kommentar startet einen neuen Versuch).
+Neu → In Prüfung → (Rückfrage | Abgelehnt) → Freigegeben → In Arbeit (Schritt: Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig. Technische Fehler: Fehlgeschlagen (nur ein Kommentar mit der eigenen Zeile `factory-retry` startet einen neuen Versuch). Änderungswünsche im Review brauchen die eigene Zeile `factory-change`; Antworten auf Rückfrage oder Ablehnung bleiben normaler Text.
 
 ## Status in `features/INDEX.md`
 

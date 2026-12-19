@@ -14,6 +14,7 @@ import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
+import { CHANGE_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, RETRY_COMMAND, retryFooter } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
@@ -119,7 +120,7 @@ const STATUS: Record<string, { name: string; color: string; description: string 
   accepting: { name: "Abnahme", color: "BLUE", description: "Ein unabhängiger Agent testet den Pull Request" },
   review: { name: "Review", color: "PINK", description: "PR und Vorschau sind bereit, du bist dran" },
   done: { name: "Fertig", color: "GREEN", description: "Gemergt" },
-  failed: { name: "Fehlgeschlagen", color: "RED", description: "Technisch hängen geblieben, Kommentar startet neuen Versuch" },
+  failed: { name: "Fehlgeschlagen", color: "RED", description: "Technisch hängen geblieben, neuer Versuch nur mit factory-retry" },
   paused: { name: "Pausiert", color: "YELLOW", description: "Guthaben/Kontingent beim Anbieter erschöpft, weiter nur mit factory-resume" },
 };
 const STEPS: Record<string, string> = { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" };
@@ -260,6 +261,8 @@ type IssueState = {
   /** Eine Abnahme wurde gestartet und noch nicht von finish() ausgewertet. Ohne laufenden Container: verlorene Abnahme. */
   acceptRunning?: boolean;
   /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */ selection?: ProviderSelection;
+  /** Kommentare ohne nötige Befehlszeile, schon als `kommentar-ohne-befehl` protokolliert (Schlüssel aus `commentKey`). */
+  ignoredComments?: string[];
 };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
@@ -346,7 +349,7 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
   for (let i = issue.comments.length - 1; i >= 0; i--) {
     if (!isFactoryComment(issue.comments[i])) continue;
     const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
-    if (m?.[1] === "provider" || m?.[1] === "access") continue; // Anbieterwahl/Zugangswechsel sind kein Status
+    if (m?.[1] === "provider" || m?.[1] === "access" || m?.[1] === "hinweis") continue; // Anbieterwahl/Zugangswechsel/Hinweis (HINT_MARK) sind kein Status
     if (m) return { status: m[1], phase: m[2] as Phase | undefined };
   }
   return null;
@@ -365,7 +368,7 @@ export function reworksSinceApproval(issue: Issue): number {
 /** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. */
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
   let last = -1;
-  issue.comments.forEach((c, i) => { if (isFactoryComment(c) && !c.body.startsWith(ACCESS_MARK)) last = i; });
+  issue.comments.forEach((c, i) => { if (isFactoryComment(c) && !c.body.startsWith(ACCESS_MARK) && !c.body.startsWith(HINT_MARK)) last = i; });
   return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
 }
 
@@ -838,12 +841,15 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
   const modeText: Record<Mode, string> = {
     new: "Neuer Lauf",
     answer: "Fortsetzung nach einer Antwort des Menschen (siehe letzte Kommentare)",
-    "change-request": `Änderungswunsch zum offenen PR ${prUrl ?? ""} (siehe letzte Kommentare). Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`,
-    retry: "Erneuter Versuch nach einem Fehler (siehe letzte Kommentare für Hinweise)",
+    "change-request": `Änderungswunsch zum offenen PR ${prUrl ?? ""}, ausgelöst durch einen Kommentar mit der eigenen Zeile \`${CHANGE_COMMAND}\`. ` +
+      `Der Wunsch steht in den Kommentaren seit der letzten Factory-Meldung. Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`,
+    retry: `Erneuter Versuch nach einem Fehler (nach einem Fehlschlag ausgelöst durch einen Kommentar mit der eigenen Zeile \`${RETRY_COMMAND}\`; ` +
+      `siehe letzte Kommentare für Hinweise)`,
     rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
   };
-  // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
-  const comments = issue.comments.map((c) => {
+  // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen, Hinweise auf eine fehlende Befehlszeile
+  // auch nicht (keine Factory-Meldung: der Wunsch davor gilt weiter)
+  const comments = issue.comments.filter((c) => !(isFactoryComment(c) && c.body.startsWith(HINT_MARK))).map((c) => {
     const who = loginOf(c) || "unbekannt";
     if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
     if (!isTrusted(cfg, who)) return `### ${who} · ${c.createdAt}\n_(Kommentar ausgeblendet: ${who} ist für die Factory nicht berechtigt. Nicht beachten.)_`;
@@ -1300,7 +1306,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     await comment(c.repo, c.issue, `failed:${c.phase}`,
       `### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet\n\n**Grund:** ${problem}\n\n` +
       (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
-      `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`);
+      retryFooter("Für einen neuen Versuch schreib einen Kommentar mit einem Hinweis und dieser eigenen Zeile:"));
   }
   await docker(["rm", "-f", c.name]).catch(() => {});
 }
@@ -1650,6 +1656,51 @@ export function lostPhase(status: string | undefined, issue: Issue): Phase {
   return (status && byLabel[status]) || lastFactoryMarker(issue)?.phase || "build";
 }
 
+const commentKey = (c: Comment) => `${c.author?.login ?? ""}@${c.createdAt}`;
+
+/** Noch nicht protokollierte Kommentare (gemerkt im Issue-Zustand, Schlüssel aus `commentKey`). */
+function unseenComments(cfg: Config, repo: string, n: number, comments: Comment[]): Comment[] {
+  const seen = new Set(getState(cfg, repo, n).ignoredComments ?? []);
+  return comments.filter((c) => !seen.has(commentKey(c)));
+}
+
+/**
+ * Kein stilles Verwerfen (#131): Kommentare, die nichts auslösen, kommen als `event` ins runner.log, je Kommentar
+ * nur einmal (gemerkt im Issue-Zustand, nicht bei jedem Durchlauf).
+ */
+function logCommentsOnce(cfg: Config, repo: string, n: number, event: string, fields: Record<string, unknown>, comments: Comment[]) {
+  const fresh = unseenComments(cfg, repo, n, comments);
+  if (!fresh.length) return;
+  for (const c of fresh) log(event, { repo, issue: n, ...fields, by: c.author?.login ?? null, at: c.createdAt });
+  const s = getState(cfg, repo, n);
+  setState(cfg, repo, n, { ...s, ignoredComments: [...(s.ignoredComments ?? []), ...fresh.map(commentKey)] });
+}
+
+/** Zeile im Hinweis mit den Kommentaren, die er beantwortet (Schlüssel aus `commentKey`, durch Leerzeichen getrennt). */
+const HINT_FOR = "<!-- zu: ";
+
+/**
+ * Enthält ein Kommentar die Befehlszeile `command` (runner/command.ts)? Wenn nicht, antwortet die Factory einmal je
+ * Kommentar mit einem Hinweis auf die Befehlszeile (HINT_MARK, zählt nicht als Factory-Meldung) und schreibt
+ * `kommentar-ohne-befehl` ins runner.log. Einmal heißt: weder schon protokolliert noch in einem Hinweis im Issue genannt.
+ */
+async function commandGiven(cfg: Config, repo: string, issue: Issue, status: "review" | "failed", humanSince: Comment[], command: string): Promise<boolean> {
+  if (humanSince.some((c) => hasCommandLine(c.body, command))) return true;
+  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
+    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
+  const fresh = unseenComments(cfg, repo, issue.number, humanSince.filter((c) => !hinted.has(commentKey(c))));
+  if (!fresh.length) return false;
+  // Erst der Hinweis, dann das Merken: Scheitert der Kommentar, versucht es der nächste Durchlauf erneut.
+  try {
+    await comment(repo, issue.number, "hinweis", `${HINT_FOR}${fresh.map(commentKey).join(" ")} -->\n${missingCommandHint(status)}`);
+  } catch (e) {
+    log("hinweis:error", { repo, issue: issue.number, error: redact(String(e)) });
+    return false;
+  }
+  logCommentsOnce(cfg, repo, issue.number, "kommentar-ohne-befehl", { status }, fresh);
+  return false;
+}
+
 /** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
 export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Phase): Promise<boolean> {
   const s = getState(cfg, repo, issue.number);
@@ -1657,7 +1708,8 @@ export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Ph
   await setStage(repo, issue, "failed");
   await syncBoard(cfg, issue.url, "failed");
   await comment(repo, issue.number, `failed:${phase}`,
-    `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`);
+    `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n` +
+    retryFooter("Für einen neuen Versuch schreib einen Kommentar mit dieser eigenen Zeile:"));
   setState(cfg, repo, issue.number, {});
   return false;
 }
@@ -1732,7 +1784,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     let lost = false;
     let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
-    const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
+    const humanSince = humanCommentsSinceFactory(cfg, issue);
+    const answered = humanSince.length > 0;
     if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
@@ -1749,20 +1802,29 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
-    else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
+    else if (answered && current === "failed") {
+      // Nur eine eigene Zeile `factory-retry` einer berechtigten Person startet einen neuen Versuch (runner/command.ts)
+      if (await commandGiven(cfg, repo, issue, current, humanSince, RETRY_COMMAND)) { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
+    }
     else if (current === "paused") {
       // Nur ein ausdrückliches `factory-resume` einer berechtigten Person setzt fort (runner/pause.ts)
-      const d = decidePaused(humanCommentsSinceFactory(cfg, issue), marker);
+      const d = decidePaused(humanSince, marker);
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
     else if (answered && current === "review") {
-      prUrl = (await findPr(repo, issue.number, "open"))?.url;
-      if (prUrl) { phase = "build"; mode = "change-request"; }
+      // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
+      if (await commandGiven(cfg, repo, issue, current, humanSince, CHANGE_COMMAND)) {
+        prUrl = (await findPr(repo, issue.number, "open"))?.url;
+        if (prUrl) { phase = "build"; mode = "change-request"; }
+        else logCommentsOnce(cfg, repo, issue.number, "befehl-ohne-pr", {}, humanSince.filter((c) => hasCommandLine(c.body, CHANGE_COMMAND)));
+      }
     }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};
     const pending = progress.pending;
-    if (pending && (current !== "paused" || resume) && current !== "review") {
+    // Ein anstehender Zugangswechsel setzt fort, aber nie von selbst aus `review` und aus `failed` nur nach `factory-retry`
+    // (sonst startet z. B. ein nach factory-resume abgelehntes Dockerfile ohne Befehl in jedem Durchlauf neu).
+    if (pending && (current !== "paused" || resume) && current !== "review" && (current !== "failed" || phase)) {
       ({ phase, mode } = pending);
       lost = false;
       if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
@@ -1843,7 +1905,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         return rejectStart(`${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl`,
           `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
           `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
-          `_Korrigiere die Angabe (bzw. den Zugang) und schreib einen Kommentar, dann versucht die Factory es erneut._`);
+          retryFooter("Korrigiere die Angabe (bzw. den Zugang) und schreib dann einen Kommentar mit dieser eigenen Zeile, dann versucht die Factory es erneut:"));
       }
       const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
       if (lost && !(await lostJob(cfg, repo, issue, lostPhase(current, issue)))) return false;
@@ -1867,12 +1929,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
         }
         // Dauerhaft abgelehntes Projekt-Dockerfile: ohne Änderung an der Datei gelingt der Start nie. Einmal als failed
-        // melden (wie die abgelehnte Anbieterwahl); erst ein menschlicher Kommentar macht das Ticket wieder zum Kandidaten.
+        // melden (wie die abgelehnte Anbieterwahl); erst `factory-retry` einer berechtigten Person macht das Ticket wieder zum Kandidaten.
         if (e instanceof DockerfileRejected) {
           log("image:rejected", { repo, issue: issue.number, error: redact(e.message) });
           return rejectStart("### ⚠️ Projekt-Dockerfile",
             `**Grund:** ${redact(e.message)}\n\nForm und Regeln: \`docs/projekt-image.md\` in der Software Factory.\n\n` +
-            `_Korrigiere \`.factory/Dockerfile\` auf dem Standard-Branch und schreib dann einen Kommentar, dann versucht die Factory es erneut._`);
+            retryFooter("Korrigiere `.factory/Dockerfile` auf dem Standard-Branch und schreib dann einen Kommentar mit dieser eigenen Zeile, dann versucht die Factory es erneut:"));
         }
         throw e;
       }
