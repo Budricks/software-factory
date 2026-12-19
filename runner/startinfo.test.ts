@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { revisionWarning, startInfo, type StartInfoIo } from "./startinfo.ts";
@@ -131,6 +131,22 @@ test("Fremder Eigentümer (GIT_TEST_ASSUME_DIFFERENT_OWNER=1): codeCommit und co
   assert.equal(info.codeInfoError, undefined);
   assert.equal(info.codeCommit, sha);
   assert.equal(info.codeDirty, true);
+});
+
+test("Checkout über einen Symlink-Pfad: safe.directory nennt den echten Pfad, Herkunft bleibt lesbar", async () => {
+  const { dir, sha } = checkout();
+  const link = join(mkdtempSync(join(tmpdir(), "startinfo-link-")), "checkout");
+  symlinkSync(dir, link);
+  const calls: string[][] = [];
+  const foreignGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
+    calls.push(args);
+    execFile("git", args, { env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" } },
+      (err, stdout, stderr) => err ? reject(new Error(stderr.trim())) : resolve(stdout));
+  });
+  const info = await startInfo({}, link, { git: foreignGit, docker: fakeDocker });
+  assert.equal(info.codeInfoError, undefined);
+  assert.equal(info.codeCommit, sha);
+  for (const a of calls) assert.ok(!a.includes(`safe.directory=${link}`));
 });
 
 test("maxParallelPerRepo steht mit gesetztem Wert und als null, wenn er in der Config fehlt", async () => {
