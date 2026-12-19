@@ -1525,6 +1525,8 @@ const at = (k: number) => new Date(Date.UTC(2026, 10, 11, 10) + k * 60_000).toIS
 /** `n` Kommentare einer nicht berechtigten Person (lösen nichts aus), fortlaufende Zeitstempel ab Minute `from`. */
 const filler = (n: number, from = 1) => Array.from({ length: n }, (_, k) => ({ ...c("fremd", `Kommentar ${from + k}`), createdAt: at(from + k) }));
 const commentQueries = (cs: Call[]) => cs.filter((x) => isIssueComments(x.cmd));
+/** Fehlermeldungen der `repo:error`-Log-Einträge */
+const repoErrors = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "repo:error").map((e) => String(e.error));
 
 test("Mehr als 100 Kommentare: der neueste Befehl bzw. die neueste Antwort nach Nr. 100 wird erkannt wie bei einem kurzen Issue", async () => {
   const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
@@ -1568,13 +1570,36 @@ test("Mehr als 100 Kommentare: fehlende oder fehlerhafte Folgeseite startet nich
     const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: (cmd) => isIssueComments(cmd) ? broken : undefined });
     assert.equal(jobStarts(r.calls).length, 0, broken.out);
     assert.equal(ghWrites(r.calls).length, 0, broken.out);
-    assert.ok(r.logs.some((l) => JSON.parse(l).event === "repo:error"), broken.out);
+    assert.match(repoErrors(r.logs).join("\n"), /Kommentar.*\(#7\)/, broken.out);
   }
   // Ein Cursor, der sich wiederholt, bricht ab statt endlos zu laden
   const loop = { out: JSON.stringify({ data: { repository: { issue: { comments: { nodes: [], pageInfo: { hasNextPage: true, endCursor: "100" } } } } } }) };
   const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: (cmd) => isIssueComments(cmd) ? loop : undefined });
   assert.equal(jobStarts(r.calls).length, 0);
   assert.equal(commentQueries(r.calls).length, 1);
+  assert.match(repoErrors(r.logs).join("\n"), /Ungültiger GitHub-Kommentar-Cursor \(#7\)/);
+});
+
+test("Mehr als 100 Kommentare: Fehler des gh-Aufrufs nennt das Issue, die Originalmeldung bleibt erkennbar (#151)", async () => {
+  const i = inFailed(...filler(120), { ...human("factory-retry"), createdAt: at(200) });
+  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" },
+    respond: (cmd) => isIssueComments(cmd) ? { out: "HTTP 502: Bad Gateway", code: 1 } : undefined });
+  assert.equal(jobStarts(r.calls).length, 0);
+  const error = repoErrors(r.logs).join("\n");
+  assert.match(error, /\(#7\)/);
+  assert.match(error, /HTTP 502: Bad Gateway/);
+});
+
+test("Mehr als 100 Kommentare: Folgeseiten ohne Ende brechen an der Seitengrenze mit Issue-Nummer ab (#151)", async () => {
+  const i = inFailed(...filler(120), { ...human("factory-retry"), createdAt: at(200) });
+  // Jede Folgeseite liefert einen neuen Cursor und kündigt eine weitere an
+  const endless = (cmd: string[]) => isIssueComments(cmd) ? { out: JSON.stringify({ data: { repository: { issue: { comments: {
+    nodes: [], pageInfo: { hasNextPage: true, endCursor: `${ghField(cmd, "endCursor")}+` } } } } } }) } : undefined;
+  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: endless });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.equal(ghWrites(r.calls).length, 0);
+  assert.match(repoErrors(r.logs).join("\n"), /Mehr als 1000 GitHub-Kommentar-Folgeseiten \(#7\)/);
+  assert.equal(commentQueries(r.calls).length, 1000);
 });
 
 test("Mehr als 100 Kommentare: alter `factory-retry` auf Seite 1, neuere Factory-Meldung auf Seite 2 (#153)", async () => {

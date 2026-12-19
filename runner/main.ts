@@ -406,20 +406,31 @@ const ISSUE_COMMENTS_QUERY = `query FactoryIssueComments($owner: String!, $repo:
 const isCommentPage = (page: CommentPage | undefined): page is CommentPage =>
   Array.isArray(page?.nodes) && typeof page.pageInfo?.hasNextPage === "boolean";
 
+/** Harte Grenze für Kommentar-Folgeseiten (#151): Selbst wenn GitHub stets neue Cursor liefert, endet der Abruf. */
+const MAX_COMMENT_PAGES = 1000;
+
 /** Alle Kommentare eines Issues in zeitlicher Reihenfolge: erste Seite aus der Issue-Liste, Folgeseiten nur bei Bedarf. */
 async function allComments(owner: string, name: string, n: number, first: CommentPage): Promise<Comment[]> {
   const comments = [...first.nodes];
   const cursors = new Set<string>();
   let page = first;
-  while (page.pageInfo.hasNextPage) {
+  for (let pages = 0; page.pageInfo.hasNextPage; pages++) {
+    // Zählt Abrufe, nicht Cursor: greift auch, wenn der Schutz gegen wiederholte Cursor fehlt
+    if (pages >= MAX_COMMENT_PAGES) throw new Error(`Mehr als ${MAX_COMMENT_PAGES} GitHub-Kommentar-Folgeseiten (#${n})`);
     const cursor = page.pageInfo.endCursor;
-    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Ungültiger GitHub-Kommentar-Cursor");
+    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error(`Ungültiger GitHub-Kommentar-Cursor (#${n})`);
     cursors.add(cursor);
-    const response = JSON.parse(await gh(["api", "graphql", "-f", `query=${ISSUE_COMMENTS_QUERY}`,
-      "-f", `owner=${owner}`, "-f", `repo=${name}`, "-F", `number=${n}`, "-f", `endCursor=${cursor}`]));
+    let output: string;
+    try {
+      output = await gh(["api", "graphql", "-f", `query=${ISSUE_COMMENTS_QUERY}`,
+        "-f", `owner=${owner}`, "-f", `repo=${name}`, "-F", `number=${n}`, "-f", `endCursor=${cursor}`]);
+    } catch (e) {
+      throw new Error(`GitHub-Kommentarabruf fehlgeschlagen (#${n}): ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const response = JSON.parse(output);
     const next: CommentPage | undefined = response.data?.repository?.issue?.comments;
     // Keine Teilmenge: Fehlt eine Folgeseite, gilt das Issue wie eine fehlende Issue-Seite als unvollständig.
-    if (response.errors?.length || !isCommentPage(next)) throw new Error("Unvollständige GitHub-Kommentar-Seite");
+    if (response.errors?.length || !isCommentPage(next)) throw new Error(`Unvollständige GitHub-Kommentar-Seite (#${n})`);
     comments.push(...next.nodes);
     page = next;
   }
