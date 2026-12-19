@@ -1764,7 +1764,7 @@ async function commandGiven(cfg: Config, repo: string, issue: Issue, status: "re
  * Gibt es einen noch unbeantworteten `factory-change` (#152)? Ein schon per Hinweis beantworteter Befehl (z. B. „Kein
  * offener PR“) zählt nicht mehr, auch wenn der PR später wieder offen ist. Dafür braucht es einen neuen Befehl.
  */
-const changeOpen = (cfg: Config, repo: string, issue: Issue, humanSince: Comment[]): boolean =>
+const unansweredChange = (cfg: Config, repo: string, issue: Issue, humanSince: Comment[]): boolean =>
   unanswered(cfg, repo, issue, humanSince.filter((c) => hasCommandLine(c.body, CHANGE_COMMAND))).length > 0;
 
 /** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
@@ -1877,17 +1877,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       const d = decidePaused(humanSince, marker);
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
-    else if (answered && current === "review" &&
-      (changeOpen(cfg, repo, issue, humanSince) || unanswered(cfg, repo, issue, humanSince).length)) {
+    else if (answered && current === "review") {
+      const change = unansweredChange(cfg, repo, issue, humanSince);
       // Erst der offene PR (#146): Ohne ihn liefe `factory-change` ins Leere, also eigener Hinweis statt Rat zum Befehl.
       // Nur bei einem Befehl oder einem noch unbeantworteten Kommentar, sonst kein PR-Abruf je Durchlauf.
-      prUrl = (await findPr(repo, issue.number, "open"))?.url;
-      if (!prUrl) {
-        await hintOnce(cfg, repo, issue, humanSince, noOpenPrHint(), (c) => hasCommandLine(c.body, CHANGE_COMMAND)
-          ? { event: "befehl-ohne-pr", fields: {} } : { event: "kommentar-ohne-befehl", fields: { status: current } });
+      if (change || unanswered(cfg, repo, issue, humanSince).length) {
+        prUrl = (await findPr(repo, issue.number, "open"))?.url;
+        if (!prUrl) {
+          await hintOnce(cfg, repo, issue, humanSince, noOpenPrHint(), (c) => hasCommandLine(c.body, CHANGE_COMMAND)
+            ? { event: "befehl-ohne-pr", fields: {} } : { event: "kommentar-ohne-befehl", fields: { status: current } });
+        }
+        // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
+        else if (await commandGiven(cfg, repo, issue, current, humanSince, change)) { phase = "build"; mode = "change-request"; }
       }
-      // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
-      else if (await commandGiven(cfg, repo, issue, current, humanSince, changeOpen(cfg, repo, issue, humanSince))) { phase = "build"; mode = "change-request"; }
     }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};

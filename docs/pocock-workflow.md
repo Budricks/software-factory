@@ -49,7 +49,7 @@ Bau diese Software Factory auf Matt Pococks Entwicklungsworkflow um, nach der An
    - image/entrypoint.sh: Playbook pro Workflow; bei WORKFLOW=pocock und PHASE=build ruft er nacheinander /to-tickets (nur wenn das Issue noch keine Sub-Issues hat), /implement-spec und einen Abschluss-Schritt auf, bei Rückgabe/Änderungswunsch/Fehler stattdessen /implement; jeder Schritt ist ein eigener claude -p Aufruf, der mit dem /befehl beginnt; danach eine Gesamtzeile für Kosten und Dauer.
    - runner/main.ts: Sub-Issues (Feld parent) sind keine eigenen Aufgaben, MODE wird an den Container übergeben, Bau-Auftrag je nach Workflow.
 4. Ändere die Standardwerte in factory.config.example.json nicht. Der bisherige Workflow bleibt Standard.
-5. Prüfe: bash -n image/entrypoint.sh und node --test runner/main.test.ts (alle Tests grün). Schlägt etwas fehl, behebe es.
+5. Prüfe: bash -n image/entrypoint.sh und node --experimental-strip-types --test --test-timeout=120000 runner/ (alle Tests grün). Schlägt etwas fehl, behebe es.
 6. Ergänze in README.md direkt unter der Einleitung einen kurzen Hinweis: „Optional: Matt Pococks Workflow, siehe docs/pocock-workflow.md (Umbau aktiv in diesem Fork).“
 7. Committe mit der Nachricht „Workflow pocock: Matt Pococks Skills in der Factory“ und pushe auf meinen Fork (origin). Pushe nie in AlexPEClub/software-factory.
 8. Gib mir zum Schluss die nächsten Schritte für den Server und mein Projekt aus Abschnitt 3 und 4 der Anleitung aus, mit meinem GitHub-Namen eingesetzt.

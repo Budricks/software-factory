@@ -31,7 +31,7 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
 
 ## Prüfen
 
-- Tests (alle Ordner aus `.factory/setup.json`): `node --experimental-strip-types --test runner/`, `… --test image/openai-worker/`,
+- Tests (alle Ordner aus `.factory/setup.json`): `node --experimental-strip-types --test --test-timeout=120000 runner/`, `… --test image/openai-worker/`,
   `… --test scripts/`, `… --test image/openai/` (Node 22.6+; ab Node 23.6 geht auch `node --test <ordner>`).
   Braucht kein GitHub, kein Docker, keine Zugangsdaten und keine Live-API, nur `git`, `jq`, `bash` und `mkfifo`
   (OpenAI läuft gegen den lokalen Nachbau). Die UID-Trennung prüft zusätzlich `image/zugangstrennung-pruefen.sh` im Image (root).
@@ -58,7 +58,7 @@ prüfen, ohne Netz, ohne Mounts und ohne Zugänge, als normaler Image-Nutzer:
 
 ```bash
 git archive HEAD | docker run --rm -i --network none --cap-drop ALL --entrypoint bash software-factory-job:latest -c \
-  'mkdir -p /tmp/src && tar -x -C /tmp/src && cd /tmp/src && node --experimental-strip-types --test runner/ image/openai-worker/ scripts/ image/openai/'
+  'mkdir -p /tmp/src && tar -x -C /tmp/src && cd /tmp/src && node --experimental-strip-types --test --test-timeout=120000 runner/ image/openai-worker/ scripts/ image/openai/'
 ```
 
 Erwartet: alles grün, nur der eine Root-Test übersprungen. Danach `image/zugangstrennung-pruefen.sh` für den Root-Teil.

@@ -1411,7 +1411,6 @@ test("Review ohne offenen PR: der Hinweis zählt nicht als Factory-Meldung; ist 
 
 test("Review (#152): mit „Kein offener PR“ beantworteter `factory-change` startet nach dem Wiederöffnen nichts, erst ein neuer Befehl", async () => {
   const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
-  const prQueries = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "list" && x.cmd.includes("open"));
   const command = human("Bitte die Farbe ändern.\nfactory-change");
   // PR geschlossen: der Befehl bekommt den Hinweis „Kein offener Pull Request“
   const closed = await tickIssue(inReview(command), { config: trustedCfg(), env, respond: noOpenPr });
@@ -1445,7 +1444,6 @@ test("Review (#152): mit „Kein offener PR“ beantworteter `factory-change` st
 });
 
 test("Review: bereits beantworteter Kommentar ohne Befehl fragt den PR nicht in jedem Durchlauf ab", async () => {
-  const prQueries = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "list" && x.cmd.includes("open"));
   const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
   for (const respond of [undefined, noOpenPr]) {
     const i = inReview(human("Danke, sieht gut aus"));
@@ -1527,6 +1525,8 @@ const filler = (n: number, from = 1) => Array.from({ length: n }, (_, k) => ({ .
 const commentQueries = (cs: Call[]) => cs.filter((x) => isIssueComments(x.cmd));
 /** Fehlermeldungen der `repo:error`-Log-Einträge */
 const repoErrors = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "repo:error").map((e) => String(e.error));
+/** Abfragen nach offenen Pull Requests (`gh pr list … open`) */
+const prQueries = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "list" && x.cmd.includes("open"));
 
 test("Mehr als 100 Kommentare: der neueste Befehl bzw. die neueste Antwort nach Nr. 100 wird erkannt wie bei einem kurzen Issue", async () => {
   const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
@@ -1616,7 +1616,7 @@ test("Mehr als 100 Kommentare: alter `factory-retry` auf Seite 1, neuere Factory
     { out: JSON.stringify({ errors: [{ message: "x" }], data: { repository: { issue: { comments: commentPage([]) } } } }) }]) {
     const r = await tickIssue(i, { config: trustedCfg(), env, respond: (cmd) => isIssueComments(cmd) ? broken : undefined });
     assert.equal(jobStarts(r.calls).length, 0, `keine Teilmenge weiterverwenden: ${broken.out}`);
-    assert.ok(r.logs.some((l) => JSON.parse(l).event === "repo:error"), broken.out);
+    assert.match(repoErrors(r.logs).join("\n"), /\(#7\)/, broken.out);
   }
 });
 
