@@ -9,6 +9,7 @@
   "pollSeconds": 60,
   "jobTimeoutMinutes": 90,
   "containerMemory": "3g",
+  "_containerCpus": "Optional: CPU-Grenze je Job-Container wie docker run --cpus (positive Zahl, Kommazahl erlaubt, z. B. 1 oder 1.5). Gesetzt: Agent- und Improve-Container bekommen --cpus und FACTORY_CPUS. Nicht gesetzt: keine Grenze. Empfehlung: Kerne / maxParallel, mindestens 1; zum Aktivieren als \"containerCpus\": 1 eintragen. Siehe docs/scheduler.md, CPU-Grenze je Container",
   "allowedUsers": [],
   "project": {
     "owner": "DEIN-GITHUB-NAME",

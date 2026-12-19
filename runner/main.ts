@@ -41,6 +41,12 @@ export type Config = {
   image: string;
   dataDir: string;
   containerMemory: string;
+  /**
+   * CPU-Grenze je Job-Container (#134), wie `docker run --cpus` (Kommazahl erlaubt). Gesetzt: Agent- und Improve-Läufe bekommen
+   * `--cpus <wert>` und die Umgebungsvariable `FACTORY_CPUS=<wert>`. Nicht gesetzt: keine Grenze (bisheriges Verhalten).
+   * Ungültige Werte werden nie verwendet, sondern beim Laden gemeldet. Beschreibung: docs/scheduler.md, „CPU-Grenze je Container“.
+   */
+  containerCpus?: number;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
@@ -143,8 +149,7 @@ export function loadConfig(path = CONFIG_PATH): Config {
     containerMemory: "3g", maxReworks: 2, ...c,
   };
   accessCascade(cfg);
-  const { warning } = runCostLimit(cfg);
-  if (warning) log("config:warning", { message: warning });
+  for (const { warning } of [runCostLimit(cfg), containerCpus(cfg)]) if (warning) log("config:warning", { message: warning });
   return cfg;
 }
 
@@ -157,6 +162,17 @@ export function runCostLimit(cfg: Config): { limit: number | null; warning: stri
   if (v === undefined) return { limit: null, warning: null };
   if (isPositiveNumber(v)) return { limit: v, warning: null };
   return { limit: null, warning: "`maxRunCostUsd` ist keine positive Zahl und wird ignoriert: Die Läufe haben keine Kostengrenze." };
+}
+
+/**
+ * CPU-Grenze je Job-Container aus der Config (#134). Nicht gesetzt: keine Grenze, keine Warnung.
+ * Alles außer einer positiven, endlichen Zahl wird nie als Grenze verwendet, sondern als Warnung gemeldet (Grenze aus).
+ */
+export function containerCpus(cfg: Config): { cpus: number | null; warning: string | null } {
+  const v: unknown = cfg.containerCpus;
+  if (v === undefined) return { cpus: null, warning: null };
+  if (isPositiveNumber(v)) return { cpus: v, warning: null };
+  return { cpus: null, warning: "`containerCpus` ist keine positive Zahl und wird ignoriert: Die Job-Container haben keine CPU-Grenze." };
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -751,7 +767,13 @@ function logCardError(event: string, ref: Record<string, unknown>, e: unknown): 
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
-const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
+// Grenzen je Agent- bzw. Improve-Container. Mit CPU-Grenze (#134) erfährt der Container die Zahl zusätzlich als FACTORY_CPUS,
+// damit factory-verify sie nicht aus cgroup-Dateien raten muss. Bewusst kein --cpuset-cpus (überlappende Kerne bei vielen Plätzen).
+const agentLimits = (cfg: Config) => {
+  const { cpus } = containerCpus(cfg);
+  return ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g",
+    ...(cpus === null ? [] : ["--cpus", String(cpus), "-e", `FACTORY_CPUS=${cpus}`])];
+};
 
 /** MODEL aus der Container-Umgebung (nur dieser Wert wird gelesen, keine Zugangswerte). */
 const modelOf = (env: unknown): string | undefined => {
