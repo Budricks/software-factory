@@ -2,6 +2,8 @@
 // (samt dessen Bau-Commit) und welche Parallelität je Repo gilt. Läuft genau einmal beim Start. git und docker kommen
 // von außen (im Test gefälscht).
 
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { redactPatterns } from "./protocol.ts";
 
 /** Aufrufe, die die Startangaben brauchen. Fehler kommen als geworfener Error mit Meldung. */
@@ -54,14 +56,21 @@ const REVISION_LABEL = "org.opencontainers.image.revision";
  * `with` hält die Abfrage auch bei einem Image ganz ohne Labels fehlerfrei (dann bleibt die ID lesbar). */
 const IMAGE_FORMAT = `{{.Id}} {{with .Config.Labels}}{{index . "${REVISION_LABEL}"}}{{end}}`;
 
-/** Streng lesend: `status` frischt sonst nebenbei den Index auf und nimmt dafür die Index-Sperre */
-const GIT_READ = ["--no-optional-locks", "-C"];
+/** Streng lesend: `status` frischt sonst nebenbei den Index auf und nimmt dafür die Index-Sperre.
+ * `safe.directory` gilt nur für diesen Aufruf und genau diesen einen Pfad (nie `*`, kein `git config`): Läuft der Runner
+ * als root und gehört der Checkout einem anderen Nutzer, verweigert git sonst das Lesen („dubious ownership“). git erkennt
+ * den Eintrag nur für die Repo-Wurzel an, darum muss `repoRoot` absolut, normalisiert und ohne Symlink sein. */
+const gitRead = (repoRoot: string, ...args: string[]) =>
+  ["-c", `safe.directory=${repoRoot}`, "--no-optional-locks", "-C", repoRoot, ...args];
 
 async function codeInfo(codeDir: string, git: StartInfoIo["git"]): Promise<CodeInfo> {
+  // Echter Pfad: git vergleicht safe.directory mit dem aufgelösten Pfad, ein Symlink-Pfad würde nicht greifen
+  let repoRoot: string;
+  try { repoRoot = realpathSync(codeDir); } catch { repoRoot = resolve(codeDir); }
   try {
-    const head = (await git([...GIT_READ, codeDir, "rev-parse", "HEAD"])).trim();
+    const head = (await git(gitRead(repoRoot, "rev-parse", "HEAD"))).trim();
     if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) throw new Error("rev-parse HEAD lieferte keine Commit-SHA");
-    const status = await git([...GIT_READ, codeDir, "status", "--porcelain"]);
+    const status = await git(gitRead(repoRoot, "status", "--porcelain"));
     return { codeCommit: head, codeDirty: status.trim() !== "" };
   } catch (e) {
     return { codeCommit: null, codeDirty: null, codeInfoError: reason(e) };
@@ -95,7 +104,7 @@ export function revisionWarning(info: Pick<StartInfo, "codeCommit" | "imageRevis
   return { warning: "Job-Image stammt aus einem anderen Stand als der Runner-Code", codeCommit: codeCommit!, imageRevision: imageRevision! };
 }
 
-/** Liest Commit und Änderungsstand des Checkouts `codeDir` (nur lesend, ohne Netz) sowie Image-ID und Revisions-Label von `cfg.image`.
+/** Liest Commit und Änderungsstand des Checkouts mit der Wurzel `codeDir` (nur lesend, ohne Netz) sowie Image-ID und Revisions-Label von `cfg.image`.
  * Beide Teile scheitern unabhängig voneinander. Wirft nie. */
 export async function startInfo(cfg: StartInfoConfig, codeDir: string, io: StartInfoIo): Promise<StartInfo> {
   const maxParallelPerRepo = typeof cfg.maxParallelPerRepo === "number" ? cfg.maxParallelPerRepo : null;

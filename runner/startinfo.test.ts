@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { revisionWarning, startInfo, type StartInfoIo } from "./startinfo.ts";
@@ -94,11 +94,59 @@ test("Nur lesende git-Aufrufe im Code-Ordner ohne optionale Sperren: rev-parse H
   };
   const info = await startInfo({}, "/code", io);
   assert.deepEqual(calls, [
-    ["--no-optional-locks", "-C", "/code", "rev-parse", "HEAD"],
-    ["--no-optional-locks", "-C", "/code", "status", "--porcelain"],
+    ["-c", "safe.directory=/code", "--no-optional-locks", "-C", "/code", "rev-parse", "HEAD"],
+    ["-c", "safe.directory=/code", "--no-optional-locks", "-C", "/code", "status", "--porcelain"],
   ]);
   assert.equal(info.codeCommit, SHA);
   assert.equal(info.codeDirty, false);
+});
+
+test("Läufer als root: beide git-Aufrufe tragen -c safe.directory mit exakt der normalisierten Repo-Wurzel, nie *", async () => {
+  const calls: string[][] = [];
+  const io: StartInfoIo = { docker: fakeDocker, git: async (args) => { calls.push(args); return fakeGit(args); } };
+  // Aufrufer übergibt z. B. `<wurzel>/runner/..`: safe.directory greift nur mit der normalisierten Wurzel
+  await startInfo({}, "/srv/factory/runner/..", io);
+  assert.equal(calls.length, 2);
+  for (const a of calls) {
+    const i = a.indexOf("-c");
+    assert.ok(i >= 0, `kein -c in ${a.join(" ")}`);
+    assert.equal(a[i + 1], "safe.directory=/srv/factory");
+    assert.equal(a.filter((x) => x.startsWith("safe.directory=")).length, 1);
+    assert.ok(a.includes("--no-optional-locks"));
+    assert.ok(!a.includes("config"));
+    assert.ok(!a.some((x) => x.includes("safe.directory=*")));
+  }
+});
+
+test("Fremder Eigentümer (GIT_TEST_ASSUME_DIFFERENT_OWNER=1): codeCommit und codeDirty bleiben lesbar", async () => {
+  const { dir, sha } = checkout();
+  writeFileSync(join(dir, "datei.txt"), "geändert\n");
+  const foreignGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
+    execFile("git", args, { env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" } },
+      (err, stdout, stderr) => err ? reject(new Error(stderr.trim())) : resolve(stdout));
+  });
+  // Ohne safe.directory verweigert git hier das Lesen (Gegenprobe, dass die Simulation greift)
+  await assert.rejects(foreignGit(["-C", dir, "rev-parse", "HEAD"]), /dubious ownership/);
+  const info = await startInfo({}, join(dir, "unterordner", ".."), { git: foreignGit, docker: fakeDocker });
+  assert.equal(info.codeInfoError, undefined);
+  assert.equal(info.codeCommit, sha);
+  assert.equal(info.codeDirty, true);
+});
+
+test("Checkout über einen Symlink-Pfad: safe.directory nennt den echten Pfad, Herkunft bleibt lesbar", async () => {
+  const { dir, sha } = checkout();
+  const link = join(mkdtempSync(join(tmpdir(), "startinfo-link-")), "checkout");
+  symlinkSync(dir, link);
+  const calls: string[][] = [];
+  const foreignGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
+    calls.push(args);
+    execFile("git", args, { env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" } },
+      (err, stdout, stderr) => err ? reject(new Error(stderr.trim())) : resolve(stdout));
+  });
+  const info = await startInfo({}, link, { git: foreignGit, docker: fakeDocker });
+  assert.equal(info.codeInfoError, undefined);
+  assert.equal(info.codeCommit, sha);
+  for (const a of calls) assert.ok(!a.includes(`safe.directory=${link}`));
 });
 
 test("maxParallelPerRepo steht mit gesetztem Wert und als null, wenn er in der Config fehlt", async () => {
