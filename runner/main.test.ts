@@ -296,9 +296,18 @@ let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | n
 let dockerfileRespond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
 const ghField = (cmd: string[], key: string) => cmd.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
 const isOpenIssues = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryOpenIssues"));
+/** Kommentarseite wie bei GitHub: höchstens 100 ab `offset`, Cursor = Anzahl der bisher gelieferten Kommentare. */
+const commentPage = (all: unknown[], offset = 0) => ({
+  nodes: all.slice(offset, offset + 100),
+  pageInfo: { hasNextPage: offset + 100 < all.length, endCursor: offset + 100 < all.length ? String(offset + 100) : null },
+});
+const isIssueComments = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryIssueComments"));
+/** Antwort auf eine Folgeseite der Kommentare (`number` per -F, Cursor per -f endCursor). */
+const issueCommentsPage = (cmd: string[], all: unknown[]) =>
+  ({ out: JSON.stringify({ data: { repository: { issue: { comments: commentPage(all, Number(ghField(cmd, "endCursor"))) } } } }) });
 const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCursor: string | null = null) => ({
   out: JSON.stringify({ data: { repository: { issues: {
-    nodes: issues.map((i) => ({ ...i, labels: { nodes: i.labels }, comments: { nodes: i.comments } })),
+    nodes: issues.map((i) => ({ ...i, labels: { nodes: i.labels }, comments: commentPage(i.comments) })),
     pageInfo: { hasNextPage: endCursor !== null, endCursor },
   } } } }),
 });
@@ -1450,6 +1459,64 @@ test("Fehlschlag: `factory-change`, `factory-retry` im Fließtext oder die Zeile
   }
 });
 
+// ---------- Mehr als 100 Kommentare: Folgeseiten nachladen (#148) ----------
+
+const at = (k: number) => new Date(Date.UTC(2026, 10, 11, 10) + k * 60_000).toISOString().replace(".000Z", "Z");
+/** `n` Kommentare einer nicht berechtigten Person (lösen nichts aus), fortlaufende Zeitstempel ab Minute `from`. */
+const filler = (n: number, from = 1) => Array.from({ length: n }, (_, k) => ({ ...c("fremd", `Kommentar ${from + k}`), createdAt: at(from + k) }));
+const commentQueries = (cs: Call[]) => cs.filter((x) => isIssueComments(x.cmd));
+
+test("Mehr als 100 Kommentare: der neueste Befehl bzw. die neueste Antwort nach Nr. 100 wird erkannt wie bei einem kurzen Issue", async () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  const cases = [
+    ["failed", failedMarker(), human("factory-retry"), "sf.mode=retry", "sf.phase=check"],
+    ["review", reviewMarker(), human("Bitte so\nfactory-change"), "sf.mode=change-request", "sf.phase=build"],
+    ["question", c("alex", "<!-- software-factory:question:build -->\nFrage?"), human("Hier die Antwort"), "sf.mode=answer", "sf.phase=build"],
+  ] as const;
+  for (const [status, marker, last, mode, phase] of cases) {
+    const all = [marker, ...filler(248), { ...last, createdAt: at(300) }]; // 250 Kommentare: drei Seiten
+    const r = await tickIssue(withIssue(status, all), { config: trustedCfg(), env });
+    const start = jobStarts(r.calls)[0];
+    assert.ok(start?.cmd.includes(mode) && start.cmd.includes(phase), status);
+    assert.deepEqual(commentQueries(r.calls).map((x) => [ghField(x.cmd, "number"), ghField(x.cmd, "endCursor")]), [["7", "100"], ["7", "200"]], status);
+    assert.equal(hints(r.calls).length, 0, status);
+  }
+});
+
+test("Mehr als 100 Kommentare: zeitliche Reihenfolge über die Seitengrenze, keine Doppelten", async () => {
+  // Nr. 100 und Nr. 101 von einer berechtigten Person ohne Befehl: ein Hinweis nennt beide genau einmal, in dieser Reihenfolge
+  const all = [reviewMarker(), ...filler(98), { ...human("Nr. 100"), createdAt: at(100) }, { ...human("Nr. 101"), createdAt: at(101) }];
+  const r = await tickIssue(withIssue("review", all), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  const posted = hints(r.calls);
+  assert.equal(posted.length, 1);
+  assert.match(posted[0], new RegExp(`<!-- zu: chefin@${at(100)} chefin@${at(101)} -->`));
+  assert.deepEqual(ignoredComments(r.logs).map((e) => e.at), [at(100), at(101)]);
+  assert.equal(commentQueries(r.calls).length, 1);
+});
+
+test("Höchstens 100 Kommentare: keine zusätzliche Abfrage, Verhalten unverändert", async () => {
+  const r = await tickIssue(inFailed(...filler(98), { ...human("factory-retry"), createdAt: at(200) }), // genau 100
+    { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.ok(jobStarts(r.calls)[0]?.cmd.includes("sf.mode=retry"));
+  assert.equal(commentQueries(r.calls).length, 0);
+});
+
+test("Mehr als 100 Kommentare: fehlende oder fehlerhafte Folgeseite startet nichts (keine Teilmenge)", async () => {
+  const i = inFailed(...filler(120), { ...human("factory-retry"), createdAt: at(200) });
+  for (const broken of [{ out: "HTTP 502", code: 1 }, { out: JSON.stringify({ data: { repository: { issue: null } } }) },
+    { out: JSON.stringify({ errors: [{ message: "x" }], data: { repository: { issue: { comments: commentPage([]) } } } }) }]) {
+    const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: (cmd) => isIssueComments(cmd) ? broken : undefined });
+    assert.equal(jobStarts(r.calls).length, 0, broken.out);
+    assert.equal(ghWrites(r.calls).length, 0, broken.out);
+    assert.ok(r.logs.some((l) => JSON.parse(l).event === "repo:error"), broken.out);
+  }
+  // Ein Cursor, der sich wiederholt, bricht ab statt endlos zu laden
+  const loop = { out: JSON.stringify({ data: { repository: { issue: { comments: { nodes: [], pageInfo: { hasNextPage: true, endCursor: "100" } } } } } }) };
+  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: (cmd) => isIssueComments(cmd) ? loop : undefined });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.equal(commentQueries(r.calls).length, 1);
+});
+
 test("Prompt im Modus retry nennt den Auslöser `factory-retry`", () => {
   const prompt = buildPrompt(cfg(), "a/b", issue([]) as any, "build", "retry");
   const modus = prompt.split("\n").find((l) => l.startsWith("- Modus:")) ?? "";
@@ -1714,6 +1781,7 @@ async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; 
     if (isNetProbe(cmd)) return netOut("200");
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: "" };
     if (isOpenIssues(cmd)) return issuePage([i]);
+    if (isIssueComments(cmd) && ghField(cmd, "number") === String(i.number ?? 7)) return issueCommentsPage(cmd, i.comments);
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: "[]" };
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify(cmd.includes("merged") ? [] : [{ number: 1, url: "https://x/pull/1", state: "OPEN" }]) };
     if (cmd[0] === "gh" && cmd[1] === "auth") return { out: "ghs_test\n" };
