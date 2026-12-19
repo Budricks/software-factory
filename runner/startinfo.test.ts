@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
-import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { revisionWarning, startInfo, type StartInfoIo } from "./startinfo.ts";
@@ -12,6 +12,12 @@ import { revisionWarning, startInfo, type StartInfoIo } from "./startinfo.ts";
 /** Echtes git (nur für den frisch angelegten Test-Checkout) */
 const realGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
   execFile("git", args, (err, stdout, stderr) => err ? reject(new Error(`git ${args.slice(0, 3).join(" ")}: ${stderr.trim()}`)) : resolve(stdout));
+});
+
+/** Echtes git, das den Checkout für fremd hält (wie der Runner als root vor einem Checkout eines anderen Nutzers) */
+const foreignGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
+  execFile("git", args, { env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" } },
+    (err, stdout, stderr) => err ? reject(new Error(stderr.trim())) : resolve(stdout));
 });
 
 /** Docker-Attrappe: liefert eine feste Image-ID */
@@ -121,10 +127,6 @@ test("Läufer als root: beide git-Aufrufe tragen -c safe.directory mit exakt der
 test("Fremder Eigentümer (GIT_TEST_ASSUME_DIFFERENT_OWNER=1): codeCommit und codeDirty bleiben lesbar", async () => {
   const { dir, sha } = checkout();
   writeFileSync(join(dir, "datei.txt"), "geändert\n");
-  const foreignGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
-    execFile("git", args, { env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" } },
-      (err, stdout, stderr) => err ? reject(new Error(stderr.trim())) : resolve(stdout));
-  });
   // Ohne safe.directory verweigert git hier das Lesen (Gegenprobe, dass die Simulation greift)
   await assert.rejects(foreignGit(["-C", dir, "rev-parse", "HEAD"]), /dubious ownership/);
   const info = await startInfo({}, join(dir, "unterordner", ".."), { git: foreignGit, docker: fakeDocker });
@@ -138,15 +140,12 @@ test("Checkout über einen Symlink-Pfad: safe.directory nennt den echten Pfad, H
   const link = join(mkdtempSync(join(tmpdir(), "startinfo-link-")), "checkout");
   symlinkSync(dir, link);
   const calls: string[][] = [];
-  const foreignGit: StartInfoIo["git"] = (args) => new Promise((resolve, reject) => {
-    calls.push(args);
-    execFile("git", args, { env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" } },
-      (err, stdout, stderr) => err ? reject(new Error(stderr.trim())) : resolve(stdout));
-  });
-  const info = await startInfo({}, link, { git: foreignGit, docker: fakeDocker });
+  const git: StartInfoIo["git"] = (args) => { calls.push(args); return foreignGit(args); };
+  const info = await startInfo({}, link, { git, docker: fakeDocker });
   assert.equal(info.codeInfoError, undefined);
   assert.equal(info.codeCommit, sha);
-  for (const a of calls) assert.ok(!a.includes(`safe.directory=${link}`));
+  assert.equal(calls.length, 2);
+  for (const a of calls) assert.equal(a[a.indexOf("-c") + 1], `safe.directory=${realpathSync(dir)}`);
 });
 
 test("maxParallelPerRepo steht mit gesetztem Wert und als null, wenn er in der Config fehlt", async () => {
