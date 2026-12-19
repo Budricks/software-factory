@@ -296,7 +296,8 @@ und `maxParallel` stehen dort diese Felder (Zusammenstellung in `runner/startinf
   gelesen nur lesend mit `git --no-optional-locks rev-parse HEAD`, ohne `git fetch` und ohne Vergleich mit `origin/main`.
 - `codeDirty`: `true`, wenn `git --no-optional-locks status --porcelain` in diesem Checkout Änderungen zeigt, sonst
   `false`. Auch unverfolgte neue Dateien zählen als Änderung.
-  Beide Aufrufe laufen in der Repo-Wurzel mit `-c safe.directory=<Repo-Wurzel>`: genau dieser eine Pfad, nur für den
+  Beide Aufrufe laufen in der Repo-Wurzel (echter Pfad, Symlinks aufgelöst) mit `-c safe.directory=<Repo-Wurzel>`: genau
+  dieser eine Pfad, nur für den
   Aufruf, ohne `git config`. So bleiben die Werte lesbar, wenn der Runner als root läuft und der Checkout einem anderen
   Nutzer gehört.
 - `codeInfoError`: nur vorhanden, wenn die git-Abfrage scheitert (kein git, kein Repo); dann stehen

@@ -2,6 +2,7 @@
 // (samt dessen Bau-Commit) und welche Parallelität je Repo gilt. Läuft genau einmal beim Start. git und docker kommen
 // von außen (im Test gefälscht).
 
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { redactPatterns } from "./protocol.ts";
 
@@ -58,12 +59,14 @@ const IMAGE_FORMAT = `{{.Id}} {{with .Config.Labels}}{{index . "${REVISION_LABEL
 /** Streng lesend: `status` frischt sonst nebenbei den Index auf und nimmt dafür die Index-Sperre.
  * `safe.directory` gilt nur für diesen Aufruf und genau diesen einen Pfad (nie `*`, kein `git config`): Läuft der Runner
  * als root und gehört der Checkout einem anderen Nutzer, verweigert git sonst das Lesen („dubious ownership“). git erkennt
- * den Eintrag nur für die Repo-Wurzel an, darum muss `repoRoot` absolut und normalisiert sein. */
+ * den Eintrag nur für die Repo-Wurzel an, darum muss `repoRoot` absolut, normalisiert und ohne Symlink sein. */
 const gitRead = (repoRoot: string, ...args: string[]) =>
   ["-c", `safe.directory=${repoRoot}`, "--no-optional-locks", "-C", repoRoot, ...args];
 
 async function codeInfo(codeDir: string, git: StartInfoIo["git"]): Promise<CodeInfo> {
-  const repoRoot = resolve(codeDir);
+  // Echter Pfad: git vergleicht safe.directory mit dem aufgelösten Pfad, ein Symlink-Pfad würde nicht greifen
+  let repoRoot: string;
+  try { repoRoot = realpathSync(codeDir); } catch { repoRoot = resolve(codeDir); }
   try {
     const head = (await git(gitRead(repoRoot, "rev-parse", "HEAD"))).trim();
     if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head)) throw new Error("rev-parse HEAD lieferte keine Commit-SHA");
