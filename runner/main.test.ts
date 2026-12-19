@@ -1487,6 +1487,20 @@ for (const [status, make, command] of [["review", inReview, "factory-change"], [
     // Phase aus der letzten echten Meldung, nicht aus dem Hinweis (failed:check → check)
     if (status === "failed") assert.ok(start.cmd.includes("sf.phase=check"));
     assert.equal(hints(r.calls).length, 0);
+    // Ohne Befehl (#147): Ein Hinweis ohne zu-Zeile beantwortet den Kommentar davor nicht und setzt den Stand nicht zurück
+    // → genau ein neuer Hinweis über alle Durchläufe, genau ein gemerkter Kommentar.
+    const noCommand = make(human("Erst ein Gedanke"), hint);
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+    const first = await tickIssue(noCommand, { config: trustedCfg(), env });
+    const second = await tickIssue(noCommand, { config: trustedCfg(), state: first.state, env });
+    const all = [first, second];
+    assert.equal(all.flatMap((x) => jobStarts(x.calls)).length, 0);
+    const posted = all.flatMap((x) => hints(x.calls));
+    assert.equal(posted.length, 1, "genau ein neuer Hinweis");
+    assert.ok(hasCommandLine(posted[0], command), posted[0]);
+    assert.match(posted[0], /<!-- zu: chefin@2026-11-11T10:00:00Z -->/);
+    assert.equal(all.flatMap((x) => ignoredComments(x.logs)).length, 1);
+    assert.deepEqual(second.state?.ignoredComments, ["chefin@2026-11-11T10:00:00Z"]);
   });
 }
 
