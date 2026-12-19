@@ -380,17 +380,51 @@ const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: Strin
       nodes {
         number title body url author { login } parent { number }
         labels(first: 100) { nodes { name } }
-        comments(first: 100) { nodes { author { login } body createdAt } }
+        comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt } }
         blockedBy(first: 50) { totalCount nodes { state } }
       }
     }
   }
 }`;
 
+type PageInfo = { hasNextPage: boolean; endCursor: string | null };
+type CommentPage = { nodes: Comment[]; pageInfo: PageInfo };
 type IssuePage = {
-  nodes: (Omit<Issue, "labels" | "comments"> & { labels: { nodes: Issue["labels"] }; comments: { nodes: Comment[] } })[];
-  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+  nodes: (Omit<Issue, "labels" | "comments"> & { labels: { nodes: Issue["labels"] }; comments: CommentPage })[];
+  pageInfo: PageInfo;
 };
+
+// Folgeseiten der Kommentare (#144): Ab 100 Kommentaren sähe der Runner sonst neue Kommentare und Befehle nicht mehr.
+const ISSUE_COMMENTS_QUERY = `query FactoryIssueComments($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt } }
+    }
+  }
+}`;
+
+const validPage = (page: CommentPage | undefined): page is CommentPage =>
+  Array.isArray(page?.nodes) && typeof page.pageInfo?.hasNextPage === "boolean";
+
+/** Alle Kommentare eines Issues in zeitlicher Reihenfolge: erste Seite aus der Issue-Liste, Folgeseiten nur bei Bedarf. */
+async function allComments(owner: string, name: string, n: number, first: CommentPage): Promise<Comment[]> {
+  const comments = [...first.nodes];
+  const cursors = new Set<string>();
+  let page = first;
+  while (page.pageInfo.hasNextPage) {
+    const cursor = page.pageInfo.endCursor;
+    if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error("Ungültiger GitHub-Kommentar-Cursor");
+    cursors.add(cursor);
+    const response = JSON.parse(await gh(["api", "graphql", "-f", `query=${ISSUE_COMMENTS_QUERY}`,
+      "-f", `owner=${owner}`, "-f", `repo=${name}`, "-F", `number=${n}`, "-f", `endCursor=${cursor}`]));
+    const next: CommentPage | undefined = response.data?.repository?.issue?.comments;
+    // Keine Teilmenge: Fehlt eine Folgeseite, gilt das Issue wie eine fehlende Issue-Seite als unvollständig.
+    if (response.errors?.length || !validPage(next)) throw new Error("Unvollständige GitHub-Kommentar-Seite");
+    comments.push(...next.nodes);
+    page = next;
+  }
+  return comments;
+}
 
 async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
   const [owner, name] = repo.split("/");
@@ -402,11 +436,12 @@ async function listOpenIssues(cfg: Config, repo: string): Promise<Issue[]> {
       "-f", `owner=${owner}`, "-f", `repo=${name}`, "-f", `label=${cfg.label}`, ...(cursor ? ["-f", `endCursor=${cursor}`] : [])]));
     const page: IssuePage | undefined = response.data?.repository?.issues;
     // Keine Teilmenge zur Vergabe freigeben, wenn eine Folgeseite oder die Cursor-Angabe fehlt.
-    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasNextPage !== "boolean" ||
+      !page.nodes.every((i) => validPage(i.comments))) {
       throw new Error("Unvollständige GitHub-Issue-Seite");
     }
     for (const { labels, comments, ...issue } of page.nodes) {
-      issues.set(issue.number, { ...issue, labels: labels.nodes, comments: comments.nodes });
+      issues.set(issue.number, { ...issue, labels: labels.nodes, comments: await allComments(owner, name, issue.number, comments) });
     }
     if (!page.pageInfo.hasNextPage) return [...issues.values()];
     cursor = page.pageInfo.endCursor;
