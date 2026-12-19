@@ -234,6 +234,7 @@ Durchlauf neu; eine Änderung wirkt spätestens nach einem Abfrageintervall (`po
 |----------------------|---------------|---------|
 | `maxParallel`        | `2`           | Höchstens zwei Agent-Läufe gleichzeitig über alle Repos, Improve eingeschlossen. |
 | `maxParallelPerRepo` | nicht gesetzt | Kein eigenes Projektlimit; ein einzelnes Repo darf beide Plätze nutzen. Die Plätze werden trotzdem reihum vergeben. |
+| `containerCpus`      | nicht gesetzt | Keine CPU-Grenze je Container (siehe „CPU-Grenze je Container“). |
 
 Diese Werte bleiben, bis die Aktivierungsbedingung unten erfüllt ist.
 
@@ -262,6 +263,143 @@ keinen Anbieter, wechseln ihn nicht und erhöhen keine Anbieterbudgets oder -lim
 `runner/scheduler.test.ts`, „Anbieter bleiben unberührt …“ und „Planer hängt an keinem Anbieter-, Budget- oder
 Limitmodul …“). Mehr Plätze verbrauchen aber schneller das Kontingent des jeweiligen Abos bzw. API-Schlüssels; das
 vor einer Erhöhung prüfen.
+
+### CPU-Grenze je Container
+
+Jeder Platz ist ein eigener Job-Container. Ohne Grenze sieht jeder Container alle Kerne des Hosts bzw. der Docker-VM
+(`nproc` = alle Kerne, `cpu.max` unbegrenzt, siehe [docs/belastungsbericht.md](belastungsbericht.md)). Testläufe
+richten ihre Worker danach aus; bei vielen belegten Plätzen laufen dann weit mehr Worker als Kerne.
+
+Das optionale Feld `containerCpus` begrenzt jeden Agent- und Improve-Container (gleiche Grenzen, `agentLimits` in
+`runner/main.ts`):
+
+```json
+{ "containerCpus": 1 }
+```
+
+- **Gesetzt** (Zahl von `0.01` bis zur CPU-Zahl des Docker-Hosts, Kommazahl mit höchstens 9 Nachkommastellen wie bei `docker run --cpus`): Der Runner startet den Container mit
+  `--cpus <wert>` und gibt ihm den Wert als Umgebungsvariable `FACTORY_CPUS=<wert>` mit. `factory-verify` leitet
+  daraus die Zahl der Test-Worker ab, statt sie aus cgroup-Dateien zu raten (siehe „Worker-Grenze in factory-verify“).
+- **Nicht gesetzt:** keine CPU-Grenze und keine Variable, `docker run` wie bisher. Die Factory setzt keine Vorgabe,
+  das entscheidet der Betreiber.
+- **Ungültig** (0, negativ, keine Zahl, unter `0.01`, über der CPU-Zahl des Docker-Hosts bzw. der VM oder mehr als
+  9 Nachkommastellen wie `2.6666666666666665` aus `8/3`): wird nie als Grenze verwendet; der Runner meldet ihn beim
+  Laden der Config im Log (`config:warning`), die Container laufen dann ohne Grenze. Docker selbst lehnt `--cpus`
+  außerhalb dieses Bereichs und mit mehr als 9 Nachkommastellen ab („value is too precise“); ohne die Prüfung scheiterte jeder Job- und
+  Improve-Start mit `job:start-failed`. Die CPU-Zahl liest der Runner einmal beim Start mit
+  `docker info --format '{{.NCPU}}'`. Ist sie nicht lesbar (`runner:warning`), ist der Bereich nicht prüfbar und
+  die Grenze bleibt ebenfalls aus (`config:warning`).
+- **Empfehlung:** **aus** (nicht gesetzt), bis ein Nachweislauf am Host zeigt, dass die Grenze hilft (siehe unten).
+  Danach `1`, solange ein Repo `fileParallelism: false` hat (z. B. entscheidungs-eingang); größere Werte bringen
+  solchen Repos keine Vitest-Worker, weil `factory-verify` die Worker-Zahl nie erhöht. `--cpus` ist eine Zeitquote:
+  Ein Container darf kurzzeitig auf allen Kernen laufen, im Mittel aber nur den zugeteilten Anteil verbrauchen.
+- **Kein `--cpuset-cpus`:** Feste Kernzuordnung würde bei 8 Plätzen auf 8 Kernen (plus Vorschau und Runner) Kerne
+  überlappen lassen und freie Kerne nicht nutzen. Die Grenze ist nur ein zusätzliches Mittel; das Hauptmittel ist der
+  ausdrückliche Worker-Wert in `factory-verify`.
+
+Die Zahl der Plätze (`maxParallel`) regelt diese Grenze nicht; sie bleibt wie oben beschrieben.
+
+### Worker-Grenze in factory-verify
+
+`factory-verify` (`image/bin/factory-verify`) setzt für jeden Pflicht-Check einen ausdrücklichen Worker-Wert in die
+Umgebung. Die Befehle aus `.factory/setup.json` und die Configs im Zielrepo bleiben unverändert, ebenso die Checks und
+die Exit-Logik. Messgrundlage: [docs/test-parallelitaet.md](test-parallelitaet.md).
+
+**So entsteht der Wert:**
+
+1. Zugeteilte CPUs `Z`, erste passende Quelle gilt:
+   - `FACTORY_CPUS` (vom Runner bei gesetztem `containerCpus`), wenn es eine positive Zahl ist. Quelle `FACTORY_CPUS`.
+   - sonst die cgroup-v2-Quote aus `/sys/fs/cgroup/cpu.max` (`quote / periode`), wenn dort nicht `max` steht. Quelle `cgroup`.
+   - sonst die sichtbaren CPUs (`nproc`). Quelle `sichtbar`.
+
+   `Z` wird abgerundet und ist mindestens `1`.
+2. **Nur wenn die Variable deckelt:** Bei einer Zuteilung (Quelle `FACTORY_CPUS` oder `cgroup`) mit `Z < 3` setzt
+   `factory-verify` `VITEST_MAX_WORKERS = 1` (das ist `max(1, Z − 1)`, Vitests eigene Vorgabe, und kleiner geht es
+   nicht). Ab `Z = 3` wäre der Wert `≥ 2` und könnte die Parallelität eines Repos mit `fileParallelism: false`
+   **erhöhen**; dann wird die Variable nicht gesetzt (Meldung „würde nicht deckeln, Repo-Config gilt“).
+   Bei Quelle `sichtbar` (keine Zuteilung) wird `Z` nur ermittelt und gemeldet, die Variable ebenfalls **nicht**
+   gesetzt. In beiden Fällen gilt die Vitest-Config des Zielrepos wie vor #135 (z. B. `fileParallelism: false` → 1 Worker).
+3. **Playwright:** Es gibt keine Umgebungsvariable für die Worker-Zahl (nur `--workers` bzw. `workers` in der Config).
+   `factory-verify` setzt deshalb nichts für Playwright und schreibt den Befehl nicht um; es gilt die Config des
+   Zielrepos (ohne Angabe `50%` von `os.cpus().length`, die `--cpus`-Quote wird dabei nicht beachtet). Die
+   CPU-Grenze `containerCpus` bremst Playwright und Browser trotzdem, weil sie den ganzen Prozessbaum begrenzt.
+
+**Nachvollziehbar:** `factory-verify` gibt vor den Checks eine Zeile aus, z. B.
+`CPUs: 1 (Quelle: FACTORY_CPUS) · VITEST_MAX_WORKERS=1 (abgeleitet) · Playwright: keine Umgebungsvariable, Repo-Config gilt`.
+Ohne Zuteilung lautet sie z. B.
+`CPUs: 8 (Quelle: sichtbar) · VITEST_MAX_WORKERS nicht gesetzt (keine CPU-Zuteilung, Repo-Config gilt) · Playwright: …`,
+bei `Z = 4` `CPUs: 4 (Quelle: FACTORY_CPUS) · VITEST_MAX_WORKERS nicht gesetzt (würde nicht deckeln, Repo-Config gilt) · …`.
+Dasselbe steht unter „Parallelität“ in `verify.md` und als Feld `parallelitaet` in `verify.json`:
+
+```json
+"parallelitaet": { "cpus": 1, "cpuQuelle": "FACTORY_CPUS", "vitestMaxWorkers": 1, "vitestQuelle": "abgeleitet",
+                   "playwright": "keine Umgebungsvariable, Repo-Config gilt" }
+```
+
+`vitestMaxWorkers` ist der Wert, wie ihn die Checks sehen: eine Zahl, wenn er numerisch ist, ein vorgegebener
+nicht-numerischer Wert (z. B. `"50%"`) bleibt Text, `null` heißt nicht gesetzt. `vitestQuelle` ist `abgeleitet`,
+`vorgegeben` oder `nicht-gesetzt`.
+Der Runner wertet nur `sha`, `ok` und `results` aus; das neue Feld ändert an der Abnahme nichts.
+
+**Warum nur `1`:** `VITEST_MAX_WORKERS` **ersetzt** die Worker-Zahl von Vitest, es deckelt sie nicht.
+Es überschreibt auch `fileParallelism: false` eines Repos (gemessen: mit `VITEST_MAX_WORKERS=4` liefen 4 Forks
+gleichzeitig, siehe Messbericht Abschnitt 6). Ein Wert `≥ 2` kann die Parallelität darum erhöhen statt senken, und
+`factory-verify` kann die Repo-Config nicht verlässlich lesen. Deshalb setzt es nur den Wert `1`, der nie erhöht. Folgen:
+
+- Mit `containerCpus: 1` oder `2` ist der Wert `1`. Repos mit sequenziellem Lauf bleiben bei 1, es wird nichts erhöht.
+- **Ohne CPU-Grenze** (kein `containerCpus`, keine cgroup-Quote) oder mit `Z ≥ 3` setzt `factory-verify` die Variable
+  nicht; jedes Repo läuft mit seiner eigenen Config wie vor #135. Frühere Stände von #135 setzten hier `Z − 1`
+  (z. B. 7 Worker bei 8 Kernen, 3 bei `containerCpus: 4`) und machten Repos mit `fileParallelism: false` parallel;
+  das ist behoben (#130, Test „erhöht die Parallelität nie“).
+- **In entscheidungs-eingang senkt die Variable nichts:** Das Repo läuft schon heute mit 1 Vitest-Worker
+  (`fileParallelism: false`) und 1 Playwright-Worker. Mit `FACTORY_CPUS=1` bleibt es bei 1 (vorher 1, nachher 1).
+
+**Übersteuern:** Ist `VITEST_MAX_WORKERS` beim Aufruf schon gesetzt (nicht leer), lässt `factory-verify` den Wert
+unverändert und meldet die Quelle `vorgegeben`, z. B. `VITEST_MAX_WORKERS=1 factory-verify`. Für alle Läufe setzt der
+Betreiber die Grenze über `containerCpus` (wirkt auf `Z`). Ein vorgegebener Wert gilt auch ohne Zuteilung. Die Pfade der Quellen lassen sich für Tests übersteuern:
+`FACTORY_CGROUP_CPU_MAX` (Datei statt `/sys/fs/cgroup/cpu.max`) und `FACTORY_SICHTBARE_CPUS` (Zahl statt `nproc`).
+Tests: `runner/main.test.ts`, Abschnitt „factory-verify“.
+
+### Plätze, CPUs je Container und Test-Worker
+
+Die drei Größen hängen in einer Kette zusammen; der Betreiber stellt nur die ersten beiden ein:
+
+| Größe | Eingestellt über | Wirkung |
+|---|---|---|
+| Plätze | `maxParallel` (Entscheidung: **8**, außerhalb dieses Abschnitts) | so viele Job-Container laufen gleichzeitig |
+| CPUs je Container `Z` | `containerCpus` → `docker run --cpus Z` und `FACTORY_CPUS=Z` | Zeitquote für den ganzen Prozessbaum (Tests, Browser, Build, Agent) |
+| Vitest-Worker | `factory-verify`, nur bei Zuteilung mit `⌊Z⌋ < 3`: `VITEST_MAX_WORKERS = 1`; sonst nicht gesetzt (Repo-Config), nie erhöht | gleichzeitige Test-Forks je Container |
+| Playwright-Worker | Config des Zielrepos (keine Variable) | unverändert; gebremst nur über die CPU-Quote |
+
+**Empfohlene Werte:**
+
+| Profil | `containerCpus` | `VITEST_MAX_WORKERS` | Playwright |
+|---|---|---|---|
+| heute, bis zum Nachweislauf am Host | **aus** (nicht gesetzt) | nicht gesetzt, Repo-Config (entscheidungs-eingang: 1) | Repo-Config |
+| nach erfolgreichem Nachweislauf, solange ein Repo `fileParallelism: false` hat | `1` | `1` | Repo-Config (entscheidungs-eingang: `workers: 1`) |
+| `containerCpus` ≥ 3 | nicht empfohlen, solange ein Repo `fileParallelism: false` hat | nicht gesetzt, Repo-Config | Repo-Config |
+
+Gemessen in [docs/test-parallelitaet.md, Abschnitt 8](test-parallelitaet.md#8-nachher-factory-verify-mit-worker-grenze-136):
+Ein **einzelner** Lauf mit `FACTORY_CPUS=1` lief auf entscheidungs-eingang mit 1 Vitest-Worker und ohne
+Zeitüberschreitung. Das allein belegt keine Wirkung:
+
+- **In entscheidungs-eingang ändert `FACTORY_CPUS=1` die Worker-Zahl nicht** (vorher 1, nachher 1); das Repo läuft
+  schon mit `fileParallelism: false`. Die Worker-Grenze kann dort nichts senken.
+- **Sechs gleichzeitige Läufe** mit `FACTORY_CPUS=1` hatten zusammen **43 Zeitüberschreitungen** (9/7/5/8/7/7,
+  [test-parallelitaet.md, Abschnitt 9](test-parallelitaet.md#9-nachweislauf-bei-mindestens-6-belegten-plätzen-betreiber-anleitung)).
+  Die Ursache der Zeitüberschreitungen ist mit diesem PR also **nicht** behoben.
+- **Ob `--cpus` unter Vollbelegung hilft, ist offen.** Nur die CPU-Quote bremst Browser, Build und Agent; ob das
+  reicht, klärt erst der Nachweislauf am Host. Ebenfalls nicht gemessen: ob `--cpus` allein Jobs an
+  `jobTimeoutMinutes` drückt. Bis dahin bleibt `containerCpus` aus.
+
+Der dort ebenfalls gemessene Lauf ohne CPU-Grenze (7 Worker trotz `fileParallelism: false`, 14 Zeitüberschreitungen)
+zeigt den Stand **vor** der Korrektur; seither setzt `factory-verify` ohne Zuteilung und ab `Z = 3` keine Variable.
+
+Der Nachweislauf bei mindestens 6 belegten Plätzen ist aus einem Bau-Lauf nicht herstellbar (kein Docker im
+Job-Container, Belegung steuert der Runner). Begründung, Annäherung und die **Betreiber-Anleitung** mit Kommandos
+stehen in [docs/test-parallelitaet.md, Abschnitt 9](test-parallelitaet.md#9-nachweislauf-bei-mindestens-6-belegten-plätzen-betreiber-anleitung).
+Die Begrenzung hebt keine Testzeitgrenze an, überspringt keine Tests und schwächt keinen Pflicht-Check ab; sie setzt
+nur `--cpus` und eine Umgebungsvariable.
 
 ### Rückweg
 
@@ -295,7 +433,8 @@ und `maxParallel` stehen dort diese Felder (Zusammenstellung in `runner/startinf
 - `codeCommit`: die volle Commit-SHA des Checkouts, in dem der Runner-Code liegt (nicht das Arbeitsverzeichnis),
   gelesen nur lesend mit `git --no-optional-locks rev-parse HEAD`, ohne `git fetch` und ohne Vergleich mit `origin/main`.
 - `codeDirty`: `true`, wenn `git --no-optional-locks status --porcelain` in diesem Checkout Änderungen zeigt, sonst
-  `false`. Auch unverfolgte neue Dateien zählen als Änderung.
+  `false`. Auch unverfolgte neue Dateien zählen als Änderung. Ausgenommen sind nur die Betriebsordner des Runners
+  `.local/`, `config/` und `data/` an der Repo-Wurzel (in `.gitignore`), alles andere Unverfolgte zählt weiter.
   Beide Aufrufe laufen in der Repo-Wurzel (echter Pfad, Symlinks aufgelöst) mit `-c safe.directory=<Repo-Wurzel>`: genau
   dieser eine Pfad, nur für den Aufruf, ohne `git config`. So bleiben die Werte lesbar, wenn der Runner als root läuft
   und der Checkout einem anderen Nutzer gehört.

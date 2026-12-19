@@ -1,0 +1,864 @@
+{
+  "zielrepo": "Budricks/entscheidungs-eingang",
+  "zielCommit": "a50c294c1e2d818c2b9b9dd44fd1652379961af4",
+  "gemessenAm": "2026-12-19",
+  "laeufe": {
+    "vitest-vorher-25ms": {
+      "befehl": "npm test",
+      "intervallMs": 25,
+      "dauerSek": 223.1,
+      "exitCode": 1,
+      "signal": null,
+      "abgebrochen": false,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 8713,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 7,
+            "verschiedenGesamt": 194,
+            "threadsMax": 58,
+            "workerThreadsMax": 0
+          },
+          "vitest-haupt": {
+            "gleichzeitigMax": 2,
+            "verschiedenGesamt": 2,
+            "threadsMax": 34,
+            "workerThreadsMax": 0
+          },
+          "vitest-watchdog": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 7,
+            "workerThreadsMax": 0
+          },
+          "vitest-worker": {
+            "gleichzeitigMax": 2,
+            "verschiedenGesamt": 188,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          }
+        }
+      }
+    },
+    "vitest-vorher-200ms": {
+      "befehl": "npm test",
+      "intervallMs": 200,
+      "dauerSek": 329.8,
+      "exitCode": 1,
+      "signal": null,
+      "abgebrochen": false,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 1641,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 7,
+            "verschiedenGesamt": 111,
+            "threadsMax": 57,
+            "workerThreadsMax": 0
+          },
+          "vitest-haupt": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 34,
+            "workerThreadsMax": 0
+          },
+          "vitest-watchdog": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 7,
+            "workerThreadsMax": 0
+          },
+          "vitest-worker": {
+            "gleichzeitigMax": 2,
+            "verschiedenGesamt": 146,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          }
+        }
+      }
+    },
+    "vitest-VITEST_MAX_WORKERS=4": {
+      "befehl": "npm test",
+      "intervallMs": 100,
+      "dauerSek": 60,
+      "exitCode": null,
+      "signal": "SIGTERM",
+      "abgebrochen": true,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": "4"
+      },
+      "zaehlung": {
+        "stichproben": 594,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 11,
+            "verschiedenGesamt": 85,
+            "threadsMax": 92,
+            "workerThreadsMax": 0
+          },
+          "vitest-haupt": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 34,
+            "workerThreadsMax": 0
+          },
+          "vitest-worker": {
+            "gleichzeitigMax": 4,
+            "verschiedenGesamt": 24,
+            "threadsMax": 28,
+            "workerThreadsMax": 0
+          },
+          "vitest-watchdog": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 7,
+            "workerThreadsMax": 0
+          }
+        }
+      }
+    },
+    "vitest-arg--maxWorkers=4": {
+      "befehl": "npm test -- --maxWorkers=4",
+      "intervallMs": 100,
+      "dauerSek": 60,
+      "exitCode": null,
+      "signal": "SIGTERM",
+      "abgebrochen": true,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 595,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 7,
+            "verschiedenGesamt": 60,
+            "threadsMax": 57,
+            "workerThreadsMax": 0
+          },
+          "vitest-haupt": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 34,
+            "workerThreadsMax": 0
+          },
+          "vitest-watchdog": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 7,
+            "workerThreadsMax": 0
+          },
+          "vitest-worker": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 11,
+            "threadsMax": 7,
+            "workerThreadsMax": 0
+          }
+        }
+      }
+    },
+    "playwright-vorher": {
+      "befehl": "npm run test:e2e",
+      "intervallMs": 200,
+      "dauerSek": 300,
+      "exitCode": null,
+      "signal": "SIGTERM",
+      "abgebrochen": true,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 1497,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 10,
+            "verschiedenGesamt": 22,
+            "threadsMax": 72,
+            "workerThreadsMax": 0
+          },
+          "playwright-haupt": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          },
+          "webserver": {
+            "gleichzeitigMax": 2,
+            "verschiedenGesamt": 2,
+            "threadsMax": 38,
+            "workerThreadsMax": 0
+          },
+          "playwright-worker": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          },
+          "browser": {
+            "gleichzeitigMax": 7,
+            "verschiedenGesamt": 281,
+            "threadsMax": 96,
+            "workerThreadsMax": 0
+          }
+        }
+      }
+    },
+    "playwright-arg--workers=2": {
+      "befehl": "npm run test:e2e -- --workers=2",
+      "intervallMs": 200,
+      "dauerSek": 60,
+      "exitCode": null,
+      "signal": "SIGTERM",
+      "abgebrochen": true,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 300,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 9,
+            "verschiedenGesamt": 10,
+            "threadsMax": 65,
+            "workerThreadsMax": 0
+          },
+          "playwright-haupt": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          },
+          "webserver": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 19,
+            "workerThreadsMax": 0
+          },
+          "playwright-worker": {
+            "gleichzeitigMax": 2,
+            "verschiedenGesamt": 10,
+            "threadsMax": 22,
+            "workerThreadsMax": 0
+          },
+          "browser": {
+            "gleichzeitigMax": 13,
+            "verschiedenGesamt": 117,
+            "threadsMax": 177,
+            "workerThreadsMax": 0
+          }
+        }
+      }
+    },
+    "playwright-env-PLAYWRIGHT_WORKERS=2": {
+      "befehl": "npm run test:e2e",
+      "intervallMs": 200,
+      "dauerSek": 60,
+      "exitCode": null,
+      "signal": "SIGTERM",
+      "abgebrochen": true,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 300,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 9,
+            "verschiedenGesamt": 13,
+            "threadsMax": 65,
+            "workerThreadsMax": 0
+          },
+          "playwright-haupt": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          },
+          "webserver": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 19,
+            "workerThreadsMax": 0
+          },
+          "playwright-worker": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          },
+          "browser": {
+            "gleichzeitigMax": 7,
+            "verschiedenGesamt": 50,
+            "threadsMax": 95,
+            "workerThreadsMax": 0
+          }
+        }
+      }
+    },
+    "nachher-factory-verify-FACTORY_CPUS=1": {
+      "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv",
+      "intervallMs": 25,
+      "dauerSek": 210.9,
+      "exitCode": 1,
+      "signal": null,
+      "abgebrochen": false,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 8035,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 10,
+            "verschiedenGesamt": 185,
+            "threadsMax": 60,
+            "workerThreadsMax": 0
+          },
+          "vitest-haupt": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 34,
+            "workerThreadsMax": 0
+          },
+          "vitest-watchdog": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 7,
+            "workerThreadsMax": 0
+          },
+          "vitest-worker": {
+            "gleichzeitigMax": 2,
+            "verschiedenGesamt": 188,
+            "threadsMax": 12,
+            "workerThreadsMax": 0
+          }
+        }
+      },
+      "parallelitaet": {
+        "cpus": 1,
+        "cpuQuelle": "FACTORY_CPUS",
+        "vitestMaxWorkers": "1",
+        "vitestQuelle": "abgeleitet",
+        "playwright": "keine Umgebungsvariable, Repo-Config gilt"
+      },
+      "zeitueberschreitungen": 0,
+      "hinweis": "factory-verify mit nur test-Check (lokaler Mess-Commit); Vitest-Worker zählen unter factory-verify"
+    },
+    "nachher-factory-verify-ohne-Grenze": {
+      "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv",
+      "intervallMs": 25,
+      "dauerSek": 69.1,
+      "exitCode": 1,
+      "signal": null,
+      "abgebrochen": false,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 2612,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 20,
+            "verschiedenGesamt": 228,
+            "threadsMax": 142,
+            "workerThreadsMax": 0
+          },
+          "vitest-haupt": {
+            "gleichzeitigMax": 2,
+            "verschiedenGesamt": 4,
+            "threadsMax": 34,
+            "workerThreadsMax": 0
+          },
+          "vitest-worker": {
+            "gleichzeitigMax": 9,
+            "verschiedenGesamt": 188,
+            "threadsMax": 59,
+            "workerThreadsMax": 0
+          },
+          "vitest-watchdog": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 7,
+            "workerThreadsMax": 0
+          }
+        }
+      },
+      "parallelitaet": {
+        "cpus": 8,
+        "cpuQuelle": "sichtbar",
+        "vitestMaxWorkers": "7",
+        "vitestQuelle": "abgeleitet",
+        "playwright": "keine Umgebungsvariable, Repo-Config gilt"
+      },
+      "zeitueberschreitungen": 14
+    },
+    "annaeherung-6-gleichzeitig-FACTORY_CPUS=1": {
+      "hinweis": "Annäherung, kein Nachweis: 6 factory-verify gleichzeitig ohne --cpus",
+      "zeitueberschreitungen": [
+        9,
+        7,
+        5,
+        8,
+        7,
+        7
+      ],
+      "laeufe": [
+        {
+          "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv1",
+          "intervallMs": 100,
+          "dauerSek": 426.4,
+          "exitCode": 1,
+          "signal": null,
+          "abgebrochen": false,
+          "umgebung": {
+            "nproc": 8,
+            "availableParallelism": 8,
+            "cpusLength": 8,
+            "cgroupCpuMax": "max 100000",
+            "cgroupCpuQuote": null,
+            "cpusetEffektiv": "0-7",
+            "versionen": {
+              "node": "26.13.1",
+              "uv": "1.52.1"
+            },
+            "VITEST_MAX_WORKERS": null
+          },
+          "zaehlung": {
+            "stichproben": 4167,
+            "rollen": {
+              "andere": {
+                "gleichzeitigMax": 10,
+                "verschiedenGesamt": 165,
+                "threadsMax": 61,
+                "workerThreadsMax": 0
+              },
+              "vitest-haupt": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 34,
+                "workerThreadsMax": 0
+              },
+              "vitest-watchdog": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 7,
+                "workerThreadsMax": 0
+              },
+              "vitest-worker": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 182,
+                "threadsMax": 13,
+                "workerThreadsMax": 0
+              }
+            }
+          }
+        },
+        {
+          "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv2",
+          "intervallMs": 100,
+          "dauerSek": 426,
+          "exitCode": 1,
+          "signal": null,
+          "abgebrochen": false,
+          "umgebung": {
+            "nproc": 8,
+            "availableParallelism": 8,
+            "cpusLength": 8,
+            "cgroupCpuMax": "max 100000",
+            "cgroupCpuQuote": null,
+            "cpusetEffektiv": "0-7",
+            "versionen": {
+              "node": "26.13.1",
+              "uv": "1.52.1"
+            },
+            "VITEST_MAX_WORKERS": null
+          },
+          "zaehlung": {
+            "stichproben": 4188,
+            "rollen": {
+              "andere": {
+                "gleichzeitigMax": 10,
+                "verschiedenGesamt": 160,
+                "threadsMax": 61,
+                "workerThreadsMax": 0
+              },
+              "vitest-haupt": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 3,
+                "threadsMax": 34,
+                "workerThreadsMax": 0
+              },
+              "vitest-worker": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 182,
+                "threadsMax": 13,
+                "workerThreadsMax": 0
+              },
+              "vitest-watchdog": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 7,
+                "workerThreadsMax": 0
+              }
+            }
+          }
+        },
+        {
+          "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv3",
+          "intervallMs": 100,
+          "dauerSek": 416.8,
+          "exitCode": 1,
+          "signal": null,
+          "abgebrochen": false,
+          "umgebung": {
+            "nproc": 8,
+            "availableParallelism": 8,
+            "cpusLength": 8,
+            "cgroupCpuMax": "max 100000",
+            "cgroupCpuQuote": null,
+            "cpusetEffektiv": "0-7",
+            "versionen": {
+              "node": "26.13.1",
+              "uv": "1.52.1"
+            },
+            "VITEST_MAX_WORKERS": null
+          },
+          "zaehlung": {
+            "stichproben": 4098,
+            "rollen": {
+              "andere": {
+                "gleichzeitigMax": 10,
+                "verschiedenGesamt": 162,
+                "threadsMax": 63,
+                "workerThreadsMax": 0
+              },
+              "vitest-haupt": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 34,
+                "workerThreadsMax": 0
+              },
+              "vitest-watchdog": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 7,
+                "workerThreadsMax": 0
+              },
+              "vitest-worker": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 183,
+                "threadsMax": 14,
+                "workerThreadsMax": 0
+              }
+            }
+          }
+        },
+        {
+          "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv4",
+          "intervallMs": 100,
+          "dauerSek": 423.4,
+          "exitCode": 1,
+          "signal": null,
+          "abgebrochen": false,
+          "umgebung": {
+            "nproc": 8,
+            "availableParallelism": 8,
+            "cpusLength": 8,
+            "cgroupCpuMax": "max 100000",
+            "cgroupCpuQuote": null,
+            "cpusetEffektiv": "0-7",
+            "versionen": {
+              "node": "26.13.1",
+              "uv": "1.52.1"
+            },
+            "VITEST_MAX_WORKERS": null
+          },
+          "zaehlung": {
+            "stichproben": 4163,
+            "rollen": {
+              "andere": {
+                "gleichzeitigMax": 10,
+                "verschiedenGesamt": 162,
+                "threadsMax": 64,
+                "workerThreadsMax": 0
+              },
+              "vitest-haupt": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 34,
+                "workerThreadsMax": 0
+              },
+              "vitest-watchdog": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 7,
+                "workerThreadsMax": 0
+              },
+              "vitest-worker": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 184,
+                "threadsMax": 13,
+                "workerThreadsMax": 0
+              }
+            }
+          }
+        },
+        {
+          "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv5",
+          "intervallMs": 100,
+          "dauerSek": 418.9,
+          "exitCode": 1,
+          "signal": null,
+          "abgebrochen": false,
+          "umgebung": {
+            "nproc": 8,
+            "availableParallelism": 8,
+            "cpusLength": 8,
+            "cgroupCpuMax": "max 100000",
+            "cgroupCpuQuote": null,
+            "cpusetEffektiv": "0-7",
+            "versionen": {
+              "node": "26.13.1",
+              "uv": "1.52.1"
+            },
+            "VITEST_MAX_WORKERS": null
+          },
+          "zaehlung": {
+            "stichproben": 4122,
+            "rollen": {
+              "andere": {
+                "gleichzeitigMax": 10,
+                "verschiedenGesamt": 166,
+                "threadsMax": 61,
+                "workerThreadsMax": 0
+              },
+              "vitest-haupt": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 3,
+                "threadsMax": 34,
+                "workerThreadsMax": 0
+              },
+              "vitest-watchdog": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 7,
+                "workerThreadsMax": 0
+              },
+              "vitest-worker": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 184,
+                "threadsMax": 13,
+                "workerThreadsMax": 0
+              }
+            }
+          }
+        },
+        {
+          "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv6",
+          "intervallMs": 100,
+          "dauerSek": 423.6,
+          "exitCode": 1,
+          "signal": null,
+          "abgebrochen": false,
+          "umgebung": {
+            "nproc": 8,
+            "availableParallelism": 8,
+            "cpusLength": 8,
+            "cgroupCpuMax": "max 100000",
+            "cgroupCpuQuote": null,
+            "cpusetEffektiv": "0-7",
+            "versionen": {
+              "node": "26.13.1",
+              "uv": "1.52.1"
+            },
+            "VITEST_MAX_WORKERS": null
+          },
+          "zaehlung": {
+            "stichproben": 4168,
+            "rollen": {
+              "andere": {
+                "gleichzeitigMax": 10,
+                "verschiedenGesamt": 162,
+                "threadsMax": 61,
+                "workerThreadsMax": 0
+              },
+              "vitest-haupt": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 2,
+                "threadsMax": 34,
+                "workerThreadsMax": 0
+              },
+              "vitest-watchdog": {
+                "gleichzeitigMax": 1,
+                "verschiedenGesamt": 1,
+                "threadsMax": 7,
+                "workerThreadsMax": 0
+              },
+              "vitest-worker": {
+                "gleichzeitigMax": 2,
+                "verschiedenGesamt": 186,
+                "threadsMax": 15,
+                "workerThreadsMax": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "nachher-playwright-factory-verify-FACTORY_CPUS=1": {
+      "befehl": "bash /work/repo/.claude/worktrees/agent-aa76fb0e2d4f8e23a/image/bin/factory-verify /tmp/ee-fv1",
+      "intervallMs": 200,
+      "dauerSek": 180,
+      "exitCode": null,
+      "signal": "SIGTERM",
+      "abgebrochen": true,
+      "umgebung": {
+        "nproc": 8,
+        "availableParallelism": 8,
+        "cpusLength": 8,
+        "cgroupCpuMax": "max 100000",
+        "cgroupCpuQuote": null,
+        "cpusetEffektiv": "0-7",
+        "versionen": {
+          "node": "26.13.1",
+          "uv": "1.52.1"
+        },
+        "VITEST_MAX_WORKERS": null
+      },
+      "zaehlung": {
+        "stichproben": 898,
+        "rollen": {
+          "andere": {
+            "gleichzeitigMax": 12,
+            "verschiedenGesamt": 19,
+            "threadsMax": 68,
+            "workerThreadsMax": 0
+          },
+          "playwright-haupt": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          },
+          "webserver": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 19,
+            "workerThreadsMax": 0
+          },
+          "playwright-worker": {
+            "gleichzeitigMax": 1,
+            "verschiedenGesamt": 1,
+            "threadsMax": 11,
+            "workerThreadsMax": 0
+          },
+          "browser": {
+            "gleichzeitigMax": 7,
+            "verschiedenGesamt": 181,
+            "threadsMax": 98,
+            "workerThreadsMax": 0
+          }
+        }
+      },
+      "zeitueberschreitungen": 0,
+      "hinweis": "Stichprobe 180 s, 148 Tests grün, 0 rot"
+    }
+  },
+  "nachherGemessenAm": "2026-12-19"
+}

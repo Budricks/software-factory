@@ -41,6 +41,13 @@ export type Config = {
   image: string;
   dataDir: string;
   containerMemory: string;
+  /**
+   * CPU-Grenze je Job-Container (#134), wie `docker run --cpus` (0.01 bis CPU-Zahl des Docker-Hosts, höchstens
+   * 9 Nachkommastellen). Gesetzt: Agent- und Improve-Läufe bekommen `--cpus <wert>` und die Umgebungsvariable
+   * `FACTORY_CPUS=<wert>`. Nicht gesetzt: keine Grenze (bisheriges Verhalten).
+   * Ungültige Werte werden nie verwendet, sondern beim Laden gemeldet. Beschreibung: docs/scheduler.md, „CPU-Grenze je Container“.
+   */
+  containerCpus?: number;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
@@ -143,8 +150,7 @@ export function loadConfig(path = CONFIG_PATH): Config {
     containerMemory: "3g", maxReworks: 2, ...c,
   };
   accessCascade(cfg);
-  const { warning } = runCostLimit(cfg);
-  if (warning) log("config:warning", { message: warning });
+  for (const { warning } of [runCostLimit(cfg), cpuLimit(cfg)]) if (warning) log("config:warning", { message: warning });
   return cfg;
 }
 
@@ -157,6 +163,51 @@ export function runCostLimit(cfg: Config): { limit: number | null; warning: stri
   if (v === undefined) return { limit: null, warning: null };
   if (isPositiveNumber(v)) return { limit: v, warning: null };
   return { limit: null, warning: "`maxRunCostUsd` ist keine positive Zahl und wird ignoriert: Die Läufe haben keine Kostengrenze." };
+}
+
+// CPU-Zahl des Docker-Hosts bzw. der VM (docker info NCPU), einmal beim Start gelesen; null: unbekannt
+let HOST_CPUS: number | null = null;
+export const setHostCpus = (n: number | null) => { HOST_CPUS = n; }; // für main() und Tests
+
+/** Liest die CPU-Zahl des Docker-Hosts (`docker info --format '{{.NCPU}}'`). Fehler oder Unsinn: null. */
+export async function hostCpusFrom(dockerFn: (args: string[]) => Promise<string>): Promise<number | null> {
+  try {
+    const n = Number((await dockerFn(["info", "--format", "{{.NCPU}}"])).trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch { return null; }
+}
+
+// Docker nimmt --cpus nur zwischen 0.01 und der CPU-Zahl des Hosts an und mit höchstens 9 Nachkommastellen
+// („value is too precise“), sonst scheitert jeder Start (#130)
+const MIN_CONTAINER_CPUS = 0.01;
+const MAX_CPUS_DECIMALS = 9;
+
+/** Nachkommastellen, wie der Wert an `docker run --cpus` geht (`String(v)`). Exponentschreibweise (unter 1e-6, ab 1e21)
+ * zählt hier nicht richtig, liegt aber immer außerhalb des Bereichs und wird dort abgewiesen. */
+const decimalPlaces = (v: number) => (String(v).split(".")[1] ?? "").length;
+
+/**
+ * CPU-Grenze je Job-Container aus der Config (#134). Nicht gesetzt: keine Grenze, keine Warnung.
+ * Alles außer einer Zahl mit höchstens 9 Nachkommastellen von 0.01 bis zur CPU-Zahl des Docker-Hosts wird
+ * nie als Grenze verwendet, sondern als Warnung gemeldet (Grenze aus). Ist die CPU-Zahl des Hosts unbekannt,
+ * ist der Bereich nicht prüfbar: Grenze ebenfalls aus, damit ein zu großer Wert nicht jeden Start scheitern lässt (#130).
+ */
+export function cpuLimit(cfg: Config, hostCpus: number | null = HOST_CPUS): { cpus: number | null; warning: string | null } {
+  const v: unknown = cfg.containerCpus;
+  if (v === undefined) return { cpus: null, warning: null };
+  if (!isPositiveNumber(v)) {
+    return { cpus: null, warning: "`containerCpus` ist keine positive Zahl und wird ignoriert: Die Job-Container haben keine CPU-Grenze." };
+  }
+  if (decimalPlaces(v) > MAX_CPUS_DECIMALS) {
+    return { cpus: null, warning: `\`containerCpus\` = ${v} hat mehr als ${MAX_CPUS_DECIMALS} Nachkommastellen, die Docker nicht annimmt („value is too precise“), und wird ignoriert: Die Job-Container haben keine CPU-Grenze.` };
+  }
+  if (hostCpus === null) {
+    return { cpus: null, warning: "`containerCpus` wird ignoriert, weil die CPU-Zahl des Docker-Hosts unbekannt ist (docker info): Die Job-Container haben keine CPU-Grenze." };
+  }
+  if (v < MIN_CONTAINER_CPUS || v > hostCpus) {
+    return { cpus: null, warning: `\`containerCpus\` = ${v} liegt außerhalb des Bereichs, den Docker annimmt (von ${MIN_CONTAINER_CPUS} bis ${hostCpus}, der Docker-Host hat ${hostCpus} CPUs), und wird ignoriert: Die Job-Container haben keine CPU-Grenze.` };
+  }
+  return { cpus: v, warning: null };
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -751,7 +802,13 @@ function logCardError(event: string, ref: Record<string, unknown>, e: unknown): 
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
-const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
+// Grenzen je Agent- bzw. Improve-Container. Mit CPU-Grenze (#134) erfährt der Container die Zahl zusätzlich als FACTORY_CPUS,
+// damit factory-verify sie nicht aus cgroup-Dateien raten muss. Bewusst kein --cpuset-cpus (überlappende Kerne bei vielen Plätzen).
+const agentLimits = (cfg: Config) => {
+  const { cpus } = cpuLimit(cfg);
+  return ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g",
+    ...(cpus === null ? [] : ["--cpus", String(cpus), "-e", `FACTORY_CPUS=${cpus}`])];
+};
 
 /** MODEL aus der Container-Umgebung (nur dieser Wert wird gelesen, keine Zugangswerte). */
 const modelOf = (env: unknown): string | undefined => {
@@ -2006,6 +2063,9 @@ async function showWaitReasons(cfg: Config, waiting: { candidate: StartCandidate
 
 async function main() {
   const once = process.argv.includes("--once");
+  // Obergrenze für containerCpus (#130), vor dem ersten Laden der Config; unbekannt: Grenze aus
+  setHostCpus(await hostCpusFrom((args) => docker(args, undefined, 30_000)));
+  if (HOST_CPUS === null) log("runner:warning", { warning: "CPU-Zahl des Docker-Hosts unbekannt (docker info): `containerCpus` wird nicht verwendet." });
   let cfg = loadConfig();
   const accessError = getProvider("claude").checkAccess(process.env);
   if (accessError && !accessCascade(cfg)) {
