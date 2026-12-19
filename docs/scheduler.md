@@ -435,9 +435,12 @@ und `maxParallel` stehen dort diese Felder (Zusammenstellung in `runner/startinf
 - `codeDirty`: `true`, wenn `git --no-optional-locks status --porcelain` in diesem Checkout Änderungen zeigt, sonst
   `false`. Auch unverfolgte neue Dateien zählen als Änderung. Ausgenommen sind nur die Betriebsordner des Runners
   `.local/`, `config/` und `data/` an der Repo-Wurzel (in `.gitignore`), alles andere Unverfolgte zählt weiter.
-- `codeInfoError`: nur vorhanden, wenn die git-Abfrage scheitert (kein git, kein Repo, fremder Besitzer); dann stehen
-  `codeCommit` und `codeDirty` auf `null`, der Grund ist eine kurze Zeile ohne Pfade, URLs und Zugangsdaten (gemeinsame
-  Schwärzungsmuster aus `runner/protocol.ts`), und der Runner startet trotzdem.
+  Beide Aufrufe laufen in der Repo-Wurzel (echter Pfad, Symlinks aufgelöst) mit `-c safe.directory=<Repo-Wurzel>`: genau
+  dieser eine Pfad, nur für den Aufruf, ohne `git config`. So bleiben die Werte lesbar, wenn der Runner als root läuft
+  und der Checkout einem anderen Nutzer gehört.
+- `codeInfoError`: nur vorhanden, wenn die git-Abfrage scheitert (kein git, kein Repo, fremder Besitzer trotz
+  safe.directory); dann stehen `codeCommit` und `codeDirty` auf `null`, der Grund ist eine kurze Zeile ohne Pfade, URLs
+  und Zugangsdaten (gemeinsame Schwärzungsmuster aus `runner/protocol.ts`), und der Runner startet trotzdem.
 - `imageId`: die Image-ID des Job-Images `image` aus der Config, wie sie `docker image inspect --format '{{.Id}}'` beim
   Start einmal liefert.
 - `imageInfoError`: nur vorhanden, wenn die Docker-Abfrage scheitert; dann steht `imageId` auf `null`, der Grund ist eine
