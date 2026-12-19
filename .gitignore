@@ -4,3 +4,7 @@ node_modules/
 !.env.example
 *.log
 /work/
+# Betriebsdaten des Runners (Zustand, Config mit Sicherungen, Log und Lauf-Ergebnisse), nur an der Repo-Wurzel
+/.local/
+/config/
+/data/
