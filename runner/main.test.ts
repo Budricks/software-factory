@@ -1278,6 +1278,8 @@ const reviewMarker = () => c("alex", "<!-- software-factory:review:accept -->\nf
 const inReview = (...later: any[]) => withIssue("review", [reviewMarker(), ...later]);
 const ignoredComments = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "kommentar-ohne-befehl");
 const noStatusChange = (r: { calls: Call[] }) => !r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit");
+/** Aufrufe und Log-Zeilen mehrerer Durchläufe zusammen, damit Zusicherungen wie „genau einmal“ alle Durchläufe abdecken */
+const across = (...rs: { calls: Call[]; logs: string[] }[]) => ({ calls: rs.flatMap((r) => r.calls), logs: rs.flatMap((r) => r.logs) });
 
 test("Review: berechtigter Kommentar ohne `factory-change` startet keinen Lauf und wird einmal je Kommentar protokolliert", async () => {
   const i = inReview(human("Danke, sieht gut aus"));
@@ -1298,6 +1300,11 @@ test("Review: berechtigter Kommentar ohne `factory-change` startet keinen Lauf u
   const third = await tickIssue(next, { config: trustedCfg(), state: again.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
   assert.equal(jobStarts(third.calls).length, 0);
   assert.deepEqual(ignoredComments(third.logs).map((e) => e.at), ["2026-11-11T11:00:00Z"]);
+  const all = across(r, again, third);
+  assert.equal(jobStarts(all.calls).length, 0, "in keinem Durchlauf ein Lauf");
+  assert.ok(noStatusChange(all), "in keinem Durchlauf ein Statuswechsel");
+  assert.deepEqual(ignoredComments(all.logs).map((e) => e.at), [logged[0].at, "2026-11-11T11:00:00Z"], "je Kommentar genau ein Eintrag");
+  assert.equal(factoryComments(all.calls).length, 2, "je Kommentar genau ein Hinweis");
 });
 
 test("Review: eigene Zeile `factory-change` (Leerraum erlaubt) startet den Bau im Modus change-request", async () => {
@@ -1325,6 +1332,9 @@ test("Review: `factory-change` ohne offenen PR startet nichts und wird einmal je
   const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" }, respond: noOpenPr });
   assert.equal(jobStarts(again.calls).length, 0);
   assert.equal(withoutPr(again.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+  const all = across(r, again);
+  assert.equal(jobStarts(all.calls).length, 0);
+  assert.equal(withoutPr(all.logs).length, 1, "über beide Durchläufe genau ein Eintrag");
 });
 
 test("Review: `factory-change` im Fließtext, `factory-retry` oder die Zeile einer nicht berechtigten Person starten nichts", async () => {
@@ -1364,6 +1374,11 @@ test("Fehlschlag: berechtigter Kommentar ohne `factory-retry` startet keinen Lau
   const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
   assert.equal(jobStarts(again.calls).length, 0);
   assert.equal(ignoredComments(again.logs).length, 0, "kein zweiter Eintrag für denselben Kommentar");
+  const all = across(r, again);
+  assert.equal(jobStarts(all.calls).length, 0);
+  assert.ok(noStatusChange(all), "in keinem Durchlauf ein Statuswechsel");
+  assert.equal(ignoredComments(all.logs).length, 1, "über beide Durchläufe genau ein Eintrag");
+  assert.equal(factoryComments(all.calls).length, 1, "über beide Durchläufe genau ein Hinweis");
 });
 
 test("Fehlschlag: eigene Zeile `factory-retry` startet einen Lauf im Modus retry in der Phase aus dem letzten Marker", async () => {
@@ -1418,6 +1433,13 @@ for (const [status, make, command] of [["review", inReview, "factory-change"], [
     const third = await tickIssue(next, { config: trustedCfg(), state: again.state, env });
     assert.equal(hints(third.calls).length, 1);
     assert.equal(jobStarts(third.calls).length, 0);
+    // Über alle Durchläufe: je Kommentar genau ein Hinweis und ein Log-Eintrag, nie ein Lauf oder Statuswechsel
+    const all = across(r, again, fresh, third);
+    assert.equal(hints(all.calls).length, 2);
+    assert.equal(comments(all.calls).length, 2);
+    assert.equal(jobStarts(all.calls).length, 0);
+    assert.ok(noStatusChange(all));
+    assert.equal(ignoredComments(all.logs).length, 2);
   });
 
   test(`Hinweis (${status}): kein Hinweis bei Befehlszeile und keiner bei nicht berechtigten Personen`, async () => {
@@ -1472,6 +1494,9 @@ for (const [status, make] of [["review", inReview], ["failed", inFailed]] as con
     const again = await tickIssue(i, { config: trustedCfg(), state: r.state ?? undefined, env });
     assert.equal(hints(again.calls).length, 1);
     assert.equal(ignoredComments(again.logs).length, 1);
+    const all = across(r, again);
+    assert.equal(ignoredComments(all.logs).length, 1, "über beide Durchläufe genau ein Eintrag");
+    assert.equal(jobStarts(all.calls).length, 0);
   });
 }
 
@@ -1501,10 +1526,11 @@ for (const [status, marker, command, mode] of [
     s.containers.delete(s.name({ repo: "a/b", issue: 7 }));
     i.status = status;
     i.comments!.push(bot(`<!-- software-factory:${marker} -->\nwieder fertig`));
+    const from = s.w.calls.length;
     await s.ticks();
     await s.ticks();
     assert.equal(s.w.starts.length, 1, "kein zweiter Start ohne neuen Befehl");
-    assert.equal(ghWrites(calls).filter(({ cmd }) => cmd[2] === "comment").length, 0, "auch kein Hinweis");
+    assert.equal(ghWrites(s.w.calls.slice(from)).filter(({ cmd }) => cmd[2] === "comment").length, 0, "auch kein Hinweis, in keinem der Durchläufe");
   });
 }
 
@@ -1527,11 +1553,12 @@ test("Kaskade: abgelehntes Dockerfile nach factory-resume → failed; anstehende
   assert.ok(failedComment, "failed:check gemeldet");
   h.i.comments.push(bot(failedComment!));
   dockerfileRespond = null; // auch mit korrigiertem Dockerfile startet ohne Befehl nichts
+  const from = h.w.calls.length;
   await h.ticks();
   await h.ticks();
   assert.equal(h.w.starts.length, 0, "kein Start ohne factory-retry");
   assert.equal(h.i.status, "failed");
-  assert.equal(comments(calls).length, 0, "keine weitere Meldung");
+  assert.equal(comments(h.w.calls.slice(from)).length, 0, "keine weitere Meldung, in keinem der Durchläufe");
   h.i.comments.push(human("Dockerfile korrigiert\nfactory-retry"));
   await h.ticks();
   assert.equal(h.w.starts.length, 1);
@@ -2162,6 +2189,8 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     failStop: false,
     startDespiteError: false,
     starts: [] as string[], kills: [] as string[], logs: [] as any[],
+    /** Aufrufe aller Durchläufe dieser Welt (`calls` hält nur den letzten); Abschnitt: `w.calls.slice(marke)` */
+    calls: [] as Call[],
   };
   const handler = (cmd: string[]): { out: string; code?: number } | undefined => {
     if (cmd[0] === "docker" && cmd[1] === "ps") {
@@ -2225,7 +2254,10 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     const orig = console.log;
     console.log = (s: string) => w.logs.push(JSON.parse(String(s)));
     calls.length = 0;
-    try { await withClaudeAccess(() => Promise.all(Array.from({ length: n }, () => tick(conf2)))); } finally { console.log = orig; respond = null; }
+    try { await withClaudeAccess(() => Promise.all(Array.from({ length: n }, () => tick(conf2)))); } finally {
+      console.log = orig; respond = null;
+      w.calls.push(...calls);
+    }
   };
   const running = () => [...containers.values()].filter((j) => j.running !== false).map((j) => `${j.repo}#${j.issue}`).sort();
   return { conf, containers, issues, name, w, ticks, running };
@@ -2277,7 +2309,7 @@ for (const [file, fixture, reason, text] of [
   assert.equal(h.labels()?.["sf.mode"], "new");
   assert.equal(h.i.status, "checking");
   assert.equal(accessMarks(h.conf).get("anthropic-key-1")?.reason, reason);
-  assert.ok(!calls.some((x) => x.cmd.includes("factory:failed")));
+  assert.ok(!h.w.calls.some((x) => x.cmd.includes("factory:failed")), "in keinem Durchlauf factory:failed");
   const notice = comments(calls).find((s) => s.startsWith(ACCESS_MARK));
   assert.match(notice ?? "", /`anthropic-key-1` → `anthropic-key-2`/);
   assert.match(notice ?? "", text);
@@ -2353,7 +2385,7 @@ test("Kaskade: echtes Pocock-Bauaggregat mit errors[] wechselt den Zugang ohne s
   assert.equal(h.labels()?.["sf.access"], "anthropic-key-2");
   assert.equal(h.labels()?.["sf.phase"], "build");
   assert.equal(accessMarks(h.conf).get("anthropic-key-1")?.reason, "budget");
-  assert.ok(!calls.some((x) => x.cmd.includes("factory:failed")));
+  assert.ok(!h.w.calls.some((x) => x.cmd.includes("factory:failed")), "in keinem Durchlauf factory:failed");
 });
 
 test("Kaskade: erst nach Erschöpfung des letzten Zugangs pausiert dieselbe Phase bis factory-resume", async () => {
@@ -2404,7 +2436,7 @@ test("Kaskade: bereits vor dem Erststart erschöpft → pausiert ohne vorgetäus
   await h.ticks();
   assert.equal(h.labels()?.["sf.access"], "openai");
   assert.equal(envOf(jobStarts(calls)[0], "MODEL"), "gpt-6.2-sol");
-  assert.doesNotMatch(comments(calls).join("\n"), /→/);
+  assert.doesNotMatch(comments(h.w.calls).join("\n"), /→/, "in keinem Durchlauf ein vorgetäuschter Wechsel");
 });
 
 test("Kaskade: vormarkierte Claude-Zugänge werden ohne fingierten Fehlversuch übersprungen", async () => {
@@ -2428,7 +2460,7 @@ test("Ohne access.cascade: Standard-Claude und Fehlerstatus wie bisher, keine Ma
   assert.equal(h.i.status, "failed");
   assert.equal(h.w.starts.length, 1);
   assert.equal(accessMarks(h.conf).size, 0);
-  assert.ok(!comments(calls).some((s) => s.startsWith(ACCESS_MARK)));
+  assert.ok(!comments(h.w.calls).some((s) => s.startsWith(ACCESS_MARK)), "in keinem Durchlauf ein Wechsel");
 });
 
 test("Störfall: schlägt ein Start fehl, ist der Platz im selben Durchlauf frei und der Auftrag kommt später wieder dran", async () => {
@@ -2468,6 +2500,7 @@ test("Störfall: ein fehlgeschlagener Start ändert weder Label noch Kommentar, 
   // Nächster Durchlauf: alle drei sind wieder normale Kandidaten mit gleicher Art und gleichem Wartebeginn
   await s.ticks();
   assert.equal(s.w.starts.length, 6);
+  assert.equal(ghWrites(s.w.calls).length, 0, "auch über beide Durchläufe kein Label-Wechsel, kein Kommentar");
   assert.deepEqual(s.issues["a/b"].map((i) => i.status), ["new", "approved", "working"]);
   assert.equal(readFileSync(join(s.conf.dataDir, "waiting-since.json"), "utf8"), waits);
   assert.equal(lostRetries(), 0);
@@ -4284,6 +4317,7 @@ test("Verlorene Abnahme (Merkmal gesetzt, kein Container): ein Neustart, danach 
   assert.equal(s.issues["a/b"][0].status, "failed");
   await s.ticks();
   assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"], "kein dritter Start");
+  assert.deepEqual(failedMarkers(s.w.calls), ["failed:accept"], "über alle Durchläufe genau eine Fehlermeldung");
 });
 
 test("Abnahme nach accepting:build zählt nicht als verloren, auch nicht nach Rückgaben; reguläres Ende löscht das Merkmal", async () => {
@@ -4307,6 +4341,7 @@ test("Abnahme nach accepting:build zählt nicht als verloren, auch nicht nach R�
     assert.equal(issueState(s.conf.dataDir).acceptRunning, undefined, "finish() löscht das Merkmal");
   }
   assert.equal(s.w.starts.length, 3);
+  assert.deepEqual(failedMarkers(s.w.calls), [], "in keinem Durchlauf als verloren gemeldet");
 });
 
 test("Fehlgeschlagene Abnahme löscht das Merkmal, der Wiederholungszähler bleibt", async () => {
@@ -4326,7 +4361,7 @@ test("Startfehler einer verlorenen Abnahme verbraucht keinen Wiederholungsversuc
   await s.ticks();
   assert.equal(s.w.starts.length, 2, "Start versucht");
   assert.deepEqual(issueState(s.conf.dataDir), { acceptRunning: true }, "kein Versuch verbraucht, Merkmal bleibt");
-  assert.deepEqual(failedMarkers(calls), []);
+  assert.deepEqual(failedMarkers(s.w.calls), [], "in keinem der beiden Durchläufe");
   s.w.failStart = () => false;
   await s.ticks();
   assert.deepEqual(s.running(), ["a/b#7"]);
