@@ -1409,6 +1409,41 @@ test("Review ohne offenen PR: der Hinweis zählt nicht als Factory-Meldung; ist 
   assert.equal(hints(r.calls).length, 0);
 });
 
+test("Review (#152): mit „Kein offener PR“ beantworteter `factory-change` startet nach dem Wiederöffnen nichts, erst ein neuer Befehl", async () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  const prQueries = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "list" && x.cmd.includes("open"));
+  const command = human("Bitte die Farbe ändern.\nfactory-change");
+  // PR geschlossen: der Befehl bekommt den Hinweis „Kein offener Pull Request“
+  const closed = await tickIssue(inReview(command), { config: trustedCfg(), env, respond: noOpenPr });
+  const posted = hints(closed.calls);
+  assert.equal(posted.length, 1);
+  assert.ok(posted[0].includes(NO_PR_HINT), posted[0]);
+  assert.equal(jobStarts(closed.calls).length, 0);
+  // PR wieder offen, kein neuer Befehl: kein Start über mehrere Durchläufe, beantwortet per Hinweis im Issue bzw. per Zustand
+  const withHint = inReview(command, bot(posted[0]));
+  const reopened = await tickIssue(withHint, { config: trustedCfg(), env });
+  const later = await tickIssue(withHint, { config: trustedCfg(), state: reopened.state, env });
+  const onlyState = await tickIssue(inReview(command), { config: trustedCfg(), state: closed.state, env });
+  for (const run of [reopened, later, onlyState]) {
+    assert.equal(jobStarts(run.calls).length, 0, "kein Änderungswunsch ohne neuen Befehl");
+    assert.equal(comments(run.calls).length, 0, "kein weiterer Hinweis");
+    assert.equal(prQueries(run.calls).length, 0, "beantworteter Befehl betritt den Review-Zweig nicht");
+    assert.ok(noStatusChange(run));
+  }
+  // Neuer Kommentar ohne Befehl bei offenem PR: der alte Befehl zählt weiter nicht, nur der Rat zu factory-change
+  const remark = { ...human("Noch eine Anmerkung"), createdAt: "2026-11-11T11:00:00Z" };
+  const noted = await tickIssue(inReview(command, bot(posted[0]), remark), { config: trustedCfg(), state: later.state, env });
+  assert.equal(jobStarts(noted.calls).length, 0, "der beantwortete Befehl startet auch mit neuem Kommentar nichts");
+  assert.equal(hints(noted.calls).length, 1);
+  assert.ok(hasCommandLine(hints(noted.calls)[0], "factory-change"), "Rat zur Befehlszeile");
+  // Positivkontrolle: neuer factory-change einer berechtigten Person bei offenem PR startet den Änderungswunsch
+  const again = { ...human("factory-change"), createdAt: "2026-11-11T12:00:00Z" };
+  const started = await tickIssue(inReview(command, bot(posted[0]), again), { config: trustedCfg(), state: later.state, env });
+  const start = jobStarts(started.calls)[0];
+  assert.ok(start?.cmd.includes("sf.phase=build") && start.cmd.includes("sf.mode=change-request"), "Job gestartet");
+  assert.equal(comments(started.calls).length, 0);
+});
+
 test("Review: bereits beantworteter Kommentar ohne Befehl fragt den PR nicht in jedem Durchlauf ab", async () => {
   const prQueries = (cs: Call[]) => cs.filter((x) => x.cmd[0] === "gh" && x.cmd[1] === "pr" && x.cmd[2] === "list" && x.cmd.includes("open"));
   const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
