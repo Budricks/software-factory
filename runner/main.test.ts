@@ -141,11 +141,12 @@ test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
 // ---------- factory-verify ----------
 
 const VERIFY = join(import.meta.dirname, "..", "image", "bin", "factory-verify");
-function verifyRepo(setup: string | null, env: Record<string, string | undefined> = {}) {
+function verifyRepo(setup: string | null, env: Record<string, string | undefined> = {}, files: Record<string, string> = {}) {
   const work = tmp();
   const repo = join(work, "repo");
   mkdirSync(join(repo, ".factory"), { recursive: true });
   if (setup !== null) writeFileSync(join(repo, ".factory", "setup.json"), setup);
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(repo, name), content);
   const git = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
   git("init", "-q"); git("add", "-A");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", "--allow-empty");
@@ -181,9 +182,29 @@ const WORKER_CHECKS = '{"checks": {"a": "echo \\"w=${VITEST_MAX_WORKERS:-leer}\\
 const workerJe = (v: any) => v.results.map((r: any) => r.tail);
 
 test("factory-verify setzt VITEST_MAX_WORKERS in der Umgebung jedes Checks", () => {
-  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "4" });
+  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "2" });
   assert.equal(r.code, 0);
-  assert.deepEqual(workerJe(r.verify), ["w=3", "w=3"]);
+  assert.deepEqual(workerJe(r.verify), ["w=1", "w=1"]);
+});
+
+test("#130 factory-verify erhöht die Parallelität nie: ab 3 zugeteilten CPUs kein VITEST_MAX_WORKERS", () => {
+  // Repo wie entscheidungs-eingang: fileParallelism false (1 Fork); ein Wert > 1 würde mehr Forks starten
+  const checks = '{"checks": {"test": "grep -q \\"fileParallelism: false\\" vitest.config.ts && echo \\"w=${VITEST_MAX_WORKERS:-leer}\\""}}';
+  const extra = { "vitest.config.ts": "export default { test: { fileParallelism: false } };\n" };
+  const cgroup = join(tmp(), "cpu.max");
+  writeFileSync(cgroup, "400000 100000\n");
+  for (const env of [{ FACTORY_CPUS: "4" }, { FACTORY_CPUS: "3" }, { FACTORY_CPUS: "8" }, { FACTORY_CGROUP_CPU_MAX: cgroup }]) {
+    const r = verifyRepo(checks, { ...KEINE_GRENZE, ...env }, extra);
+    assert.equal(r.code, 0, JSON.stringify(env));
+    assert.deepEqual(workerJe(r.verify), ["w=leer"], JSON.stringify(env));
+    assert.equal(r.verify.parallelitaet.vitestMaxWorkers, null);
+    assert.equal(r.verify.parallelitaet.vitestQuelle, "nicht-gesetzt");
+    for (const text of [r.out, r.md]) assert.match(text, /VITEST_MAX_WORKERS`? nicht gesetzt \(würde nicht deckeln, Repo-Config gilt\)/);
+  }
+  for (const z of ["1", "2", "2.9", "0.5"]) {
+    const r = verifyRepo(checks, { ...KEINE_GRENZE, FACTORY_CPUS: z }, extra);
+    assert.deepEqual(workerJe(r.verify), ["w=1"], z);
+  }
 });
 
 test("factory-verify leitet CPUs ab: FACTORY_CPUS vor cgroup-Quote vor sichtbaren CPUs, mindestens 1", () => {
@@ -193,13 +214,13 @@ test("factory-verify leitet CPUs ab: FACTORY_CPUS vor cgroup-Quote vor sichtbare
     const p = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, ...(cpuMax !== undefined ? { FACTORY_CGROUP_CPU_MAX: cgroup } : {}), ...env }).verify.parallelitaet;
     return `${p.cpus} ${p.cpuQuelle} ${p.vitestMaxWorkers}`;
   };
-  assert.equal(fall({ FACTORY_CPUS: "4" }, "200000 100000\n"), "4 FACTORY_CPUS 3", "Läufer-Variable hat Vorrang");
+  assert.equal(fall({ FACTORY_CPUS: "4" }, "200000 100000\n"), "4 FACTORY_CPUS null", "Läufer-Variable hat Vorrang");
   assert.equal(fall({ FACTORY_CPUS: "2.5" }), "2 FACTORY_CPUS 1", "Kommazahl wird abgerundet");
   assert.equal(fall({ FACTORY_CPUS: "0.5" }), "1 FACTORY_CPUS 1", "mindestens 1");
-  assert.equal(fall({ FACTORY_CPUS: "0" }, "300000 100000\n"), "3 cgroup 2", "ungültige Läufer-Variable → cgroup-Quote");
-  assert.equal(fall({ FACTORY_CPUS: "abc" }, "350000 100000\n"), "3 cgroup 2", "Quote wird abgerundet");
+  assert.equal(fall({ FACTORY_CPUS: "0" }, "200000 100000\n"), "2 cgroup 1", "ungültige Läufer-Variable → cgroup-Quote");
+  assert.equal(fall({ FACTORY_CPUS: "abc" }, "250000 100000\n"), "2 cgroup 1", "Quote wird abgerundet");
   assert.equal(fall({}, "50000 100000\n"), "1 cgroup 1", "Quote unter 1 CPU → 1");
-  assert.equal(fall({}, "400000 100000"), "4 cgroup 3", "Quote ohne abschließenden Zeilenumbruch gilt");
+  assert.equal(fall({}, "200000 100000"), "2 cgroup 1", "Quote ohne abschließenden Zeilenumbruch gilt");
   assert.equal(fall({}, "max 100000\n"), "8 sichtbar null", "keine Quote → sichtbare CPUs, kein Worker-Wert");
   assert.equal(fall({}), "8 sichtbar null", "keine cgroup-Datei → sichtbare CPUs, kein Worker-Wert");
   assert.equal(fall({ FACTORY_SICHTBARE_CPUS: "1" }), "1 sichtbar null", "auch eine sichtbare CPU setzt nichts");
@@ -237,14 +258,14 @@ test("factory-verify überschreibt einen vorgegebenen VITEST_MAX_WORKERS nicht",
 });
 
 test("factory-verify nennt CPUs, Quelle und Worker in Ausgabe, verify.md und verify.json; Exit-Logik unverändert", () => {
-  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "4" });
+  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "2" });
   assert.deepEqual(r.verify.parallelitaet, {
-    cpus: 4, cpuQuelle: "FACTORY_CPUS", vitestMaxWorkers: 3, vitestQuelle: "abgeleitet",
+    cpus: 2, cpuQuelle: "FACTORY_CPUS", vitestMaxWorkers: 1, vitestQuelle: "abgeleitet",
     playwright: "keine Umgebungsvariable, Repo-Config gilt",
   });
   for (const text of [r.out, r.md]) {
-    assert.match(text, /CPUs:? 4 \(Quelle: FACTORY_CPUS\)/);
-    assert.match(text, /VITEST_MAX_WORKERS=3`? \(abgeleitet\)/);
+    assert.match(text, /CPUs:? 2 \(Quelle: FACTORY_CPUS\)/);
+    assert.match(text, /VITEST_MAX_WORKERS=1`? \(abgeleitet\)/);
     assert.match(text, /Playwright: keine Umgebungsvariable, Repo-Config gilt/);
   }
   const rot = verifyRepo('{"checks": {"a": "true", "b": "exit 4"}}', { ...KEINE_GRENZE, FACTORY_CPUS: "4" });
@@ -4369,7 +4390,7 @@ test("#107 draftRequired: Plural-Überschrift „Ziele“ zählt als Ziel-Abschn
 
 // ---------- #134: CPU-Grenze je Job-Container (containerCpus → --cpus und FACTORY_CPUS) ----------
 
-import { cpuLimit } from "./main.ts";
+import { cpuLimit, hostCpusFrom, setHostCpus } from "./main.ts";
 
 test("#134 gesetzt: docker run bekommt --cpus und FACTORY_CPUS mit demselben Wert, kein --cpuset-cpus", () => {
   for (const [value, text] of [[2, "2"], [1.5, "1.5"]] as const) {
@@ -4405,6 +4426,44 @@ test("#134 ungültiger Wert: nie als Grenze verwendet, beim Laden der Config gem
   try { loadConfig(join(dir, "config.json")); } finally { console.log = orig; }
   const warn = logs.map((l) => JSON.parse(l)).find((l) => l.event === "config:warning" && /containerCpus/.test(l.message));
   assert.match(warn?.message ?? "", /keine positive Zahl/);
+});
+
+test("#130 Wertebereich: unter 0.01 oder über der CPU-Zahl des Docker-Hosts → Warnung, Grenze aus", () => {
+  setHostCpus(8);
+  try {
+    for (const bad of [0.001, 1e-7, 0.009, 64, 8.5]) {
+      const r = cpuLimit(cfg({ containerCpus: bad }));
+      assert.equal(r.cpus, null, String(bad));
+      assert.match(r.warning ?? "", /containerCpus/, String(bad));
+      assert.match(r.warning ?? "", /0\.01/, String(bad));
+      const args = runArgsWith({ containerCpus: bad });
+      assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), `${bad}: ${args.join(" ")}`);
+    }
+    assert.match(cpuLimit(cfg({ containerCpus: 64 })).warning ?? "", /8 CPUs/, "Warnung nennt die CPU-Zahl des Hosts");
+    for (const ok of [0.01, 1, 8]) assert.deepEqual(cpuLimit(cfg({ containerCpus: ok })), { cpus: ok, warning: null }, String(ok));
+  } finally { setHostCpus(null); }
+  // CPU-Zahl des Hosts unbekannt: nur die Untergrenze greift
+  assert.equal(cpuLimit(cfg({ containerCpus: 0.001 })).cpus, null);
+  assert.equal(cpuLimit(cfg({ containerCpus: 64 })).cpus, 64);
+});
+
+test("#130 loadConfig meldet containerCpus über der Host-CPU-Zahl als config:warning", () => {
+  const dir = tmp();
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ repos: [], containerCpus: 64 }));
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  setHostCpus(8);
+  try { loadConfig(join(dir, "config.json")); } finally { console.log = orig; setHostCpus(null); }
+  const warn = logs.map((l) => JSON.parse(l)).find((l) => l.event === "config:warning" && /containerCpus/.test(l.message));
+  assert.match(warn?.message ?? "", /8 CPUs/);
+});
+
+test("#130 hostCpusFrom liest NCPU aus docker info, sonst unbekannt", async () => {
+  assert.equal(await hostCpusFrom(async (args) => { assert.deepEqual(args, ["info", "--format", "{{.NCPU}}"]); return "8\n"; }), 8);
+  assert.equal(await hostCpusFrom(async () => "abc"), null);
+  assert.equal(await hostCpusFrom(async () => "0"), null);
+  assert.equal(await hostCpusFrom(async () => { throw new Error("kein docker"); }), null);
 });
 
 test("#134 Improve-Lauf nutzt dieselbe CPU-Grenze", async () => {

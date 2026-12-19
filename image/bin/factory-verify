@@ -25,9 +25,10 @@ fi
 
 # Worker-Grenze für Testläufe (docs/scheduler.md, „Worker-Grenze in factory-verify“):
 # zugeteilte CPUs Z aus FACTORY_CPUS (vom Runner bei containerCpus), sonst cgroup-v2-Quote, sonst sichtbare CPUs;
-# ganzzahlig abgerundet, mindestens 1. Nur bei einer Zuteilung (FACTORY_CPUS oder Quote) wird
-# VITEST_MAX_WORKERS = max(1, Z - 1) gesetzt; die Variable ersetzt die Worker-Zahl der Repo-Config
-# (auch fileParallelism: false), darum ohne Zuteilung nicht setzen. Ein vom Aufrufer gesetzter Wert bleibt.
+# ganzzahlig abgerundet, mindestens 1. Die Variable ersetzt die Worker-Zahl der Repo-Config (auch
+# fileParallelism: false = 1 Fork) und darf die Parallelität darum nie erhöhen (#130): Gesetzt wird nur
+# VITEST_MAX_WORKERS=1, und nur bei einer Zuteilung (FACTORY_CPUS oder Quote) mit Z < 3 (dort ist max(1, Z - 1) = 1).
+# Ohne Zuteilung oder ab Z = 3 gilt die Repo-Config. Ein vom Aufrufer gesetzter Wert bleibt.
 # FACTORY_CGROUP_CPU_MAX und FACTORY_SICHTBARE_CPUS übersteuern die Quellen (für Tests).
 ganzzahl_cpus() { # positive Zahl (Kommazahl erlaubt) → abgerundet, mindestens 1; sonst Fehler
   [[ "$1" =~ ^([0-9]+)(\.[0-9]+)?$ ]] || return 1
@@ -49,10 +50,11 @@ else
   fi
 fi
 if [ -n "${VITEST_MAX_WORKERS:-}" ]; then VITEST_QUELLE="vorgegeben"; export VITEST_MAX_WORKERS
-elif [ "$CPU_QUELLE" != "sichtbar" ]; then
-  VITEST_MAX_WORKERS=$((CPUS > 1 ? CPUS - 1 : 1)); VITEST_QUELLE="abgeleitet"; export VITEST_MAX_WORKERS
-else unset VITEST_MAX_WORKERS; VITEST_QUELLE="nicht-gesetzt"; fi
-if [ "$VITEST_QUELLE" = "nicht-gesetzt" ]; then VITEST_TEXT="VITEST_MAX_WORKERS nicht gesetzt (keine CPU-Zuteilung, Repo-Config gilt)"
+elif [ "$CPU_QUELLE" = "sichtbar" ]; then
+  unset VITEST_MAX_WORKERS; VITEST_QUELLE="nicht-gesetzt"; VITEST_GRUND="keine CPU-Zuteilung, Repo-Config gilt"
+elif [ "$CPUS" -lt 3 ]; then VITEST_MAX_WORKERS=1; VITEST_QUELLE="abgeleitet"; export VITEST_MAX_WORKERS
+else unset VITEST_MAX_WORKERS; VITEST_QUELLE="nicht-gesetzt"; VITEST_GRUND="würde nicht deckeln, Repo-Config gilt"; fi
+if [ "$VITEST_QUELLE" = "nicht-gesetzt" ]; then VITEST_TEXT="VITEST_MAX_WORKERS nicht gesetzt ($VITEST_GRUND)"
 else VITEST_TEXT="VITEST_MAX_WORKERS=$VITEST_MAX_WORKERS ($VITEST_QUELLE)"; fi
 # verify.json: Zahl, wenn numerisch; ein nicht-numerischer Vorgabewert (z. B. „50%“) bleibt Text; null, wenn nicht gesetzt
 if [ "$VITEST_QUELLE" = "nicht-gesetzt" ]; then VITEST_JSON=null
@@ -80,7 +82,7 @@ jq -n --arg sha "$SHA" --argjson r "$RESULTS" --argjson ok $([ $FAILED -eq 0 ] &
     parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}}' > "$WORKDIR/verify.json"
 {
   printf "**Checks auf Commit \`%s\`**\n\n$MD" "${SHA:0:7}"
-  if [ "$VITEST_QUELLE" = "nicht-gesetzt" ]; then VITEST_MD="\`VITEST_MAX_WORKERS\` nicht gesetzt (keine CPU-Zuteilung, Repo-Config gilt)"
+  if [ "$VITEST_QUELLE" = "nicht-gesetzt" ]; then VITEST_MD="\`VITEST_MAX_WORKERS\` nicht gesetzt ($VITEST_GRUND)"
   else VITEST_MD="\`VITEST_MAX_WORKERS=$VITEST_MAX_WORKERS\` ($VITEST_QUELLE)"; fi
   printf "\n**Parallelität:** CPUs %s (Quelle: %s), %s, Playwright: %s\n" \
     "$CPUS" "$CPU_QUELLE" "$VITEST_MD" "$PLAYWRIGHT_HINWEIS"

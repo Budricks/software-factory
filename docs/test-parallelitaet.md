@@ -192,7 +192,9 @@ Zielrepo ist also Absicht.
 > Umgesetzt in #135 wie unten empfohlen, mit bewusst in Kauf genommener Erhöhung bei `Z ≥ 3` (offen benannt):
 > siehe [docs/scheduler.md](scheduler.md), „Worker-Grenze in factory-verify“. Nach dem Review gilt zusätzlich:
 > Die Variable wird **nur bei einer CPU-Zuteilung** gesetzt (`FACTORY_CPUS` oder `cpu.max`-Quote). Ohne Zuteilung
-> (Quelle `sichtbar`) bleibt sie ungesetzt, und die Repo-Config gilt (Grund: Lauf b in Abschnitt 8).
+> (Quelle `sichtbar`) bleibt sie ungesetzt, und die Repo-Config gilt (Grund: Lauf b in Abschnitt 8). Nach der
+> Kaltprüfung (#130) gilt außerdem: Die Erhöhung bei `Z ≥ 3` wird **nicht** mehr in Kauf genommen; gesetzt wird nur
+> `VITEST_MAX_WORKERS=1` bei `Z < 3`, sonst nichts.
 
 1. **`VITEST_MAX_WORKERS` setzen**, abgeleitet aus den zugeteilten CPUs `Z`:
    `VITEST_MAX_WORKERS = max(1, floor(Z) − 1)`. Das entspricht Vitests eigener Vorgabe.
@@ -265,8 +267,9 @@ Ergebnisse der beiden `factory-verify`-Läufe (Rohdaten in `test-parallelitaet-m
   die Variable aber nicht (`vitestMaxWorkers: null`, `vitestQuelle: "nicht-gesetzt"`); entscheidungs-eingang läuft dann
   mit seiner Config wie vorher mit 1 Worker. Lauf b wurde danach nicht neu gemessen; das Ergebnis folgt aus Abschnitt 6
   (ohne Variable gewinnt `fileParallelism: false`). Offen bleibt: Bei einer Zuteilung `Z ≥ 3` (2 Plätze auf 8 Kernen,
-  `containerCpus: 4` → 3 Worker) erhöht die Variable die Parallelität weiterhin; das ist nicht gemessen und kann in
-  diesem Repo Fehlschläge auslösen, im Zweifel `containerCpus: 1` setzen.
+  `containerCpus: 4` → 3 Worker) erhöhte die Variable die Parallelität weiterhin. **Nach der Kaltprüfung korrigiert
+  (#130):** `factory-verify` setzt nur noch `VITEST_MAX_WORKERS=1` und nur bei `Z < 3`; ab `Z = 3` bleibt die Variable
+  ungesetzt und die Repo-Config gilt. Die Variable erhöht die Parallelität damit nie.
 - Keine Testzeitgrenze wurde angehoben, kein Test übersprungen (die 222 `skipped` sind dieselben wie vorher,
   sie kommen aus den `zsh`-Dateien), kein Check abgeschwächt: `factory-verify` setzt nur die Umgebungsvariable.
 
