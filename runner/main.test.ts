@@ -141,7 +141,7 @@ test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
 // ---------- factory-verify ----------
 
 const VERIFY = join(import.meta.dirname, "..", "image", "bin", "factory-verify");
-function verifyRepo(setup: string | null) {
+function verifyRepo(setup: string | null, env: Record<string, string | undefined> = {}) {
   const work = tmp();
   const repo = join(work, "repo");
   mkdirSync(join(repo, ".factory"), { recursive: true });
@@ -149,10 +149,11 @@ function verifyRepo(setup: string | null) {
   const git = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
   git("init", "-q"); git("add", "-A");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", "--allow-empty");
-  const r = spawnSync("bash", [VERIFY], { env: { ...process.env, FACTORY_WORK: work }, encoding: "utf8" });
-  let verify: any = null;
+  const r = spawnSync("bash", [VERIFY], { env: { ...process.env, FACTORY_WORK: work, ...env }, encoding: "utf8" });
+  let verify: any = null, md = "";
   try { verify = JSON.parse(readFileSync(join(work, "verify.json"), "utf8")); } catch {}
-  return { code: r.status, verify };
+  try { md = readFileSync(join(work, "verify.md"), "utf8"); } catch {}
+  return { code: r.status, verify, md, out: r.stdout };
 }
 
 test("factory-verify lehnt leere oder ungültige Prüfvorgaben ab", () => {
@@ -171,6 +172,60 @@ test("factory-verify: grün nur, wenn alle Checks bestehen", () => {
   const bad = verifyRepo('{"checks": {"lint": "true", "test": "exit 3"}}');
   assert.equal(bad.code, 1);
   assert.equal(bad.verify.ok, false);
+});
+
+// Worker-Grenze: deterministisch ohne echte cgroup-Datei und echte CPU-Zahl des Testrechners
+const KEINE_GRENZE = { FACTORY_CPUS: undefined, VITEST_MAX_WORKERS: undefined, FACTORY_CGROUP_CPU_MAX: "/nicht/vorhanden", FACTORY_SICHTBARE_CPUS: "8" };
+// Fake-Check gibt den Worker-Wert aus seiner Umgebung aus (Exit 0, damit es bei gesetztem Wert grün ist)
+const WORKER_CHECKS = '{"checks": {"a": "echo \\"w=${VITEST_MAX_WORKERS:-leer}\\"", "b": "echo \\"w=${VITEST_MAX_WORKERS:-leer}\\""}}';
+const workerJe = (v: any) => v.results.map((r: any) => r.tail);
+
+test("factory-verify setzt VITEST_MAX_WORKERS in der Umgebung jedes Checks", () => {
+  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "4" });
+  assert.equal(r.code, 0);
+  assert.deepEqual(workerJe(r.verify), ["w=3", "w=3"]);
+});
+
+test("factory-verify leitet CPUs ab: FACTORY_CPUS vor cgroup-Quote vor sichtbaren CPUs, mindestens 1", () => {
+  const cgroup = join(tmp(), "cpu.max");
+  const fall = (env: Record<string, string | undefined>, cpuMax?: string) => {
+    if (cpuMax !== undefined) writeFileSync(cgroup, cpuMax);
+    const p = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, ...(cpuMax !== undefined ? { FACTORY_CGROUP_CPU_MAX: cgroup } : {}), ...env }).verify.parallelitaet;
+    return `${p.cpus} ${p.cpuQuelle} ${p.vitestMaxWorkers}`;
+  };
+  assert.equal(fall({ FACTORY_CPUS: "4" }, "200000 100000\n"), "4 FACTORY_CPUS 3", "Läufer-Variable hat Vorrang");
+  assert.equal(fall({ FACTORY_CPUS: "2.5" }), "2 FACTORY_CPUS 1", "Kommazahl wird abgerundet");
+  assert.equal(fall({ FACTORY_CPUS: "0.5" }), "1 FACTORY_CPUS 1", "mindestens 1");
+  assert.equal(fall({ FACTORY_CPUS: "0" }, "300000 100000\n"), "3 cgroup 2", "ungültige Läufer-Variable → cgroup-Quote");
+  assert.equal(fall({ FACTORY_CPUS: "abc" }, "350000 100000\n"), "3 cgroup 2", "Quote wird abgerundet");
+  assert.equal(fall({}, "50000 100000\n"), "1 cgroup 1", "Quote unter 1 CPU → 1");
+  assert.equal(fall({}, "max 100000\n"), "8 sichtbar 7", "keine Quote → sichtbare CPUs");
+  assert.equal(fall({}), "8 sichtbar 7", "keine cgroup-Datei → sichtbare CPUs");
+  assert.equal(fall({ FACTORY_SICHTBARE_CPUS: "1" }), "1 sichtbar 1", "eine CPU → ein Worker");
+});
+
+test("factory-verify überschreibt einen vorgegebenen VITEST_MAX_WORKERS nicht", () => {
+  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "8", VITEST_MAX_WORKERS: "2" });
+  assert.deepEqual(workerJe(r.verify), ["w=2", "w=2"]);
+  assert.equal(r.verify.parallelitaet.vitestMaxWorkers, "2");
+  assert.equal(r.verify.parallelitaet.vitestQuelle, "vorgegeben");
+});
+
+test("factory-verify nennt CPUs, Quelle und Worker in Ausgabe, verify.md und verify.json; Exit-Logik unverändert", () => {
+  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "4" });
+  assert.deepEqual(r.verify.parallelitaet, {
+    cpus: 4, cpuQuelle: "FACTORY_CPUS", vitestMaxWorkers: "3", vitestQuelle: "abgeleitet",
+    playwright: "keine Umgebungsvariable, Repo-Config gilt",
+  });
+  for (const text of [r.out, r.md]) {
+    assert.match(text, /CPUs:? 4 \(Quelle: FACTORY_CPUS\)/);
+    assert.match(text, /VITEST_MAX_WORKERS=3`? \(abgeleitet\)/);
+    assert.match(text, /Playwright: keine Umgebungsvariable, Repo-Config gilt/);
+  }
+  const rot = verifyRepo('{"checks": {"a": "true", "b": "exit 4"}}', { ...KEINE_GRENZE, FACTORY_CPUS: "4" });
+  assert.equal(rot.code, 1);
+  assert.equal(rot.verify.ok, false);
+  assert.deepEqual(rot.verify.results.map((x: any) => x.exit), [0, 4]);
 });
 
 // ---------- Auswertung eines beendeten Laufs (GitHub und Docker simuliert) ----------
