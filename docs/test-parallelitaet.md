@@ -185,6 +185,9 @@ Zielrepo ist also Absicht.
 
 ## 7. Empfehlung für `factory-verify` (#135)
 
+> Umgesetzt in #135 wie unten empfohlen, mit bewusst in Kauf genommener Erhöhung bei `Z ≥ 3` (offen benannt):
+> siehe [docs/scheduler.md](scheduler.md), „Worker-Grenze in factory-verify“.
+
 1. **`VITEST_MAX_WORKERS` setzen**, abgeleitet aus den zugeteilten CPUs `Z`:
    `VITEST_MAX_WORKERS = max(1, floor(Z) − 1)`. Das entspricht Vitests eigener Vorgabe.
    `Z` ist `FACTORY_CPUS`, das der Läufer bei gesetztem `containerCpus` mitgibt (#134, Kommazahl möglich).

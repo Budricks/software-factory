@@ -23,6 +23,32 @@ if ! CHECKS=$(jq -er '.checks | select(type == "object") | to_entries | map(sele
   exit 2
 fi
 
+# Worker-Grenze für Testläufe (docs/scheduler.md, „Worker-Grenze in factory-verify“):
+# zugeteilte CPUs Z aus FACTORY_CPUS (vom Runner bei containerCpus), sonst cgroup-v2-Quote, sonst sichtbare CPUs;
+# ganzzahlig abgerundet, mindestens 1. Daraus VITEST_MAX_WORKERS = max(1, Z - 1), außer der Aufrufer hat es gesetzt.
+# FACTORY_CGROUP_CPU_MAX und FACTORY_SICHTBARE_CPUS übersteuern die Quellen (für Tests).
+ganzzahl_cpus() { # positive Zahl (Kommazahl erlaubt) → abgerundet, mindestens 1; sonst Fehler
+  [[ "$1" =~ ^([0-9]+)(\.[0-9]+)?$ ]] || return 1
+  local n=$((10#${BASH_REMATCH[1]}))
+  [[ "$1" =~ ^0*(\.0*)?$ ]] && return 1
+  [ "$n" -lt 1 ] && n=1; echo "$n"
+}
+CPUS=""; CPU_QUELLE=""
+if CPUS=$(ganzzahl_cpus "${FACTORY_CPUS:-}"); then CPU_QUELLE="FACTORY_CPUS"
+else
+  read -r QUOTE PERIODE _ < "${FACTORY_CGROUP_CPU_MAX:-/sys/fs/cgroup/cpu.max}" 2>/dev/null || QUOTE=""
+  if [[ "${QUOTE:-}" =~ ^[0-9]+$ && "${PERIODE:-}" =~ ^[0-9]+$ && "$PERIODE" -gt 0 && "$QUOTE" -gt 0 ]]; then
+    CPUS=$((QUOTE / PERIODE)); [ "$CPUS" -lt 1 ] && CPUS=1; CPU_QUELLE="cgroup"
+  else
+    CPUS=$(ganzzahl_cpus "${FACTORY_SICHTBARE_CPUS:-$(nproc 2>/dev/null)}") || CPUS=1; CPU_QUELLE="sichtbar"
+  fi
+fi
+if [ -n "${VITEST_MAX_WORKERS:-}" ]; then VITEST_QUELLE="vorgegeben"
+else VITEST_MAX_WORKERS=$((CPUS > 1 ? CPUS - 1 : 1)); VITEST_QUELLE="abgeleitet"; fi
+export VITEST_MAX_WORKERS
+PLAYWRIGHT_HINWEIS="keine Umgebungsvariable, Repo-Config gilt"
+echo "CPUs: $CPUS (Quelle: $CPU_QUELLE) · VITEST_MAX_WORKERS=$VITEST_MAX_WORKERS ($VITEST_QUELLE) · Playwright: $PLAYWRIGHT_HINWEIS"
+
 SHA=$(git rev-parse HEAD)
 RESULTS="[]"; FAILED=0
 MD="| Check | Befehl | Ergebnis |\n|---|---|---|\n"
@@ -37,7 +63,13 @@ while IFS=$'\t' read -r NAME CMD; do
 done <<< "$CHECKS"
 
 jq -n --arg sha "$SHA" --argjson r "$RESULTS" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
-  '{sha:$sha, ok:$ok, results:$r, at:(now|todate)}' > "$WORKDIR/verify.json"
-printf "**Checks auf Commit \`%s\`**\n\n$MD" "${SHA:0:7}" > "$WORKDIR/verify.md"
+  --argjson cpus "$CPUS" --arg cq "$CPU_QUELLE" --arg vw "$VITEST_MAX_WORKERS" --arg vq "$VITEST_QUELLE" --arg pw "$PLAYWRIGHT_HINWEIS" \
+  '{sha:$sha, ok:$ok, results:$r, at:(now|todate),
+    parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}}' > "$WORKDIR/verify.json"
+{
+  printf "**Checks auf Commit \`%s\`**\n\n$MD" "${SHA:0:7}"
+  printf "\n**Parallelität:** CPUs %s (Quelle: %s), \`VITEST_MAX_WORKERS=%s\` (%s), Playwright: %s\n" \
+    "$CPUS" "$CPU_QUELLE" "$VITEST_MAX_WORKERS" "$VITEST_QUELLE" "$PLAYWRIGHT_HINWEIS"
+} > "$WORKDIR/verify.md"
 echo; [ $FAILED -eq 0 ] && echo "Alle Checks bestanden auf ${SHA:0:7}." || echo "Mindestens ein Check ist fehlgeschlagen."
 exit $FAILED
