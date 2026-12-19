@@ -14,7 +14,7 @@ import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
-import { CHANGE_COMMAND, hasCommandLine, missingCommandHint, RETRY_COMMAND, retryFooter } from "./command.ts";
+import { CHANGE_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, RETRY_COMMAND, retryFooter } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
@@ -109,8 +109,6 @@ type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
 const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
 const MARK = "<!-- software-factory:";
-/** Hinweis auf die fehlende Befehlszeile (#131): kein Status, setzt den Stand „seit der letzten Factory-Meldung“ nicht zurück. */
-const HINT_MARK = `${MARK}hinweis -->`;
 // Status eines Issues (Label factory:<status>) und die Spalte dazu auf dem Board
 const STATUS: Record<string, { name: string; color: string; description: string }> = {
   new: { name: "Neu", color: "GRAY", description: "Angelegt, die Factory hat es noch nicht geprüft" },
@@ -351,7 +349,7 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
   for (let i = issue.comments.length - 1; i >= 0; i--) {
     if (!isFactoryComment(issue.comments[i])) continue;
     const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
-    if (m?.[1] === "provider" || m?.[1] === "access" || m?.[1] === "hinweis") continue; // Anbieterwahl/Zugangswechsel/Hinweis sind kein Status
+    if (m?.[1] === "provider" || m?.[1] === "access" || m?.[1] === "hinweis") continue; // Anbieterwahl/Zugangswechsel/Hinweis (HINT_MARK) sind kein Status
     if (m) return { status: m[1], phase: m[2] as Phase | undefined };
   }
   return null;
@@ -849,8 +847,9 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
       `siehe letzte Kommentare für Hinweise)`,
     rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
   };
-  // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
-  const comments = issue.comments.map((c) => {
+  // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen, Hinweise auf eine fehlende Befehlszeile
+  // auch nicht (keine Factory-Meldung: der Wunsch davor gilt weiter)
+  const comments = issue.comments.filter((c) => !(isFactoryComment(c) && c.body.startsWith(HINT_MARK))).map((c) => {
     const who = loginOf(c) || "unbekannt";
     if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
     if (!isTrusted(cfg, who)) return `### ${who} · ${c.createdAt}\n_(Kommentar ausgeblendet: ${who} ist für die Factory nicht berechtigt. Nicht beachten.)_`;
@@ -1677,19 +1676,27 @@ function logCommentsOnce(cfg: Config, repo: string, n: number, event: string, fi
   setState(cfg, repo, n, { ...s, ignoredComments: [...(s.ignoredComments ?? []), ...fresh.map(commentKey)] });
 }
 
+/** Zeile im Hinweis mit den Kommentaren, die er beantwortet (Schlüssel aus `commentKey`, durch Leerzeichen getrennt). */
+const HINT_FOR = "<!-- zu: ";
+
 /**
  * Enthält ein Kommentar die Befehlszeile `command` (runner/command.ts)? Wenn nicht, antwortet die Factory einmal je
- * Kommentar mit einem Hinweis auf die Befehlszeile (Marker HINT_MARK, zählt nicht als Factory-Meldung) und schreibt
- * `kommentar-ohne-befehl` ins runner.log. Einmal heißt: weder schon protokolliert noch vor einem Hinweis im Issue.
+ * Kommentar mit einem Hinweis auf die Befehlszeile (HINT_MARK, zählt nicht als Factory-Meldung) und schreibt
+ * `kommentar-ohne-befehl` ins runner.log. Einmal heißt: weder schon protokolliert noch in einem Hinweis im Issue genannt.
  */
 async function commandGiven(cfg: Config, repo: string, issue: Issue, status: "review" | "failed", humanSince: Comment[], command: string): Promise<boolean> {
   if (humanSince.some((c) => hasCommandLine(c.body, command))) return true;
-  let lastHint = -1;
-  issue.comments.forEach((c, i) => { if (isFactoryComment(c) && c.body.startsWith(HINT_MARK)) lastHint = i; });
-  const answered = new Set(issue.comments.slice(0, lastHint + 1));
-  const fresh = unseenComments(cfg, repo, issue.number, humanSince.filter((c) => !answered.has(c)));
+  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
+    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
+  const fresh = unseenComments(cfg, repo, issue.number, humanSince.filter((c) => !hinted.has(commentKey(c))));
+  if (!fresh.length) return false;
   // Erst der Hinweis, dann das Merken: Scheitert der Kommentar, versucht es der nächste Durchlauf erneut.
-  if (fresh.length) await comment(repo, issue.number, "hinweis", missingCommandHint(status));
+  try {
+    await comment(repo, issue.number, "hinweis", `${HINT_FOR}${fresh.map(commentKey).join(" ")} -->\n${missingCommandHint(status)}`);
+  } catch (e) {
+    log("hinweis:error", { repo, issue: issue.number, error: redact(String(e)) });
+    return false;
+  }
   logCommentsOnce(cfg, repo, issue.number, "kommentar-ohne-befehl", { status }, fresh);
   return false;
 }

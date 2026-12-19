@@ -1445,6 +1445,43 @@ for (const [status, make, command] of [["review", inReview, "factory-change"], [
   });
 }
 
+for (const [status, make] of [["review", inReview], ["failed", inFailed]] as const) {
+  test(`Hinweis (${status}): nennt die beantworteten Kommentare; ein Hinweis zu anderen Kommentaren macht keinen still`, async () => {
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+    const two = make(human("Erstens"), { ...human("Zweitens"), createdAt: "2026-11-11T11:00:00Z" });
+    const r = await tickIssue(two, { config: trustedCfg(), env });
+    const posted = hints(r.calls);
+    assert.equal(posted.length, 1, "ein Hinweis für beide Kommentare des Durchlaufs");
+    assert.match(posted[0], /<!-- zu: chefin@2026-11-11T10:00:00Z chefin@2026-11-11T11:00:00Z -->/);
+    assert.equal(ignoredComments(r.logs).length, 2);
+    // Kommentar vor einem Hinweis, der ihn nicht nennt (z. B. während des Hinweises geschrieben): bekommt seinen eigenen
+    const race = make(human("Dazwischen"), bot(`${HINT}\n<!-- zu: chefin@2026-11-11T09:00:00Z -->\nHinweis`));
+    const raced = await tickIssue(race, { config: trustedCfg(), env });
+    assert.equal(hints(raced.calls).length, 1);
+    assert.equal(ignoredComments(raced.logs).length, 1);
+  });
+
+  test(`Hinweis (${status}): scheitert der Hinweis, wird nichts gemerkt und der nächste Durchlauf versucht es erneut`, async () => {
+    const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+    const i = make(human("Danke"));
+    const failing = (cmd: string[]) => cmd[0] === "gh" && cmd[2] === "comment" ? { out: "HTTP 502", code: 1 } : undefined;
+    const r = await tickIssue(i, { config: trustedCfg(), env, respond: failing });
+    assert.equal(jobStarts(r.calls).length, 0);
+    assert.ok(r.logs.some((l) => JSON.parse(l).event === "hinweis:error"));
+    assert.equal(ignoredComments(r.logs).length, 0);
+    const again = await tickIssue(i, { config: trustedCfg(), state: r.state ?? undefined, env });
+    assert.equal(hints(again.calls).length, 1);
+    assert.equal(ignoredComments(again.logs).length, 1);
+  });
+}
+
+test("Hinweis: der Agent sieht keine Hinweise im Prompt, der Wunsch davor bleibt sichtbar", () => {
+  const i = issue([reviewMarker(), human("Bitte die Farbe ändern"), bot(`${HINT}\n<!-- zu: x -->\nHINWEISTEXT`), human("factory-change")]);
+  const prompt = buildPrompt(cfg({ allowedUsers: ["chefin"] }), "a/b", i as any, "build", "change-request", "https://x/pull/1");
+  assert.ok(!prompt.includes("HINWEISTEXT"));
+  assert.ok(prompt.includes("Bitte die Farbe ändern"));
+});
+
 // ---------- Ganzer Zyklus: Befehl → Lauf → Marker → weitere Durchläufe ohne zweiten Start (#131) ----------
 
 for (const [status, marker, command, mode] of [

@@ -9,6 +9,7 @@
 import { getProvider, isProviderId, type Env, type ProviderSelection } from "./provider.ts";
 import type { Config } from "./main.ts";
 import { ACCESS_MARK } from "./access.ts";
+import { HINT_MARK } from "./command.ts";
 
 type Comment = { author: { login: string } | null; body: string; createdAt?: string };
 type IssueLike = { body: string; author?: { login: string } | null; comments: Comment[] };
@@ -138,7 +139,7 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
   // Der Job arbeitet mit dem Token des Factory-Logins und könnte selbst einen Bestätigungskommentar posten.
   // Deshalb zählt eine Bestätigung nur, wenn sie vor dem ersten Lauf liegt, d. h. vor dem ersten sonstigen
   // Factory-Statuskommentar (claimed, question, failed, …; abgelehnte Anbieterwahl zählt nicht als Lauf).
-  const firstRun = factory.findIndex((c) => !c.body.includes(PROVIDER_MARK) && !c.body.includes(PROVIDER_ERROR_MARK) && !c.body.startsWith(ACCESS_MARK));
+  const firstRun = factory.findIndex((c) => !c.body.includes(PROVIDER_MARK) && !c.body.includes(PROVIDER_ERROR_MARK) && !c.body.startsWith(ACCESS_MARK) && !c.body.startsWith(HINT_MARK));
   const earlyConfirmation = factory.find((c, i) => c.body.includes(PROVIDER_MARK) && (firstRun < 0 || i < firstRun));
   const anyConfirmation = factory.some((c) => c.body.includes(PROVIDER_MARK));
   if (ctx.state.selection) {

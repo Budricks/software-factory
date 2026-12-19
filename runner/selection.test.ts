@@ -10,6 +10,7 @@ import {
   confirmationBody, decideSelection, parseConfirmation, parseSelectionLines, validateRequests,
   PROVIDER_ERROR_MARK, type SelectionContext,
 } from "./selection.ts";
+import { HINT_MARK } from "./command.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-selection-"));
 const keyFile = () => { const f = join(tmp(), "openai.key"); writeFileSync(f, "sk-test-synthetisch"); chmodSync(f, 0o600); return f; };
@@ -228,6 +229,13 @@ test("Nach abgelehnter Auswahl (vor dem ersten Lauf) zählt eine korrigierte Ang
   const fakeErr = cm("fremd", `${PROVIDER_ERROR_MARK}`);
   assert.deepEqual(decideSelection(ctx({ status: "failed" }), iss("factory-provider: openai", [fakeErr])),
     { kind: "run", sel: { provider: "claude" }, confirm: false });
+});
+
+test("Hinweis auf eine fehlende Befehlszeile (#131) zählt nicht als Lauf: frühe Bestätigung bleibt gültig", () => {
+  const rejected = cm(FACTORY, `<!-- software-factory:failed:check -->\n${PROVIDER_ERROR_MARK}\nAnbieterwahl ungültig`);
+  const hint = cm(FACTORY, `${HINT_MARK}\n<!-- zu: chefin@2026-12-06T10:00:00Z -->\nHinweis`);
+  const i = iss("x", [rejected, cm("chefin", "korrigiert"), hint, confirmed("provider=openai model=gpt-6.2-sol")]);
+  assert.deepEqual(decideSelection(ctx({ status: "failed" }), i), { kind: "run", sel: { provider: "openai", model: "gpt-6.2-sol" }, confirm: false });
 });
 
 // ---------- Fälschungssicherheit: der Job hat das Token des Factory-Logins ----------

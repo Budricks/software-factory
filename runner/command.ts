@@ -12,6 +12,12 @@ export const CHANGE_COMMAND = "factory-change";
 /** Erneuter Versuch im Status `failed`. */
 export const RETRY_COMMAND = "factory-retry";
 
+/**
+ * Marker des Hinweises auf eine fehlende Befehlszeile. Der Hinweis ist keine Statusmeldung: Er setzt den Stand
+ * „Kommentare seit der letzten Factory-Meldung“ nicht zurück und zählt nicht als Lauf.
+ */
+export const HINT_MARK = "<!-- software-factory:hinweis -->";
+
 /** Hinweis plus Befehl als eigene Zeile (Codeblock). Eine Befehlszeile im Codeblock zählt wie jede eigene Zeile. */
 export const commandFooter = (hint: string, command: string): string => `_${hint}_\n\n\`\`\`\n${command}\n\`\`\``;
 
