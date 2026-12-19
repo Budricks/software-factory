@@ -141,18 +141,20 @@ test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
 // ---------- factory-verify ----------
 
 const VERIFY = join(import.meta.dirname, "..", "image", "bin", "factory-verify");
-function verifyRepo(setup: string | null) {
+function verifyRepo(setup: string | null, env: Record<string, string | undefined> = {}, files: Record<string, string> = {}) {
   const work = tmp();
   const repo = join(work, "repo");
   mkdirSync(join(repo, ".factory"), { recursive: true });
   if (setup !== null) writeFileSync(join(repo, ".factory", "setup.json"), setup);
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(repo, name), content);
   const git = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
   git("init", "-q"); git("add", "-A");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", "--allow-empty");
-  const r = spawnSync("bash", [VERIFY], { env: { ...process.env, FACTORY_WORK: work }, encoding: "utf8" });
-  let verify: any = null;
+  const r = spawnSync("bash", [VERIFY], { env: { ...process.env, FACTORY_WORK: work, ...env }, encoding: "utf8" });
+  let verify: any = null, md = "";
   try { verify = JSON.parse(readFileSync(join(work, "verify.json"), "utf8")); } catch {}
-  return { code: r.status, verify };
+  try { md = readFileSync(join(work, "verify.md"), "utf8"); } catch {}
+  return { code: r.status, verify, md, out: r.stdout, err: r.stderr };
 }
 
 test("factory-verify lehnt leere oder ungültige Prüfvorgaben ab", () => {
@@ -171,6 +173,105 @@ test("factory-verify: grün nur, wenn alle Checks bestehen", () => {
   const bad = verifyRepo('{"checks": {"lint": "true", "test": "exit 3"}}');
   assert.equal(bad.code, 1);
   assert.equal(bad.verify.ok, false);
+});
+
+// Worker-Grenze: deterministisch ohne echte cgroup-Datei und echte CPU-Zahl des Testrechners
+const KEINE_GRENZE = { FACTORY_CPUS: undefined, VITEST_MAX_WORKERS: undefined, FACTORY_CGROUP_CPU_MAX: "/nicht/vorhanden", FACTORY_SICHTBARE_CPUS: "8" };
+// Fake-Check gibt den Worker-Wert aus seiner Umgebung aus (Exit 0, damit es bei gesetztem Wert grün ist)
+const WORKER_CHECKS = '{"checks": {"a": "echo \\"w=${VITEST_MAX_WORKERS:-leer}\\"", "b": "echo \\"w=${VITEST_MAX_WORKERS:-leer}\\""}}';
+const workerJe = (v: any) => v.results.map((r: any) => r.tail);
+
+test("factory-verify setzt VITEST_MAX_WORKERS in der Umgebung jedes Checks", () => {
+  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "2" });
+  assert.equal(r.code, 0);
+  assert.deepEqual(workerJe(r.verify), ["w=1", "w=1"]);
+});
+
+test("#130 factory-verify erhöht die Parallelität nie: ab 3 zugeteilten CPUs kein VITEST_MAX_WORKERS", () => {
+  // Repo wie entscheidungs-eingang: fileParallelism false (1 Fork); ein Wert > 1 würde mehr Forks starten
+  const checks = '{"checks": {"test": "grep -q \\"fileParallelism: false\\" vitest.config.ts && echo \\"w=${VITEST_MAX_WORKERS:-leer}\\""}}';
+  const extra = { "vitest.config.ts": "export default { test: { fileParallelism: false } };\n" };
+  const cgroup = join(tmp(), "cpu.max");
+  writeFileSync(cgroup, "400000 100000\n");
+  for (const env of [{ FACTORY_CPUS: "4" }, { FACTORY_CPUS: "3" }, { FACTORY_CPUS: "8" }, { FACTORY_CGROUP_CPU_MAX: cgroup }]) {
+    const r = verifyRepo(checks, { ...KEINE_GRENZE, ...env }, extra);
+    assert.equal(r.code, 0, JSON.stringify(env));
+    assert.deepEqual(workerJe(r.verify), ["w=leer"], JSON.stringify(env));
+    assert.equal(r.verify.parallelitaet.vitestMaxWorkers, null);
+    assert.equal(r.verify.parallelitaet.vitestQuelle, "nicht-gesetzt");
+    for (const text of [r.out, r.md]) assert.match(text, /VITEST_MAX_WORKERS`? nicht gesetzt \(würde nicht deckeln, Repo-Config gilt\)/);
+  }
+  for (const z of ["1", "2", "2.9", "0.5"]) {
+    const r = verifyRepo(checks, { ...KEINE_GRENZE, FACTORY_CPUS: z }, extra);
+    assert.deepEqual(workerJe(r.verify), ["w=1"], z);
+  }
+});
+
+test("factory-verify leitet CPUs ab: FACTORY_CPUS vor cgroup-Quote vor sichtbaren CPUs, mindestens 1", () => {
+  const cgroup = join(tmp(), "cpu.max");
+  const fall = (env: Record<string, string | undefined>, cpuMax?: string) => {
+    if (cpuMax !== undefined) writeFileSync(cgroup, cpuMax);
+    const p = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, ...(cpuMax !== undefined ? { FACTORY_CGROUP_CPU_MAX: cgroup } : {}), ...env }).verify.parallelitaet;
+    return `${p.cpus} ${p.cpuQuelle} ${p.vitestMaxWorkers}`;
+  };
+  assert.equal(fall({ FACTORY_CPUS: "4" }, "200000 100000\n"), "4 FACTORY_CPUS null", "Läufer-Variable hat Vorrang");
+  assert.equal(fall({ FACTORY_CPUS: "2.5" }), "2 FACTORY_CPUS 1", "Kommazahl wird abgerundet");
+  assert.equal(fall({ FACTORY_CPUS: "0.5" }), "1 FACTORY_CPUS 1", "mindestens 1");
+  assert.equal(fall({ FACTORY_CPUS: "0" }, "200000 100000\n"), "2 cgroup 1", "ungültige Läufer-Variable → cgroup-Quote");
+  assert.equal(fall({ FACTORY_CPUS: "abc" }, "250000 100000\n"), "2 cgroup 1", "Quote wird abgerundet");
+  assert.equal(fall({}, "50000 100000\n"), "1 cgroup 1", "Quote unter 1 CPU → 1");
+  assert.equal(fall({}, "200000 100000"), "2 cgroup 1", "Quote ohne abschließenden Zeilenumbruch gilt");
+  assert.equal(fall({}, "max 100000\n"), "8 sichtbar null", "keine Quote → sichtbare CPUs, kein Worker-Wert");
+  assert.equal(fall({}), "8 sichtbar null", "keine cgroup-Datei → sichtbare CPUs, kein Worker-Wert");
+  assert.equal(fall({ FACTORY_SICHTBARE_CPUS: "1" }), "1 sichtbar null", "auch eine sichtbare CPU setzt nichts");
+});
+
+test("factory-verify setzt ohne CPU-Zuteilung kein VITEST_MAX_WORKERS (Repo-Config gilt)", () => {
+  const r = verifyRepo(WORKER_CHECKS, KEINE_GRENZE);
+  assert.equal(r.code, 0);
+  assert.deepEqual(workerJe(r.verify), ["w=leer", "w=leer"]);
+  assert.equal(r.verify.parallelitaet.vitestMaxWorkers, null);
+  assert.equal(r.verify.parallelitaet.vitestQuelle, "nicht-gesetzt");
+  for (const text of [r.out, r.md]) {
+    assert.match(text, /CPUs:? 8 \(Quelle: sichtbar\)/);
+    assert.match(text, /VITEST_MAX_WORKERS`? nicht gesetzt \(keine CPU-Zuteilung, Repo-Config gilt\)/);
+  }
+});
+
+test("factory-verify schreibt nichts nach stderr, wenn die cgroup-Datei fehlt", () => {
+  const r = verifyRepo('{"checks": {"a": "true"}}', KEINE_GRENZE);
+  assert.equal(r.code, 0);
+  assert.equal(r.err, "");
+});
+
+test("factory-verify überschreibt einen vorgegebenen VITEST_MAX_WORKERS nicht", () => {
+  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "8", VITEST_MAX_WORKERS: "2" });
+  assert.deepEqual(workerJe(r.verify), ["w=2", "w=2"]);
+  assert.equal(r.verify.parallelitaet.vitestMaxWorkers, 2, "numerischer Wert als Zahl");
+  assert.equal(r.verify.parallelitaet.vitestQuelle, "vorgegeben");
+  const ohneZuteilung = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, VITEST_MAX_WORKERS: "3" });
+  assert.deepEqual(workerJe(ohneZuteilung.verify), ["w=3", "w=3"], "auch ohne Zuteilung bleibt der Vorgabewert");
+  assert.equal(ohneZuteilung.verify.parallelitaet.vitestQuelle, "vorgegeben");
+  const prozent = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, VITEST_MAX_WORKERS: "50%" });
+  assert.deepEqual(workerJe(prozent.verify), ["w=50%", "w=50%"]);
+  assert.equal(prozent.verify.parallelitaet.vitestMaxWorkers, "50%", "nicht-numerischer Vorgabewert bleibt Text");
+});
+
+test("factory-verify nennt CPUs, Quelle und Worker in Ausgabe, verify.md und verify.json; Exit-Logik unverändert", () => {
+  const r = verifyRepo(WORKER_CHECKS, { ...KEINE_GRENZE, FACTORY_CPUS: "2" });
+  assert.deepEqual(r.verify.parallelitaet, {
+    cpus: 2, cpuQuelle: "FACTORY_CPUS", vitestMaxWorkers: 1, vitestQuelle: "abgeleitet",
+    playwright: "keine Umgebungsvariable, Repo-Config gilt",
+  });
+  for (const text of [r.out, r.md]) {
+    assert.match(text, /CPUs:? 2 \(Quelle: FACTORY_CPUS\)/);
+    assert.match(text, /VITEST_MAX_WORKERS=1`? \(abgeleitet\)/);
+    assert.match(text, /Playwright: keine Umgebungsvariable, Repo-Config gilt/);
+  }
+  const rot = verifyRepo('{"checks": {"a": "true", "b": "exit 4"}}', { ...KEINE_GRENZE, FACTORY_CPUS: "4" });
+  assert.equal(rot.code, 1);
+  assert.equal(rot.verify.ok, false);
+  assert.deepEqual(rot.verify.results.map((x: any) => x.exit), [0, 4]);
 });
 
 // ---------- Auswertung eines beendeten Laufs (GitHub und Docker simuliert) ----------
@@ -4285,4 +4386,107 @@ test("#107 draftRequired: Plural-Überschrift „Ziele“ zählt als Ziel-Abschn
   assert.equal(draftRequired([], "## Ziele\n- Branch und Entwurfs-PR"), true);
   assert.equal(draftRequired([], "**Ziele**\n- Der PR ist ein Entwurf."), true);
   assert.equal(draftRequired([], "## Zielgruppe\nEntwurfs-PR-Leser"), false);
+});
+
+// ---------- #134: CPU-Grenze je Job-Container (containerCpus → --cpus und FACTORY_CPUS) ----------
+
+import { cpuLimit, hostCpusFrom, setHostCpus } from "./main.ts";
+
+test("#134 gesetzt: docker run bekommt --cpus und FACTORY_CPUS mit demselben Wert, kein --cpuset-cpus", (t) => {
+  setHostCpus(8); t.after(() => setHostCpus(null));
+  for (const [value, text] of [[2, "2"], [1.5, "1.5"]] as const) {
+    const args = runArgsWith({ containerCpus: value });
+    const i = args.indexOf("--cpus");
+    assert.ok(i > 0 && args[i + 1] === text, args.join(" "));
+    const e = args.indexOf(`FACTORY_CPUS=${text}`);
+    assert.ok(e > 0 && args[e - 1] === "-e" && e < args.indexOf("img:1"), args.join(" "));
+    assert.ok(!args.some((a) => a.startsWith("--cpuset")), args.join(" "));
+  }
+});
+
+test("#134 nicht gesetzt: keine CPU-Grenze und keine CPU-Variable (Argumente unverändert)", () => {
+  const args = runArgsWith({});
+  assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), args.join(" "));
+  assert.deepEqual(args, runArgs("build", { CLAUDE_CODE_OAUTH_TOKEN: "t" }).args);
+  assert.deepEqual(cpuLimit(cfg()), { cpus: null, warning: null });
+});
+
+test("#134 ungültiger Wert: nie als Grenze verwendet, beim Laden der Config gemeldet", () => {
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "2", null, true, {}, []] as unknown[]) {
+    const r = cpuLimit(cfg({ containerCpus: bad as number }));
+    assert.equal(r.cpus, null, String(bad));
+    assert.match(r.warning ?? "", /containerCpus/);
+    const args = runArgsWith({ containerCpus: bad as number });
+    assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), String(bad));
+  }
+  const dir = tmp();
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ repos: [], containerCpus: "viele" }));
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  try { loadConfig(join(dir, "config.json")); } finally { console.log = orig; }
+  const warn = logs.map((l) => JSON.parse(l)).find((l) => l.event === "config:warning" && /containerCpus/.test(l.message));
+  assert.match(warn?.message ?? "", /keine positive Zahl/);
+});
+
+test("#130 Wertebereich: unter 0.01, über der CPU-Zahl des Docker-Hosts oder mehr als 9 Nachkommastellen → Warnung, Grenze aus", () => {
+  setHostCpus(8);
+  try {
+    for (const bad of [0.001, 1e-7, 0.009, 64, 8.5]) {
+      const r = cpuLimit(cfg({ containerCpus: bad }));
+      assert.equal(r.cpus, null, String(bad));
+      assert.match(r.warning ?? "", /containerCpus/, String(bad));
+      assert.match(r.warning ?? "", /0\.01/, String(bad));
+      const args = runArgsWith({ containerCpus: bad });
+      assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), `${bad}: ${args.join(" ")}`);
+    }
+    assert.match(cpuLimit(cfg({ containerCpus: 64 })).warning ?? "", /8 CPUs/, "Warnung nennt die CPU-Zahl des Hosts");
+    // Docker lehnt mehr als 9 Nachkommastellen ab („value is too precise“), z. B. aus Kerne ÷ maxParallel (8/3)
+    for (const tooPrecise of [2.6666666666666665, 1.0000000001]) {
+      const r = cpuLimit(cfg({ containerCpus: tooPrecise }));
+      assert.equal(r.cpus, null, String(tooPrecise));
+      assert.match(r.warning ?? "", /containerCpus/, String(tooPrecise));
+      assert.match(r.warning ?? "", /9 Nachkommastellen/, String(tooPrecise));
+      const args = runArgsWith({ containerCpus: tooPrecise });
+      assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), `${tooPrecise}: ${args.join(" ")}`);
+    }
+    for (const ok of [0.01, 1, 8, 2.5, 1.123456789]) assert.deepEqual(cpuLimit(cfg({ containerCpus: ok })), { cpus: ok, warning: null }, String(ok));
+  } finally { setHostCpus(null); }
+  // CPU-Zahl des Hosts unbekannt: Bereich nicht prüfbar → Grenze aus mit Warnung (kein endloses job:start-failed)
+  for (const v of [0.001, 1, 64]) {
+    const r = cpuLimit(cfg({ containerCpus: v }));
+    assert.equal(r.cpus, null, String(v));
+    assert.match(r.warning ?? "", /docker info/, String(v));
+  }
+  assert.deepEqual(cpuLimit(cfg()), { cpus: null, warning: null }, "nicht gesetzt: auch ohne Host-Zahl keine Warnung");
+});
+
+test("#130 loadConfig meldet containerCpus über der Host-CPU-Zahl als config:warning", () => {
+  const dir = tmp();
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ repos: [], containerCpus: 64 }));
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  setHostCpus(8);
+  try { loadConfig(join(dir, "config.json")); } finally { console.log = orig; setHostCpus(null); }
+  const warn = logs.map((l) => JSON.parse(l)).find((l) => l.event === "config:warning" && /containerCpus/.test(l.message));
+  assert.match(warn?.message ?? "", /8 CPUs/);
+});
+
+test("#130 hostCpusFrom liest NCPU aus docker info, sonst unbekannt", async () => {
+  assert.equal(await hostCpusFrom(async (args) => { assert.deepEqual(args, ["info", "--format", "{{.NCPU}}"]); return "8\n"; }), 8);
+  assert.equal(await hostCpusFrom(async () => "abc"), null);
+  assert.equal(await hostCpusFrom(async () => "0"), null);
+  assert.equal(await hostCpusFrom(async () => { throw new Error("kein docker"); }), null);
+});
+
+test("#134 Improve-Lauf nutzt dieselbe CPU-Grenze", async (t) => {
+  setHostCpus(8); t.after(() => setHostCpus(null));
+  const dataDir = tmp();
+  writeFileSync(join(dataDir, "improve-requested"), "");
+  await tickRepos({ "a/b": [] }, [], { maxParallel: 2, factoryRepo: "x/factory", dataDir, containerCpus: 3 });
+  const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run" && x.cmd.includes("sf-improve"))?.cmd ?? [];
+  const i = run.indexOf("--cpus");
+  assert.ok(i > 0 && run[i + 1] === "3", run.join(" "));
+  assert.ok(run.includes("FACTORY_CPUS=3"), run.join(" "));
 });
