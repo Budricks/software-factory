@@ -1577,6 +1577,24 @@ test("Mehr als 100 Kommentare: fehlende oder fehlerhafte Folgeseite startet nich
   assert.equal(commentQueries(r.calls).length, 1);
 });
 
+test("Mehr als 100 Kommentare: alter `factory-retry` auf Seite 1, neuere Factory-Meldung auf Seite 2 (#153)", async () => {
+  // Seite 1: Marker, alter `factory-retry`, Füllkommentare; Seite 2: neuere Factory-Meldung, die den Befehl beantwortet.
+  // Mit nur Seite 1 (Teilmenge) wäre der `factory-retry` unbeantwortet und startete einen Lauf.
+  const i = inFailed({ ...human("factory-retry"), createdAt: at(1) }, ...filler(118, 2),
+    { ...bot("<!-- software-factory:failed:build -->\nwieder kaputt"), createdAt: at(200) });
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: "t" };
+  const complete = await tickIssue(i, { config: trustedCfg(), env });
+  assert.equal(commentQueries(complete.calls).length, 1, "Folgeseite geladen");
+  assert.equal(jobStarts(complete.calls).length, 0, "neuere Factory-Meldung beantwortet den alten Befehl");
+  assert.ok(noStatusChange(complete));
+  for (const broken of [{ out: "HTTP 502", code: 1 }, { out: JSON.stringify({ data: { repository: { issue: null } } }) },
+    { out: JSON.stringify({ errors: [{ message: "x" }], data: { repository: { issue: { comments: commentPage([]) } } } }) }]) {
+    const r = await tickIssue(i, { config: trustedCfg(), env, respond: (cmd) => isIssueComments(cmd) ? broken : undefined });
+    assert.equal(jobStarts(r.calls).length, 0, `keine Teilmenge weiterverwenden: ${broken.out}`);
+    assert.ok(r.logs.some((l) => JSON.parse(l).event === "repo:error"), broken.out);
+  }
+});
+
 test("Prompt im Modus retry nennt den Auslöser `factory-retry`", () => {
   const prompt = buildPrompt(cfg(), "a/b", issue([]) as any, "build", "retry");
   const modus = prompt.split("\n").find((l) => l.startsWith("- Modus:")) ?? "";
