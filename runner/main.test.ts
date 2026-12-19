@@ -4286,3 +4286,53 @@ test("#107 draftRequired: Plural-Überschrift „Ziele“ zählt als Ziel-Abschn
   assert.equal(draftRequired([], "**Ziele**\n- Der PR ist ein Entwurf."), true);
   assert.equal(draftRequired([], "## Zielgruppe\nEntwurfs-PR-Leser"), false);
 });
+
+// ---------- #134: CPU-Grenze je Job-Container (containerCpus → --cpus und FACTORY_CPUS) ----------
+
+import { containerCpus } from "./main.ts";
+
+test("#134 gesetzt: docker run bekommt --cpus und FACTORY_CPUS mit demselben Wert, kein --cpuset-cpus", () => {
+  for (const [value, text] of [[2, "2"], [1.5, "1.5"]] as const) {
+    const args = runArgsWith({ containerCpus: value });
+    const i = args.indexOf("--cpus");
+    assert.ok(i > 0 && args[i + 1] === text, args.join(" "));
+    const e = args.indexOf(`FACTORY_CPUS=${text}`);
+    assert.ok(e > 0 && args[e - 1] === "-e" && e < args.indexOf("img:1"), args.join(" "));
+    assert.ok(!args.some((a) => a.startsWith("--cpuset")), args.join(" "));
+  }
+});
+
+test("#134 nicht gesetzt: keine CPU-Grenze und keine CPU-Variable (Argumente unverändert)", () => {
+  const args = runArgsWith({});
+  assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), args.join(" "));
+  assert.deepEqual(args, runArgs("build", { CLAUDE_CODE_OAUTH_TOKEN: "t" }).args);
+  assert.deepEqual(containerCpus(cfg()), { cpus: null, warning: null });
+});
+
+test("#134 ungültiger Wert: nie als Grenze verwendet, beim Laden der Config gemeldet", () => {
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "2", null, true, {}, []] as unknown[]) {
+    const r = containerCpus(cfg({ containerCpus: bad as number }));
+    assert.equal(r.cpus, null, String(bad));
+    assert.match(r.warning ?? "", /containerCpus/);
+    const args = runArgsWith({ containerCpus: bad as number });
+    assert.ok(!args.some((a) => a.startsWith("--cpu") || a.startsWith("FACTORY_CPUS")), String(bad));
+  }
+  const dir = tmp();
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ repos: [], containerCpus: "viele" }));
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => logs.push(String(s));
+  try { loadConfig(join(dir, "config.json")); } finally { console.log = orig; }
+  const warn = logs.map((l) => JSON.parse(l)).find((l) => l.event === "config:warning" && /containerCpus/.test(l.message));
+  assert.match(warn?.message ?? "", /keine positive Zahl/);
+});
+
+test("#134 Improve-Lauf nutzt dieselbe CPU-Grenze", async () => {
+  const dataDir = tmp();
+  writeFileSync(join(dataDir, "improve-requested"), "");
+  await tickRepos({ "a/b": [] }, [], { maxParallel: 2, factoryRepo: "x/factory", dataDir, containerCpus: 3 });
+  const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run" && x.cmd.includes("sf-improve"))?.cmd ?? [];
+  const i = run.indexOf("--cpus");
+  assert.ok(i > 0 && run[i + 1] === "3", run.join(" "));
+  assert.ok(run.includes("FACTORY_CPUS=3"), run.join(" "));
+});

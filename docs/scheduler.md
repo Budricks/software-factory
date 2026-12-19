@@ -234,6 +234,7 @@ Durchlauf neu; eine Änderung wirkt spätestens nach einem Abfrageintervall (`po
 |----------------------|---------------|---------|
 | `maxParallel`        | `2`           | Höchstens zwei Agent-Läufe gleichzeitig über alle Repos, Improve eingeschlossen. |
 | `maxParallelPerRepo` | nicht gesetzt | Kein eigenes Projektlimit; ein einzelnes Repo darf beide Plätze nutzen. Die Plätze werden trotzdem reihum vergeben. |
+| `containerCpus`      | nicht gesetzt | Keine CPU-Grenze je Container (siehe „CPU-Grenze je Container“). |
 
 Diese Werte bleiben, bis die Aktivierungsbedingung unten erfüllt ist.
 
@@ -262,6 +263,36 @@ keinen Anbieter, wechseln ihn nicht und erhöhen keine Anbieterbudgets oder -lim
 `runner/scheduler.test.ts`, „Anbieter bleiben unberührt …“ und „Planer hängt an keinem Anbieter-, Budget- oder
 Limitmodul …“). Mehr Plätze verbrauchen aber schneller das Kontingent des jeweiligen Abos bzw. API-Schlüssels; das
 vor einer Erhöhung prüfen.
+
+### CPU-Grenze je Container
+
+Jeder Platz ist ein eigener Job-Container. Ohne Grenze sieht jeder Container alle Kerne des Hosts bzw. der Docker-VM
+(`nproc` = alle Kerne, `cpu.max` unbegrenzt, siehe [docs/belastungsbericht.md](belastungsbericht.md)). Testläufe
+richten ihre Worker danach aus; bei vielen belegten Plätzen laufen dann weit mehr Worker als Kerne.
+
+Das optionale Feld `containerCpus` begrenzt jeden Agent- und Improve-Container (gleiche Grenzen, `agentLimits` in
+`runner/main.ts`):
+
+```json
+{ "containerCpus": 1 }
+```
+
+- **Gesetzt** (positive Zahl, Kommazahl erlaubt wie bei `docker run --cpus`): Der Runner startet den Container mit
+  `--cpus <wert>` und gibt ihm den Wert als Umgebungsvariable `FACTORY_CPUS=<wert>` mit. `factory-verify` soll daraus
+  die Zahl der Test-Worker ableiten, statt sie aus cgroup-Dateien zu raten (eigenes Ticket #135; der Name
+  `FACTORY_CPUS` ist dafür fest).
+- **Nicht gesetzt:** keine CPU-Grenze und keine Variable, `docker run` wie bisher. Die Factory setzt keine Vorgabe,
+  das entscheidet der Betreiber.
+- **Ungültig** (0, negativ, keine Zahl): wird nie als Grenze verwendet; der Runner meldet ihn beim Laden der Config im
+  Log (`config:warning`), die Container laufen dann ohne Grenze.
+- **Empfehlung:** Kerne des Hosts bzw. der Docker-VM geteilt durch `maxParallel`, mindestens `1`. Beim Zielprofil mit
+  8 Plätzen auf 8 Kernen also `1`, bei 2 Plätzen auf 8 Kernen `4`. `--cpus` ist eine Zeitquote: Ein Container darf
+  kurzzeitig auf allen Kernen laufen, im Mittel aber nur den zugeteilten Anteil verbrauchen.
+- **Kein `--cpuset-cpus`:** Feste Kernzuordnung würde bei 8 Plätzen auf 8 Kernen (plus Vorschau und Runner) Kerne
+  überlappen lassen und freie Kerne nicht nutzen. Die Grenze ist nur ein zusätzliches Mittel; das Hauptmittel ist der
+  ausdrückliche Worker-Wert in `factory-verify`.
+
+Die Zahl der Plätze (`maxParallel`) regelt diese Grenze nicht; sie bleibt wie oben beschrieben.
 
 ### Rückweg
 
