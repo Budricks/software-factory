@@ -7,7 +7,7 @@ import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
   lstatSync, rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { DockerfileRejected, projectImage } from "./image.ts";
@@ -2018,9 +2018,9 @@ async function main() {
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
   await initBoard(cfg);
-  // Einmal beim Start: Code-Stand des eigenen Checkouts (Ordner dieser Datei, nicht das Arbeitsverzeichnis), nur lesend,
-  // und die Image-ID des Job-Images
-  const info = await startInfo(cfg, import.meta.dirname, {
+  // Einmal beim Start: Code-Stand des eigenen Checkouts (Repo-Wurzel über dem Ordner dieser Datei, nicht das
+  // Arbeitsverzeichnis; safe.directory greift nur mit der Wurzel), nur lesend, und die Image-ID des Job-Images
+  const info = await startInfo(cfg, resolve(import.meta.dirname, ".."), {
     git: (args) => run(["git", ...args], { timeoutMs: 30_000 }),
     docker: (args) => docker(args, undefined, 30_000),
   });
