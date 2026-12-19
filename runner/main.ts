@@ -14,6 +14,7 @@ import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
+import { CHANGE_COMMAND, hasCommandLine } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
@@ -260,6 +261,8 @@ type IssueState = {
   /** Eine Abnahme wurde gestartet und noch nicht von finish() ausgewertet. Ohne laufenden Container: verlorene Abnahme. */
   acceptRunning?: boolean;
   /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */ selection?: ProviderSelection;
+  /** Kommentare ohne nötige Befehlszeile, schon als `kommentar-ohne-befehl` protokolliert (Schlüssel aus `commentKey`). */
+  ignoredComments?: string[];
 };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
@@ -838,7 +841,8 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
   const modeText: Record<Mode, string> = {
     new: "Neuer Lauf",
     answer: "Fortsetzung nach einer Antwort des Menschen (siehe letzte Kommentare)",
-    "change-request": `Änderungswunsch zum offenen PR ${prUrl ?? ""} (siehe letzte Kommentare). Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`,
+    "change-request": `Änderungswunsch zum offenen PR ${prUrl ?? ""}, ausgelöst durch einen Kommentar mit der eigenen Zeile \`${CHANGE_COMMAND}\`. ` +
+      `Der Wunsch steht in den Kommentaren seit der letzten Factory-Meldung. Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`,
     retry: "Erneuter Versuch nach einem Fehler (siehe letzte Kommentare für Hinweise)",
     rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
   };
@@ -1650,6 +1654,21 @@ export function lostPhase(status: string | undefined, issue: Issue): Phase {
   return (status && byLabel[status]) || lastFactoryMarker(issue)?.phase || "build";
 }
 
+const commentKey = (c: Comment) => `${c.author?.login ?? ""}@${c.createdAt}`;
+
+/**
+ * Kein stilles Verwerfen (#131): Kommentare, die ohne die nötige Befehlszeile nichts auslösen, kommen als
+ * `kommentar-ohne-befehl` ins runner.log, je Kommentar nur einmal (gemerkt im Issue-Zustand, nicht bei jedem Durchlauf).
+ */
+function logCommentsWithoutCommand(cfg: Config, repo: string, n: number, status: string, comments: Comment[]) {
+  const s = getState(cfg, repo, n);
+  const seen = new Set(s.ignoredComments ?? []);
+  const fresh = comments.filter((c) => !seen.has(commentKey(c)));
+  if (!fresh.length) return;
+  for (const c of fresh) log("kommentar-ohne-befehl", { repo, issue: n, status, by: c.author?.login ?? null, at: c.createdAt });
+  setState(cfg, repo, n, { ...s, ignoredComments: [...seen, ...fresh.map(commentKey)] });
+}
+
 /** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
 export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Phase): Promise<boolean> {
   const s = getState(cfg, repo, issue.number);
@@ -1756,8 +1775,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
     else if (answered && current === "review") {
-      prUrl = (await findPr(repo, issue.number, "open"))?.url;
-      if (prUrl) { phase = "build"; mode = "change-request"; }
+      // Nur eine eigene Zeile `factory-change` einer berechtigten Person startet einen Änderungswunsch (runner/command.ts)
+      const since = humanCommentsSinceFactory(cfg, issue);
+      if (since.some((c) => hasCommandLine(c.body, CHANGE_COMMAND))) {
+        prUrl = (await findPr(repo, issue.number, "open"))?.url;
+        if (prUrl) { phase = "build"; mode = "change-request"; }
+      } else logCommentsWithoutCommand(cfg, repo, issue.number, current, since);
     }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};

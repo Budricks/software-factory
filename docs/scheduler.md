@@ -26,6 +26,11 @@ Die kleinste Wartemarke startet zuerst; bei Gleichstand die kleinere Issue-Numme
 
 Zuordnung: `jobKind(phase, mode)` in `runner/scheduler.ts`; die Werte stehen in `HEAD_START_MINUTES`.
 
+Startfähig wird ein Auftrag im Review (`factory:review`, offener PR) nur durch einen Kommentar einer berechtigten Person
+mit der eigenen Zeile `factory-change`; ein pausierter Auftrag (`factory:paused`) nur mit `factory-resume`
+(Erkennung in `runner/command.ts`). Gewöhnliche Kommentare im Review starten nichts, der Runner schreibt sie einmal je
+Kommentar als `kommentar-ohne-befehl` ins runner.log. Antworten auf Rückfrage oder Ablehnung bleiben normaler Text.
+
 ### Begründung
 
 - **Laufende Arbeit zuerst abschließen.** Eine Abnahme oder ein Rückläufer hat schon einen offenen PR und viel Arbeit

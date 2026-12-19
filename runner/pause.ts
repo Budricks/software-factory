@@ -6,6 +6,7 @@
 // Hier stehen nur reine Entscheidungen und Texte, damit sie ohne GitHub und Docker testbar sind.
 
 import type { ErrorKind } from "./provider.ts";
+import { hasCommandLine } from "./command.ts";
 
 export const PAUSED_STAGE = "paused";
 export const RESUME_COMMAND = "factory-resume";
@@ -20,9 +21,8 @@ export function failureStage(result: { errorKind?: ErrorKind }, runnerReason?: s
   return !runnerReason && result.errorKind === "budget" ? "paused" : "failed";
 }
 
-/** Enthält der Kommentar den Befehl als eigene Zeile (Leerraum drumherum erlaubt)? */
-export const hasResumeCommand = (body: string): boolean =>
-  body.split(/\r?\n/).some((line) => line.trim() === RESUME_COMMAND);
+/** Enthält der Kommentar `factory-resume` als eigene Zeile (runner/command.ts)? */
+export const hasResumeCommand = (body: string): boolean => hasCommandLine(body, RESUME_COMMAND);
 
 /** `logged` = die Fortsetzung ist schon im Issue protokolliert (Marker `resumed:<phase>`), kein zweiter Kommentar. */
 export type PausedDecision = { action: "wait" } | { action: "resume"; phase: Phase; by: string; at: string; logged: boolean };

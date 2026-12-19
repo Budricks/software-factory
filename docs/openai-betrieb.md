@@ -54,6 +54,8 @@ Der Issue-Text zählt nur, wenn der Issue-Autor berechtigt ist. Kommentare ander
 (Antwort, Änderungswunsch, Retry, Rework, Fortsetzung nach Pause). Mit [Zugangs-Kaskade](#zugangs-kaskade) hat eine ausdrückliche Wahl
 beim Erststart Vorrang; bei Erschöpfung übernimmt die Kaskade auch für Folgephasen. Spätere Kommentare, Änderungen am Issue-Text,
 Labels oder neue Standardmodelle (`model`, `openai.defaultModel`) überschreiben die festgehaltene Auswahl nicht.
+Einen Änderungswunsch im Review startet nur ein Kommentar mit der eigenen Zeile `factory-change`, eine Fortsetzung nach
+Pause nur `factory-resume`; gewöhnliche Kommentare im Review lösen keinen Lauf aus (Ereignis `kommentar-ohne-befehl` im runner.log).
 Quelle der Wahrheit ist die Datei des Runners (`state/<repo>__<n>.provider.json`, nie im Job-Container sichtbar). Der Bestätigungskommentar
 zählt nur, wenn die Datei fehlt und er vor dem ersten Lauf liegt. Altaufträge ohne festgehaltenes Modell laufen wie bisher mit dem
 jeweiligen Config-Modell. Einzelheiten: [providers.md – Anbieterwahl je Auftrag](providers.md#anbieterwahl-je-auftrag).

@@ -57,6 +57,8 @@ gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
 MARK="<!-- software-factory:$STATUS:$PHASE -->"
 [ "$STAGE" = "rework" ] && MARK="<!-- software-factory:rework:$PHASE -->"
 comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
+# Ohne eigene Zeile factory-change löst ein Kommentar im Review nichts aus (runner/command.ts, #131)
+change_line() { echo; echo '```'; echo "factory-change"; echo '```'; }
 
 case "$STAGE" in
   approved)
@@ -74,7 +76,8 @@ case "$STAGE" in
     REPORT=""; [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && REPORT=$(cat "$BODY_FILE")
     { echo "$MARK"; echo "### 👀 Abnahme bestanden, bereit zum Review: $PR_URL"; echo; echo "$SUMMARY";
       [ -n "$REPORT" ] && { echo; echo "$REPORT"; }
-      echo; echo "_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben._"; } | comment
+      echo; echo "_Review und Merge machst du. Für einen Änderungswunsch schreib ihn hier ins Issue, mit dieser eigenen Zeile im Kommentar:_"
+      change_line; } | comment
     if [ -n "$REPORT" ]; then
       PR_NR="${PR_URL##*/}"
       { echo "<!-- software-factory:acceptance -->"; echo "### ✅ Unabhängige Abnahme"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true
@@ -82,7 +85,8 @@ case "$STAGE" in
   unresolved)
     REPORT=$(cat "$BODY_FILE")
     { echo "$MARK"; echo "### ⚠️ Abnahme nicht bestanden, du entscheidest: $PR_URL"; echo; echo "$SUMMARY"; echo; echo "$REPORT"; echo;
-      echo "_Die Factory hat die Befunde nach mehreren Runden nicht beheben können. Prüf den PR selbst: Änderungswünsche hier ins Issue schreiben, oder PR schließen._"; } | comment
+      echo "_Die Factory hat die Befunde nach mehreren Runden nicht beheben können. Prüf den PR selbst: PR schließen oder einen Änderungswunsch hier ins Issue schreiben, mit dieser eigenen Zeile im Kommentar:_"
+      change_line; } | comment
     PR_NR="${PR_URL##*/}"
     { echo "<!-- software-factory:acceptance -->"; echo "### ⚠️ Unabhängige Abnahme: nicht bestanden"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true ;;
   rework)

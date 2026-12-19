@@ -127,6 +127,13 @@ test("Der Agent sieht Kommentare nicht berechtigter Personen nicht", () => {
   assert.ok(prompt.includes("ausgeblendet"));
 });
 
+test("Prompt im Modus change-request nennt den Auslöser `factory-change` und wo der Wunsch steht", () => {
+  const prompt = buildPrompt(cfg(), "a/b", issue([]) as any, "build", "change-request", "https://x/pull/1");
+  const modus = prompt.split("\n").find((l) => l.startsWith("- Modus:")) ?? "";
+  assert.match(modus, /`factory-change`/);
+  assert.match(modus, /https:\/\/x\/pull\/1/);
+});
+
 // ---------- Vorschau ----------
 
 test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
@@ -1263,6 +1270,61 @@ test("Fortsetzung bereits protokolliert, Start aber gescheitert: nächster Durch
   assert.equal(r.probes, 1, "Startversuch (Netzprüfung) findet statt");
 });
 
+// ---------- Änderungswunsch im Review nur mit Befehlszeile `factory-change` (#141) ----------
+
+const reviewMarker = () => c("alex", "<!-- software-factory:review:accept -->\nfertig");
+const inReview = (...later: any[]) => withIssue("review", [reviewMarker(), ...later]);
+const ignoredComments = (logs: string[]) => logs.map((l) => JSON.parse(l)).filter((e) => e.event === "kommentar-ohne-befehl");
+
+test("Review: berechtigter Kommentar ohne `factory-change` startet keinen Lauf und wird einmal je Kommentar protokolliert", async () => {
+  const i = inReview(human("Danke, sieht gut aus"));
+  const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.equal(jobStarts(r.calls).length, 0);
+  assert.ok(!r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit"), "Status bleibt review");
+  assert.equal(factoryComments(r.calls).length, 0);
+  const logged = ignoredComments(r.logs);
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0].repo, "a/b");
+  assert.equal(logged[0].issue, 7);
+  assert.equal(logged[0].status, "review");
+  assert.equal(logged[0].by, "chefin");
+  // Zweiter Durchlauf mit demselben Zustand: kein zweiter Eintrag; ein neuer Kommentar wird wieder einmal protokolliert
+  const again = await tickIssue(i, { config: trustedCfg(), state: r.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.equal(ignoredComments(again.logs).length, 0);
+  const next = inReview(human("Danke, sieht gut aus"), { ...human("Noch etwas"), createdAt: "2026-11-11T11:00:00Z" });
+  const third = await tickIssue(next, { config: trustedCfg(), state: again.state, env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  assert.equal(jobStarts(third.calls).length, 0);
+  assert.deepEqual(ignoredComments(third.logs).map((e) => e.at), ["2026-11-11T11:00:00Z"]);
+});
+
+test("Review: eigene Zeile `factory-change` (Leerraum erlaubt) startet den Bau im Modus change-request", async () => {
+  const r = await tickIssue(inReview(human("Bitte die Farbe ändern.\n  factory-change  ")),
+    { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+  const start = jobStarts(r.calls)[0];
+  assert.ok(start, "Job gestartet");
+  assert.ok(start.cmd.includes("sf.phase=build") && start.cmd.includes("sf.mode=change-request"));
+  assert.equal(ignoredComments(r.logs).length, 0);
+});
+
+test("Review: `factory-change` im Fließtext, `factory-retry` oder die Zeile einer nicht berechtigten Person starten nichts", async () => {
+  for (const later of [human("Bitte factory-change ausführen"), human("factory-retry"), c("fremd", "factory-change")]) {
+    const r = await tickIssue(inReview(later), { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+    assert.equal(jobStarts(r.calls).length, 0, later.body);
+    assert.ok(!r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit"), later.body);
+    assert.equal(ignoredComments(r.logs).length, later.author.login === "fremd" ? 0 : 1, later.body);
+  }
+});
+
+test("Rückfrage und Ablehnung: normaler Text startet wie bisher einen Lauf im Modus answer, ohne Befehlszeile", async () => {
+  for (const [status, marker, phase] of [["question", "question:build", "build"], ["rejected", "rejected:check", "check"]]) {
+    const i = withIssue(status, [c("alex", `<!-- software-factory:${marker} -->\nFrage?`), human("Hier die Antwort")]);
+    const r = await tickIssue(i, { config: trustedCfg(), env: { CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+    const start = jobStarts(r.calls)[0];
+    assert.ok(start?.cmd.includes(`sf.phase=${phase}`) && start.cmd.includes("sf.mode=answer"), status);
+    assert.equal(ignoredComments(r.logs).length, 0, status);
+  }
+});
+
 // ---------- Keine Zugangswerte in Issue, Log und Runs-Datei (synthetischer OpenAI-Schlüssel) ----------
 
 const OAI_KEY = "sk-proj-TESTONLY-0123456789abcdefghijKLMNOP";
@@ -1525,7 +1587,7 @@ const PHASES: [string, any[], string, string][] = [
   ["accepting", [bot("<!-- software-factory:accepting:build -->\nPR")], "accept", "new"],
   ["question", [bot("<!-- software-factory:question:build -->\nFrage?"), human("Antwort")], "build", "answer"],
   ["failed", [bot("<!-- software-factory:failed:check -->\nkaputt"), human("Nochmal")], "check", "retry"],
-  ["review", [bot("<!-- software-factory:review:accept -->\nfertig"), human("Bitte Farbe ändern")], "build", "change-request"],
+  ["review", [bot("<!-- software-factory:review:accept -->\nfertig"), human("Bitte Farbe ändern\nfactory-change")], "build", "change-request"],
 ];
 
 test("Festgehaltene Auswahl gilt in allen Phasen und Modi, auch nach zurückgesetztem Runner-Zustand und gegen spätere Kommentare", async () => {
