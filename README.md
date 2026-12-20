@@ -143,7 +143,7 @@ Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem
 - Die Agents arbeiten mit deinem GitHub-Login. Für mehr Trennung: eigener GitHub-Account für die Factory oder ein Fine-grained Token, der nur deine Factory-Repos erreicht.
 - Getestet: Ubuntu 24.04 auf Hostinger KVM 2, Next.js-Projekte. Weitere Stacks sind vorgesehen, aber noch nicht erprobt.
 
-Tests für den Runner: `node --test runner/main.test.ts` (Node 22.6+, ohne GitHub und Docker). Die vollständige Testreihe ist nur unter Linux zugesagt (Bash ≥ 4.4, UID 1001 oder root). Auf macOS bitte im Job-Image prüfen, siehe [docs/stack.md](docs/stack.md#unterstützte-testumgebung).
+Tests für den Runner: `node --test --test-timeout=120000 runner/main.test.ts` (Node 22.6+, ohne GitHub und Docker; die Zeitgrenze je Test macht eine hängende Suite rot, statt sie endlos laufen zu lassen). Die vollständige Testreihe ist nur unter Linux zugesagt (Bash ≥ 4.4, UID 1001 oder root). Auf macOS bitte im Job-Image prüfen, siehe [docs/stack.md](docs/stack.md#unterstützte-testumgebung).
 
 ## Lizenz
 
