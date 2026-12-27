@@ -3417,17 +3417,18 @@ test("#55 ungültiger Wert: nie als Grenze verwendet, sondern gemeldet", () => {
   assert.match(warn?.message ?? "", /maxRunCostUsd/);
 });
 
-/** Echter Entrypoint mit gefälschtem claude (protokolliert Argumente je Aufruf) und factory-report (schreibt status.json). */
-function budgetRun(results: { line: object | string; more?: (object | string)[]; code?: number }[], env: Record<string, string> = {},
-  bins: Record<string, string> = {}) {
+/** Echter Entrypoint mit gefälschtem claude (protokolliert Argumente und stdin) und factory-report (schreibt status.json). */
+function budgetRun(results: { line: object | string; more?: (object | string)[]; code?: number; stderr?: string }[], env: Record<string, string> = {},
+  bins: Record<string, string> = {}, prompt = "Testauftrag") {
   const work = tmp();
   const bin = join(work, "bin");
   mkdirSync(bin);
   mkdirSync(join(work, "repo", ".git"), { recursive: true });
-  writeFileSync(join(work, "prompt.md"), "Testauftrag");
+  writeFileSync(join(work, "prompt.md"), prompt);
   results.forEach((s, i) => {
     writeFileSync(join(work, `stream-${i + 1}`), [s.line, ...(s.more ?? [])].map((l) => (typeof l === "string" ? l : JSON.stringify(l)) + "\n").join(""));
     writeFileSync(join(work, `code-${i + 1}`), String(s.code ?? 0));
+    if (s.stderr) writeFileSync(join(work, `stderr-${i + 1}`), s.stderr);
   });
   for (const [name, body] of Object.entries({
     gh: 'case "$1" in api) echo test ;; repo) echo main ;; esac',
@@ -3436,12 +3437,14 @@ function budgetRun(results: { line: object | string; more?: (object | string)[];
       'case "$1" in question) s=question ;; *) s=working ;; esac; printf \'{"status":"%s"}\' "$s" > "$FACTORY_WORK/status.json"',
     claude: 'n=$(( $(cat "$FACTORY_WORK/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$FACTORY_WORK/count"\n' +
       'printf "%s\\n" "$@" > "$FACTORY_WORK/args-$n"\n' +
+      'cat > "$FACTORY_WORK/stdin-$n"\n' +
+      'if [ -f "$FACTORY_WORK/stderr-$n" ]; then cat "$FACTORY_WORK/stderr-$n" >&2; fi\n' +
       // Zeile „#pause <Sekunden>“: künstliche Pause zwischen zwei Ergebniszeilen (#112), wird nicht ausgegeben
       'while IFS= read -r l; do case "$l" in "#pause "*) sleep "${l#"#pause "}" ;; *) printf "%s\\n" "$l" ;; esac; done < "$FACTORY_WORK/stream-$n" 2>/dev/null\n' +
       'exit $(cat "$FACTORY_WORK/code-$n" 2>/dev/null || echo 0)',
     ...bins,
   })) writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
-  const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", env: {
+  const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", input: "Kein Auftrag: geerbtes stdin\n", timeout: 15000, env: {
     PATH: `${bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work, REPO: "a/b", ISSUE: "7", BRANCH: "factory/7",
     WORKFLOW: "pocock", PHASE: "build", MODE: "new", MODEL: "opus", ...env,
   } });
@@ -3451,14 +3454,56 @@ function budgetRun(results: { line: object | string; more?: (object | string)[];
     code: r.status, out: r.stdout + r.stderr, calls,
     args: Array.from({ length: calls }, (_, i) => read(`args-${i + 1}`).replace(/\n$/, "").split("\n")),
     reports: read("reports").split("\n").filter(Boolean).map((l) => l.split("\0").filter((x) => x !== "")),
-    status: read("status.json"), stream: read("claude.jsonl"),
+    prompts: Array.from({ length: calls }, (_, i) => read(`stdin-${i + 1}`)),
+    status: read("status.json"), stream: read("claude.jsonl"), err: read("claude.err"),
   };
 }
 const ok = (cost: number) => ({ line: { type: "result", subtype: "success", result: "ok", num_turns: 1, total_cost_usd: cost,
   usage: stepUsage(10, 1), modelUsage: modelUsage(10, 1) } });
 const cut = (cost: number) => ({ code: 1, line: { type: "result", subtype: "error_max_budget_usd", is_error: true, num_turns: 4, total_cost_usd: cost,
   usage: stepUsage(10, 1), modelUsage: modelUsage(10, 1) } });
-/** claude-Argumente ohne Prompt (der steht direkt hinter -p und kann mehrzeilig sein) */
+test("#159: 140.000 Byte Auftrag erreichen Claude im Einzelaufruf und in allen Pocock-Schritten", { skip: process.platform !== "linux" }, () => {
+  const prompt = "Auftrag\n" + "x".repeat(139_991) + "\n";
+  assert.equal(Buffer.byteLength(prompt), 140_000);
+  const text = prompt.slice(0, -1); // wie bisher: Bash-Kommandosubstitution entfernt abschließende Zeilenumbrüche
+  const step = (name: string) => {
+    const file = `/factory/workflows/pocock/steps/${name}.md`;
+    return existsSync(file) ? readFileSync(file, "utf8").replaceAll("$FACTORY_DEFAULT_BRANCH", "main").replaceAll("$ISSUE", "7").replace(/\n+$/, "") : "";
+  };
+  const command = (name: string) => `/${name} https://github.com/a/b/issues/7\n\n${step(name)}\n\n${text}`;
+  const finish = `${text}\n\n${step("finish")}`;
+  for (const [env, expected] of [
+    [{ PHASE: "check" }, [text]],
+    [{ MODE: "new" }, [command("to-tickets"), command("implement-spec"), finish]],
+    [{ MODE: "change-request" }, [command("implement"), finish]],
+  ] as [Record<string, string>, string[]][]) {
+    const r = budgetRun(expected.map(() => ok(0.1)), env, {}, prompt);
+    assert.equal(r.code, 0, `${JSON.stringify(env)}: ${r.out}\n${r.err}`);
+    assert.equal(r.calls, expected.length);
+    assert.ok(r.prompts.every((p, i) => p === expected[i]), "Prompt, Reihenfolge und Zeilenumbrüche unverändert");
+    for (const args of r.args) assert.equal(args[1], "--append-system-prompt-file", "kein Auftrag in argv");
+  }
+});
+
+test("#159: Kaskade reicht langen Auftrag und Budget weiter, schwärzt beide Ausgabekanäle", { skip: process.platform !== "linux" }, () => {
+  const access = "synthetischer-kaskadenwert";
+  const prompt = "x".repeat(140_000);
+  const budget = cut(1);
+  const r = budgetRun([{ ...budget, line: { ...budget.line, result: access }, stderr: `Claude-Meldung: ${access}\n` }], {
+    FACTORY_ACCESS_CASCADE: "1", CLAUDE_CODE_OAUTH_TOKEN: access, FACTORY_MAX_RUN_COST_USD: "1", PHASE: "check",
+  }, {}, prompt);
+  assert.equal(r.code, 0, `${r.out}\n${r.err}`);
+  assert.equal(r.calls, 1);
+  assert.ok(r.prompts[0] === prompt, "Kaskade empfängt den gesamten Auftrag bis EOF");
+  assert.equal(r.args[0][1], "--append-system-prompt-file");
+  assert.deepEqual(r.args[0].slice(-2), ["--max-budget-usd", "1"]);
+  assert.match(r.err, /Claude-Meldung: \[Zugangsdaten entfernt\]/);
+  assert.equal(JSON.parse(r.stream.split("\n")[0]).result, "[Zugangsdaten entfernt]");
+  assert.ok(![r.err, r.stream, r.out].some((s) => s.includes(access)));
+  assert.equal(r.reports.filter(([status]) => status === "question").length, 1);
+});
+
+/** Unveränderte Claude-Optionen nach -p und dem früheren Prompt-Argument. */
 const flags = (a: string[]) => a.slice(a.indexOf("--append-system-prompt-file"));
 
 test("#55 aus: ohne Grenze startet der Entrypoint jeden Claude-Aufruf mit genau den bisherigen Argumenten", () => {
@@ -3472,7 +3517,9 @@ test("#55 aus: ohne Grenze startet der Entrypoint jeden Claude-Aufruf mit genau 
   for (const a of r.args) assert.deepEqual(flags(a), base("pocock"));
   assert.ok(!r.reports.some((x) => x[0] === "question"));
   const single = budgetRun([ok(5)], { WORKFLOW: "starter-kit", PHASE: "check" });
-  assert.deepEqual(flags(single.args[0]), base("starter-kit"));
+  assert.equal(single.code, 0, single.out);
+  assert.deepEqual(single.prompts, ["Testauftrag"]);
+  assert.deepEqual(single.args[0], ["-p", ...base("starter-kit")]);
   // Ausgabe von Claude Code unverändert; dahinter nur Schritt- und Gesamtzeile (#86), ohne Grenze kein Budget-Eingriff
   const out = single.stream.trim().split("\n");
   assert.equal(out[0], JSON.stringify(ok(5).line), "Ausgabe unverändert");
