@@ -248,14 +248,15 @@ budget_question() {
 run_claude() {
   local cmd=(claude)
   if [ "${FACTORY_ACCESS_CASCADE:-}" = 1 ]; then cmd=(node "$ENTRYPOINT_DIR/claude-scrub.mjs"); fi
-  "${cmd[@]}" -p "$1" \
+  # Print-Modus liest den Auftrag als Text bis EOF, nie vom stdin des Containers. printf ist ein Bash-Builtin.
+  "${cmd[@]}" -p \
     --append-system-prompt-file "$PLAYBOOK" \
     --add-dir "/factory/workflows" \
     --model "$MODEL" \
     --dangerously-skip-permissions \
     --output-format stream-json --verbose \
     ${BUDGET_ARGS[@]+"${BUDGET_ARGS[@]}"} \
-    >> "$WORK_DIR/claude.jsonl" 2>> "$WORK_DIR/claude.err" < /dev/null
+    >> "$WORK_DIR/claude.jsonl" 2>> "$WORK_DIR/claude.err" < <(printf '%s' "$1")
 }
 
 # Uhrzeit in Millisekunden seit 1970 (leer, wenn die Uhr nicht lesbar ist)

@@ -23,7 +23,8 @@ function scrubJsonl(line) {
   return JSON.stringify(event, (_key, value) => typeof value === "string" ? scrub(value) : value);
 }
 
-const child = spawn("claude", process.argv.slice(2), { stdio: ["ignore", "pipe", "pipe"] });
+// Der Entrypoint liefert auf fd 0 nur den Auftrag; Ausgaben bleiben zur Schwärzung im Wrapper.
+const child = spawn("claude", process.argv.slice(2), { stdio: [0, "pipe", "pipe"] });
 const copy = (source, dest, transform) => pipeline(async function* () {
   for await (const line of createInterface({ input: source, crlfDelay: Infinity })) yield transform(line) + "\n";
 }, dest, { end: false });
