@@ -1,5 +1,5 @@
 // OpenAI-Anweisungen je Phase/Bau-Schritt (#11): Der echte Entrypoint stellt für den OpenAI-Arbeiter Auftrag und Instruktionen
-// zusammen (prompt.md + Phasenanweisung, Playbook + OpenAI-Zusatz). Der Claude-Weg bleibt unverändert (Regressionstest).
+// zusammen (prompt.md + Phasenanweisung, Playbook + OpenAI-Zusatz). Der Claude-Weg hat einen eigenen Regressionstest.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -98,16 +98,18 @@ for (const k of CASES) {
   });
 }
 
-test("Claude-Weg unverändert: ohne PROVIDER startet claude mit denselben Argumenten wie bisher", async () => {
+test("Ohne PROVIDER startet Claude mit denselben Optionen und erhält den Auftrag per stdin", async () => {
   const d = mkdtempSync(join(tmpdir(), "sf-claude-"));
   const work = join(d, "work"), home = join(d, "home");
   for (const x of [work, home]) mkdirSync(x);
   writeFileSync(join(work, "prompt.md"), "CLAUDE-AUFTRAG");
   const gh = fakeGh(d, bareRepo(d));
   const argsFile = join(d, "claude-args");
+  const stdinFile = join(d, "claude-stdin");
   writeFileSync(join(gh.bin, "claude"), `#!/usr/bin/env bash
 for a in "$@"; do printf '%s\\0' "$a"; done >> '${argsFile}'
 printf '\\n' >> '${argsFile}'
+cat > '${stdinFile}'
 echo '{"type":"result","result":"fertig","num_turns":1}'
 `);
   chmodSync(join(gh.bin, "claude"), 0o755);
@@ -119,8 +121,9 @@ echo '{"type":"result","result":"fertig","num_turns":1}'
   assert.equal(r.code, 0, r.out);
   const calls = readFileSync(argsFile, "utf8").split("\n").filter(Boolean).map((l) => l.split("\0").slice(0, -1));
   const playbook = existsSync("/factory/workflows/starter-kit/playbook.md") ? "/factory/workflows/starter-kit/playbook.md" : "/factory/playbook.md";
-  assert.deepEqual(calls, [["-p", "CLAUDE-AUFTRAG", "--append-system-prompt-file", playbook, "--add-dir", "/factory/workflows",
+  assert.deepEqual(calls, [["-p", "--append-system-prompt-file", playbook, "--add-dir", "/factory/workflows",
     "--model", "opus", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"]]);
+  assert.equal(readFileSync(stdinFile, "utf8"), "CLAUDE-AUFTRAG");
   // Ausgabe von Claude Code unverändert vorn; dahinter Schritt- und Gesamtzeile des Einzelaufrufs (#86)
   const out = readFileSync(join(work, "claude.jsonl"), "utf8").trim().split("\n");
   assert.equal(out[0], '{"type":"result","result":"fertig","num_turns":1}');
