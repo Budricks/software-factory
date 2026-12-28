@@ -58,8 +58,9 @@ test("Nachzug geht genau eine Ebene und verlangt ein eindeutig zugeordnetes Zwis
   assert.deepEqual(await choose([2], { 1: await load(), 2: { deps: [1], pr: merged } }), { branch, predecessor: 1, sha: sha(1) });
 });
 
-for (const { conflict, intermediate } of [{ conflict: false }, { conflict: true }, { conflict: false, intermediate: base(9) }, { conflict: false, intermediate: "feature/vorgaenger" }]) {
-  test(`Nachzug mit lokalem Remote: ${intermediate ?? (conflict ? "Konflikt ohne Eingriff" : "Fast-Forward, Zielwechsel und Teilzustand")}`, async () => {
+for (const { conflict, intermediate, clean } of [{ clean: true }, {}, { conflict: true }, { intermediate: base(9) }, { intermediate: "feature/vorgaenger" }] as
+    { conflict?: boolean; intermediate?: string; clean?: boolean }[]) {
+  test(`Nachzug mit lokalem Remote: ${intermediate ?? (clean ? "A dann B nach main" : conflict ? "Konflikt ohne Eingriff" : "Fast-Forward, Zielwechsel und Teilzustand")}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "factory-stack-test-"));
     const remote = join(dir, "remote.git");
     const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -70,6 +71,7 @@ for (const { conflict, intermediate } of [{ conflict: false }, { conflict: true 
       await put("datei", "Basis"); git("checkout", "-qb", base(1)); await put("a", "Vorgänger");
       const oldBase = git("rev-parse", "HEAD");
       git("checkout", "-qb", base(2)); await put("datei", "Folge"); const head = git("rev-parse", "HEAD");
+      git("checkout", "-qb", base(3)); await put("c", "Dritte Karte"); const third = git("rev-parse", "HEAD");
       git("checkout", "-q", "main"); const main = git("rev-parse", "HEAD");
       if (intermediate) git("checkout", "-qb", intermediate);
       git("merge", "--ff-only", base(1));
@@ -77,8 +79,8 @@ for (const { conflict, intermediate } of [{ conflict: false }, { conflict: true 
       const target = await nextTarget({ ...pr(1, 0, true), base: intermediate ?? "main" }, "main", intermediate ? [9] : [],
         async () => ({ ...card(9), pr: { ...pr(9), head: intermediate! }, sha: destination }));
       assert.deepEqual(target, intermediate ? { branch: intermediate, predecessor: 9 } : { branch: "main" });
-      git("push", "-q", remote, "main", base(1), base(2), ...(intermediate ? [intermediate] : []));
-      let current = { ...pr(2, 1), sha: head }; let reject = true; let pushes = 0; let edits = 0;
+      git("push", "-q", remote, "main", base(1), base(2), base(3), ...(intermediate ? [intermediate] : []));
+      let current = { ...pr(2, 1), sha: head }; let reject = !clean && !intermediate; let pushes = 0; let edits = 0;
       let saved: Move | undefined;
       const io = {
         read: async () => current,
@@ -91,9 +93,22 @@ for (const { conflict, intermediate } of [{ conflict: false }, { conflict: true 
         edit: async (_pr: number, target: string) => { edits++; if (reject) throw Error("Zieländerung abgelehnt"); current = { ...current, base: target }; },
       };
       const move = { child: 2, pr: current.number, from: base(1), to: target!.branch, head, oldBase, targetSha: destination, mergeSha: oldBase };
-      if (intermediate) reject = false;
       const result = await moveStack(move, io);
-      if (intermediate) {
+      assert.equal(await io.ref(base(3)), third, "C bleibt unverändert auf B");
+      if (clean) {
+        assert.equal(result, undefined); assert.equal(current.base, "main");
+        assert.equal(pushes, 1); assert.equal(edits, 1);
+        const newB = current.sha;
+        git("fetch", "-q", remote, base(2)); git("merge", "--ff-only", "FETCH_HEAD");
+        git("push", "-q", remote, "main"); // Simulierter menschlicher Merge im lokalen Test-Remote.
+        const targetC = await nextTarget(pr(2, 0, true), "main", [1], async () => card(1));
+        current = { ...pr(3, 2), sha: third };
+        assert.equal(await moveStack({ child: 3, pr: current.number, from: base(2), to: targetC!.branch, head: third,
+          oldBase: head, targetSha: newB, mergeSha: newB }, io), undefined);
+        assert.equal(current.base, "main"); assert.equal(pushes, 2); assert.equal(edits, 2);
+        git("--git-dir=" + remote, "merge-base", "--is-ancestor", third, current.sha);
+        git("--git-dir=" + remote, "merge-base", "--is-ancestor", newB, current.sha);
+      } else if (intermediate) {
         assert.equal(result, undefined); assert.equal(current.base, intermediate);
         assert.equal(pushes, 1); assert.equal(edits, 1);
         git("--git-dir=" + remote, "merge-base", "--is-ancestor", destination, current.sha);

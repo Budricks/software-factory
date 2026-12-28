@@ -2405,22 +2405,29 @@ test("Vergabe: offene nicht zuordenbare GitHub-Abhängigkeit blockiert, geschlos
   assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "dependency", detail: "Abhängigkeiten offen oder nicht vollständig ermittelbar" }]);
 });
 
-for (const head of ["factory/1", "feature/vorgaenger"]) test(`Stapel: Folgekarte startet auf ${head} und protokolliert Basis und SHA`, async () => {
+for (const [head, ambiguous] of [["factory/1", false], ["feature/vorgaenger", false], ["feature/vorgaenger", true]] as const) test(
+  ambiguous ? "Stapel: Folgekarte wartet bei zwei zugeordneten PRs" : `Stapel: Folgekarte startet auf ${head} und protokolliert Basis und SHA`, async () => {
   const sha = "a".repeat(40);
+  const pull = (number: number, ref: string) => ({ number, state: "open", body: "Closes #1",
+    head: { ref, sha, repo: { full_name: "a/b" } }, base: { ref: "main", repo: { full_name: "a/b" } },
+  });
   const r = await tickRepos({ "a/b": [{ number: 1, status: "working" }, { number: 7, body: "## Abhängigkeit\n#1" }] },
     [{ repo: "a/b", issue: 1 }], { maxParallel: 2 }, (cmd) => {
       if (cmd[1] !== "api") return;
-      if (cmd[2]?.includes("/pulls?")) return { out: "[]" };
+      if (cmd[2]?.includes("/pulls?")) return { out: JSON.stringify(ambiguous ? [pull(21, "factory/1")] : []) };
       if (cmd[2]?.includes("/issues/1/timeline?")) return { out: JSON.stringify(head === "factory/1" ? [] : [{
         event: "cross-referenced", source: { issue: { number: 20, pull_request: { url: "https://api.github.com/repos/a/b/pulls/20" } } },
       }]) };
-      if (cmd[2] === "repos/a/b/pulls/20") return { out: JSON.stringify({
-        number: 20, state: "open", body: "Closes #1", head: { ref: head, sha, repo: { full_name: "a/b" } },
-        base: { ref: "main", repo: { full_name: "a/b" } },
-      }) };
-      if ([`repos/a/b/git/ref/heads/${head}`, "repos/a/b/git/ref/heads/main"].includes(cmd[2])) return { out: sha };
+      if (cmd[2] === "repos/a/b/pulls/20") return { out: JSON.stringify(pull(20, head)) };
+      if ([`repos/a/b/git/ref/heads/${head}`, "repos/a/b/git/ref/heads/main", ...(ambiguous ? ["repos/a/b/git/ref/heads/factory/1"] : [])].includes(cmd[2])) return { out: sha };
       if (cmd[2]?.includes("/git/ref/heads/")) return { out: "HTTP 404", code: 1 };
     });
+  if (ambiguous) {
+    assert.deepEqual(r.attempted, []);
+    assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting,
+      [{ job: "a/b#7", reason: "dependency", detail: "Vorgänger #1 ist nicht eindeutig ermittelbar" }]);
+    return;
+  }
   assert.deepEqual(r.attempted, ["a/b#7"]);
   const job = r.logs.find((l) => l.event === "job:started" && l.issue === 7);
   assert.equal(job.baseBranch, head);

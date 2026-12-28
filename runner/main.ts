@@ -21,7 +21,7 @@ import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import { explicitDependencies, factoryBranch, isSha, moveStack, nextTarget, selectBase, type Basis, type Card, type Move } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
-import { predecessorLine, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
+import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
 import { isPositiveNumber, keepProtocol, protocolRetention, redactPatterns, secretAssignment } from "./protocol.ts";
 import {
@@ -1853,10 +1853,12 @@ function stackIo(repo: string, issues: Issue[]) {
       if (response.errors?.length || !found || found.number !== n || !Array.isArray(found.labels?.nodes)) throw Error("Vorgänger-Issue nicht eindeutig");
       issue = { ...found, labels: found.labels.nodes } as Issue;
     }
-    const pull = await pr(n);
+    const pull = await predecessorPr(gh, repo, n);
     const stopped = issue.state === "CLOSED" || stageOf(issue) === "rejected";
     const deps = issueDeps(issue, repo);
-    if (deps.incomplete && !stopped && pull?.state !== "merged" && pull?.state !== "closed") throw Error("Vorgänger-Abhängigkeiten nicht vollständig");
+    if (deps.incomplete && (pull?.state === "merged" ? pull.base !== await defaultBranch() : !stopped && pull?.state !== "closed")) {
+      throw Error("Vorgänger-Abhängigkeiten nicht vollständig");
+    }
     return { deps: deps.numbers, pr: pull, stopped, sha: stopped || pull?.state === "merged" ? undefined : await ref(pull?.head ?? factoryBranch(n)) };
   };
   return { defaultBranch, ref, pr, load };
@@ -1888,7 +1890,7 @@ async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: Sta
     if (link.pending) return { reason: `Der Merge von Vorgänger #${link.predecessor} ist nicht mehr eindeutig.` };
     return {};
   }
-  const target = nextTarget(parent.pr, await io.defaultBranch());
+  const target = await nextTarget(parent.pr, await io.defaultBranch(), parent.deps, io.load);
   if (!target || !parent.pr.mergeSha || parent.pr.head !== link.branch || target.branch === link.branch || target.predecessor === issue.number) {
     return { reason: `Merge und Ziel von Vorgänger #${link.predecessor} sind nicht eindeutig.` };
   }
@@ -1911,7 +1913,9 @@ async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: Sta
   if (!head || !pull || !targetSha) return { reason: `Nachzug auf ${target.branch} nicht eindeutig: Folge-Zweig ${head ?? "fehlt"}, PR ${pull ? `#${pull.number}` : "fehlt"}, Ziel-SHA ${targetSha ?? "fehlt"}.` };
   const move: Move = link.pending ?? { child: n, pr: pull.number, from: link.branch, to: target.branch, head,
     oldBase: link.sha, targetSha, mergeSha: parent.pr.mergeSha, predecessor: target.predecessor };
-  if (move.to !== target.branch || move.mergeSha !== parent.pr.mergeSha) return { reason: `PR #${move.pr}: Merge-Ziel des Nachzugs hat sich geändert.` };
+  if (move.to !== target.branch || move.predecessor !== target.predecessor || move.mergeSha !== parent.pr.mergeSha) {
+    return { reason: `PR #${move.pr}: Merge-Ziel des Nachzugs hat sich geändert.` };
+  }
   if (move.journal && lastStackQuestion(issue) >= 0 && !stackConfirmed(cfg, issue, move) &&
       issue.comments[lastStackQuestion(issue)].body.includes(`Nachzug-ID: ${move.journal}.`)) {
     return { reason: "Nachzug wartet auf bestätigte Fortsetzung", waiting: true };

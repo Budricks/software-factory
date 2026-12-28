@@ -55,17 +55,18 @@ test("Dockerfile kopiert die OpenAI-Anweisungen neben den Entrypoint", () => {
   assert.match(readFileSync(join(REPO_ROOT, "image", "Dockerfile"), "utf8"), /COPY image\/openai\/ \/factory\/openai\//);
 });
 
-type Case = { phase: string; workflow: string; mode: string; stack?: true; heading: RegExp; playbook: string };
+type Case = { phase: string; workflow: string; mode: string; stack?: string; heading: RegExp; playbook: string };
 const CASES: Case[] = [
   { phase: "check", workflow: "starter-kit", mode: "new", heading: /Anweisung für diesen Lauf: Prüfung/, playbook: join(REPO_ROOT, "playbooks", "factory.md") },
   { phase: "build", workflow: "starter-kit", mode: "new", heading: /Anweisung für diesen Lauf: Bau \(OpenAI/, playbook: join(REPO_ROOT, "playbooks", "factory.md") },
   { phase: "build", workflow: "pocock", mode: "rework", heading: /Bau im Workflow pocock/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") },
-  { phase: "build", workflow: "pocock", mode: "new", stack: true, heading: /Bau im Workflow pocock/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") },
+  ...["factory/3", "feature/vorgaenger"].map((stack) => ({ phase: "build", workflow: "pocock", mode: "new", stack,
+    heading: /Bau im Workflow pocock/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") })),
   { phase: "accept", workflow: "pocock", mode: "new", heading: /Anweisung für diesen Lauf: Abnahme/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") },
 ];
 
 for (const k of CASES) {
-  test(`OpenAI-Lauf ${k.phase}/${k.workflow}: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, ${k.stack ? "Stapelbasis" : "Standard-Branch"} bei den Werkzeugen`,
+  test(`OpenAI-Lauf ${k.phase}/${k.workflow}: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, ${k.stack ? `Stapelbasis ${k.stack}` : "Standard-Branch"} bei den Werkzeugen`,
     { skip: isRoot ? "als root nur im Job-Image (image/zugangstrennung-pruefen.sh)" : false }, async () => {
     const d = mkdtempSync(join(tmpdir(), "sf-phase-"));
     const work = join(d, "work"), home = join(d, "home");
@@ -73,7 +74,7 @@ for (const k of CASES) {
     writeFileSync(join(work, "prompt.md"), "# Auftrag\n- Issue: #7\nAUFTRAG-AUS-PROMPT");
     const remote = bareRepo(d);
     const src = join(d, "src");
-    const gitBase = k.stack ? "factory/3" : "main";
+    const gitBase = k.stack ?? "main";
     if (k.stack) {
       git(src, "switch", "-c", gitBase);
       git(src, "commit", "--allow-empty", "-m", "Vorgänger");

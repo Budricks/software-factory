@@ -37,17 +37,45 @@ export function explicitDependencies(body: string, repo: string): number[] | und
 
 export const dependencies = (body: string, fallback: number[], repo: string) => explicitDependencies(body, repo) ?? fallback;
 
-export function nextTarget(pr: StackPr, standard: string): Basis | undefined {
-  if (pr.state !== "merged") return;
-  if (pr.base === standard) return { branch: standard };
-  const id = /^factory\/([1-9]\d*)$/.exec(pr.base);
-  if (id && Number.isSafeInteger(Number(id[1]))) return { branch: pr.base, predecessor: Number(id[1]) };
+export async function nextTarget(pr: StackPr, standard: string, deps: number[], load: (n: number) => Promise<Card>): Promise<Basis | undefined> {
+  let reads = 0;
+  const active = new Set<number>();
+  async function resolve(merged: StackPr, numbers: number[]): Promise<Basis | undefined> {
+    if (merged.state !== "merged") return;
+    if (merged.base === standard) return { branch: standard };
+    const matches = new Set<number>();
+    for (const n of new Set(numbers)) {
+      if (++reads > 50 || active.size >= 10 || active.has(n)) throw Error("Abhängigkeit des Zwischenziels nicht vollständig prüfbar");
+      const card = await load(n);
+      const head = card.pr?.head ?? (isSha(card.sha) ? factoryBranch(n) : undefined);
+      if (head === merged.base) {
+        matches.add(n); // Der tatsächliche Zweig gilt, auch wenn dessen PR inzwischen weitergemergt wurde.
+      } else if (card.pr?.state === "merged" && card.pr.base !== standard) {
+        // Eine bereits ins Zwischenziel gemergte Abhängigkeit kann dieses Ziel vermittelt haben.
+        active.add(n);
+        const inherited = await resolve(card.pr, card.deps);
+        active.delete(n);
+        if (!inherited) throw Error(`Merge-Ziel von Vorgänger #${n} ist nicht eindeutig`);
+        if (inherited.branch === merged.base && inherited.predecessor) matches.add(inherited.predecessor);
+      }
+    }
+    if (matches.size === 1) return { branch: merged.base, predecessor: [...matches][0] };
+  }
+  return resolve(pr, deps);
 }
 
 export async function selectBase(child: number, deps: number[], standard: string, load: (n: number) => Promise<Card>): Promise<Basis> {
   type Link = { n: number; branch: string; sha: string };
   const memo = new Map<number, Link[]>();
   const active = new Set([child]);
+  const cards = new Map<number, Promise<Card>>();
+  const read = (n: number) => {
+    if (!cards.has(n)) {
+      if (cards.size >= 50) throw Error("Abhängigkeitskette nicht vollständig prüfbar");
+      cards.set(n, load(n));
+    }
+    return cards.get(n)!;
+  };
   let reads = 0, question = false;
   const unsure = (msg: string): never => { question = true; throw Error(msg); };
   const chain = async (numbers: number[]): Promise<Link[]> => {
@@ -65,10 +93,10 @@ export async function selectBase(child: number, deps: number[], standard: string
     if (++reads > 50 || active.size > 10) throw Error("Abhängigkeitskette nicht vollständig prüfbar");
     active.add(n);
     let c: Card;
-    try { c = await load(n); } catch { return unsure(`Vorgänger #${n} ist nicht eindeutig ermittelbar`); }
+    try { c = await read(n); } catch { return unsure(`Vorgänger #${n} ist nicht eindeutig ermittelbar`); }
     let result: Link[];
     if (c.pr?.state === "merged") {
-      const target = nextTarget(c.pr, standard);
+      const target = await nextTarget(c.pr, standard, c.deps, read).catch(() => undefined);
       if (!target) return unsure(`Merge-Ziel von Vorgänger #${n} ist nicht eindeutig`);
       result = target.predecessor ? await visit(target.predecessor) : [];
     } else {
