@@ -4,6 +4,8 @@ export type StackPr = { number: number; head: string; sha: string; base: string;
 export type Card = { deps: number[]; pr?: StackPr; sha?: string; stopped?: boolean; running?: boolean };
 /** Ein fehlgeschlagener Leseabruf ist kein fachlich uneindeutiger Stapel. */
 export class StackReadError extends Error {}
+/** Der Push steht am Remote, GitHubs PR-Kopf läuft aber noch nach. */
+class PrHeadPending extends StackReadError {}
 export type Basis = { branch: string; predecessor?: number; sha?: string; reason?: string; question?: boolean };
 export const factoryBranch = (n: number) => `factory/${n}`;
 export const isSha = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9]{40}$/.test(x) && !/^0+$/.test(x);
@@ -167,6 +169,8 @@ export type Move = {
   journal?: string;
   /** Der angekommene Push braucht eine manuelle Integration des Zwischenziels. */
   manualIntegration?: boolean;
+  /** Push erfolgreich und Ref geprüft; der offene PR meldet noch den ursprünglichen Kopf. */
+  awaitingPrHead?: boolean;
 };
 export type PreparedPush = { sha: string; push(): Promise<void>; cleanup(): void };
 type MoveIo = {
@@ -175,17 +179,21 @@ type MoveIo = {
 };
 
 /** Ein Schritt, keine Kaskade und kein Rollback. Ein nachweislich angekommener Push wird bei Wiederaufnahme nicht wiederholt. */
-export async function moveStack(move: Move, io: MoveIo, confirmed = false, recheckTarget = false): Promise<string | undefined> {
+export async function moveStack(move: Move, io: MoveIo, mayResume = false, recheckTarget = false): Promise<string | undefined> {
   const branch = factoryBranch(move.child);
   let prepared: PreparedPush | undefined;
   const check = async (head: string, target: string, allowDone = false, afterPush = false) => {
     let pr = await io.read();
+    const stale = () => afterPush && pr?.state === "open" && !pr.externalHead && pr.number === move.pr &&
+      pr.head === branch && pr.base === target && pr.sha === move.head && pr.sha !== head;
     // Nur einen nachlaufenden PR-Kopf erneut lesen, keine geschlossenen oder umgehängten PRs.
-    for (let attempt = 0; afterPush && attempt < 2 && pr?.state === "open" && pr.number === move.pr &&
-        pr.head === branch && pr.base === target && pr.sha === move.head && pr.sha !== head; attempt++) {
+    for (let attempt = 0; attempt < 2 && stale(); attempt++) {
       if (await io.ref(branch) !== head || await io.ref(move.to) !== move.targetSha) break;
       await new Promise((resolve) => setTimeout(resolve, 250));
       pr = await io.read();
+    }
+    if (stale() && await io.ref(branch) === head && await io.ref(move.to) === move.targetSha) {
+      throw new PrHeadPending("GitHub meldet noch den alten PR-Kopf trotz angekommenem Push");
     }
     if (!pr || pr.state !== "open") throw Error("PR nicht mehr offen");
     if (pr.number !== move.pr || pr.head !== branch || pr.sha !== head || (pr.base !== target && !(allowDone && pr.base === move.to))) {
@@ -198,7 +206,7 @@ export async function moveStack(move: Move, io: MoveIo, confirmed = false, reche
   let writing = false;
   try {
     if (move.pushedSha) {
-      if (!confirmed) throw Error("Bestätigte Fortsetzung fehlt");
+      if (!mayResume) throw Error("Bestätigte Fortsetzung fehlt");
       if (await check(move.pushedSha, move.from, true) === move.to) return;
       if (recheckTarget) {
         // Der neue Zielstand kann mit dem bereits gepushten Zweig kollidieren.
@@ -220,7 +228,7 @@ export async function moveStack(move: Move, io: MoveIo, confirmed = false, reche
     if (move.from !== move.to) {
       if (move.pushedSha) {
         // Die Bestätigung gilt nur für diesen Versuch, auch wenn die nächste Rückfrage nicht gepostet werden kann.
-        planned = { ...move, journal: randomUUID() };
+        planned = { ...move, journal: randomUUID(), awaitingPrHead: undefined };
         io.save(planned);
       }
       writing = true;
@@ -228,6 +236,10 @@ export async function moveStack(move: Move, io: MoveIo, confirmed = false, reche
     }
     await check(planned.pushedSha!, move.to);
   } catch (e) {
+    if (e instanceof PrHeadPending) {
+      io.save({ ...planned, awaitingPrHead: true });
+      throw e;
+    }
     if (e instanceof StackReadError && !writing) throw e;
     return `PR #${move.pr}; Zweig ${branch}; Ausgangs-SHA ${move.head}; geplanter Zweig-SHA ${planned.pushedSha ?? move.head}; ` +
       `Ziel ${move.from} → ${move.to} (${move.targetSha}). ${(e as Error).message}` +

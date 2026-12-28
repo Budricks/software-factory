@@ -104,7 +104,7 @@ export type ArchiveMode = "off" | "dry-run" | "on";
 type Comment = { author: { login: string } | null; body: string; createdAt: string; lastEditedAt?: string | null };
 type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
-  blockedBy?: { nodes: { state: string; number?: number; repository?: { nameWithOwner: string } }[]; totalCount: number };
+  blockedBy?: { nodes: { state: string; number?: number; repository?: { nameWithOwner: string }; url?: string }[]; totalCount: number };
   state?: string; updatedAt?: string;
   parent?: { number: number } | null; author?: { login: string } | null;
 };
@@ -1825,9 +1825,19 @@ type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince
 
 type StackLink = { predecessor: number; branch: string; sha: string; deps: number[]; pending?: Move };
 const stackFile = (cfg: Config, repo: string, n: number) => stateFile(cfg, repo, n).replace(/\.json$/, ".stack.json");
+class StackStateError extends Error {}
 function readStack(cfg: Config, repo: string, n: number): StackLink | undefined {
-  try { return JSON.parse(readFileSync(stackFile(cfg, repo, n), "utf8")); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+  try {
+    const link = JSON.parse(readFileSync(stackFile(cfg, repo, n), "utf8"));
+    if (!link || !Number.isSafeInteger(link.predecessor) || typeof link.branch !== "string" || !isSha(link.sha) ||
+        !Array.isArray(link.deps) || !link.deps.every(Number.isSafeInteger) ||
+        (link.pending !== undefined && (!link.pending || typeof link.pending.journal !== "string"))) {
+      throw Error("Ungültiges Format");
+    }
+    return link;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new StackStateError("Stapeldatei nicht lesbar oder ungültig", { cause: e });
+  }
 }
 function writeStack(cfg: Config, repo: string, n: number, link?: StackLink) {
   const file = stackFile(cfg, repo, n);
@@ -1839,11 +1849,19 @@ function writeStack(cfg: Config, repo: string, n: number, link?: StackLink) {
 
 function issueDeps(issue: Pick<Issue, "body" | "blockedBy">, repo: string): { numbers: number[]; incomplete: boolean } {
   const native = issue.blockedBy;
-  const local = (d: NonNullable<Issue["blockedBy"]>["nodes"][number]) =>
-    Number.isSafeInteger(d.number) && d.repository?.nameWithOwner.toLowerCase() === repo.toLowerCase();
+  const local = (d: NonNullable<Issue["blockedBy"]>["nodes"][number]) => Number.isSafeInteger(d.number) &&
+    (d.repository ? d.repository.nameWithOwner.toLowerCase() === repo.toLowerCase() :
+      d.url?.toLowerCase() === `https://github.com/${repo.toLowerCase()}/issues/${d.number}`);
   const fallback = native?.nodes.filter(local).map((d) => d.number!) ?? [];
   return { numbers: dependencies(issue.body ?? "", [...new Set(fallback)], repo).sort((a, b) => a - b),
     incomplete: !!native && (native.totalCount !== native.nodes.length || native.nodes.some((d) => !local(d) && d.state !== "CLOSED")) };
+}
+
+function stackContext(cfg: Config, repo: string, issue: Issue) {
+  const stack = readStack(cfg, repo, issue.number);
+  const deps = issueDeps(issue, repo);
+  const isStackCard = (prTarget?: string) => !!stack || deps.numbers.length > 0 || deps.incomplete || /^factory\/[1-9]\d*$/.test(prTarget ?? "");
+  return { stack, deps, isStackCard };
 }
 
 function stackIo(repo: string, issues: Issue[], running: Set<number>) {
@@ -2036,10 +2054,23 @@ async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: Sta
     `Bitte ${move.to} (${targetSha}) manuell in ${factoryBranch(n)} integrieren und ohne Force-Push veröffentlichen; ` +
     `danach erneut bestätigen. Beobachteter Zweig-SHA: ${head}, PR-Ziel: ${pull.base}. Nachzug-ID: ${move.journal}.`;
   const confirmed = stackConfirmed(cfg, issue, move);
-  if (move.pushedSha && !confirmed) return { reason: move.manualIntegration ? manualIntegration() :
+  let caughtUp = false;
+  if (move.awaitingPrHead) {
+    const sameMove = move.pushedSha === head && move.targetSha === targetSha && pull.state === "open" &&
+      !pull.externalHead && pull.number === move.pr && pull.head === factoryBranch(n) && pull.base === move.from;
+    if (sameMove && pull.sha === move.head) return { reason: `GitHub meldet für PR #${move.pr} noch den alten Kopf`, waiting: true };
+    caughtUp = sameMove && pull.sha === head && await io.contains(targetSha, head);
+    if (!caughtUp) {
+      // Nur die nachlaufende Kopf-Meldung ist automatisch auflösbar, keine Abweichung vom Plan.
+      move = { ...move, awaitingPrHead: undefined };
+      writeStack(cfg, repo, n, { ...link, pending: move });
+    }
+  }
+  const mayResume = confirmed || caughtUp;
+  if (move.pushedSha && !mayResume) return { reason: move.manualIntegration ? manualIntegration() :
     `PR #${move.pr}: Nachzug wartet auf bestätigte Fortsetzung (Zweig-SHA ${head}, Ziel ${move.from} → ${move.to}). Nachzug-ID: ${move.journal}.` };
   let recheckTarget = false;
-  if (move.pushedSha && confirmed) {
+  if (move.pushedSha && mayResume) {
     const didNotArrive = !move.manualIntegration && head === move.head && move.head !== move.pushedSha;
     // Nur denselben offenen PR fortsetzen. Ein manuell aktualisierter Zweig muss den angekommenen Push behalten.
     const manuallyAdvanced = !didNotArrive && head !== move.pushedSha;
@@ -2067,7 +2098,7 @@ async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: Sta
       "git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", ...args,
     ], { cwd, env: { GIT_TERMINAL_PROMPT: "0" }, timeoutMs: timeoutMs ?? 60_000 })),
     edit: async (pr, base) => { await gh(["api", "--method", "PATCH", `repos/${repo}/pulls/${pr}`, "-f", `base=${base}`]); },
-  }, confirmed, recheckTarget);
+  }, mayResume, recheckTarget);
   if (reason) return { reason: `${reason} Beobachteter Zweig-SHA: ${(await io.ref(factoryBranch(n)).catch(() => undefined)) ?? "unbekannt"}.` };
   io.invalidate(n);
   await restartAfterStackChange(repo, issue);
@@ -2109,7 +2140,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
 
   // Review abgeschlossen: PR gemergt → Fertig
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
-    "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
+    "--json", "number,title,body,url,labels,comments,blockedBy", "--limit", "20"]));
   const reviewBlocked = new Set<number>();
   const noMerge = new Set<number>();
   const idle = new Set<number>();
@@ -2121,16 +2152,18 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (revision && quietReviews.get(key)?.revision === revision) { idle.add(issue.number); continue; }
     quietReviews.delete(key);
     let pull: Awaited<ReturnType<typeof findPr>>;
-    let integrated: boolean;
+    let integrated = true;
     try {
+      const { isStackCard } = stackContext(cfg, repo, issue);
       pull = await findPr(repo, issue.number, "merged");
       if (!pull) { noMerge.add(issue.number); continue; }
-      const standard = await io.defaultBranch();
-      integrated = await mergeIncluded(pull.mergeCommit?.oid, standard, io.branchContains);
+      if (isStackCard(pull.baseRefName)) {
+        integrated = await mergeIncluded(pull.mergeCommit?.oid, await io.defaultBranch(), io.branchContains);
+      }
     } catch (e) {
       // Nur diesen Abschluss vertagen. Andere Karten des Repos bleiben in diesem Poll startfähig.
       reviewBlocked.add(issue.number);
-      log("stack:read-retry", { repo, issue: issue.number, error: redact(String(e)) });
+      log(e instanceof StackStateError ? "stack:state-error" : "stack:read-retry", { repo, issue: issue.number, error: redact(String(e)) });
       continue;
     }
     if (!integrated) {
@@ -2165,22 +2198,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
     if (reviewBlocked.has(issue.number) || idle.has(issue.number)) continue;
 
-    const deps = issueDeps(issue, repo);
     const block = async (detail: string, question = false) => {
       blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, detail, start: async () => false });
       if (question) await stackQuestion(cfg, repo, issue, detail);
     };
-    if (deps.incomplete) { await block("Abhängigkeiten offen oder nicht vollständig ermittelbar"); continue; }
-    const stack = readStack(cfg, repo, issue.number);
+    let context: ReturnType<typeof stackContext>;
     let basis: SelectedBasis | undefined;
-    if (stack || deps.numbers.length) {
-      try {
+    try {
+      context = stackContext(cfg, repo, issue);
+      const { stack, deps, isStackCard } = context;
+      if (deps.incomplete) { await block("Abhängigkeiten offen oder nicht vollständig ermittelbar"); continue; }
+      if (isStackCard()) {
         if (stack) {
-          const last = lastStackQuestion(issue);
-          if (last >= 0 && !stack.pending && deps.numbers.join(",") === stack.deps.join(",") && !stackConfirmed(cfg, issue)) {
-            await block("Stapel wartet auf Antwort zur Rückfrage");
-            continue;
-          }
+          // Ohne begonnenen Nachzug zählt die aktuelle Lage, nicht eine alte Rückfrage.
           const result = await reconcileStack(cfg, repo, issue, stack, deps.numbers, io);
           if (result.reason) { await block(result.reason, !result.waiting); continue; }
           if (result.moved) continue; // Höchstens eine Ebene pro Durchlauf.
@@ -2190,16 +2220,20 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         if (stack && (basis.branch !== stack.branch || basis.predecessor !== stack.predecessor)) {
           await block("Ermittelte Basis passt nicht zur registrierten Stapelbasis", true); continue;
         }
-      } catch (e) {
-        if (e instanceof StackReadError) {
-          log("stack:read-retry", { repo, issue: issue.number, error: e.message });
-          await block("Stapel wartet auf erneuten GitHub-Abruf");
-        } else {
-          await block(`Stapel nicht eindeutig: ${redact(String(e))}`, true);
-        }
-        continue;
       }
+    } catch (e) {
+      if (e instanceof StackStateError) {
+        log("stack:state-error", { repo, issue: issue.number, error: e.message });
+        await block(e.message);
+      } else if (e instanceof StackReadError) {
+        log("stack:read-retry", { repo, issue: issue.number, error: e.message });
+        await block("Stapel wartet auf erneuten GitHub-Abruf");
+      } else {
+        await block(`Stapel nicht eindeutig: ${redact(String(e))}`, true);
+      }
+      continue;
     }
+    const { stack, deps, isStackCard } = context;
 
     // Was als Nächstes zu tun ist
     let phase: Phase | null = null;
@@ -2261,7 +2295,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     }
     if (!phase) {
       const revision = reviewRevision(issue);
-      if (current === "review" && revision && noMerge.has(issue.number) && !stack?.pending) {
+      if (current === "review" && isStackCard() && revision && noMerge.has(issue.number) && !stack?.pending) {
         quietReviews.set(reviewKey(issue.number), { revision, until: Date.now() + REVIEW_IDLE_MS });
       }
       // Board von Kandidaten und Wartenden schreibt tick() samt Wartegrund, nur bei Änderung
