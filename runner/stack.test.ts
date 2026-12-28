@@ -44,15 +44,22 @@ test("verschiedene Stapel, Tiefe > 3, Zyklen und geschlossene/abgelehnte Vorgän
   }
 });
 
-test("Nachzug geht genau eine Ebene: A nach main, B nach A oder B nach main", () => {
-  assert.deepEqual(nextTarget(pr(1, 0, true), "main"), { branch: "main" });
-  assert.equal(nextTarget(pr(2, 1), "main"), undefined);
-  assert.deepEqual(nextTarget(pr(2, 1, true), "main"), { branch: base(1), predecessor: 1 });
-  assert.deepEqual(nextTarget(pr(2, 0, true), "main"), { branch: "main" });
+test("Nachzug geht genau eine Ebene und verlangt ein eindeutig zugeordnetes Zwischenziel", async () => {
+  const branch = "feature/vorgaenger";
+  const load = async () => ({ ...card(1), pr: { ...pr(1), head: branch } });
+  assert.deepEqual(await nextTarget(pr(1, 0, true), "main", [], load), { branch: "main" });
+  assert.equal(await nextTarget(pr(2, 1), "main", [1], load), undefined);
+  assert.deepEqual(await nextTarget(pr(2, 1, true), "main", [1], async () => card(1)), { branch: base(1), predecessor: 1 });
+  assert.deepEqual(await nextTarget(pr(2, 0, true), "main", [], load), { branch: "main" });
+  const merged = { ...pr(2, 1, true), base: branch };
+  assert.deepEqual(await nextTarget(merged, "main", [1], load), { branch, predecessor: 1 });
+  assert.equal(await nextTarget(merged, "main", [], load), undefined);
+  assert.equal(await nextTarget(merged, "main", [1, 3], load), undefined);
+  assert.deepEqual(await choose([2], { 1: await load(), 2: { deps: [1], pr: merged } }), { branch, predecessor: 1, sha: sha(1) });
 });
 
-for (const conflict of [false, true]) {
-  test(`Nachzug mit lokalem Remote: ${conflict ? "Konflikt ohne Eingriff" : "Fast-Forward, Zielwechsel und Teilzustand"}`, async () => {
+for (const { conflict, intermediate } of [{ conflict: false }, { conflict: true }, { conflict: false, intermediate: base(9) }, { conflict: false, intermediate: "feature/vorgaenger" }]) {
+  test(`Nachzug mit lokalem Remote: ${intermediate ?? (conflict ? "Konflikt ohne Eingriff" : "Fast-Forward, Zielwechsel und Teilzustand")}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "factory-stack-test-"));
     const remote = join(dir, "remote.git");
     const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -63,9 +70,14 @@ for (const conflict of [false, true]) {
       await put("datei", "Basis"); git("checkout", "-qb", base(1)); await put("a", "Vorgänger");
       const oldBase = git("rev-parse", "HEAD");
       git("checkout", "-qb", base(2)); await put("datei", "Folge"); const head = git("rev-parse", "HEAD");
-      git("checkout", "-q", "main"); git("merge", "--ff-only", base(1));
+      git("checkout", "-q", "main"); const main = git("rev-parse", "HEAD");
+      if (intermediate) git("checkout", "-qb", intermediate);
+      git("merge", "--ff-only", base(1));
       await put(conflict ? "datei" : "neu", "Ziel"); const destination = git("rev-parse", "HEAD");
-      git("push", "-q", remote, "main", base(1), base(2));
+      const target = await nextTarget({ ...pr(1, 0, true), base: intermediate ?? "main" }, "main", intermediate ? [9] : [],
+        async () => ({ ...card(9), pr: { ...pr(9), head: intermediate! }, sha: destination }));
+      assert.deepEqual(target, intermediate ? { branch: intermediate, predecessor: 9 } : { branch: "main" });
+      git("push", "-q", remote, "main", base(1), base(2), ...(intermediate ? [intermediate] : []));
       let current = { ...pr(2, 1), sha: head }; let reject = true; let pushes = 0; let edits = 0;
       let saved: Move | undefined;
       const io = {
@@ -76,11 +88,19 @@ for (const conflict of [false, true]) {
         },
         ref: async (branch: string) => git("--git-dir=" + remote, "rev-parse", `refs/heads/${branch}`),
         save: (move: Move) => { saved = move; },
-        edit: async () => { edits++; if (reject) throw Error("Zieländerung abgelehnt"); current = { ...current, base: "main" }; },
+        edit: async (_pr: number, target: string) => { edits++; if (reject) throw Error("Zieländerung abgelehnt"); current = { ...current, base: target }; },
       };
-      const move = { child: 2, pr: current.number, from: base(1), to: "main", head, oldBase, targetSha: destination, mergeSha: oldBase };
+      const move = { child: 2, pr: current.number, from: base(1), to: target!.branch, head, oldBase, targetSha: destination, mergeSha: oldBase };
+      if (intermediate) reject = false;
       const result = await moveStack(move, io);
-      if (conflict) {
+      if (intermediate) {
+        assert.equal(result, undefined); assert.equal(current.base, intermediate);
+        assert.equal(pushes, 1); assert.equal(edits, 1);
+        git("--git-dir=" + remote, "merge-base", "--is-ancestor", destination, current.sha);
+        assert.equal(await io.ref("main"), main);
+        assert.equal(await io.ref(intermediate), destination);
+        assert.equal(await io.ref(base(1)), oldBase);
+      } else if (conflict) {
         assert.match(result!, /Konflikt/); assert.equal(pushes, 0); assert.equal(edits, 0); assert.equal(saved, undefined);
         assert.equal(await io.ref(base(2)), head);
       } else {
