@@ -2369,6 +2369,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
       })));
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) return { out: "[]" };
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return { out: "[]" };
     return undefined;
   };
   const logs: string[] = [];
@@ -2397,8 +2398,10 @@ test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidate
       { number: 3, status: "done" }, { number: 4, parent: 1 }, { number: 5, status: "review", comments: [] }],
     "c/d": [{ number: 6 }],
   }, [], { maxParallel: 8 });
+  assert.ok(!r.logs.some((l) => l.event === "repo:error"));
   assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["c/d#6"]);
-  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, []);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting,
+    [{ job: "a/b#1", reason: "dependency" }, { job: "a/b#2", reason: "dependency" }]);
 });
 
 test("Vergabe: offene nicht zuordenbare GitHub-Abhängigkeit blockiert, geschlossene nicht", async () => {
