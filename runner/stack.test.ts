@@ -28,10 +28,10 @@ test("ohne Vorgänger und nach Merge in main unveränderte Standardbasis", async
 });
 
 test("offener Vorgänger und zwei vergleichbare Vorgänger, inklusive Basis-SHA", async () => {
-  assert.deepEqual(await choose([1], { 1: card(1) }), { branch: base(1), predecessor: 1, sha: sha(1) });
+  assert.deepEqual(await choose([1], { 1: card(1) }), { branch: base(1), predecessor: 1, sha: sha(1), openPredecessors: [1] });
   assert.match((await choose([1], { 1: { deps: [], sha: sha(1) } })).reason!, /keinen offenen PR/);
   assert.match((await choose([1], { 1: { ...card(1), running: true } })).reason!, /laufenden Job/);
-  assert.deepEqual(await choose([1, 2], { 1: card(1), 2: card(2, [1], 1) }), { branch: base(2), predecessor: 2, sha: sha(2) });
+  assert.deepEqual(await choose([1, 2], { 1: card(1), 2: card(2, [1], 1) }), { branch: base(2), predecessor: 2, sha: sha(2), openPredecessors: [1, 2] });
 });
 
 test("verschiedene Stapel, Tiefe > 3, Zyklen und geschlossene/abgelehnte Vorgänger blockieren", async () => {
@@ -56,7 +56,7 @@ test("Nachzug geht genau eine Ebene und verlangt ein eindeutig zugeordnetes Zwis
   assert.deepEqual(await nextTarget(merged, "main", [1], load), { branch, predecessor: 1 });
   assert.equal(await nextTarget(merged, "main", [], load), undefined);
   assert.equal(await nextTarget(merged, "main", [1, 3], load), undefined);
-  assert.deepEqual(await choose([2], { 1: await load(), 2: { deps: [1], pr: merged } }), { branch, predecessor: 1, sha: sha(1) });
+  assert.deepEqual(await choose([2], { 1: await load(), 2: { deps: [1], pr: merged } }), { branch, predecessor: 1, sha: sha(1), openPredecessors: [1] });
 });
 
 for (const { conflict, intermediate, clean } of [{ clean: true }, {}, { conflict: true }, { intermediate: base(9) }, { intermediate: "feature/vorgaenger" }] as

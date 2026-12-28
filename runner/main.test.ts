@@ -5349,6 +5349,31 @@ for (const scenario of ["laufender Vorgänger", "Vorgänger startet im selben Po
   });
 }
 
+for (const [parent, child, middle] of [[7, 1, undefined], [1, 7, undefined], [7, 1, 4]] as const) {
+  test(`Abnahme-Poll: Vorgänger #${parent} vor Folgekarte #${child}${middle ? " über Zwischenkarte" : ""}`, async (t) => {
+    const dataDir = tmp();
+    t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+    const sha = "a".repeat(40);
+    const issues: FakeIssue[] = [{ number: child, body: depsBody(middle ?? parent) }, { number: parent }, { number: 9 }];
+    if (middle) issues.push({ number: middle, status: "review", body: depsBody(parent) });
+    const r = await tickRepos({ "a/b": issues }, [], { dataDir, maxParallel: 2 }, (cmd) => {
+      if (cmd[1] !== "api") return noOpenPr(cmd);
+      if (cmd[2]?.includes("/pulls?")) {
+        const n = queriedStackNumber(cmd);
+        return stackReply(n === parent ? [stackPull(parent, "main", sha)] :
+          middle && n === middle ? [stackPull(middle, `factory/${parent}`, sha)] : []);
+      }
+      if (cmd[2]?.endsWith(`/git/ref/heads/factory/${child}`)) return { code: 1, out: "HTTP 404" };
+      if (cmd[2]?.includes("/git/ref/heads/")) return { out: sha };
+      if (cmd[2]?.includes("/timeline?")) return stackReply([]);
+    });
+    assert.deepEqual(r.logs.filter((l) => l.event === "job:started").map((l) => l.issue), [parent, 9]);
+    const wait = r.logs.find((l) => l.event === "plan:result").waiting.find((w: { job: string }) => w.job === `a/b#${child}`);
+    assert.equal(wait?.reason, "dependency");
+    assert.match(wait?.detail ?? "", new RegExp(`#${parent}.*startbereit`));
+  });
+}
+
 for (const target of ["main", "factory/1"]) test(`Opus Stapelabschluss: Merge nach ${target}`, async () => {
   const r = await tickRepos({ "a/b": [{ number: 7, status: "review" }] }, [], {}, (cmd) => {
     if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: target }]);

@@ -66,7 +66,9 @@ export async function nextTarget(pr: StackPr, standard: string, deps: number[], 
   return resolve(pr, deps);
 }
 
-export async function selectBase(child: number, deps: number[], standard: string, load: (n: number) => Promise<Card>): Promise<Basis> {
+export type SelectedBasis = Basis & { openPredecessors?: number[] };
+
+export async function selectBase(child: number, deps: number[], standard: string, load: (n: number) => Promise<Card>): Promise<SelectedBasis> {
   type Link = { n: number; branch: string; sha: string };
   const memo = new Map<number, Link[]>();
   const active = new Set([child]);
@@ -124,8 +126,9 @@ export async function selectBase(child: number, deps: number[], standard: string
     return result;
   };
   try {
-    const leaf = (await chain(deps)).at(-1);
-    return leaf ? { branch: leaf.branch, predecessor: leaf.n, sha: leaf.sha } : { branch: standard };
+    const links = await chain(deps);
+    const leaf = links.at(-1);
+    return leaf ? { branch: leaf.branch, predecessor: leaf.n, sha: leaf.sha, openPredecessors: links.map((link) => link.n) } : { branch: standard };
   } catch (e) {
     if (e instanceof StackReadError) throw e;
     return { branch: standard, reason: (e as Error).message, question };

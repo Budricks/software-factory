@@ -19,7 +19,7 @@ import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK,
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
-import { explicitDependencies, factoryBranch, isSha, moveStack, nextTarget, selectBase, StackReadError, type Basis, type Card, type Move } from "./stack.ts";
+import { explicitDependencies, factoryBranch, isSha, moveStack, nextTarget, selectBase, StackReadError, type Basis, type Card, type Move, type SelectedBasis } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
@@ -1814,7 +1814,8 @@ export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Ph
 
 /** Startfähiger Auftrag eines Repos. `start` startet ihn (false: verlorener Lauf wird nicht noch einmal gestartet). */
 type RunningIssue = Pick<Container, "repo" | "issue">;
-type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; detail?: string; start: (running: RunningIssue[]) => Promise<boolean> };
+type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; detail?: string;
+  openPredecessors?: number[]; start: (running: RunningIssue[]) => Promise<boolean> };
 
 type StackLink = { predecessor: number; branch: string; sha: string; deps: number[]; pending?: Move };
 const stackFile = (cfg: Config, repo: string, n: number) => stateFile(cfg, repo, n).replace(/\.json$/, ".stack.json");
@@ -2078,7 +2079,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     };
     if (deps.incomplete) { await block("Abhängigkeiten offen oder nicht vollständig ermittelbar"); continue; }
     const stack = readStack(cfg, repo, issue.number);
-    let basis: Basis | undefined;
+    let basis: SelectedBasis | undefined;
     if (stack || deps.numbers.length) {
       try {
         if (stack) {
@@ -2175,7 +2176,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
     // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
     const nextPhase = phase;
-    candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current, start: async (runningNow) => {
+    candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current,
+      openPredecessors: basis?.openPredecessors, start: async (runningNow) => {
       const stacked = basis?.predecessor ? basis : undefined;
       if (stacked) {
         const fresh = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), async (n) => ({
@@ -2309,8 +2311,17 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     } });
   }
 
+  // Die ganze Startliste ist jetzt bekannt. Ein Vorgänger mit startfähigem Job hat Vorrang,
+  // auch wenn die Folgekarte früher einsortiert wurde oder über ein Zwischenglied auf ihm stapelt.
+  const startable = new Set(candidates.map((c) => c.issue));
+  const ready = candidates.filter((c) => {
+    const predecessor = c.openPredecessors?.find((n) => startable.has(n));
+    if (predecessor === undefined) return true;
+    blocked.push({ ...c, detail: `Vorgänger #${predecessor} ist in diesem Durchlauf startbereit` });
+    return false;
+  });
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
-  return { candidates, blocked };
+  return { candidates: ready, blocked };
 }
 
 /** Läuft für diesen Auftrag gerade ein Job-Container? Fragt Docker direkt, unabhängig von der Liste des Durchlaufs. */
