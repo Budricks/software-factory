@@ -570,6 +570,7 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
   let head = "abc";
   // Inhalt der setup.json im geklonten PR-Head; null = Datei fehlt. Der Fremdinhalt darf nirgends im Protokoll landen.
   let setup: string | null = '{"install": "FREMDER-INHALT", "preview": ""}';
+  let fragment: string | undefined;
   let created = 0;
   const routes: number[][] = [];
   respond = (cmd) => {
@@ -593,6 +594,11 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
       if (setup !== null) {
         mkdirSync(join(src, "app", ".factory"), { recursive: true });
         writeFileSync(join(src, "app", ".factory", "setup.json"), setup);
+      }
+      if (fragment !== undefined) {
+        const dir = join(src, "app", ".factory", "setup.d");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "feature.json"), fragment);
       }
     }
     if (cmd[1] === "run" && cmd.includes("--name")) {
@@ -637,11 +643,19 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
 
   head = "def"; // Neuer SHA prüft erneut; false wirkt wie ""
   setup = '{"preview": false}';
-  await poll();
+  fragment = '{FREMDER-INHALT';
   await poll();
   assert.equal(clones().length, 2);
   assert.equal(runs(), 0);
+  assert.equal(existsSync(cloneDir), false);
+  assert.match(logs.map((l) => JSON.parse(l)).findLast((l) => l.event === "preview:error")?.error ?? "", /setup\.d\/feature\.json/);
+  fragment = '{"checks": {}}';
+  await poll();
+  await poll();
+  assert.equal(clones().length, 3);
+  assert.equal(runs(), 0);
   assert.equal(comments.length, 1);
+  fragment = undefined;
 
   head = "ghi"; // Neuer SHA ohne Schlüssel: Start wie bisher mit npm-Standard
   setup = '{"install": "npm ci"}';

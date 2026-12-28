@@ -35,7 +35,7 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
   `… --test scripts/`, `… --test image/openai/` (Node 22.6+; ab Node 23.6 geht auch `node --test <ordner>`).
   Braucht kein GitHub, kein Docker, keine Zugangsdaten und keine Live-API, nur `git`, `jq`, `bash` und `mkfifo`
   (OpenAI läuft gegen den lokalen Nachbau). Die UID-Trennung prüft zusätzlich `image/zugangstrennung-pruefen.sh` im Image (root).
-- Pflicht-Checks für `factory-verify`: `.factory/setup.json`.
+- Pflicht-Checks für `factory-verify`: `.factory/setup.json` und optional [Fragmente je Feature](pflichtchecks.md).
 
 ### Unterstützte Testumgebung
 

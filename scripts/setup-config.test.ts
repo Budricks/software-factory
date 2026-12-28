@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { bareRepo, ENTRYPOINT, fakeGh, git, IMAGE_BIN } from "../image/openai/testkit.ts";
+
+const base = '{"install":"echo INSTALL","preview":"echo START","checks":{"basis":"echo BASIS"}}';
+const check = (checks: Record<string, string>) => JSON.stringify({ checks });
+
+function fixture(t: TestContext, setup = base) {
+  const work = mkdtempSync(join(tmpdir(), "sf-setup-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const repo = join(work, "repo"), dir = join(repo, ".factory", "setup.d");
+  git(work, "init", "-q", "-b", "main", repo);
+  mkdirSync(join(repo, ".factory"));
+  writeFileSync(join(repo, ".factory", "setup.json"), setup);
+  const add = (name: string, raw: string) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, name), raw);
+  };
+  const verify = () => {
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "Setup", "--allow-empty");
+    return spawnSync(join(IMAGE_BIN, "factory-verify"), [repo], {
+      env: { ...process.env, FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "" }, encoding: "utf8", timeout: 15_000,
+    });
+  };
+  const preview = () => spawnSync(join(IMAGE_BIN, "..", "preview.sh"), [], {
+    env: { ...process.env, PREVIEW_APP_DIR: repo, PREVIEW_STATUS_DIR: work }, encoding: "utf8", timeout: 15_000,
+  });
+  return { work, repo, dir, add, verify, preview };
+}
+
+const cpu = "CPUs: 2 (Quelle: FACTORY_CPUS) · VITEST_MAX_WORKERS=1 (abgeleitet) · Playwright: keine Umgebungsvariable, Repo-Config gilt\n";
+const previewLog = "[preview] Installation: echo INSTALL\nINSTALL\n[preview] Start: echo START\nSTART\n";
+const noChecks = '.factory/setup.json ist ungültig oder enthält keine Checks ("checks": {"name": "befehl"}). Ohne Checks gilt nichts als geprüft.\n';
+
+test("Ohne setup.d: verify-Ausgaben einschließlich beider Nachweise und Vorschau bleiben bytegleich", (t) => {
+  const f = fixture(t);
+  const v = f.verify(), sha = git(f.repo, "rev-parse", "HEAD"), short = sha.slice(0, 7);
+  assert.equal(v.status, 0, v.stderr);
+  assert.equal(v.stderr, "");
+  assert.equal(v.stdout, `${cpu}▶ basis: echo BASIS\n  ✓ bestanden\n\nAlle Checks bestanden auf ${short}.\n`);
+  const md = readFileSync(join(f.work, "verify.md"), "utf8");
+  assert.equal(md, `**Checks auf Commit \`${short}\`**\n\n| Check | Befehl | Ergebnis |\n|---|---|---|\n| basis | \`echo BASIS\` | ✅ |\n\n**Parallelität:** CPUs 2 (Quelle: FACTORY_CPUS), \`VITEST_MAX_WORKERS=1\` (abgeleitet), Playwright: keine Umgebungsvariable, Repo-Config gilt\n`);
+  const json = readFileSync(join(f.work, "verify.json"), "utf8");
+  assert.match(JSON.parse(json).at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  assert.equal(json, JSON.stringify({ sha, ok: true, results: [{ name: "basis", cmd: "echo BASIS", exit: 0, tail: "BASIS" }],
+    at: JSON.parse(json).at, parallelitaet: { cpus: 2, cpuQuelle: "FACTORY_CPUS", vitestMaxWorkers: 1, vitestQuelle: "abgeleitet", playwright: "keine Umgebungsvariable, Repo-Config gilt" } }, null, 2) + "\n");
+  const p = f.preview();
+  assert.deepEqual([p.status, p.stdout, p.stderr], [0, previewLog, ""]);
+  assert.equal(readFileSync(join(f.work, "phase"), "utf8"), "start\n");
+});
+
+test("verify vereinigt Basis und Fragmente in Dateireihenfolge (auch numerische Check-Namen)", (t) => {
+  const f = fixture(t);
+  f.add("z.json", check({ "1": "echo Z" }));
+  f.add("a.json", check({ "9": "echo A", extra: "echo EXTRA" }));
+  f.add("README.txt", "kein Fragment");
+  const v = f.verify();
+  assert.equal(v.status, 0, v.stderr);
+  const { results } = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.deepEqual(results.map(({ name, tail }) => [name, tail]), [["basis", "BASIS"], ["9", "A"], ["extra", "EXTRA"], ["1", "Z"]]);
+  assert.equal(f.preview().stdout, previewLog);
+});
+
+function rejected(f: ReturnType<typeof fixture>, diagnostic: RegExp) {
+  const v = f.verify();
+  assert.equal(v.status, 2, v.stdout + v.stderr);
+  assert.match(v.stderr, diagnostic);
+  assert.equal(v.stdout, "");
+  assert.equal(existsSync(join(f.work, "verify.json")), false);
+  const p = f.preview();
+  assert.notEqual(p.status, 0, p.stdout + p.stderr);
+  assert.match(p.stderr, diagnostic);
+  assert.equal(p.stdout, "");
+}
+
+test("Doppelname zwischen Basis und Fragment nennt Check und beide Dateien", (t) => {
+  const f = fixture(t);
+  f.add("a.json", check({ basis: "false" }));
+  rejected(f, /"basis".*\.factory\/setup\.json.*\.factory\/setup\.d\/a\.json/);
+});
+
+test("Doppelname zwischen zwei Fragmenten nennt Check und beide Dateien", (t) => {
+  const f = fixture(t);
+  f.add("z.json", check({ doppelt: "false" }));
+  f.add("a.json", check({ doppelt: "true" }));
+  rejected(f, /"doppelt".*a\.json.*z\.json/);
+});
+
+for (const [name, raw] of [["ungültiges JSON", "{kaputt"], ["leeres Fragment", " \n"], ["ungültige Form", '{"checks":{"leer":""}}']]) {
+  test(`${name} nennt die Datei und bricht vor Ausführung ab`, (t) => {
+    const f = fixture(t);
+    f.add("kaputt.json", raw);
+    rejected(f, /\.factory\/setup\.d\/kaputt\.json/);
+  });
+}
+
+test("Nicht lesbares Fragment nennt die Datei (kein Folgen von Links)", (t) => {
+  const f = fixture(t);
+  mkdirSync(f.dir, { recursive: true });
+  symlinkSync("fehlt", join(f.dir, "link.json"));
+  rejected(f, /\.factory\/setup\.d\/link\.json/);
+});
+
+for (const key of ["install", "preview"]) {
+  test(`${key} im Fragment ist verboten, auch als null`, (t) => {
+    const f = fixture(t);
+    f.add("verboten.json", JSON.stringify({ checks: {}, [key]: null }));
+    rejected(f, new RegExp(`verboten\\.json.*${key}`));
+  });
+}
+
+test("Leere Gesamtmenge blockiert nur verify, auch bei vorhandenen Fragmenten", (t) => {
+  const f = fixture(t, '{"install":"echo INSTALL","preview":"echo START"}');
+  for (const withFragment of [false, true]) {
+    if (withFragment) f.add("leer.json", check({}));
+    const v = f.verify(), p = f.preview();
+    assert.deepEqual([v.status, v.stdout, v.stderr], [2, "", noChecks]);
+    assert.deepEqual([p.status, p.stdout, p.stderr], [0, previewLog, ""]);
+  }
+});
+
+test("Entrypoint: Installation ohne Checks bleibt bytegleich; ungültiges Fragment stoppt vorher", { skip: process.getuid?.() === 0 }, (t) => {
+  for (const fragment of [undefined, check({}), "{kaputt"]) {
+    const work = mkdtempSync(join(tmpdir(), "sf-setup-install-"));
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    chmodSync(work, 0o700);
+    const files = { ".factory/setup.json": '{"install":"echo INSTALL"}' };
+    if (fragment !== undefined) files[".factory/setup.d/a.json"] = fragment;
+    const gh = fakeGh(work, bareRepo(work, files));
+    const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", timeout: 15_000, env: {
+      PATH: `${gh.bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work,
+      REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", PROVIDER: "openai", FACTORY_STAGE: "prepare",
+    } });
+    if (fragment === "{kaputt") {
+      assert.notEqual(r.status, 0, r.stdout + r.stderr);
+      assert.equal(r.stdout, "[factory] Klone a/b\n");
+      assert.match(r.stderr, /\.factory\/setup\.d\/a\.json/);
+      assert.equal(existsSync(join(work, "setup.log")), false);
+    } else {
+      assert.deepEqual([r.status, r.stdout, r.stderr], [0, "[factory] Klone a/b\n[factory] Setup: echo INSTALL\n", ""]);
+      assert.equal(readFileSync(join(work, "setup.log"), "utf8"), "INSTALL\n");
+    }
+  }
+});

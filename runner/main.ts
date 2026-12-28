@@ -10,6 +10,7 @@ import {
 import { join, resolve } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
+import { mergeSetup } from "../image/setup-config.mjs";
 import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
@@ -1567,7 +1568,14 @@ async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { nu
 
   // 2. Sieht die setup.json genau dieses PR-Heads keine Vorschau vor, startet kein App-Container (vor dem Start, nicht erst
   // durch einen Absturz). Fremder Inhalt: Kein Link-Verzeichnis, keine Links, begrenzt gelesen, nie protokolliert.
-  if (previewDisabledBySetup(readSetupJson(join(src, "app")))) {
+  const app = join(src, "app");
+  let setup: string | null;
+  try { setup = mergeSetup(app) ?? readSetupJson(app); }
+  catch (e) {
+    rmSync(src, { recursive: true, force: true });
+    throw e;
+  }
+  if (previewDisabledBySetup(setup)) {
     rmSync(src, { recursive: true, force: true });
     return "disabled";
   }
