@@ -7,10 +7,11 @@
 
 import { createHash } from "node:crypto";
 
-export type GuardStart = { issueBodyHash: string; defaultBranch: string; defaultSha: string };
+export type GuardStart = { issueBodyHash: string; defaultBranch: string; defaultSha: string; baseBranch?: string; baseSha?: string };
 export type GuardNow = {
   issueBody: string;
   defaultSha: string;
+  baseSha?: string;
   /** null = kein Pull Request für den Branch des Auftrags */
   pr: { mergedAt: string | null; autoMergeRequest: unknown } | null;
 };
@@ -24,6 +25,12 @@ export function checkGuards(start: GuardStart, now: GuardNow): string | null {
   if (now.defaultSha !== start.defaultSha) {
     problems.push(`Auf den Standardzweig \`${start.defaultBranch}\` wurde während des Laufs gepusht ` +
       `(\`${start.defaultSha.slice(0, 7)}\` → \`${(now.defaultSha || "unbekannt").slice(0, 7)}\`).`);
+  }
+  // GitHubs PR-Metadaten (mergedBy, mergedAt usw.) belegen beim geteilten Login keinen menschlichen Merge.
+  // Ohne vertrauenswürdigen Nachweis bleibt das Standardzweig-Tor auch im Stapel unverändert aktiv.
+  if (start.baseBranch && now.baseSha !== start.baseSha) {
+    problems.push(`Der Basiszweig \`${start.baseBranch}\` hat sich während des Laufs geändert ` +
+      `(\`${start.baseSha?.slice(0, 7)}\` → \`${(now.baseSha || "unbekannt").slice(0, 7)}\`).`);
   }
   if (now.pr?.mergedAt) problems.push("Der Pull Request wurde gemergt.");
   if (now.pr?.autoMergeRequest) problems.push("Für den Pull Request wurde Auto-Merge eingeschaltet.");

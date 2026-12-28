@@ -2362,7 +2362,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
       const repo = `${ghField(cmd, "owner")}/${ghField(cmd, "repo")}`;
       return issuePage((issues[repo] ?? []).map((i) => ({
         ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
-        url: issueUrl(repo, i.number),
+        url: issueUrl(repo, i.number), body: i.body ?? "B",
         labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
       })));
     }
@@ -2399,10 +2399,29 @@ test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidate
   assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, []);
 });
 
-test("Vergabe: offene GitHub-Abhängigkeit blockiert, geschlossene nicht", async () => {
+test("Vergabe: offene nicht zuordenbare GitHub-Abhängigkeit blockiert, geschlossene nicht", async () => {
   const r = await tickRepos({ "a/b": [{ number: 7, blockers: ["OPEN"] }, { number: 8, blockers: ["CLOSED"] }] }, [], { maxParallel: 2 });
   assert.deepEqual(r.attempted, ["a/b#8"]);
-  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "dependency" }]);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "dependency", detail: "Abhängigkeiten offen oder nicht vollständig ermittelbar" }]);
+});
+
+test("Stapel: Folgekarte startet neben offenem Vorgänger und protokolliert Basis und SHA", async () => {
+  const sha = "a".repeat(40);
+  const r = await tickRepos({ "a/b": [{ number: 1, status: "working" }, { number: 7, body: "## Abhängigkeit\n#1" }] },
+    [{ repo: "a/b", issue: 1 }], { maxParallel: 2 }, (cmd) => {
+      if (cmd[1] === "api" && cmd[2]?.includes("/pulls?")) return { out: "[]" };
+      if (cmd[1] === "api" && cmd[2]?.endsWith("/git/ref/heads/factory/7")) return { out: "HTTP 404", code: 1 };
+      if (cmd[1] === "api" && cmd[2]?.includes("/git/ref/heads/")) return { out: sha };
+    });
+  assert.deepEqual(r.attempted, ["a/b#7"]);
+  const job = r.logs.find((l) => l.event === "job:started" && l.issue === 7);
+  assert.equal(job.baseBranch, "factory/1");
+  assert.equal(job.baseSha, sha);
+  const docker = calls.find(({ cmd }) => cmd[0] === "docker" && cmd[1] === "run")!.cmd;
+  assert.ok(docker.includes("FACTORY_BASE_BRANCH=factory/1"));
+  assert.ok(docker.includes(`FACTORY_BASE_SHA=${sha}`));
+  const prompt = readFileSync(join(r.config.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  assert.match(prompt, /PR-Ziel ist die Stapelbasis; im PR-Text muss `Stapel-Vorgänger: #1`/);
 });
 
 test("Vergabe: Reihum-Reihenfolge übersteht einen Neustart (letzter Start je Repo liegt im Datenordner)", async () => {

@@ -102,9 +102,13 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   # (image/openai/). Auftrag = prompt.md + Phasenanweisung; Instruktionen = Playbook + OpenAI-Zusatz.
   # Bau im Workflow pocock: ein Lauf mit ausdrücklicher Schrittfolge (statt mehrerer Claude-Aufrufe).
   export PHASE="${PHASE:-build}"
+  if [ -f "$WORK_DIR/stack-prep-question" ]; then "${DROP[@]}" rm -- "$WORK_DIR/stack-prep-question"; exit 0; fi
   FACTORY_DEFAULT_BRANCH=$(head -n 1 "$WORK_DIR/default-branch" 2>/dev/null | tr -cd 'a-zA-Z0-9._/-')
   [ -n "$FACTORY_DEFAULT_BRANCH" ] || { append_err openai.err "Standard-Branch des Repos unbekannt. Der Lauf wird abgebrochen."; exit 1; }
   export FACTORY_DEFAULT_BRANCH
+  export FACTORY_BASE_BRANCH="${FACTORY_BASE_BRANCH:-$FACTORY_DEFAULT_BRANCH}"
+  FACTORY_BASE_SHA=$(sed -n '2p' "$WORK_DIR/run-basis")
+  export FACTORY_BASE_SHA
   OPENAI_DIR="$(dirname "$0")/openai"
   case "$PHASE" in
     check) STEP_FILE=check.md ;;
@@ -124,7 +128,8 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
     --tool-wrapper "$WRAPPER" "${FILE_USER[@]}" "${EXTRA[@]}" "${LIMIT_ARGS[@]}" \
     --pass-env GH_TOKEN --pass-env REPO --pass-env ISSUE --pass-env BRANCH --pass-env MODEL --pass-env WORKFLOW \
     --pass-env PHASE --pass-env MODE --pass-env PROVIDER --pass-env FACTORY_WORK --pass-env NODE_PATH \
-    --pass-env PLAYWRIGHT_BROWSERS_PATH --pass-env FACTORY_DEFAULT_BRANCH --key-stdin \
+    --pass-env PLAYWRIGHT_BROWSERS_PATH --pass-env FACTORY_DEFAULT_BRANCH --pass-env FACTORY_BASE_BRANCH \
+    --pass-env FACTORY_BASE_SHA --pass-env FACTORY_STACK_PREDECESSOR --key-stdin \
     2> >("${DROP[@]}" tee -a "$WORK_DIR/openai.err" >&2)
   CODE=${PIPESTATUS[1]}
   set -e
@@ -151,6 +156,7 @@ git config --global user.email "${GH_ID}+${GH_LOGIN}@users.noreply.github.com"
 git config --global init.defaultBranch main
 
 cd "$WORK_DIR"
+rm -f -- stack-prep-question
 if [ ! -d repo/.git ]; then
   log "Klone $REPO"
   gh repo clone "$REPO" repo -- --quiet
@@ -158,13 +164,27 @@ fi
 cd repo
 git fetch --quiet origin
 DEFAULT_BRANCH=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
-if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+BASE_BRANCH="${FACTORY_BASE_BRANCH:-$DEFAULT_BRANCH}"
+BASE_SHA=$(git rev-parse --verify "refs/remotes/origin/$BASE_BRANCH^{commit}")
+if [ -n "${FACTORY_BASE_SHA:-}" ] && [ "$BASE_SHA" != "$FACTORY_BASE_SHA" ]; then
+  log "Basiszweig $BASE_BRANCH hat sich vor dem Checkout geändert ($FACTORY_BASE_SHA → $BASE_SHA)."
+  exit 1
+fi
+log "Basiszweig: $BASE_BRANCH · Basis-SHA: $BASE_SHA"
+printf '%s\n%s\n' "$BASE_BRANCH" "$BASE_SHA" > "$WORK_DIR/run-basis"
+if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" >/dev/null 2>&1; then
   git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
   # Die Abnahme startet immer mit genau dem gepushten Stand, ohne Reste früherer Läufe
   if [ "$PHASE" = "accept" ]; then git reset --quiet --hard "origin/$BRANCH" && git clean -ffdxq; fi
+  if [ "$PHASE" != "check" ] && [ -n "${FACTORY_STACK_PREDECESSOR:-}" ] && ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+    factory-report question "Stapelbasis fehlt im Folge-Zweig" --question "Der gepushte Folge-Zweig enthält $BASE_BRANCH ($BASE_SHA) nicht. A (empfohlen): Aktuelle Basis konfliktfrei in den Folge-Zweig übernehmen, dann antworten. B: Karte stehen lassen und Stapel manuell klären."
+    [ "$PROVIDER" != openai ] || : > "$WORK_DIR/stack-prep-question"
+    exit 0
+  fi
 else
-  git checkout --quiet -B "$BRANCH" "origin/$DEFAULT_BRANCH"
+  git checkout --quiet -B "$BRANCH" "$BASE_SHA"
 fi
+export FACTORY_BASE_BRANCH="$BASE_BRANCH" FACTORY_BASE_SHA="$BASE_SHA"
 
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
 if [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
@@ -177,7 +197,10 @@ fi
 
 export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
 # OpenAI-Vorbereitung (als pwuser) endet hier; den Arbeiter startet Stufe 2 oben (sie braucht den Standard-Branch)
-if [ "$PROVIDER" = openai ]; then printf '%s\n' "$DEFAULT_BRANCH" > "$WORK_DIR/default-branch"; exit 0; fi
+if [ "$PROVIDER" = openai ]; then
+  printf '%s\n' "$DEFAULT_BRANCH" > "$WORK_DIR/default-branch"
+  exit 0
+fi
 MODE="${MODE:-new}"
 
 # Playbook: eigenes pro Workflow, sonst das allgemeine

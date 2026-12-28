@@ -8,7 +8,7 @@ Erfinde keine Befehle, die es nicht gibt.
 Deine Werkzeuge:
 - `list_files`, `read_file`, `write_file`, `edit_file`: Dateien im Repo (Pfade relativ zum Repo-Ordner, nichts außerhalb).
 - `run_command`: ein Shell-Befehl (`bash -c`) im Repo-Ordner, z. B. `git`, `gh`, Tests, `factory-report`, `factory-verify`.
-  Die Umgebungsvariablen `REPO`, `ISSUE`, `BRANCH`, `PHASE`, `MODE` und `FACTORY_DEFAULT_BRANCH` sind gesetzt.
+  Die Umgebungsvariablen `REPO`, `ISSUE`, `BRANCH`, `PHASE`, `MODE`, `FACTORY_DEFAULT_BRANCH`, `FACTORY_BASE_BRANCH` und `FACTORY_BASE_SHA` sind gesetzt. Bei Stapelläufen ist zusätzlich `FACTORY_STACK_PREDECESSOR` gesetzt.
   Befehle laufen nicht interaktiv: nie auf Eingaben warten, lange laufende Server im Hintergrund starten und wieder stoppen.
 
 Die Regeln des Playbooks gelten unverändert. Die Factory prüft sie zusätzlich technisch: Der Bau sieht `/scenarios` nicht, die Abnahme nur lesend;

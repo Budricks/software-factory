@@ -19,6 +19,9 @@ import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK,
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
+import { explicitDependencies, factoryBranch, isSha, moveStack, nextTarget, selectBase, type Basis, type Card, type Move } from "./stack.ts";
+import { prepareStackPush } from "./stack-git.ts";
+import { predecessorLine, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
 import { isPositiveNumber, keepProtocol, protocolRetention, redactPatterns, secretAssignment } from "./protocol.ts";
 import {
@@ -100,7 +103,8 @@ export type ArchiveMode = "off" | "dry-run" | "on";
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
 type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
-  blockedBy?: { nodes: { state: string }[]; totalCount: number };
+  blockedBy?: { nodes: { state: string; number?: number; repository?: { nameWithOwner: string } }[]; totalCount: number };
+  state?: string;
   parent?: { number: number } | null; author?: { login: string } | null;
 };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string };
@@ -211,8 +215,9 @@ export function cpuLimit(cfg: Config, hostCpus: number | null = HOST_CPUS): { cp
   return { cpus: v, warning: null };
 }
 
-async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
+async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number; cwd?: string } = {}): Promise<string> {
   const proc = Bun.spawn(cmd, {
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
     stdin: opts.input !== undefined ? new Blob([opts.input]) : "ignore",
     stdout: "pipe", stderr: "pipe",
     env: { ...process.env, ...opts.env },
@@ -381,7 +386,7 @@ const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: Strin
         number title body url author { login } parent { number }
         labels(first: 100) { nodes { name } }
         comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt } }
-        blockedBy(first: 50) { totalCount nodes { state } }
+        blockedBy(first: 50) { totalCount nodes { number state repository { nameWithOwner } } }
       }
     }
   }
@@ -932,19 +937,20 @@ const imageFor = (cfg: Config, repo: string) => projectImage(cfg, repo, { gh: (a
  * Zugang/Container-Umgebung (containerEnv wirft z. B. bei fehlender Schlüsseldatei) und bei OpenAI die Ausgangswerte
  * der Prüftore (Hash des Issue-Texts, SHA des Standardzweigs). Fehler → Meldung, kein Start.
  */
-export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection, entry?: AccessEntry): Promise<{ error: string } | { guard?: GuardStart }> {
+export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection, entry?: AccessEntry, basis?: Basis): Promise<{ error: string } | { guard?: GuardStart }> {
   try { getProvider(sel.provider).containerEnv(cfg, sel, process.env, entry); } catch (e) { return { error: (e as Error).message }; }
-  if (sel.provider !== "openai") return {};
+  if (sel.provider !== "openai" && !basis) return {};
   let defaultBranch = "", defaultSha = "";
   try {
     defaultBranch = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
     if (defaultBranch) defaultSha = (await gh(["api", `repos/${repo}/git/ref/heads/${defaultBranch}`, "--jq", ".object.sha"])).trim();
   } catch {}
   if (!defaultBranch || !defaultSha) return { error: "Der Standardzweig des Repos ist nicht ermittelbar; ohne ihn sind die Prüftore des OpenAI-Laufs nicht möglich." };
-  return { guard: { issueBodyHash: hashText(issue.body ?? ""), defaultBranch, defaultSha } };
+  return { guard: { issueBodyHash: hashText(issue.body ?? ""), defaultBranch, defaultSha,
+    ...(basis ? { baseBranch: basis.branch, baseSha: basis.sha } : {}) } };
 }
 
-/** Startwerte der Prüftore festhalten (nur OpenAI); ohne Werte eine alte Datei entfernen. */
+/** Startwerte der Prüftore festhalten (OpenAI und Stapelläufe); ohne Werte eine alte Datei entfernen. */
 export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardStart) {
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
   if (guard) writeFileSync(guardFile(cfg, repo, n), JSON.stringify(guard));
@@ -952,15 +958,17 @@ export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardS
 }
 
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
-  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry) {
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md", ...(entry ? ["claude.jsonl", "claude.err", "openai-result.json", "openai.err"] : [])]) {
+  for (const f of ["status.json", "verify.json", "verify.md", "run-basis", ...(entry ? ["claude.jsonl", "claude.err", "openai-result.json", "openai.err"] : [])]) {
     rmSync(join(dir, f), { force: true });
   }
-  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra));
+  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra,
+    basis?.predecessor ? `Stapelbasis: \`${basis.branch}\` (\`${basis.sha}\`). PR-Ziel ist die Stapelbasis; im PR-Text muss \`${predecessorLine(basis.predecessor)}\` auf eigener Zeile stehen.` : undefined,
+  ].filter(Boolean).join("\n- ") || undefined));
 
   // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
   const scen = scenarioDir(cfg, repo, issue.number);
@@ -970,7 +978,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
-  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo) }, sel, process.env, entry);
+  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis }, sel, process.env, entry);
   try { await docker(args, { ...processEnv, GH_TOKEN: ghToken }); }
   catch (e) {
     if (entry) throw new Error(`Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
@@ -978,7 +986,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   }
   // Merkmal einer laufenden Abnahme: `accepting` ist auch der normale Startzustand, verloren ist nur eine gestartete Abnahme
   if (phase === "accept") setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), acceptRunning: true });
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
+  log("job:started", { repo, issue: issue.number, phase, mode, container: name, ...(basis ? { baseBranch: basis.branch, baseSha: basis.sha } : {}), ...(sel.provider === "claude" ? {} : { provider: sel.provider, model: sel.model }) });
 
   // Status und Übernahme-Kommentar erst, wenn der Container wirklich läuft: Ein fehlgeschlagener Start lässt Label,
   // Spalte und Wartebeginn unverändert, und der nächste Durchlauf hält den Auftrag nicht für einen verlorenen Lauf.
@@ -1008,7 +1016,7 @@ export function jobDeadline(start: Date, minutes: number): string {
  */
 export function dockerRunArgs(
   cfg: Config,
-  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string; startedAt?: Date },
+  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string; startedAt?: Date; basis?: Basis },
   sel: ProviderSelection = DEFAULT_SELECTION,
   env: Env = process.env,
   entry?: AccessEntry,
@@ -1036,6 +1044,7 @@ export function dockerRunArgs(
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
       "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv, ...costEnv, ...deadlineEnv,
+      ...(job.basis ? ["-e", `FACTORY_BASE_BRANCH=${job.basis.branch}`, "-e", `FACTORY_BASE_SHA=${job.basis.sha}`, "-e", `FACTORY_STACK_PREDECESSOR=${job.basis.predecessor}`] : []),
       "-e", "GH_TOKEN", ...p.env.flatMap((e) => ["-e", e]), // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
       "-v", `${dir}:/work`, ...scenarioMount,
       job.image,
@@ -1130,18 +1139,20 @@ export async function checkDraft(
 }
 
 /** Vergleicht die beim Start festgehaltenen Prüftor-Werte mit dem Stand nach dem Lauf. Fehlende Startwerte = Verstoß. */
-async function checkGuardsAfterRun(cfg: Config, c: Container): Promise<string | null> {
+async function checkGuardsAfterRun(cfg: Config, c: Container, stackOnly = false): Promise<string | null> {
   const file = guardFile(cfg, c.repo, c.issue);
   let start: GuardStart | null = null;
   try { start = JSON.parse(readFileSync(file, "utf8")); } catch {}
   rmSync(file, { force: true });
+  if (stackOnly && !start?.baseBranch) return null;
   if (!start) return "Prüftor nicht auswertbar (OpenAI-Lauf): Die beim Start festgehaltenen Werte fehlen. Bitte Issue, Standardzweig und Pull Request prüfen.";
   try {
     const issueBody = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "body"])).body ?? "";
     const defaultSha = (await gh(["api", `repos/${c.repo}/git/ref/heads/${start.defaultBranch}`, "--jq", ".object.sha"])).trim();
     let pr: { mergedAt: string | null; autoMergeRequest: unknown } | null = null;
     try { pr = JSON.parse(await gh(["pr", "view", `factory/${c.issue}`, "-R", c.repo, "--json", "mergedAt,autoMergeRequest"])); } catch {} // kein PR
-    return checkGuards(start, { issueBody, defaultSha, pr });
+    const baseSha = start.baseBranch ? await stackRef(gh, c.repo, start.baseBranch) : undefined;
+    return checkGuards(start, { issueBody, defaultSha, pr, baseSha });
   } catch (e) {
     return `Prüftor nicht auswertbar (OpenAI-Lauf): ${String((e as Error)?.message ?? e).slice(0, 200)}. Bitte Issue, Standardzweig und Pull Request prüfen.`;
   }
@@ -1214,6 +1225,8 @@ async function branchState(repo: string, issue: number): Promise<BranchState> {
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
+  const [baseBranch, baseSha] = readJobFile(join(dir, "run-basis"), 512)?.trim().split("\n") ?? [];
+  const runBasis = /^[a-zA-Z0-9._/-]+$/.test(baseBranch ?? "") && isSha(baseSha) ? { baseBranch, baseSha } : {};
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   const provider = getProvider(c.provider);
   const cascade = accessCascade(cfg);
@@ -1230,8 +1243,20 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
-  // Prüftore des OpenAI-Laufs (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
-  const violation = c.provider === "openai" ? await checkGuardsAfterRun(cfg, c) : null;
+  // Prüftore von OpenAI und Stapelläufen (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
+  const violation = await checkGuardsAfterRun(cfg, c, c.provider !== "openai");
+  if (!problem && !violation && (c.phase === "build" && status.status === "accepting" || c.phase === "accept" && status.status === "review")) {
+    const link = readStack(cfg, c.repo, c.issue);
+    if (link) {
+      try {
+        const pull = await stackPr(gh, c.repo, c.issue);
+        if (pull?.state !== "open" || pull.base !== link.branch ||
+            !pull.body.split(/\r?\n/).some((l) => l.trim() === predecessorLine(link.predecessor))) {
+          problem = `Stapel-PR muss offen sein und auf ${link.branch} zielen. Im PR-Text fehlt ggf. die Zeile ${predecessorLine(link.predecessor)}.`;
+        }
+      } catch { problem = "Stapel-PR ist nicht eindeutig prüfbar."; }
+    }
+  }
   if (violation) problem = violation;
   const ended = !problem;
   const exhaustion = !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
@@ -1285,7 +1310,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     maxRounds: result.maxRounds ?? null,
   };
   log("job:finished", {
-    repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
+    repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem, ...runBasis,
     cliDurationMinutes: minutes(result.durationMs),
     wallMinutes: wallSeconds === null ? null : Math.round(wallSeconds / 60),
     turns: result.turns, cliComplete, costUsd: result.costUsd, ...wallSplit,
@@ -1301,7 +1326,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(join(runsDir, `${runBase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
-      status: metricStatus, problem, reported: status,
+      status: metricStatus, problem, reported: status, ...runBasis,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail,
       cliDurationMs: result.durationMs, wallSeconds, cliComplete, ...usageReport,
@@ -1781,7 +1806,132 @@ export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Ph
 }
 
 /** Startfähiger Auftrag eines Repos. `start` startet ihn (false: verlorener Lauf wird nicht noch einmal gestartet). */
-type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; start: () => Promise<boolean> };
+type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; detail?: string; start: () => Promise<boolean> };
+
+type StackLink = { predecessor: number; branch: string; sha: string; deps: number[]; pending?: Move };
+const stackFile = (cfg: Config, repo: string, n: number) => stateFile(cfg, repo, n).replace(/\.json$/, ".stack.json");
+function readStack(cfg: Config, repo: string, n: number): StackLink | undefined {
+  try { return JSON.parse(readFileSync(stackFile(cfg, repo, n), "utf8")); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+}
+function writeStack(cfg: Config, repo: string, n: number, link?: StackLink) {
+  const file = stackFile(cfg, repo, n);
+  if (!link) { rmSync(file, { force: true }); return; }
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  writeFileSync(`${file}.tmp`, JSON.stringify(link));
+  renameSync(`${file}.tmp`, file);
+}
+
+function issueDeps(issue: Pick<Issue, "body" | "blockedBy">, repo: string): { numbers: number[]; incomplete: boolean } {
+  const native = issue.blockedBy;
+  const local = (d: NonNullable<Issue["blockedBy"]>["nodes"][number]) =>
+    Number.isSafeInteger(d.number) && d.repository?.nameWithOwner.toLowerCase() === repo.toLowerCase();
+  const fallback = native?.nodes.filter(local).map((d) => d.number!) ?? [];
+  const explicit = explicitDependencies(issue.body ?? "", repo);
+  return { numbers: (explicit ?? [...new Set(fallback)]).sort((a, b) => a - b),
+    incomplete: !explicit && !!native && (native.totalCount !== native.nodes.length || native.nodes.some((d) => !local(d) && d.state !== "CLOSED")) };
+}
+
+function stackIo(repo: string, issues: Issue[]) {
+  const [owner, name] = repo.split("/");
+  let standard: Promise<string> | undefined;
+  const defaultBranch = () => standard ??= gh(["api", `repos/${repo}`, "--jq", ".default_branch"]).then((v) => {
+    const branch = v.trim();
+    if (!branch) throw Error("Standardzweig nicht ermittelbar");
+    return branch;
+  });
+  const ref = (branch: string) => stackRef(gh, repo, branch);
+  const pr = (n: number) => stackPr(gh, repo, n);
+  const load = async (n: number): Promise<Card> => {
+    let issue = issues.find((i) => i.number === n);
+    if (!issue) {
+      const response = JSON.parse(await gh(["api", "graphql", "-f", `query=query FactoryStackIssue($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) { issue(number: $number) { number state body labels(first:100) { nodes { name } }
+          blockedBy(first:50) { totalCount nodes { number state repository { nameWithOwner } } } } }
+      }`, "-f", `owner=${owner}`, "-f", `repo=${name}`, "-F", `number=${n}`]));
+      const found = response.data?.repository?.issue;
+      if (response.errors?.length || !found || found.number !== n || !Array.isArray(found.labels?.nodes)) throw Error("Vorgänger-Issue nicht eindeutig");
+      issue = { ...found, labels: found.labels.nodes } as Issue;
+    }
+    const pull = await pr(n);
+    const stopped = issue.state === "CLOSED" || stageOf(issue) === "rejected";
+    const deps = issueDeps(issue, repo);
+    if (deps.incomplete && !stopped && pull?.state !== "merged" && pull?.state !== "closed") throw Error("Vorgänger-Abhängigkeiten nicht vollständig");
+    return { deps: deps.numbers, pr: pull, stopped, sha: stopped || pull?.state === "merged" ? undefined : await ref(pull?.head ?? factoryBranch(n)) };
+  };
+  return { defaultBranch, ref, pr, load };
+}
+
+const lastStackQuestion = (issue: Issue) => issue.comments.findLastIndex((c) => isFactoryComment(c) && c.body.startsWith(`${MARK}stack-question -->`));
+function stackConfirmed(cfg: Config, issue: Issue, move?: Move): boolean {
+  const at = lastStackQuestion(issue);
+  if (move?.journal && (at < 0 || !issue.comments[at].body.includes(`Nachzug-ID: ${move.journal}.`))) return false;
+  return at >= 0 && issue.comments.slice(at + 1).some((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)) && hasCommandLine(c.body, STACK_CONTINUE));
+}
+
+async function stackQuestion(cfg: Config, repo: string, issue: Issue, reason: string) {
+  const message = `### ❓ Rückfrage zum Stapel\n\n${redact(reason)}\n\n` +
+    `**A (empfohlen):** Thomas oder der Leitstand prüft die Stände, löst ggf. den Konflikt ohne Force-Push und bestätigt die Fortsetzung mit der eigenen Zeile \`${STACK_CONTINUE}\`. ` +
+    `Ein begonnener Nachzug pusht nicht erneut und ändert das Ziel nur bei eindeutig zugeordnetem, offenem PR.\n\n` +
+    `**B:** Karte stehen lassen und den Stapel manuell klären.`;
+  const previous = issue.comments[lastStackQuestion(issue)];
+  if (previous?.body === `${MARK}stack-question -->\n${message}` && !stackConfirmed(cfg, issue)) return;
+  await comment(repo, issue.number, "stack-question", message);
+}
+
+/** Nur registrierte direkte Folgekarten ohne aktiven Job; bei Problemen weder Phase noch fremde Zweige ändern. */
+async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: StackLink, numbers: number[], io: ReturnType<typeof stackIo>): Promise<{ reason?: string; moved?: boolean; waiting?: boolean }> {
+  if (numbers.join(",") !== link.deps.join(",")) return { reason: "Die Abhängigkeit hat sich seit dem Start des Stapels geändert." };
+  const parent = await io.load(link.predecessor);
+  if (parent.pr?.state !== "merged") {
+    if (parent.stopped || parent.pr?.state === "closed") return { reason: `Vorgänger #${link.predecessor} ist geschlossen oder abgelehnt ohne Merge.` };
+    if (link.pending) return { reason: `Der Merge von Vorgänger #${link.predecessor} ist nicht mehr eindeutig.` };
+    return {};
+  }
+  const target = nextTarget(parent.pr, await io.defaultBranch());
+  if (!target || !parent.pr.mergeSha || parent.pr.head !== link.branch || target.branch === link.branch || target.predecessor === issue.number) {
+    return { reason: `Merge und Ziel von Vorgänger #${link.predecessor} sind nicht eindeutig.` };
+  }
+  if (target.predecessor) {
+    const intermediate = await io.load(target.predecessor);
+    if ((intermediate.stopped || intermediate.pr?.state === "closed") && intermediate.pr?.state !== "merged") {
+      return { reason: `Zwischenziel #${target.predecessor} ist ohne Merge geschlossen oder abgelehnt.` };
+    }
+    if (!intermediate.pr && !intermediate.sha) return { reason: `Zwischenziel #${target.predecessor} nicht eindeutig.` };
+  }
+  const n = issue.number;
+  const head = await io.ref(factoryBranch(n));
+  const pull = await io.pr(n);
+  if (!link.pending && !head && !pull) {
+    // Noch nichts gepusht; die nächste Ausführung darf ihre Basis ohne Remote-Änderung neu wählen.
+    writeStack(cfg, repo, n);
+    return { moved: true };
+  }
+  const targetSha = await io.ref(target.branch);
+  if (!head || !pull || !targetSha) return { reason: `Nachzug auf ${target.branch} nicht eindeutig: Folge-Zweig ${head ?? "fehlt"}, PR ${pull ? `#${pull.number}` : "fehlt"}, Ziel-SHA ${targetSha ?? "fehlt"}.` };
+  const move: Move = link.pending ?? { child: n, pr: pull.number, from: link.branch, to: target.branch, head,
+    oldBase: link.sha, targetSha, mergeSha: parent.pr.mergeSha, predecessor: target.predecessor };
+  if (move.to !== target.branch || move.mergeSha !== parent.pr.mergeSha) return { reason: `PR #${move.pr}: Merge-Ziel des Nachzugs hat sich geändert.` };
+  if (move.journal && lastStackQuestion(issue) >= 0 && !stackConfirmed(cfg, issue, move) &&
+      issue.comments[lastStackQuestion(issue)].body.includes(`Nachzug-ID: ${move.journal}.`)) {
+    return { reason: "Nachzug wartet auf bestätigte Fortsetzung", waiting: true };
+  }
+  const confirmed = stackConfirmed(cfg, issue, move);
+  if (move.pushedSha && !confirmed) return { reason: `PR #${move.pr}: Nachzug wartet auf bestätigte Fortsetzung (Zweig-SHA ${head}, Ziel ${move.from} → ${move.to}). Nachzug-ID: ${move.journal}.` };
+  const reason = await moveStack(move, {
+    read: () => io.pr(n), ref: async (branch) => (await io.ref(branch)) ?? "",
+    save: (pending) => writeStack(cfg, repo, n, { ...link, pending }),
+    prepare: (plan) => prepareStackPush(`https://github.com/${repo}.git`, plan, (args, cwd) => run([
+      "git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", ...args,
+    ], { cwd, env: { GIT_TERMINAL_PROMPT: "0" }, timeoutMs: 60_000 })),
+    edit: async (pr, base) => { await gh(["api", "--method", "PATCH", `repos/${repo}/pulls/${pr}`, "-f", `base=${base}`]); },
+  }, confirmed);
+  if (reason) return { reason: `${reason} Beobachteter Zweig-SHA: ${(await io.ref(factoryBranch(n)).catch(() => undefined)) ?? "unbekannt"}.` };
+  await setStage(repo, issue, "approved"); // Prüf- und Abnahmekette für den neuen Stand erneut ausführen.
+  writeStack(cfg, repo, n, move.predecessor ? { predecessor: move.predecessor, branch: move.to, sha: move.targetSha, deps: numbers } : undefined);
+  log("stack:moved", { repo, issue: n, pr: move.pr, baseBranch: move.to, baseSha: move.targetSha });
+  return { moved: true };
+}
 
 /** Pflege eines Repos (Stoppen, Labels, Fertig, Board, Vorschau) und Einsammeln der startfähigen Aufträge. Startet selbst nichts. */
 async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; blocked: StartCandidate[] }> {
@@ -1791,6 +1941,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const openNumbers = new Set(listed.map((i) => i.number));
   // Sub-Issues sind keine Kandidaten. Ihr Ausschluss ist aber kein Grund, einen Altjob zu stoppen.
   const issues = listed.filter((i) => !i.parent).sort((a, b) => a.number - b.number);
+  const io = stackIo(repo, listed);
 
   // Ein fehlender Listeneintrag allein rechtfertigt keinen Stopp (z. B. bei Änderungen während der Paginierung).
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
@@ -1811,12 +1962,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
+    if (readStack(cfg, repo, issue.number)?.pending) continue;
     if (await findPr(repo, issue.number, "merged")) {
       await setStage(repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
+      writeStack(cfg, repo, issue.number);
       rmSync(selectionFile(cfg, repo, issue.number), { force: true });
       rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
       rmSync(previewStateFile(cfg, repo, issue.number), { force: true });
@@ -1837,10 +1990,32 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     const current = stageOf(issue)!;
     if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
 
-    const deps = issue.blockedBy;
-    if (deps && (deps.totalCount > deps.nodes.length || deps.nodes.some((d) => d.state !== "CLOSED"))) {
-      blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
-      continue;
+    const deps = issueDeps(issue, repo);
+    const block = async (detail: string, question = false) => {
+      blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, detail, start: async () => false });
+      if (question) await stackQuestion(cfg, repo, issue, detail);
+    };
+    if (deps.incomplete) { await block("Abhängigkeiten offen oder nicht vollständig ermittelbar"); continue; }
+    const stack = readStack(cfg, repo, issue.number);
+    let basis: Basis | undefined;
+    if (stack || deps.numbers.length) {
+      try {
+        if (stack) {
+          const last = lastStackQuestion(issue);
+          if (last >= 0 && !stack.pending && !stackConfirmed(cfg, issue)) {
+            await block("Stapel wartet auf Antwort zur Rückfrage");
+            continue;
+          }
+          const result = await reconcileStack(cfg, repo, issue, stack, deps.numbers, io);
+          if (result.reason) { await block(result.reason, !result.waiting); continue; }
+          if (result.moved) continue; // Höchstens eine Ebene pro Durchlauf.
+        }
+        basis = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), io.load);
+        if (basis.reason) { await block(basis.reason, basis.question); continue; }
+        if (stack && (basis.branch !== stack.branch || basis.predecessor !== stack.predecessor)) {
+          await block("Ermittelte Basis passt nicht zur registrierten Stapelbasis", true); continue;
+        }
+      } catch (e) { await block(`Stapel nicht eindeutig: ${redact(String(e))}`, true); continue; }
     }
 
     // Was als Nächstes zu tun ist
@@ -1912,6 +2087,20 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
     const nextPhase = phase;
     candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current, start: async () => {
+      const stacked = basis?.predecessor ? basis : undefined;
+      if (stacked) {
+        const fresh = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), io.load);
+        if (fresh.branch !== stacked.branch || fresh.predecessor !== stacked.predecessor || fresh.sha !== stacked.sha || fresh.reason) return false;
+        if (nextPhase !== "check") {
+          const head = await io.ref(factoryBranch(issue.number));
+          const pull = await io.pr(issue.number);
+          if ((!stack && (head || pull)) || (pull && (pull.state !== "open" || pull.base !== stacked.branch || pull.sha !== head)) ||
+              (nextPhase === "accept" && !pull)) {
+            await stackQuestion(cfg, repo, issue, "Vorhandener Folge-Zweig oder PR passt nicht eindeutig zur Stapelbasis; keine automatische Änderung.");
+            return false;
+          }
+        }
+      }
       const original = getSelection(cfg, repo, issue.number);
       const useOriginal = !progress.active && !pending;
       const decision: Decision = useOriginal ? decideSelection({
@@ -1969,7 +2158,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         }
       }
       // Fehlkonfiguration und Prüftore lösen keinen Zugangstausch aus.
-      const pre = decision.kind === "error" ? decision : accessError ? { error: accessError } : await preflight(cfg, repo, issue, sel, entry);
+      const pre = decision.kind === "error" ? decision : accessError ? { error: accessError } : await preflight(cfg, repo, issue, sel, entry, stacked);
       if ("error" in pre || decision.kind === "error") {
         const message = "message" in pre ? pre.message : (pre as { error: string }).error;
         if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
@@ -1986,14 +2175,17 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }, !!cascade));
 
       try {
+        if (stacked?.predecessor && stacked.sha && !stack && nextPhase === "build") {
+          writeStack(cfg, repo, issue.number, { predecessor: stacked.predecessor, sha: stacked.sha, branch: stacked.branch, deps: deps.numbers });
+        }
         if (nextPhase === "accept") {
           if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
           const reworks = reworksSinceApproval(issue);
           const last = reworks >= cfg.maxReworks;
           await launch(cfg, repo, issue, "accept", mode, prUrl,
-            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry);
+            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry, stacked);
         } else {
-          await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard, entry);
+          await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard, entry, stacked);
         }
       } catch (e) {
         // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
@@ -2158,7 +2350,7 @@ async function tickOnce(cfg: Config) {
   const regularWaiting = waiting.length > 0;
   for (const c of blocked) if (!live.has(jobKey(c))) waiting.push({ candidate: c, reason: "dependency" });
   if (candidates.length || blocked.length) {
-    log("plan:result", { waiting: waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason })) });
+    log("plan:result", { waiting: waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason, ...(w.candidate.detail ? { detail: w.candidate.detail } : {}) })) });
   }
   await showWaitReasons(cfg, waiting, seenRepos);
   // Board aufräumen (beim Start, danach höchstens stündlich); ändert keine Issues und startet nichts

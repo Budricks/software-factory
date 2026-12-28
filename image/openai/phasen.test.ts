@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeApi, respond, functionCall, message } from "../openai-worker/fake-api.ts";
-import { bareRepo, fakeGh, IMAGE_BIN, REPO_ROOT, runEntrypoint } from "./testkit.ts";
+import { bareRepo, fakeGh, git, IMAGE_BIN, REPO_ROOT, runEntrypoint } from "./testkit.ts";
 
 const DIR = import.meta.dirname;
 const isRoot = process.getuid?.() === 0;
@@ -55,24 +55,35 @@ test("Dockerfile kopiert die OpenAI-Anweisungen neben den Entrypoint", () => {
   assert.match(readFileSync(join(REPO_ROOT, "image", "Dockerfile"), "utf8"), /COPY image\/openai\/ \/factory\/openai\//);
 });
 
-type Case = { phase: string; workflow: string; mode: string; heading: RegExp; playbook: string };
+type Case = { phase: string; workflow: string; mode: string; stack?: true; heading: RegExp; playbook: string };
 const CASES: Case[] = [
   { phase: "check", workflow: "starter-kit", mode: "new", heading: /Anweisung für diesen Lauf: Prüfung/, playbook: join(REPO_ROOT, "playbooks", "factory.md") },
   { phase: "build", workflow: "starter-kit", mode: "new", heading: /Anweisung für diesen Lauf: Bau \(OpenAI/, playbook: join(REPO_ROOT, "playbooks", "factory.md") },
   { phase: "build", workflow: "pocock", mode: "rework", heading: /Bau im Workflow pocock/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") },
+  { phase: "build", workflow: "pocock", mode: "new", stack: true, heading: /Bau im Workflow pocock/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") },
   { phase: "accept", workflow: "pocock", mode: "new", heading: /Anweisung für diesen Lauf: Abnahme/, playbook: join(REPO_ROOT, "workflows", "pocock", "playbook.md") },
 ];
 
 for (const k of CASES) {
-  test(`OpenAI-Lauf ${k.phase}/${k.workflow}: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, Standard-Branch bei den Werkzeugen`,
+  test(`OpenAI-Lauf ${k.phase}/${k.workflow}: Auftrag = prompt.md + Phasenanweisung, Instruktionen = Playbook + Zusatz, ${k.stack ? "Stapelbasis" : "Standard-Branch"} bei den Werkzeugen`,
     { skip: isRoot ? "als root nur im Job-Image (image/zugangstrennung-pruefen.sh)" : false }, async () => {
     const d = mkdtempSync(join(tmpdir(), "sf-phase-"));
     const work = join(d, "work"), home = join(d, "home");
     for (const x of [work, home]) mkdirSync(x);
     writeFileSync(join(work, "prompt.md"), "# Auftrag\n- Issue: #7\nAUFTRAG-AUS-PROMPT");
-    const gh = fakeGh(d, bareRepo(d));
+    const remote = bareRepo(d);
+    const src = join(d, "src");
+    const gitBase = k.stack ? "factory/3" : "main";
+    if (k.stack) {
+      git(src, "switch", "-c", gitBase);
+      git(src, "commit", "--allow-empty", "-m", "Vorgänger");
+      git(src, "push", remote, gitBase);
+    }
+    const baseSha = git(src, "rev-parse", gitBase);
+    const gh = fakeGh(d, remote);
     const api = await startFakeApi([
-      respond([functionCall("run_command", { command: 'echo "base=$FACTORY_DEFAULT_BRANCH issue=$ISSUE phase=$PHASE"' }, "c1")]),
+      respond([functionCall("run_command", { command: 'echo "base=$FACTORY_DEFAULT_BRANCH issue=$ISSUE phase=$PHASE"; echo "stack=$FACTORY_BASE_BRANCH sha=$FACTORY_BASE_SHA head=$(git rev-parse HEAD)"' +
+        (k.stack ? `; grep -q -- '--base "$FACTORY_BASE_BRANCH"' "$FACTORY_WORK/openai-auftrag.md" && gh pr create -R "$REPO" --head "$BRANCH" --base "$FACTORY_BASE_BRANCH"` : '') }, "c1")]),
       respond([message("fertig")]),
     ]);
     try {
@@ -81,6 +92,7 @@ for (const k of CASES) {
         REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: "gpt-test", PHASE: k.phase, MODE: k.mode, WORKFLOW: k.workflow,
         PROVIDER: "openai", GH_TOKEN: "ghs_synthetisch", OPENAI_API_KEY: "sk-proj-SYNTHETISCH-phase-0000",
         OPENAI_WORKER_TEST_MODE: "1", OPENAI_BASE_URL: api.baseUrl, FACTORY_PLAYBOOK: k.playbook,
+        ...(k.stack ? { FACTORY_BASE_BRANCH: gitBase, FACTORY_BASE_SHA: baseSha, FACTORY_STACK_PREDECESSOR: "3" } : {}),
       });
       assert.equal(r.code, 0, r.out);
       const body = api.requests[0].body;
@@ -94,6 +106,9 @@ for (const k of CASES) {
       if (k.phase === "build") assert.ok(input.includes("factory/7") && input.includes("`main`"), input);
       const out = api.requests[1].body.input.find((i: any) => i.type === "function_call_output")?.output ?? "";
       assert.ok(out.includes(`base=main issue=7 phase=${k.phase}`), out);
+      assert.ok(out.includes(`stack=${gitBase} sha=${baseSha} head=${baseSha}`), out);
+      assert.ok(r.out.includes(`Basiszweig: ${gitBase} · Basis-SHA: ${baseSha}`), r.out);
+      if (k.stack) assert.equal(readFileSync(join(gh.state, "pr-base"), "utf8").trim(), gitBase);
     } finally { await api.close(); }
   });
 }
