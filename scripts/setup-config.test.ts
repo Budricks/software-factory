@@ -55,14 +55,19 @@ test("Ohne setup.d: verify-Ausgaben einschließlich beider Nachweise und Vorscha
 });
 
 test("verify vereinigt Basis und Fragmente in Dateireihenfolge (auch numerische Check-Namen)", (t) => {
-  const f = fixture(t);
+  // Nicht per JSON.stringify erzeugen: JS sortiert ganzzahlige Objektschlüssel um.
+  const f = fixture(t, String.raw`{"install":"echo INSTALL","preview":"echo START","nested":{"checks":{"falsch":"false"}},"ch\u0065cks":{"9":"echo NINE","\u0032":"echo TWO","basis":"echo BASIS"}}`);
+  const results = () => JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"))
+    .results.map(({ name, tail }) => [name, tail]);
+  const basis = f.verify();
+  assert.equal(basis.status, 0, basis.stderr);
+  assert.deepEqual(results(), [["9", "NINE"], ["2", "TWO"], ["basis", "BASIS"]]);
   f.add("z.json", check({ "1": "echo Z" }));
-  f.add("a.json", check({ "9": "echo A", extra: "echo EXTRA" }));
+  f.add("a.json", '{"checks":{"8":"echo A", "3":"echo B", "extra":"echo EXTRA"}}');
   f.add("README.txt", "kein Fragment");
   const v = f.verify();
   assert.equal(v.status, 0, v.stderr);
-  const { results } = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
-  assert.deepEqual(results.map(({ name, tail }) => [name, tail]), [["basis", "BASIS"], ["9", "A"], ["extra", "EXTRA"], ["1", "Z"]]);
+  assert.deepEqual(results(), [["9", "NINE"], ["2", "TWO"], ["basis", "BASIS"], ["8", "A"], ["3", "B"], ["extra", "EXTRA"], ["1", "Z"]]);
   assert.equal(f.preview().stdout, previewLog);
 });
 

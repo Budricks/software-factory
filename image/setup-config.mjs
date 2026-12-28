@@ -38,8 +38,43 @@ function lesen(repo, datei, budget) {
     if (e.code) throw fehler(datei, "Datei nicht lesbar (reguläre Datei ohne Symlink erwartet).");
     throw e;
   }
-  try { return JSON.parse(utf8.decode(roh)); }
-  catch { throw fehler(datei, "leere Datei oder ungültiges UTF-8-JSON."); }
+  try {
+    const text = utf8.decode(roh);
+    return { text, inhalt: JSON.parse(text) };
+  } catch { throw fehler(datei, "leere Datei oder ungültiges UTF-8-JSON."); }
+}
+
+// JSON.parse liefert die Werte, aber JS sortiert ganzzahlige Schlüssel um.
+// Im bereits validierten Text nur die direkten Schlüssel des checks-Objekts sammeln.
+function geordneteChecks(text, checks) {
+  const namen = new Set();
+  const tokens = /["{}\[\]]/g;
+  const doppelpunkt = /[ \t\r\n]*:/y;
+  let tiefe = 0;
+  let inChecks = false;
+  for (let token; (token = tokens.exec(text)); ) {
+    switch (token[0]) {
+      case "{": case "[": tiefe++; break;
+      case "}": case "]": tiefe--; break;
+      case '"': {
+        let ende = tokens.lastIndex;
+        while (text[ende] !== '"') ende += text[ende] === "\\" ? 2 : 1;
+        tokens.lastIndex = ende + 1;
+        if (tiefe !== 1 && !(tiefe === 2 && inChecks)) break;
+        doppelpunkt.lastIndex = ende + 1;
+        if (!doppelpunkt.test(text)) break; // String-Wert, kein Schlüssel
+        const name = JSON.parse(text.slice(token.index, ende + 1));
+        if (tiefe === 1) {
+          inChecks = name === "checks";
+          if (inChecks) namen.clear(); // Wie JSON.parse zählt das letzte checks-Objekt.
+        } else {
+          namen.add(name);
+        }
+        break;
+      }
+    }
+  }
+  return [...namen].map((name) => [name, checks[name]]);
 }
 
 /** Liefert zusammengesetztes JSON oder null für den unveränderten Altpfad (keine *.json-Fragmente). */
@@ -59,21 +94,21 @@ export function mergeSetup(repo) {
   if (!dateien.length) return null;
 
   const budget = { bytes: MAX_BYTES };
-  const basis = lesen(repo, BASIS, budget);
+  const { text: basisText, inhalt: basis } = lesen(repo, BASIS, budget);
   if (!objekt(basis) || (basis.checks !== undefined && !objekt(basis.checks))) {
     throw fehler(BASIS, 'JSON-Objekt mit optionalem "checks"-Objekt erwartet.');
   }
   const { checks: basisChecks = {}, ...rest } = basis;
-  const checks = new Map(Object.entries(basisChecks).map(([name, befehl]) => [name, { befehl, datei: BASIS }]));
+  const checks = new Map(geordneteChecks(basisText, basisChecks).map(([name, befehl]) => [name, { befehl, datei: BASIS }]));
   for (const name of dateien) {
     const datei = `${SETUP_D}/${name}`;
-    const fragment = lesen(repo, datei, budget);
+    const { text, inhalt: fragment } = lesen(repo, datei, budget);
     if (!objekt(fragment)) throw fehler(datei, 'JSON-Objekt mit "checks" erwartet.');
     for (const schluessel of ["install", "preview"]) {
       if (Object.hasOwn(fragment, schluessel)) throw fehler(datei, `"${schluessel}" ist nur in ${BASIS} erlaubt.`);
     }
     if (!objekt(fragment.checks)) throw fehler(datei, '"checks"-Objekt erwartet.');
-    for (const [check, befehl] of Object.entries(fragment.checks)) {
+    for (const [check, befehl] of geordneteChecks(text, fragment.checks)) {
       if (!check || typeof befehl !== "string" || !befehl.length) {
         throw fehler(datei, "Checks brauchen einen Namen und einen nicht leeren Befehl.");
       }
