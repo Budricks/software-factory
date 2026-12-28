@@ -75,7 +75,7 @@ function checkTransportPruefen(name, befehl, datei, altpfad = false) {
   }
 }
 
-function lesen(repo, datei, budget = { bytes: Infinity }) {
+function lesen(repo, datei, budget = { bytes: Infinity }, { bomErlaubt = false } = {}) {
   const roh = quelleLesen(datei, "Datei nicht lesbar (reguläre Datei ohne Symlink erwartet).", () => {
     const fd = openSync(join(repo, datei), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -97,7 +97,8 @@ function lesen(repo, datei, budget = { bytes: Infinity }) {
   let text, inhalt;
   try {
     text = utf8.decode(roh);
-    inhalt = JSON.parse(text);
+    // jq akzeptierte im Verify-Altpfad eine führende UTF-8-BOM. Nur für JSON.parse ausblenden.
+    inhalt = JSON.parse(bomErlaubt && text.startsWith("\uFEFF") ? text.slice(1) : text);
   } catch { throw new SetupSyntaxfehler(`${JSON.stringify(datei)}: leere Datei oder ungültiges UTF-8-JSON.`); }
   unicodePruefen(text, datei);
   return { text, inhalt };
@@ -188,7 +189,7 @@ function checkNamenAufloesen(checks) {
 function verifyAltpfad(repo) {
   if (!pfadInfo(repo, BASIS)?.isFile()) return null; // Verify meldet die fehlende Basis wie bisher.
   let quelle;
-  try { quelle = lesen(repo, BASIS); }
+  try { quelle = lesen(repo, BASIS, undefined, { bomErlaubt: true }); }
   catch (e) {
     if (!(e instanceof SetupSyntaxfehler)) throw e;
     throw new SetupFehler('.factory/setup.json ist ungültig oder enthält keine Checks ("checks": {"name": "befehl"}). Ohne Checks gilt nichts als geprüft.');

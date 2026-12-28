@@ -42,8 +42,8 @@ const cpu = "CPUs: 2 (Quelle: FACTORY_CPUS) · VITEST_MAX_WORKERS=1 (abgeleitet)
 const previewLog = "[preview] Installation: echo INSTALL\nINSTALL\n[preview] Start: echo START\nSTART\n";
 const noChecks = '.factory/setup.json ist ungültig oder enthält keine Checks ("checks": {"name": "befehl"}). Ohne Checks gilt nichts als geprüft.\n';
 
-test("Ohne setup.d: verify-Ausgaben einschließlich beider Nachweise und Vorschau bleiben bytegleich", (t) => {
-  const f = fixture(t);
+function pruefeAltpfadBytegleich(t: TestContext, setup: string) {
+  const f = fixture(t, setup);
   const v = f.verify(), sha = git(f.repo, "rev-parse", "HEAD"), short = sha.slice(0, 7);
   assert.equal(v.status, 0, v.stderr);
   assert.equal(v.stderr, "");
@@ -57,6 +57,14 @@ test("Ohne setup.d: verify-Ausgaben einschließlich beider Nachweise und Vorscha
   const p = f.preview();
   assert.deepEqual([p.status, p.stdout, p.stderr], [0, previewLog, ""]);
   assert.equal(readFileSync(join(f.work, "phase"), "utf8"), "start\n");
+}
+
+test("Ohne setup.d: Verify-Ausgaben einschließlich beider Nachweise und Vorschau bleiben bytegleich", (t) => {
+  pruefeAltpfadBytegleich(t, base);
+});
+
+test("Ohne setup.d mit UTF-8-BOM: Ausgaben und Nachweise bleiben bytegleich", (t) => {
+  pruefeAltpfadBytegleich(t, `\uFEFF${base}`);
 });
 
 test("verify vereinigt Basis und Fragmente in Dateireihenfolge (auch numerische Check-Namen)", (t) => {
@@ -78,11 +86,11 @@ test("verify vereinigt Basis und Fragmente in Dateireihenfolge (auch numerische 
 });
 
 test("Fehlerhafte Basis-Pflichtchecks stoppen Verify statt einen grünen Teilnachweis zu schreiben", (t) => {
-  for (const mitFragment of [true, false]) {
+  for (const [mitFragment, praefix] of [[true, ""], [false, ""], [false, "\uFEFF"]] as const) {
     const f = fixture(t);
     if (mitFragment) f.add("feature.json", check({ feature: "touch feature-marker" }));
     for (const command of [null, true, false, 42, [], {}, "", " \t\n"]) {
-      writeFileSync(join(f.repo, ".factory/setup.json"), JSON.stringify({ checks: { gut: "touch basis-marker", defekt: command } }));
+      writeFileSync(join(f.repo, ".factory/setup.json"), praefix + JSON.stringify({ checks: { gut: "touch basis-marker", defekt: command } }));
       const v = f.verify();
       assert.equal(v.status, 2, `${JSON.stringify(command)}: ${v.stdout}${v.stderr}`);
       assert.match(v.stderr, /setup\.json.*defekt/);
