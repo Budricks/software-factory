@@ -181,6 +181,9 @@ if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" >/dev/null 2>&1
     [ "$PROVIDER" != openai ] || : > "$WORK_DIR/stack-prep-question"
     exit 0
   fi
+elif [ "$BASE_BRANCH" = "$DEFAULT_BRANCH" ]; then
+  # Der Standard-Checkout richtet wie bisher das Tracking des Remote-Zweigs ein.
+  git checkout --quiet -B "$BRANCH" "origin/$DEFAULT_BRANCH"
 else
   git checkout --quiet -B "$BRANCH" "$BASE_SHA"
 fi
