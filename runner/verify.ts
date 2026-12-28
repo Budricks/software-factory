@@ -9,17 +9,20 @@ export function istCommitSha(wert: unknown): wert is string {
   return typeof wert === "string" && (wert.length === 40 || wert.length === 64) && !/[^0-9a-f]/.test(wert);
 }
 
-// Auf syntaktisch gültigem JSON: Schlüssel sind die Strings direkt vor einem
-// Doppelpunkt. Vergleich nach Dekodierung und pro Objekt, auch in Metadaten.
-function eindeutigeSchluessel(roh: string): boolean {
-  const ebene: (Set<string> | null)[] = [];
+// Auf syntaktisch gültigem JSON: doppelte dekodierte Schlüssel auf jeder Ebene
+// abweisen und Exitcodes in results[] in ihrer ursprünglichen Darstellung prüfen.
+function eindeutigerRohtext(roh: string): boolean {
+  const ebene: ({ namen: Set<string>; ergebnis: boolean } | "results" | null)[] = [];
   const struktur = /["{}\[\]]/g;
   const stringToken = /["\\]/g;
   const doppelpunkt = /[ \t\r\n]*:/y;
+  const arrayAnfang = /[ \t\r\n]*\[/y;
+  const exitNull = /[ \t\r\n]*0[ \t\r\n]*(?=[,}])/y;
+  let resultsAnfang = -1;
   for (let token; (token = struktur.exec(roh)) !== null;) {
     switch (token[0]) {
-      case "{": ebene.push(new Set()); break;
-      case "[": ebene.push(null); break;
+      case "{": ebene.push({ namen: new Set(), ergebnis: ebene.at(-1) === "results" }); break;
+      case "[": ebene.push(token.index === resultsAnfang ? "results" : null); break;
       case "}": case "]": ebene.pop(); break;
       case '"': {
         stringToken.lastIndex = struktur.lastIndex;
@@ -28,10 +31,19 @@ function eindeutigeSchluessel(roh: string): boolean {
         if (!ende) return false;
         struktur.lastIndex = doppelpunkt.lastIndex = stringToken.lastIndex;
         if (!doppelpunkt.test(roh)) break;
-        const namen = ebene.at(-1);
+        const objektEbene = ebene.at(-1);
         const name: string = JSON.parse(roh.slice(token.index, struktur.lastIndex));
-        if (!namen || namen.has(name)) return false;
-        namen.add(name);
+        if (!objektEbene || objektEbene === "results" || objektEbene.namen.has(name)) return false;
+        objektEbene.namen.add(name);
+        if (ebene.length === 1 && name === "results") {
+          arrayAnfang.lastIndex = doppelpunkt.lastIndex;
+          if (arrayAnfang.test(roh)) resultsAnfang = arrayAnfang.lastIndex - 1;
+        }
+        if (objektEbene.ergebnis && name === "exit") {
+          // Verify schreibt eine Ganzzahl. JSON.parse allein rundet z. B. 1e-324 auf 0.
+          exitNull.lastIndex = doppelpunkt.lastIndex;
+          if (!exitNull.test(roh)) return false;
+        }
         break;
       }
     }
@@ -47,7 +59,7 @@ export function gruenerVerifyNachweis(lesen: () => string | null): GruenerNachwe
     const roh = lesen();
     if (typeof roh !== "string") return null;
     nachweis = JSON.parse(roh);
-    if (!eindeutigeSchluessel(roh)) return null;
+    if (!eindeutigerRohtext(roh)) return null;
   } catch { return null; } // Auch Lese-, Stat- und Schließfehler bleiben auf diese Quelle begrenzt.
   if (!objekt(nachweis) || !istCommitSha(nachweis.sha) || nachweis.ok !== true ||
       !Array.isArray(nachweis.results) || nachweis.results.length === 0) return null;

@@ -51,6 +51,19 @@ test("Verify-Rohtext lehnt doppelte JSON-Schlüssel auf allen Ebenen ab", () => 
     results: [{ ...ergebnis, tail: String.raw`{"exit":1,"exit":0}` }] }), sha);
 });
 
+test("Verify-Rohtext verlangt das kanonische Exit-Token 0 ohne Zahlenrundung", () => {
+  const roh = JSON.stringify({ ...nachweis, results: [ergebnis, { name: "zweiter", cmd: "true", tail: "", exit: 0 }] })
+    .replace('"results":[', String.raw`"res\u0075lts" : [`);
+  for (const token of ["1e-324", "-1e-324", "1e-323", "-0", "0.0", "0e3", '"0"']) {
+    const variante = roh.replace('"exit":0}]', String.raw`"ex\u0069t" : ${token} }]`);
+    assert.notEqual(variante, roh);
+    assert.equal(grueneVerifySha(() => variante), null, token);
+  }
+  const kanonisch = roh.replace('"exit":0', String.raw`"ex\u0069t" : 0 `)
+    .replace(/}$/, `,"meta":[{"results":[{"exit":1e-324}]}]}`);
+  assert.equal(grueneVerifySha(() => kanonisch), sha);
+});
+
 test("Verify-Leseausnahmen bleiben auf die fehlerhafte Quelle begrenzt", () => {
   for (const fehler of [new Error("Datei nicht lesbar"), new RangeError("Fehler beim Lesen"), null, "Leseabbruch"]) {
     assert.equal(grueneVerifySha(() => { throw fehler; }), null);
