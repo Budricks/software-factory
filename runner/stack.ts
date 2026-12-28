@@ -75,7 +75,13 @@ export async function nextTarget(pr: StackPr, standard: string, deps: number[], 
 
 export type SelectedBasis = Basis & { openPredecessors?: number[] };
 
-export async function selectBase(child: number, deps: number[], standard: string, load: (n: number) => Promise<Card>): Promise<SelectedBasis> {
+type BranchContains = (commit: string, branch: string, head?: string) => Promise<boolean>;
+
+/** PR-Ziel und Merge-Status allein sagen nicht, was der Zweig heute enthält. */
+export const mergeIncluded = async (mergeSha: string | undefined, branch: string, contains: BranchContains, head?: string): Promise<boolean> =>
+  isSha(mergeSha) && await contains(mergeSha, branch, head);
+
+export async function selectBase(child: number, deps: number[], standard: string, load: (n: number) => Promise<Card>, contains: BranchContains): Promise<SelectedBasis> {
   type Link = { n: number; branch: string; sha: string };
   const memo = new Map<number, Link[]>();
   const active = new Set([child]);
@@ -110,11 +116,22 @@ export async function selectBase(child: number, deps: number[], standard: string
     }
     let result: Link[];
     if (c.pr?.state === "merged") {
-      const target = await nextTarget(c.pr, standard, c.deps, read).catch((e) => {
-        if (e instanceof StackReadError) throw e;
-      });
-      if (!target) return unsure(`Merge-Ziel von Vorgänger #${n} ist nicht eindeutig`);
-      result = target.predecessor ? await visit(target.predecessor) : [];
+      if (await mergeIncluded(c.pr.mergeSha, standard, contains)) {
+        result = [];
+      } else {
+        const target = await nextTarget(c.pr, standard, c.deps, read).catch((e) => {
+          if (e instanceof StackReadError) throw e;
+        });
+        if (!target?.predecessor || !isSha(c.pr.mergeSha)) {
+          return unsure(`Merge von Vorgänger #${n} ist nicht nachweislich in ${standard} oder einem verfügbaren Zwischenziel enthalten`);
+        }
+        result = await visit(target.predecessor);
+        // Entscheidend ist der konkrete Kopf für den nächsten Lauf, nicht eine neuere Ref.
+        const resolved = result.at(-1);
+        if (!resolved || !await mergeIncluded(c.pr.mergeSha, resolved.branch, contains, resolved.sha)) {
+          return unsure(`Merge von Vorgänger #${n} ist nicht nachweislich in der ermittelten Basis enthalten`);
+        }
+      }
     } else {
       if (c.stopped || c.pr?.state === "closed") return unsure(stoppedPredecessor(n));
       if (c.running) throw Error(`Vorgänger #${n} hat noch einen laufenden Job`);

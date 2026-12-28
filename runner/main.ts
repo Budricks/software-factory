@@ -20,7 +20,7 @@ import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK,
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
-import { dependencies, factoryBranch, isSha, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis } from "./stack.ts";
+import { dependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
@@ -101,7 +101,7 @@ export type Config = {
 /** Stellung des Board-Abgleichs (siehe Config.project.archive) */
 export type ArchiveMode = "off" | "dry-run" | "on";
 
-type Comment = { author: { login: string } | null; body: string; createdAt: string };
+type Comment = { author: { login: string } | null; body: string; createdAt: string; lastEditedAt?: string | null };
 type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
   blockedBy?: { nodes: { state: string; number?: number; repository?: { nameWithOwner: string } }[]; totalCount: number };
@@ -389,7 +389,7 @@ const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: Strin
       nodes {
         number title body url updatedAt author { login } parent { number }
         labels(first: 100) { nodes { name } }
-        comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt } }
+        comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt lastEditedAt } }
         blockedBy(first: 50) { totalCount nodes { number state repository { nameWithOwner } } }
       }
     }
@@ -407,7 +407,7 @@ type IssuePage = {
 const ISSUE_COMMENTS_QUERY = `query FactoryIssueComments($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     issue(number: $number) {
-      comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt } }
+      comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt lastEditedAt } }
     }
   }
 }`;
@@ -1865,8 +1865,13 @@ function stackIo(repo: string, issues: Issue[], running: Set<number>) {
   const ref = (branch: string) => stackRef(get, repo, branch);
   const pr = (n: number) => stackPr(get, repo, n);
   const contains = async (base: string, head: string) => {
+    if (base === head) return true;
     const data = JSON.parse(await get(["api", `repos/${repo}/compare/${base}...${head}`]));
     return data.merge_base_commit?.sha === base && (data.status === "ahead" || data.status === "identical");
+  };
+  const branchContains = async (commit: string, branch: string, head?: string) => {
+    const tip = head ?? await ref(branch);
+    return !!tip && await contains(commit, tip);
   };
   const readCard = async (n: number): Promise<Card> => {
     let issue = issues.find((i) => i.number === n);
@@ -1900,7 +1905,7 @@ function stackIo(repo: string, issues: Issue[], running: Set<number>) {
     if (!cards.has(n)) cards.set(n, readCard(n));
     return cards.get(n)!;
   };
-  return { defaultBranch, ref, pr, load, readCard, contains, invalidate: (n: number) => cards.delete(n) };
+  return { defaultBranch, ref, pr, load, readCard, contains, branchContains, invalidate: (n: number) => cards.delete(n) };
 }
 
 const lastStackQuestion = (issue: Issue) => issue.comments.findLastIndex((c) => isFactoryComment(c) && c.body.startsWith(STACK_QUESTION_MARK));
@@ -1908,14 +1913,23 @@ function stackConfirmed(cfg: Config, issue: Issue, move?: Move, reason?: string)
   const at = lastStackQuestion(issue);
   if (reason && (at < 0 || !issue.comments[at].body.startsWith(`${STACK_QUESTION_MARK}\n### ❓ Rückfrage zum Stapel\n\n${redact(reason)}\n\n`))) return false;
   if (move?.journal && (at < 0 || !issue.comments[at].body.includes(`Nachzug-ID: ${move.journal}.`))) return false;
-  return at >= 0 && issue.comments.slice(at + 1).some((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)) && hasCommandLine(c.body, STACK_CONTINUE));
+  // Der Job erhält denselben GitHub-Zugang wie der Runner. Nur GitHubs unveränderter
+  // Autor-Nachweis eines anderen, bereits berechtigten Kontos kann die Fortsetzung freigeben.
+  return !!FACTORY_LOGIN && at >= 0 && issue.comments[at].lastEditedAt === null && issue.comments.slice(at + 1).some((c) => {
+    const login = loginOf(c);
+    return c.lastEditedAt === null && !c.body.includes(MARK) && login.toLowerCase() !== FACTORY_LOGIN.toLowerCase() &&
+      isTrusted(cfg, login) && hasCommandLine(c.body, STACK_CONTINUE);
+  });
 }
 
 async function stackQuestion(cfg: Config, repo: string, issue: Issue, reason: string) {
   const message = `### ❓ Rückfrage zum Stapel\n\n${redact(reason)}\n\n` +
-    `**A (empfohlen):** Thomas oder der Leitstand prüft die Stände, löst ggf. den Konflikt ohne Force-Push und bestätigt die Fortsetzung mit der eigenen Zeile \`${STACK_CONTINUE}\`. ` +
+    `**A (empfohlen):** Thomas prüft die Stände, führt den nötigen Nachzug bei Bedarf von Hand aus (ohne Force-Push) und bestätigt im Dialog auf dem Issue. ` +
+    `Für die automatische Fortsetzung zählt nur ein neuer, unbearbeiteter Kommentar mit der eigenen Zeile \`${STACK_CONTINUE}\` ` +
+    `von einem bereits berechtigten, vom Factory-Login getrennten Konto (z. B. Leitstand). Der gemeinsame Login zählt nie. ` +
+    `Ist kein solches Konto vorhanden, bleibt die Factory wartend; Nachzug und weitere Prüfung bleiben bei Thomas. ` +
     `Ein nachweislich angekommener Push wird nicht wiederholt. Das Ziel ändert sich nur bei eindeutig zugeordnetem, offenem PR.\n\n` +
-    `**B:** Karte stehen lassen und den Stapel manuell klären.`;
+    `**B:** Karte stehen lassen und den Stapel später klären.`;
   const previous = issue.comments[lastStackQuestion(issue)];
   if (previous?.body === `${STACK_QUESTION_MARK}\n${message}` && !stackConfirmed(cfg, issue)) return;
   await comment(repo, issue.number, "stack-question", message);
@@ -1932,7 +1946,7 @@ type ReconcileResult = { reason?: string; moved?: boolean; waiting?: boolean };
 /** Bestätigte Neuregistrierung ist rein lokal und verwirft niemals einen begonnenen Nachzug. */
 async function registerCurrentStack(cfg: Config, repo: string, issue: Issue, numbers: number[], io: ReturnType<typeof stackIo>, pending?: Move): Promise<ReconcileResult> {
   const standard = await io.defaultBranch();
-  const basis = await selectBase(issue.number, numbers, standard, io.load);
+  const basis = await selectBase(issue.number, numbers, standard, io.load, io.branchContains);
   if (basis.reason) return { reason: basis.reason, waiting: !basis.question };
   const head = await io.ref(factoryBranch(issue.number));
   const pull = await io.pr(issue.number);
@@ -2028,16 +2042,17 @@ async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: Sta
   if (move.pushedSha && confirmed) {
     const didNotArrive = !move.manualIntegration && head === move.head && move.head !== move.pushedSha;
     // Nur denselben offenen PR fortsetzen. Ein manuell aktualisierter Zweig muss den angekommenen Push behalten.
+    const manuallyAdvanced = !didNotArrive && head !== move.pushedSha;
     if (pull.number !== move.pr || pull.state !== "open" || pull.head !== factoryBranch(n) || pull.sha !== head ||
-        (pull.base !== move.from && pull.base !== move.to) || (!didNotArrive && head !== move.pushedSha &&
-          (!move.manualIntegration || !await io.contains(move.pushedSha, head)))) {
+        (pull.base !== move.from && pull.base !== move.to) || (manuallyAdvanced && !await io.contains(move.pushedSha, head))) {
       return { reason: `Begonnener Nachzug für PR #${move.pr} passt nicht mehr zur beobachteten Lage (PR #${pull.number}, ${pull.state}, Ziel ${pull.base}, Zweig-SHA ${head}). Keine Änderung.` };
     }
-    if (!await io.contains(move.mergeSha, targetSha) || (targetSha !== move.targetSha && !await io.contains(move.targetSha, targetSha))) {
+    if (!await mergeIncluded(move.mergeSha, target.branch, io.branchContains, targetSha) ||
+        (targetSha !== move.targetSha && !await io.contains(move.targetSha, targetSha))) {
       return { reason: `Zielzweig ${move.to} wurde nicht nachweislich vorwärts bewegt (${move.targetSha} → ${targetSha}); keine Änderung.` };
     }
     // Ein Probe-Merge reicht beim Zwischenziel nicht aus: Der nächste Stapellauf braucht den Ziel-SHA im Folge-Zweig.
-    if (!didNotArrive && target.predecessor && !await io.contains(targetSha, head)) {
+    if (!didNotArrive && (target.predecessor || manuallyAdvanced || move.manualIntegration) && !await io.contains(targetSha, head)) {
       move = { ...move, manualIntegration: true, journal: randomUUID() };
       writeStack(cfg, repo, n, { ...link, pending: move });
       return { reason: manualIntegration() };
@@ -2111,12 +2126,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       pull = await findPr(repo, issue.number, "merged");
       if (!pull) { noMerge.add(issue.number); continue; }
       const standard = await io.defaultBranch();
-      integrated = pull.baseRefName === standard;
-      if (!integrated && isSha(pull.mergeCommit?.oid)) {
-        const sha = await io.ref(standard);
-        if (!sha) throw Error("Standardzweig nicht ermittelbar");
-        integrated = await io.contains(pull.mergeCommit.oid, sha);
-      }
+      integrated = await mergeIncluded(pull.mergeCommit?.oid, standard, io.branchContains);
     } catch (e) {
       // Nur diesen Abschluss vertagen. Andere Karten des Repos bleiben in diesem Poll startfähig.
       reviewBlocked.add(issue.number);
@@ -2175,7 +2185,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           if (result.reason) { await block(result.reason, !result.waiting); continue; }
           if (result.moved) continue; // Höchstens eine Ebene pro Durchlauf.
         }
-        basis = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), io.load);
+        basis = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), io.load, io.branchContains);
         if (basis.reason) { await block(basis.reason, basis.question); continue; }
         if (stack && (basis.branch !== stack.branch || basis.predecessor !== stack.predecessor)) {
           await block("Ermittelte Basis passt nicht zur registrierten Stapelbasis", true); continue;
@@ -2266,12 +2276,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current,
       openPredecessors: basis?.openPredecessors, start: async (runningNow) => {
       const stacked = basis?.predecessor ? basis : undefined;
-      if (stacked) {
+      if (basis) {
         const fresh = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), async (n) => ({
           ...await io.readCard(n), running: runningNow.some((c) => c.repo === repo && c.issue === n),
-        }));
-        if (fresh.branch !== stacked.branch || fresh.predecessor !== stacked.predecessor || fresh.sha !== stacked.sha || fresh.reason) return false;
-        if (nextPhase !== "check") {
+        }), io.branchContains);
+        if (fresh.branch !== basis.branch || fresh.predecessor !== basis.predecessor || fresh.sha !== basis.sha || fresh.reason) return false;
+        if (stacked && nextPhase !== "check") {
           const head = await io.ref(factoryBranch(issue.number));
           const pull = await io.pr(issue.number);
           if ((!stack && (head || pull)) || (pull && (pull.state !== "open" || pull.base !== stacked.branch || pull.sha !== head)) ||

@@ -15,7 +15,8 @@ const pr = (n: number, parent = 0, merged = false): StackPr => ({
   mergeSha: merged ? sha(100 + n) : undefined, body: parent ? `Stapel-Vorgänger: #${parent}` : "",
 });
 const card = (n: number, deps: number[] = [], parent = 0): Card => ({ deps, pr: pr(n, parent), sha: sha(n) });
-const choose = (deps: number[], cards: Record<number, Card>) => selectBase(99, deps, "main", async (n) => cards[n]);
+const choose = (deps: number[], cards: Record<number, Card>) => selectBase(99, deps, "main", async (n) => cards[n],
+  async (commit, branch) => Object.values(cards).some(({ pr }) => pr?.base === branch && pr.mergeSha === commit));
 
 test("expliziter Abschnitt vor nativen Abhängigkeiten, nur lokale Karten", () => {
   assert.deepEqual(dependencies("## Vorgänger\n- #4, #5\n- fremd/repo#7\n\n## Ziel\n#6", [1], "eigen/repo"), [4, 5]);
@@ -45,6 +46,29 @@ test("verschiedene Stapel, Tiefe > 3, Zyklen und geschlossene/abgelehnte Vorgän
     assert.equal(result.question, true);
   }
 });
+
+for (const history of ["A zuerst in main", "B zuerst in A, dann A in main", "B nur in A", "B-SHA unbekannt"] as const) {
+  test(`Codex Historie: ${history}, auch mit mehreren Vorgängern und drei Ebenen`, async () => {
+    const a = { ...card(1), pr: history === "B nur in A" ? pr(1) : pr(1, 0, true) };
+    const b = { ...card(2, [1], 1), pr: { ...pr(2, 1, true), mergeSha: history === "B-SHA unbekannt" ? undefined : sha(102) } };
+    const cards = { 1: a, 2: b, 3: card(3, [1, 2], history === "B nur in A" ? 1 : 0) };
+    const included = async (commit: string, branch: string) => branch === base(1) ||
+      (branch === "main" && (commit === sha(101) || history === "B zuerst in A, dann A in main"));
+    const select = (deps: number[]) => selectBase(99, deps, "main", async (n) => cards[n as keyof typeof cards], included);
+    for (const deps of [[2], [1, 2], [2, 1], [1, 2, 3]]) {
+      const basis = await select(deps);
+      if (history === "B zuerst in A, dann A in main") {
+        assert.equal(basis.reason, undefined);
+        assert.equal(basis.branch, deps.includes(3) ? base(3) : "main");
+      } else if (history === "B nur in A") {
+        assert.equal(basis.reason, undefined);
+        assert.equal(basis.branch, deps.includes(3) ? base(3) : base(1));
+      } else {
+        assert.match(basis.reason ?? "", /Vorgänger #2.*nicht nachweislich/);
+      }
+    }
+  });
+}
 
 test("Nachzug geht genau eine Ebene und verlangt ein eindeutig zugeordnetes Zwischenziel", async () => {
   const branch = "feature/vorgaenger";

@@ -21,7 +21,7 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
   repos: [], label: "factory", maxParallel: 1, model: "opus", workflow: "starter-kit", pollSeconds: 60,
   jobTimeoutMinutes: 90, image: "x", dataDir: tmp(), containerMemory: "3g", maxReworks: 2, ...extra,
 });
-const c = (login: string, body: string) => ({ author: { login }, body, createdAt: "2026-11-11T10:00:00Z" });
+const c = (login: string, body: string) => ({ author: { login }, body, createdAt: "2026-11-11T10:00:00Z", lastEditedAt: null as string | null });
 const issue = (comments: any[]) => ({ number: 7, title: "T", body: "B", url: "u", labels: [], comments });
 
 // ---------- Dateien aus dem Job-Ordner ----------
@@ -2494,7 +2494,7 @@ for (const scenario of ["kein Vorgänger", "gemergter Vorgänger", "gleicher Sta
   });
 }
 
-for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt", "Zielwechsel abgelehnt", "PR nach Push geschlossen", "paused bleibt", "failed bleibt", "question bleibt", "rejected bleibt", "Delete branch", "Abhängigkeit geändert", "PR fehlt", "Opus2 Ziel bewegt", "Opus2 Push nicht angekommen", "Opus2 PR-Kopf verzögert", "Opus2 neue Lage", "Opus2 neuer Konflikt", "Opus2 andere Abhängigkeit", "Abnahme Zwischenziel vorgerückt", "Abnahme Zwischenziel vorgerückt und PR schon umgestellt"]) {
+for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt", "Zielwechsel abgelehnt", "PR nach Push geschlossen", "paused bleibt", "failed bleibt", "question bleibt", "rejected bleibt", "Delete branch", "Abhängigkeit geändert", "PR fehlt", "Opus2 Ziel bewegt", "Opus2 Push nicht angekommen", "Opus2 PR-Kopf verzögert", "Opus2 neue Lage", "Opus2 neuer Konflikt", "Opus2 andere Abhängigkeit", "Abnahme Zwischenziel vorgerückt", "Abnahme Zwischenziel vorgerückt und PR schon umgestellt", "Codex manuelle Vorwärtsintegration", "Codex gemeinsamer Login alex", "Codex gemeinsamer Login AlEx", "Codex fremder Login", "Codex bearbeiteter Kommentar"]) {
   test(`Stapel-Poll Nachzug: ${scenario}`, async (t) => {
     const dir = tmp();
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -2508,7 +2508,9 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
     commit("Start", "datei"); git("switch", "-qc", "factory/1"); const a = commit("A");
     git("switch", "-qc", "factory/2"); const b = commit("B", "datei");
     git("switch", "-qc", "factory/3"); const third = commit("C");
-    const advancedIntermediate = scenario.startsWith("Abnahme Zwischenziel vorgerückt");
+    const manualForward = scenario === "Codex manuelle Vorwärtsintegration";
+    const deniedConfirmation = scenario.startsWith("Codex") && !manualForward;
+    const advancedIntermediate = scenario.startsWith("Abnahme Zwischenziel vorgerückt") || manualForward || deniedConfirmation;
     const intermediate = scenario === "B ins Zwischenziel A" || advancedIntermediate;
     const target = intermediate ? "factory/1" : "main";
     const child = intermediate ? 3 : 2;
@@ -2534,7 +2536,7 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
     if (scenario === "Opus2 andere Abhängigkeit") issues.push({ number: 4, status: "done" });
     let pushes = 0, edits = 0, pushAttempts = 0, delayed = 0;
     let prOverride: number | undefined;
-    const poll = () => tickRepos({ "a/b": issues }, [], { dataDir }, (cmd, cwd) => {
+    const poll = () => tickRepos({ "a/b": issues }, [], { dataDir, allowedUsers: ["reviewer", "alex"] }, (cmd, cwd) => {
       if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return stackReply([]);
       if (cmd[0] === "git") {
         // Ausschließlich das lokale Bare-Remote verwenden; keine Credentials und kein Netzwerk.
@@ -2583,13 +2585,42 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
       assert.notEqual(arrived, third);
       assert.match(question(), /Nachzug-ID:/);
       assert.equal(bases[3], "factory/2");
-      const advanced = commit("Neuer Stand A");
-      git("push", "-q", remote, target);
+      const advanced = deniedConfirmation ? destination : commit("Neuer Stand A");
+      if (!deniedConfirmation) git("push", "-q", remote, target);
       if (scenario.endsWith("schon umgestellt")) bases[3] = target;
       const first = c("alex", question());
-      const resume = c("alex", "factory-stack-resume");
+      const login = scenario.endsWith(" AlEx") ? "AlEx" : scenario.endsWith(" alex") ? "alex" :
+        scenario === "Codex fremder Login" ? "outsider" : "reviewer";
+      const resume = { ...c(login, "factory-stack-resume"), lastEditedAt: scenario === "Codex bearbeiteter Kommentar" ? "2026-12-28T18:00:00Z" : null };
       card.comments = [first, resume];
       const editsBefore = edits;
+      if (deniedConfirmation) {
+        const waiting = await poll();
+        assert.ok(!waiting.logs.some((l) => l.event === "stack:moved" || l.event === "job:started"));
+        assert.equal(edits, editsBefore);
+        assert.equal(pushAttempts, 1);
+        assert.equal(ref("factory/3"), arrived);
+        assert.equal(bases[3], "factory/2");
+        assert.match(first.body, /Thomas.*von Hand.*Dialog/s);
+        assert.equal(calls.some(({ cmd }) => cmd[2]?.includes("/compare/")), false, "keine Fortsetzungsprüfung ohne gültige Bestätigung");
+        return;
+      }
+      if (manualForward) {
+        git("switch", "-q", "factory/3");
+        git("fetch", "-q", remote, "factory/3"); git("merge", "--ff-only", "FETCH_HEAD");
+        git("merge", "--no-edit", target); git("push", "-q", remote, "factory/3");
+        const integrated = ref("factory/3");
+        bases[3] = target;
+        const completed = await poll();
+        assert.equal(completed.logs.find((l) => l.event === "stack:moved")?.baseSha, advanced, question());
+        assert.equal(pushAttempts, 1);
+        assert.equal(edits, editsBefore);
+        card.status = "approved";
+        const job = (await poll()).logs.find((l) => l.event === "job:started" && l.issue === 3);
+        assert.equal(job?.baseSha, advanced);
+        git("--git-dir", remote, "merge-base", "--is-ancestor", job.baseSha, integrated);
+        return;
+      }
       const blocked = await poll();
       assert.equal(blocked.logs.some((l) => l.event === "stack:moved"), false, "kein Abschluss ohne integrierte Basis");
       assert.match(question(), /manuell.*in.*factory\/3/i);
@@ -2627,7 +2658,7 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
     }
     if (scenario === "Opus2 andere Abhängigkeit") {
       assert.match(question(), /Abhängigkeit/);
-      issues[1].comments = [c("alex", question()), c("alex", "factory-stack-resume")];
+      issues[1].comments = [c("alex", question()), c("reviewer", "factory-stack-resume")];
       issues[1].body = depsBody();
       git("switch", "-q", "factory/2"); git("merge", "--no-edit", "main"); git("push", "-q", remote, "factory/2");
       await poll();
@@ -2639,7 +2670,7 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
     if (scenario.startsWith("Opus2")) {
       if (scenario !== "Opus2 PR-Kopf verzögert") {
         assert.match(question(), /Nachzug-ID:/);
-        issues[1].comments = [c("alex", question()), c("alex", "factory-stack-resume")];
+        issues[1].comments = [c("alex", question()), c("reviewer", "factory-stack-resume")];
         if (["Opus2 Ziel bewegt", "Opus2 neuer Konflikt"].includes(scenario)) {
           commit("Neues main", scenario === "Opus2 neuer Konflikt" ? "datei" : "neues-main"); git("push", "-q", remote, "main");
         }
@@ -2673,7 +2704,7 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
     if (["Delete branch", "Abhängigkeit geändert", "PR fehlt"].includes(scenario)) {
       assert.match(question(), /Rückfrage zum Stapel/);
       assert.equal(pushes, 0); assert.equal(edits, 0);
-      issues[1].comments = [c("alex", question()), c("alex", "factory-stack-resume")];
+      issues[1].comments = [c("alex", question()), c("reviewer", "factory-stack-resume")];
       if (scenario !== "Delete branch") {
         // Von Hand auf den Zielstand gebracht; die Bestätigung erlaubt nur die lokale Neuregistrierung.
         git("switch", "-q", "factory/2"); git("merge", "--no-edit", "main"); git("push", "-q", remote, "factory/2");
@@ -4387,8 +4418,9 @@ function boardWorld(cards: BoardCard[], opts: {
     }
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) {
       const n = Number(cmd[cmd.indexOf("--head") + 1].slice("factory/".length));
-      return { out: JSON.stringify(opts.merged?.includes(n) ? [{ number: 100 + n, url: "pr", state: "MERGED", baseRefName: "main" }] : []) };
+      return { out: JSON.stringify(opts.merged?.includes(n) ? [{ number: 100 + n, url: "pr", state: "MERGED", baseRefName: "main", mergeCommit: { oid: "a".repeat(40) } }] : []) };
     }
+    if (cmd[2]?.endsWith("/git/ref/heads/main")) return { out: "a".repeat(40) };
     return boardRespond(cmd);
   };
   const repos = opts.repos ?? ["a/b"];
@@ -5478,7 +5510,8 @@ test("Abnahme-Poll: Review-Leseausfall vertagt nur den Abschluss und wird erneut
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   let outage = true;
   const poll = (standard: FakeIssue[]) => tickRepos({ "a/b": [{ number: 1, status: "review" }, ...standard] }, [], { dataDir }, (cmd) => {
-    if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: "main" }]);
+    if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: "main", mergeCommit: { oid: "a".repeat(40) } }]);
+    if (cmd[2]?.endsWith("/git/ref/heads/main")) return { out: "a".repeat(40) };
     if (outage && cmd[1] === "api" && cmd[2] === "repos/a/b" && cmd.includes(".default_branch")) return { code: 1, out: "HTTP 503" };
   });
   const first = await poll([{ number: 7 }]);
@@ -5493,7 +5526,9 @@ test("Abnahme-Poll: Review-Leseausfall vertagt nur den Abschluss und wird erneut
 
 for (const target of ["main", "factory/1"]) test(`Opus Stapelabschluss: Merge nach ${target}`, async () => {
   const r = await tickRepos({ "a/b": [{ number: 7, status: "review" }] }, [], {}, (cmd) => {
-    if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: target }]);
+    if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: target, mergeCommit: { oid: "a".repeat(40) } }]);
+    if (cmd[2]?.includes("/compare/")) return stackReply({ merge_base_commit: { sha: "a".repeat(40) }, status: "diverged" });
+    if (cmd[2]?.endsWith("/git/ref/heads/main")) return { out: (target === "main" ? "a" : "b").repeat(40) };
   });
   assert.equal(r.logs.some((l) => l.event === "job:done"), target === "main");
   assert.equal(calls.some(({ stdin }) => stdin.includes("Rückfrage zum Stapel")), target !== "main");
@@ -5533,7 +5568,7 @@ for (const target of ["factory/1", "main"]) test(`Opus2 Review-Abschluss: ${targ
   mkdirSync(join(dataDir, "state"));
   const file = join(dataDir, "state", "a__b__7.stack.json");
   writeFileSync(file, JSON.stringify({ predecessor: 1, branch: "factory/1", sha: headSha, deps: [1], pending: { journal: "pending" } }));
-  let integrated = false;
+  let integrated = target === "main";
   const issues = [{ number: 7, status: "review" }];
   const poll = () => tickRepos({ "a/b": issues }, [], { dataDir }, (cmd) => {
     if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: target, mergeCommit: { oid: "b".repeat(40) } }]);
@@ -5547,6 +5582,20 @@ for (const target of ["factory/1", "main"]) test(`Opus2 Review-Abschluss: ${targ
   }
   assert.ok((await poll()).logs.some((l) => l.event === "job:done"));
   assert.equal(existsSync(file), false);
+});
+
+test("Codex Historie: Review bleibt offen, wenn der direkte main-Merge dort nicht mehr enthalten ist", async (t) => {
+  const dataDir = tmp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const merge = "b".repeat(40);
+  const r = await tickRepos({ "a/b": [{ number: 7, status: "review" }] }, [], { dataDir }, (cmd) => {
+    if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) {
+      return stackReply([{ number: 17, baseRefName: "main", mergeCommit: { oid: merge } }]);
+    }
+    if (cmd[2]?.endsWith("/git/ref/heads/main")) return { out: "a".repeat(40) };
+    if (cmd[2]?.includes("/compare/")) return stackReply({ merge_base_commit: { sha: "c".repeat(40) }, status: "diverged" });
+  });
+  assert.ok(!r.logs.some((l) => l.event === "job:done"));
+  assert.ok(calls.some(({ stdin }) => stdin.includes("nicht nachweislich in den Standardzweig")));
 });
 
 test("Opus2 W5: geschlossener nativer Vorgänger nennt den Ausweg und Wegfall wird neu bewertet", async (t) => {
