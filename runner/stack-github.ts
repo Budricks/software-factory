@@ -19,13 +19,14 @@ async function factoryPrs(gh: Gh, repo: string, n: number): Promise<StackPr[]> {
   });
 }
 
-function parsePr(p: any, repo: string): StackPr {
+function parsePr(p: any, repo: string, allowExternalHead = false): StackPr {
+  const externalHead = p.head?.repo?.full_name?.toLowerCase() !== repo.toLowerCase();
   if (!Number.isSafeInteger(p.number) || p.number <= 0 || typeof p.head?.ref !== "string" || !p.head.ref || !isSha(p.head.sha) ||
-      p.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase() || p.base?.repo?.full_name?.toLowerCase() !== repo.toLowerCase() ||
+      (!allowExternalHead && externalHead) || p.base?.repo?.full_name?.toLowerCase() !== repo.toLowerCase() ||
       typeof p.base.ref !== "string" || !p.base.ref || !["closed", "open"].includes(p.state) ||
       (p.body != null && typeof p.body !== "string")) throw Error("PR gehört nicht eindeutig zu diesem Repo und Zweig");
   return { number: p.number, head: p.head.ref, sha: p.head.sha, base: p.base.ref, state: p.merged_at ? "merged" : p.state,
-    mergeSha: p.merged_at && isSha(p.merge_commit_sha) ? p.merge_commit_sha : undefined, body: p.body ?? "" };
+    mergeSha: p.merged_at && isSha(p.merge_commit_sha) ? p.merge_commit_sha : undefined, body: p.body ?? "", ...(externalHead ? { externalHead } : {}) };
 }
 
 function uniquePr(prs: StackPr[]): StackPr | undefined {
@@ -41,17 +42,28 @@ export async function stackPr(gh: Gh, repo: string, n: number): Promise<StackPr 
   return uniquePr(await factoryPrs(gh, repo, n));
 }
 
-export async function predecessorPr(gh: Gh, repo: string, n: number): Promise<StackPr | undefined> {
+export async function predecessorPr(gh: Gh, repo: string, n: number, closedBy?: number): Promise<StackPr | undefined> {
+  if (closedBy !== undefined) {
+    // GitHubs ClosedEvent verknüpft die Karte auch bei mehreren Schließreferenzen im PR-Text eindeutig.
+    const raw = JSON.parse(await gh(["api", `repos/${repo}/pulls/${closedBy}`]));
+    if (raw.number !== closedBy) throw Error("Schließender PR nicht eindeutig");
+    const closer = parsePr(raw, repo, true);
+    if (closer.state === "merged") return closer;
+  }
   const prs = await factoryPrs(gh, repo, n);
-  const events = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/timeline?per_page=100`]));
-  if (!Array.isArray(events) || events.length >= 100) throw Error("Vorgänger-Timeline nicht vollständig prüfbar");
   const references = new Set<number>();
-  for (const event of events) {
-    const source = event.event === "cross-referenced" ? event.source?.issue : undefined;
-    const number = source?.number;
-    if (!Number.isSafeInteger(number) || number <= 0 || prs.some((p) => p.number === number)) continue;
-    // Nur Referenzen aus PRs desselben Repos. Niemals eine URL aus einem Ereignis aufrufen.
-    if (source.pull_request?.url?.toLowerCase() === `https://api.github.com/repos/${repo.toLowerCase()}/pulls/${number}`) references.add(number);
+  for (let page = 1; ; page++) {
+    const events = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/timeline?per_page=100&page=${page}`]));
+    if (!Array.isArray(events) || events.length > 100) throw Error("Vorgänger-Timeline nicht vollständig prüfbar");
+    for (const event of events) {
+      const source = event.event === "cross-referenced" ? event.source?.issue : undefined;
+      const number = source?.number;
+      if (!Number.isSafeInteger(number) || number <= 0 || prs.some((p) => p.number === number)) continue;
+      // Nur Referenzen aus PRs desselben Repos. Niemals eine URL aus einem Ereignis aufrufen.
+      if (source.pull_request?.url?.toLowerCase() === `https://api.github.com/repos/${repo.toLowerCase()}/pulls/${number}`) references.add(number);
+    }
+    if (references.size > 20) throw Error("Zu viele PR-Verweise auf den Vorgänger");
+    if (events.length < 100) break;
   }
   if (references.size > 20) throw Error("Zu viele PR-Verweise auf den Vorgänger");
   for (const number of references) {

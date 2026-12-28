@@ -29,7 +29,8 @@ test("ohne Vorgänger und nach Merge in main unveränderte Standardbasis", async
 
 test("offener Vorgänger und zwei vergleichbare Vorgänger, inklusive Basis-SHA", async () => {
   assert.deepEqual(await choose([1], { 1: card(1) }), { branch: base(1), predecessor: 1, sha: sha(1) });
-  assert.deepEqual(await choose([1], { 1: { deps: [], sha: sha(1) } }), { branch: base(1), predecessor: 1, sha: sha(1) });
+  assert.match((await choose([1], { 1: { deps: [], sha: sha(1) } })).reason!, /keinen offenen PR/);
+  assert.match((await choose([1], { 1: { ...card(1), running: true } })).reason!, /laufenden Job/);
   assert.deepEqual(await choose([1, 2], { 1: card(1), 2: card(2, [1], 1) }), { branch: base(2), predecessor: 2, sha: sha(2) });
 });
 
@@ -82,10 +83,14 @@ for (const { conflict, intermediate, clean } of [{ clean: true }, {}, { conflict
       git("push", "-q", remote, "main", base(1), base(2), base(3), ...(intermediate ? [intermediate] : []));
       let current = { ...pr(2, 1), sha: head }; let reject = !clean && !intermediate; let pushes = 0; let edits = 0;
       let saved: Move | undefined;
+      const fetchLimits: (number | undefined)[] = [];
       const io = {
         read: async () => current,
         prepare: async (move: Move) => {
-          const p = await prepareStackPush(remote, move, async (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+          const p = await prepareStackPush(remote, move, async (args, cwd, timeoutMs) => {
+            if (args.includes("fetch")) fetchLimits.push(timeoutMs);
+            return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+          });
           return { ...p, push: async () => { await p.push(); pushes++; current = { ...current, sha: p.sha }; } };
         },
         ref: async (branch: string) => git("--git-dir=" + remote, "rev-parse", `refs/heads/${branch}`),
@@ -96,6 +101,7 @@ for (const { conflict, intermediate, clean } of [{ clean: true }, {}, { conflict
       const result = await moveStack(move, io);
       assert.equal(await io.ref(base(3)), third, "C bleibt unverändert auf B");
       if (clean) {
+        assert.deepEqual(fetchLimits, [300_000], "große Remotes: fünf Minuten für Git-Fetch");
         assert.equal(result, undefined); assert.equal(current.base, "main");
         assert.equal(pushes, 1); assert.equal(edits, 1);
         const newB = current.sha;

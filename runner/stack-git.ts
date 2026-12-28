@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { factoryBranch, isSha, type Move, type PreparedPush } from "./stack.ts";
 
-type Git = (args: string[], cwd: string) => Promise<string>;
+type Git = (args: string[], cwd: string, timeoutMs?: number) => Promise<string>;
+const FETCH_TIMEOUT_MS = 5 * 60_000; // Vollständige Historie für merge-base und merge-tree.
 
 /** Kein Checkout fremder Dateien: Konfliktprüfung und Merge-Commit entstehen in einem temporären Bare-Repo. */
 export async function prepareStackPush(remote: string, move: Move, run: Git): Promise<PreparedPush> {
@@ -16,7 +17,8 @@ export async function prepareStackPush(remote: string, move: Move, run: Git): Pr
     if (![move.head, move.oldBase, move.targetSha, move.mergeSha].every(isSha) || child === target) throw Error("Ungültige Zweigstände");
     await git("check-ref-format", target);
     await git("init", "--bare", "--template=");
-    await git("fetch", "--no-tags", "--", remote, `${child}:refs/factory/child`, `${target}:refs/factory/target`);
+    await run(["-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--", remote,
+      `${child}:refs/factory/child`, `${target}:refs/factory/target`], cwd, FETCH_TIMEOUT_MS);
     if ((await git("rev-parse", "refs/factory/child")).trim() !== move.head ||
         (await git("rev-parse", "refs/factory/target")).trim() !== move.targetSha) throw Error("Zweigstand hat sich geändert");
     try {

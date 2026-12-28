@@ -1,7 +1,9 @@
 // Stapelentscheidung und Nachzug; GitHub, Git und der dauerhafte Zustand liegen hinter den IO-Grenzen.
 import { randomUUID } from "node:crypto";
-export type StackPr = { number: number; head: string; sha: string; base: string; state: "open" | "closed" | "merged"; mergeSha?: string; body: string };
-export type Card = { deps: number[]; pr?: StackPr; sha?: string; stopped?: boolean };
+export type StackPr = { number: number; head: string; sha: string; base: string; state: "open" | "closed" | "merged"; mergeSha?: string; body: string; externalHead?: boolean };
+export type Card = { deps: number[]; pr?: StackPr; sha?: string; stopped?: boolean; running?: boolean };
+/** Ein fehlgeschlagener Leseabruf ist kein fachlich uneindeutiger Stapel. */
+export class StackReadError extends Error {}
 export type Basis = { branch: string; predecessor?: number; sha?: string; reason?: string; question?: boolean };
 export const factoryBranch = (n: number) => `factory/${n}`;
 export const isSha = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9]{40}$/.test(x) && !/^0+$/.test(x);
@@ -93,18 +95,25 @@ export async function selectBase(child: number, deps: number[], standard: string
     if (++reads > 50 || active.size > 10) throw Error("Abhängigkeitskette nicht vollständig prüfbar");
     active.add(n);
     let c: Card;
-    try { c = await read(n); } catch { return unsure(`Vorgänger #${n} ist nicht eindeutig ermittelbar`); }
+    try { c = await read(n); } catch (e) {
+      if (e instanceof StackReadError) throw e;
+      return unsure(`Vorgänger #${n} ist nicht eindeutig ermittelbar`);
+    }
     let result: Link[];
     if (c.pr?.state === "merged") {
-      const target = await nextTarget(c.pr, standard, c.deps, read).catch(() => undefined);
+      const target = await nextTarget(c.pr, standard, c.deps, read).catch((e) => {
+        if (e instanceof StackReadError) throw e;
+      });
       if (!target) return unsure(`Merge-Ziel von Vorgänger #${n} ist nicht eindeutig`);
       result = target.predecessor ? await visit(target.predecessor) : [];
     } else {
       if (c.stopped || c.pr?.state === "closed") return unsure(`Vorgänger #${n} ist geschlossen oder abgelehnt ohne Merge`);
+      if (c.running) throw Error(`Vorgänger #${n} hat noch einen laufenden Job`);
+      if (!c.pr) throw Error(`Vorgänger #${n} hat noch keinen offenen PR`);
       const parents = await chain(c.deps);
-      const branch = c.pr?.head ?? factoryBranch(n);
+      const branch = c.pr.head;
       if (!isSha(c.sha)) throw Error(`Vorgänger #${n}: Zweig ${branch} noch nicht verfügbar`);
-      if (c.pr && (c.pr.sha !== c.sha || c.pr.base !== (parents.at(-1)?.branch ?? standard))) {
+      if (c.pr.sha !== c.sha || c.pr.base !== (parents.at(-1)?.branch ?? standard)) {
         throw Error(`Vorgänger #${n}: PR und Stapelbasis stimmen noch nicht überein`);
       }
       result = [...parents, { n, branch, sha: c.sha }];
@@ -117,7 +126,10 @@ export async function selectBase(child: number, deps: number[], standard: string
   try {
     const leaf = (await chain(deps)).at(-1);
     return leaf ? { branch: leaf.branch, predecessor: leaf.n, sha: leaf.sha } : { branch: standard };
-  } catch (e) { return { branch: standard, reason: (e as Error).message, question }; }
+  } catch (e) {
+    if (e instanceof StackReadError) throw e;
+    return { branch: standard, reason: (e as Error).message, question };
+  }
 }
 
 export type Move = {
@@ -147,6 +159,7 @@ export async function moveStack(move: Move, io: MoveIo, confirmed = false): Prom
     return pr.base;
   };
   let planned = move;
+  let writing = false;
   try {
     if (move.pushedSha) {
       if (!confirmed) throw Error("Bestätigte Fortsetzung fehlt");
@@ -157,13 +170,18 @@ export async function moveStack(move: Move, io: MoveIo, confirmed = false): Prom
       await check(move.head, move.from);
       planned = { ...move, pushedSha: prepared.sha, journal: randomUUID() };
       io.save(planned);
+      writing = true;
       if (prepared.sha !== move.head) await prepared.push();
       // PR-Metadaten können dem Push kurz nachlaufen. Ist der Stand nicht eindeutig, nicht schreiben.
       await check(prepared.sha, move.from);
     }
-    await io.edit(move.pr, move.to);
+    if (move.from !== move.to) {
+      writing = true;
+      await io.edit(move.pr, move.to);
+    }
     await check(planned.pushedSha!, move.to);
   } catch (e) {
+    if (e instanceof StackReadError && !writing) throw e;
     return `PR #${move.pr}; Zweig ${branch}; Ausgangs-SHA ${move.head}; geplanter Zweig-SHA ${planned.pushedSha ?? move.head}; ` +
       `Ziel ${move.from} → ${move.to} (${move.targetSha}). ${(e as Error).message}` +
       (planned.journal ? ` Nachzug-ID: ${planned.journal}.` : "");
