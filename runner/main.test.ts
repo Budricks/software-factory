@@ -16,6 +16,7 @@ import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access
 import { getProvider } from "./provider.ts";
 import { hasCommandLine, RETRY_COMMAND } from "./command.ts";
 import { fragmentMitSurrogat } from "../scripts/setup-config-fixtures.ts";
+import { git, IMAGE_BIN } from "../image/openai/testkit.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -2290,6 +2291,44 @@ test("OpenAI-Bau: großer Verify-Nachweis wird vollständig gelesen", async () =
   assert.ok(Buffer.byteLength(verify) > 1_000_000);
   const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
   assert.equal(r.metric.status, "accepting", r.failedComment);
+});
+
+test("OpenAI-Bau: Verify-Nachweis mit mehr als 32 MiB Ausgabe-Enden geht vollständig in die Abnahme", async (t) => {
+  const work = tmp();
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const repo = join(work, "repo");
+  git(work, "init", "-q", repo);
+  mkdirSync(join(repo, ".factory", "setup.d"), { recursive: true });
+  writeFileSync(join(repo, ".factory", "setup.json"), "{}");
+  const cmd = String.raw`head -c 65536 /dev/zero | tr '\000' x`;
+  const entries = Array.from({ length: 513 }, (_, i) => [`check-${i}`, cmd]);
+  // Schon die Tail-Rohbytes allein liegen über der unveränderten Lesegrenze.
+  assert.ok(entries.length * 65_536 > 32 * 1024 * 1024);
+  writeFileSync(join(repo, ".factory", "setup.d", "feature.json"), JSON.stringify({ checks: Object.fromEntries(entries) }));
+  git(repo, "add", ".factory");
+  git(repo, "commit", "-qm", "Viele Pflichtchecks");
+  const sha = git(repo, "rev-parse", "HEAD");
+  const v = spawnSync("bash", [join(IMAGE_BIN, "factory-verify"), repo], {
+    env: { ...process.env, FACTORY_WORK: work }, encoding: "utf8", timeout: 90_000,
+  });
+  assert.equal(v.status, 0, v.error?.message ?? v.stderr);
+  const verify = readFileSync(join(work, "verify.json"), "utf8");
+  const vorher = headSha;
+  headSha = sha;
+  try {
+    const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() },
+      0, undefined, { ...oai, config: { ...oai.config, dataDir: join(work, "runner") } });
+    assert.equal(r.metric.status, "accepting", r.failedComment);
+  } finally { headSha = vorher; }
+  assert.ok(Buffer.byteLength(verify) <= 32 * 1024 * 1024);
+  const proof = JSON.parse(verify);
+  assert.equal(proof.sha, sha);
+  assert.equal(proof.ok, true);
+  assert.deepEqual(proof.results.map(({ name, cmd, exit }: { name: string; cmd: string; exit: number }) => [name, cmd, exit]),
+    entries.map(([name, cmd]) => [name, cmd, 0]));
+  assert.match(proof.ausgabeHinweis, /\(gekürzt\).*Gesamtgrenze/);
+  assert.ok(proof.results.every(({ tail }: { tail: string }) => tail === ""));
+  assert.match(readFileSync(join(work, "verify.md"), "utf8"), /\| check-512 \|.*✅/);
 });
 
 test("OpenAI-Prüftore: geänderte Spec, Push auf den Standardzweig, Merge/Auto-Merge → Fehlschlag mit klarer Meldung", async () => {

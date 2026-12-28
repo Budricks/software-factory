@@ -141,13 +141,40 @@ else
   done <<< "$CHECKS"
 fi
 
-jq -s --arg sha "$SHA" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
-  --argjson cpus "$CPUS" --arg cq "$CPU_QUELLE" --argjson vw "$VITEST_JSON" --arg vq "$VITEST_QUELLE" --arg pw "$PLAYWRIGHT_HINWEIS" \
-  --argjson anzahl "$ANZAHL_CHECKS" \
-  'if length != $anzahl then error("\(length) Ergebnisse für \($anzahl) Checks; Nachweis wird nicht geschrieben.")
-   else {sha:$sha, ok:$ok, results:., at:(now|todate),
-    parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}} end' \
-  "$NACHWEIS_TMP/results" > "$NACHWEIS_TMP/verify.json" || exit 2
+# Vertrag mit checkBuild in runner/main.ts: Nur einen vollständig lesbaren Nachweis veröffentlichen.
+NACHWEIS_GRENZE=$((32 * 1024 * 1024))
+passt_in_nachweis() {
+  local bytes
+  bytes=$(stat -c %s -- "$1") || exit 2
+  [ "$bytes" -le "$NACHWEIS_GRENZE" ]
+}
+nachweis_zu_gross() {
+  echo 'Der Pflichtcheck-Nachweis überschreitet selbst ohne Ausgabe-Enden 32 MiB. Kein neuer Nachweis geschrieben.' >&2
+  exit 2
+}
+json_nachweis() {
+  jq "$1" --arg sha "$SHA" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
+    --argjson cpus "$CPUS" --arg cq "$CPU_QUELLE" --argjson vw "$VITEST_JSON" --arg vq "$VITEST_QUELLE" --arg pw "$PLAYWRIGHT_HINWEIS" \
+    --argjson anzahl "$ANZAHL_CHECKS" --arg modus "$1" \
+    'if length != $anzahl then error("\(length) Ergebnisse für \($anzahl) Checks; Nachweis wird nicht geschrieben.")
+     else {sha:$sha, ok:$ok, results:., at:(now|todate),
+      parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}}
+      | if $modus == "-cs" then . + {ausgabeHinweis:"(gekürzt) Ausgabe-Enden wegen der Gesamtgrenze weggelassen."} else . end
+     end' \
+    "$2" > "$NACHWEIS_TMP/verify.json" || exit 2
+}
+# Große Ergebnislisten nicht mit jq -s in den Speicher laden. Nur bei Übergröße
+# die Tails zeilenweise ersetzen und kompakt schreiben; Check-Felder bleiben erhalten.
+if passt_in_nachweis "$NACHWEIS_TMP/results"; then
+  json_nachweis -s "$NACHWEIS_TMP/results"
+fi
+if [ ! -f "$NACHWEIS_TMP/verify.json" ] || ! passt_in_nachweis "$NACHWEIS_TMP/verify.json"; then
+  jq -c '.tail = ""' \
+    "$NACHWEIS_TMP/results" > "$NACHWEIS_TMP/kurz" || exit 2
+  passt_in_nachweis "$NACHWEIS_TMP/kurz" || nachweis_zu_gross
+  json_nachweis -cs "$NACHWEIS_TMP/kurz"
+  passt_in_nachweis "$NACHWEIS_TMP/verify.json" || nachweis_zu_gross
+fi
 cat -- "$NACHWEIS_TMP/verify.json" > "$WORKDIR/verify.json" || exit 2
 {
   if [ -n "$SETUP" ]; then

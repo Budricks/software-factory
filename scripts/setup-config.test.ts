@@ -275,6 +275,21 @@ test("Verify weist fehlende Ergebniszeilen vor dem Nachweis zurück", (t) => {
   for (const name of ["verify.json", "verify.md"]) assert.ok(!existsSync(join(f.work, name)));
 });
 
+test("Verify veröffentlicht keinen Nachweis über der Gesamtgrenze, wenn die Kürzung nicht ausreicht", (t) => {
+  const f = fixture(t, check({ basis: "true" }));
+  f.commit();
+  // Erzwingt Übergröße der serialisierten Datei auch nach der Kürzung,
+  // ohne zig MiB an Check-Namen als Eingabe zu benötigen. JSON bleibt gültig.
+  const v = f.runVerify(jqAttrappe(f, `if [[ "$1" == '-s' || "$1" == '-cs' ]]; then
+  PATH="$TEST_REAL_PATH" jq "$@" || exit $?
+  printf '%33554432s' ''
+  exit 0
+fi`));
+  assert.equal(v.status, 2, v.stdout + v.stderr);
+  assert.match(v.stderr, /selbst ohne Ausgabe-Enden 32 MiB/);
+  for (const name of ["verify.json", "verify.md"]) assert.ok(!existsSync(join(f.work, name)));
+});
+
 test("Doppelname zwischen Basis und Fragment nennt Check und beide Dateien", (t) => {
   const f = fixture(t);
   f.add("a.json", check({ basis: "false" }));

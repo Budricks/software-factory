@@ -1088,7 +1088,8 @@ export function draftProblem(required: boolean, isDraft: boolean | null): string
  * und ist der PR ein Entwurf, falls das Issue einen Entwurfs-PR verlangt (`checkDraft`)?
  */
 async function checkBuild(repo: string, issue: number, dir: string, prUrl?: string): Promise<string | null> {
-  // Nachweise enthalten pro Check bis zu 64 KiB Tail vor der JSON-Kodierung.
+  // Vertrag mit image/bin/factory-verify: maximal 32 MiB serialisiertes JSON;
+  // bei Übergröße kürzt der Erzeuger die Tails, nicht die Ergebnisliste.
   // Vollständig lesen, nicht als Dateiende; den Speicherbedarf des Runners begrenzen.
   let verify: any;
   try { verify = JSON.parse(readJobFile(join(dir, "verify.json"), 32 * 1024 * 1024, true) ?? ""); }
