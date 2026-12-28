@@ -29,7 +29,10 @@ function fixture(t: TestContext, setup = base) {
     git(repo, "commit", "-qm", "Setup", "--allow-empty");
   };
   const runVerify = (env?: NodeJS.ProcessEnv) => spawnSync(join(IMAGE_BIN, "factory-verify"), [repo], {
-    env: { ...process.env, FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "", ...env }, encoding: "utf8", timeout: 15_000,
+    // Der Nachweis gehört zum Testrepo, nicht zum Basisstand des äußeren Factory-Laufs.
+    env: { ...process.env, FACTORY_BASE_BRANCH: undefined, FACTORY_BASE_SHA: undefined,
+      FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "", ...env },
+    encoding: "utf8", timeout: 15_000,
   });
   const verify = () => { commit(); return runVerify(); };
   const preview = (env?: NodeJS.ProcessEnv) => spawnSync(join(IMAGE_BIN, "..", "preview.sh"), [], {
@@ -57,6 +60,44 @@ function pruefeAltpfadBytegleich(t: TestContext, setup: string) {
   const p = f.preview();
   assert.deepEqual([p.status, p.stdout, p.stderr], [0, previewLog, ""]);
   assert.equal(readFileSync(join(f.work, "phase"), "utf8"), "start\n");
+}
+
+for (const mitFragment of [false, true]) {
+  test(`Merge #163/#165: Verify protokolliert die Stapelbasis (${mitFragment ? "setup.d" : "Altpfad"})`, (t) => {
+    const f = fixture(t);
+    if (mitFragment) f.add("feature.json", check({ feature: "echo FEATURE" }));
+    f.commit();
+    // Der äußere Entrypoint setzt Basiswerte, die nicht zum lokalen Testrepo gehören.
+    const umgebung = { FACTORY_BASE_BRANCH: "main", FACTORY_BASE_SHA: "b".repeat(40) };
+    for (const [name, value] of Object.entries(umgebung)) {
+      const vorher = process.env[name];
+      t.after(() => {
+        if (vorher === undefined) delete process.env[name];
+        else process.env[name] = vorher;
+      });
+      process.env[name] = value;
+    }
+    const standard = f.runVerify();
+    assert.equal(standard.status, 0, standard.stderr);
+    const md = readFileSync(join(f.work, "verify.md"), "utf8");
+    assert.doesNotMatch(md, /\*\*Basiszweig:\*\*/, "Äußere Basiswerte dürfen nicht im lokalen Nachweis stehen");
+    const nachweis = () => {
+      const { at, ...rest } = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+      return rest;
+    };
+    const vorher = nachweis();
+    assert.deepEqual(vorher.results.map(({ name, tail }) => [name, tail]),
+      mitFragment ? [["basis", "BASIS"], ["feature", "FEATURE"]] : [["basis", "BASIS"]]);
+
+    const sha = "a".repeat(40);
+    const stapel = f.runVerify({ FACTORY_BASE_BRANCH: "factory/1", FACTORY_BASE_SHA: sha });
+    assert.equal(stapel.status, 0, stapel.stderr);
+    const mitBasis = readFileSync(join(f.work, "verify.md"), "utf8");
+    const basisZeile = `\n**Basiszweig:** \`factory/1\` · **Basis-SHA:** \`${sha}\`\n`;
+    assert.ok(mitBasis.includes(basisZeile), "Stapelbasis fehlt im Markdown-Nachweis");
+    assert.equal(mitBasis.replace(basisZeile, ""), md);
+    assert.deepEqual(nachweis(), vorher);
+  });
 }
 
 test("Ohne setup.d: Verify-Ausgaben einschließlich beider Nachweise und Vorschau bleiben bytegleich", (t) => {
@@ -297,7 +338,8 @@ for (const [datei, diagnose] of [[".factory", /"\.factory".*Symlink/], [".factor
       PATH: `${gh.bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work,
       REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", PROVIDER: "openai", FACTORY_STAGE: "prepare",
     } });
-    assert.deepEqual([r.status, r.stdout], [2, "[factory] Klone a/b\n"]);
+    const basisSha = git(src, "rev-parse", "refs/heads/main");
+    assert.deepEqual([r.status, r.stdout], [2, `[factory] Klone a/b\n[factory] Basiszweig: main · Basis-SHA: ${basisSha}\n`]);
     assert.match(r.stderr, diagnose);
     assert.ok(!existsSync(join(work, "setup.log")));
   });
@@ -635,18 +677,20 @@ for (const [fall, fragment, diagnose] of [
     const files = { ".factory/setup.json": '{"install":"echo INSTALL"}' };
     if (fragment !== undefined) files[".factory/setup.d/a.json"] = fragment;
     const gh = fakeGh(work, bareRepo(work, files));
+    const basisSha = git(join(work, "src"), "rev-parse", "refs/heads/main");
+    const startLog = `[factory] Klone a/b\n[factory] Basiszweig: main · Basis-SHA: ${basisSha}\n`;
     const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", timeout: 15_000, env: {
       PATH: `${gh.bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work,
       REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", PROVIDER: "openai", FACTORY_STAGE: "prepare",
     } });
     if (diagnose) {
       assert.notEqual(r.status, 0, r.stdout + r.stderr);
-      assert.equal(r.stdout, "[factory] Klone a/b\n");
+      assert.equal(r.stdout, startLog);
       assert.match(r.stderr, diagnose);
       assert.doesNotMatch(r.stderr, /FREMDER-INHALT/);
       assert.equal(existsSync(join(work, "setup.log")), false);
     } else {
-      assert.deepEqual([r.status, r.stdout, r.stderr], [0, "[factory] Klone a/b\n[factory] Setup: echo INSTALL\n", ""]);
+      assert.deepEqual([r.status, r.stdout, r.stderr], [0, `${startLog}[factory] Setup: echo INSTALL\n`, ""]);
       assert.equal(readFileSync(join(work, "setup.log"), "utf8"), "INSTALL\n");
     }
   });

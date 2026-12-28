@@ -20,6 +20,19 @@ test("Push auf den Standardzweig wird erkannt", () => {
   assert.match(checkGuards(start, { ...ok, defaultSha: "b".repeat(40) }) ?? "", /Standardzweig `main`.*aaaaaaa.*bbbbbbb/);
 });
 
+test("Stapelbasis geändert oder nicht ermittelbar: Prüftor verletzt", () => {
+  const stack = { ...start, baseBranch: "factory/8", baseSha: "c".repeat(40) };
+  assert.equal(checkGuards(stack, { ...ok, baseSha: stack.baseSha }), null);
+  assert.match(checkGuards(stack, { ...ok, baseSha: "d".repeat(40) })!, /Basiszweig `factory\/8`/);
+  assert.match(checkGuards(stack, ok)!, /Basiszweig/);
+});
+
+test("Gemeinsamer Login und gemergter PR sind kein eindeutiger Nachweis: auch Stapellauf scheitert", () => {
+  const stack = { ...start, baseBranch: "factory/8", baseSha: "c".repeat(40) };
+  const changed = { ...ok, baseSha: stack.baseSha, defaultSha: "b".repeat(40), mergedBy: "gemeinsam", predecessorMerged: true };
+  assert.match(checkGuards(stack, changed)!, /Standardzweig `main`/);
+});
+
 test("Merge und Auto-Merge werden erkannt; mehrere Verstöße in einer Meldung", () => {
   assert.match(checkGuards(start, { ...ok, pr: { mergedAt: "2026-12-06T10:00:00Z", autoMergeRequest: null } }) ?? "", /gemergt/);
   const both = checkGuards(start, { ...ok, issueBody: "x", pr: { mergedAt: null, autoMergeRequest: { mergeMethod: "SQUASH" } } }) ?? "";

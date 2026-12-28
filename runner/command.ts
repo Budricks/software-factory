@@ -18,6 +18,9 @@ export const RETRY_COMMAND = "factory-retry";
  */
 export const HINT_MARK = "<!-- software-factory:hinweis -->";
 
+/** Betriebsrückfrage zum Stapel, keine Statusmeldung und kein Laufbeginn. */
+export const STACK_QUESTION_MARK = "<!-- software-factory:stack-question -->";
+
 /** Hinweis plus Befehl als eigene Zeile (Codeblock). Eine Befehlszeile im Codeblock zählt wie jede eigene Zeile. */
 export const commandFooter = (hint: string, command: string): string => `_${hint}_\n\n\`\`\`\n${command}\n\`\`\``;
 
