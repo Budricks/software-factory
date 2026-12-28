@@ -73,6 +73,46 @@ test("verify vereinigt Basis und Fragmente in Dateireihenfolge (auch numerische 
   assert.equal(f.preview().stdout, previewLog);
 });
 
+test("Mehrzeiliger Fragmentcheck läuft unverändert und steht dekodiert im Nachweis", (t) => {
+  const f = fixture(t, "{}");
+  const cmd = "echo FIRST > first\necho SECOND > second";
+  f.add("feature.json", check({ feature: cmd }));
+  const v = f.verify();
+  assert.equal(v.status, 0, v.stdout + v.stderr);
+  assert.equal(readFileSync(join(f.repo, "second"), "utf8"), "SECOND\n");
+  assert.equal(readFileSync(join(f.repo, "first"), "utf8"), "FIRST\n");
+  assert.equal(existsSync(join(f.repo, "firstnecho")), false);
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.equal(proof.ok, true);
+  assert.deepEqual(proof.results, [{ name: "feature", cmd, exit: 0, tail: "" }]);
+});
+
+test("Fragmenttransport erhält Tab, Backslash und abschließende Zeilenumbrüche auch bei Fehlern", (t) => {
+  const f = fixture(t, "{}");
+  const name = "\tCheck\\Name\n";
+  const cmd = "printf '%s' 'a\tb\\c\r' > marker\nexit \\\n7\n\n";
+  f.add("feature.json", check({ [name]: cmd }));
+  const v = f.verify();
+  assert.equal(v.status, 1, v.stdout + v.stderr);
+  assert.equal(v.stderr, "");
+  assert.equal(readFileSync(join(f.repo, "marker"), "utf8"), "a\tb\\c\r");
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.equal(proof.ok, false);
+  assert.deepEqual(proof.results, [{ name, cmd, exit: 7, tail: "" }]);
+  const md = readFileSync(join(f.work, "verify.md"), "utf8");
+  assert.ok(md.includes(String.raw`printf '%s' 'a\tb\\c\r' > marker\nexit`));
+});
+
+test("Nachweis kann zusammen größer als ein Linux-Befehlsargument sein", (t) => {
+  const f = fixture(t, "{}");
+  const cmd = `true # ${"a".repeat(70_000)}`;
+  f.add("feature.json", check({ erster: cmd, zweiter: cmd }));
+  const v = f.verify();
+  assert.deepEqual([v.status, v.stderr], [0, ""]);
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.deepEqual(proof.results.map((r: { cmd: string }) => r.cmd), [cmd, cmd]);
+});
+
 function rejected(f: ReturnType<typeof fixture>, diagnostic: RegExp) {
   const v = f.verify();
   assert.equal(v.status, 2, v.stdout + v.stderr);
@@ -150,6 +190,18 @@ test("Nullzeichen im Check würden beim Übergang zu Bash verloren gehen", (t) =
   const f = fixture(t);
   f.add("bad.json", check({ feature: "echo \0FEATURE" }));
   rejected(f, /bad\.json.*Nullzeichen/);
+});
+
+test("Nullzeichen in einem Basischeck werden bei Verwendung von Fragmenten abgelehnt", (t) => {
+  const f = fixture(t, check({ "basis\0": "echo BASIS" }));
+  f.add("feature.json", check({ feature: "echo FEATURE" }));
+  rejected(f, /setup\.json.*Nullzeichen/);
+});
+
+test("Ein für Bash zu langer Fragmentcheck wird vor allen Befehlen abgelehnt", (t) => {
+  const f = fixture(t);
+  f.add("bad.json", check({ feature: `echo ${"ü".repeat(64 * 1024)}` }));
+  rejected(f, /bad\.json.*zu lang/);
 });
 
 test("Surrogatpaar und wörtlicher Backslash bleiben gültig", (t) => {

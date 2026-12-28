@@ -43,6 +43,17 @@ function jqPruefen(text, diagnose) {
   if (status !== 0) throw new Error(`${diagnose}: JSON konnte mit jq nicht als Objekt validiert werden.`);
 }
 
+function checkTransportPruefen(name, befehl, datei) {
+  if (name.includes("\0") || befehl.includes("\0")) {
+    throw fehler(datei, "Check-Name und Befehl dürfen kein Nullzeichen enthalten (Bash kann es nicht übernehmen).");
+  }
+  // Linux mit 4-KiB-Seiten erlaubt pro argv-String 128 KiB inklusive Abschluss-Nullbyte.
+  // Name und Befehl gehen an jq --arg, der Befehl außerdem an bash -lc.
+  if ([name, befehl].some((wert) => Buffer.byteLength(wert) >= 128 * 1024)) {
+    throw fehler(datei, "Check-Name oder Befehl ist für die Übergabe an Bash/jq zu lang (weniger als 128 KiB UTF-8 erwartet).");
+  }
+}
+
 function lesen(repo, datei, budget) {
   let roh;
   try {
@@ -130,7 +141,11 @@ export function mergeSetup(repo) {
   }
   jqPruefen(basisText, JSON.stringify(BASIS));
   const { checks: basisChecks = {}, ...rest } = basis;
-  const checks = new Map(geordneteChecks(basisText, basisChecks).map(([name, befehl]) => [name, { befehl, datei: BASIS }]));
+  const checks = new Map();
+  for (const [name, befehl] of geordneteChecks(basisText, basisChecks)) {
+    if (name && typeof befehl === "string" && befehl.length) checkTransportPruefen(name, befehl, BASIS);
+    checks.set(name, { befehl, datei: BASIS });
+  }
   for (const name of dateien) {
     const datei = `${SETUP_D}/${name}`;
     const { text, inhalt: fragment } = lesen(repo, datei, budget);
@@ -144,9 +159,7 @@ export function mergeSetup(repo) {
       if (!check || typeof befehl !== "string" || !befehl.length) {
         throw fehler(datei, "Checks brauchen einen Namen und einen nicht leeren Befehl.");
       }
-      if (check.includes("\0") || befehl.includes("\0")) {
-        throw fehler(datei, "Check-Name und Befehl dürfen kein Nullzeichen enthalten (Bash kann es nicht übernehmen).");
-      }
+      checkTransportPruefen(check, befehl, datei);
       const vorhanden = checks.get(check);
       if (vorhanden) throw new Error(`Doppelter Check ${JSON.stringify(check)} in ${JSON.stringify(vorhanden.datei)} und ${JSON.stringify(datei)}.`);
       checks.set(check, { befehl, datei });
