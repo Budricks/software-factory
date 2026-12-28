@@ -167,11 +167,18 @@ else
 fi
 
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
-if [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
-  INSTALL=$(jq -r '.install // empty' .factory/setup.json)
-  if [ -n "$INSTALL" ]; then
-    log "Setup: $INSTALL"
-    bash -lc "$INSTALL" > "$WORK_DIR/setup.log" 2>&1 || log "Setup fehlgeschlagen (siehe $WORK_DIR/setup.log), der Agent kümmert sich"
+if [ "$PHASE" != "check" ]; then
+  SETUP=$(node "$ENTRYPOINT_DIR/setup-config.mjs")
+  if [ -n "$SETUP" ] || [ -f .factory/setup.json ]; then
+    if [ -n "$SETUP" ]; then
+      INSTALL=$(jq -r '.install // empty' <<<"$SETUP")
+    else
+      INSTALL=$(jq -r '.install // empty' .factory/setup.json)
+    fi
+    if [ -n "$INSTALL" ]; then
+      log "Setup: $INSTALL"
+      bash -lc "$INSTALL" > "$WORK_DIR/setup.log" 2>&1 || log "Setup fehlgeschlagen (siehe $WORK_DIR/setup.log), der Agent kümmert sich"
+    fi
   fi
 fi
 

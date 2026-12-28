@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +15,8 @@ import {
 import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access.ts";
 import { getProvider } from "./provider.ts";
 import { hasCommandLine, RETRY_COMMAND } from "./command.ts";
+import { fragmentMitSurrogat } from "../scripts/setup-config-fixtures.ts";
+import { git, IMAGE_BIN } from "../image/openai/testkit.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -289,7 +291,7 @@ import { hashText } from "./guard.ts";
 
 type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
-let headSha = "abc1234";
+let headSha = "abc1234".padEnd(40, "0");
 /** Optionale Antwort pro Aufruf (Vorrang vor den Standardantworten), z. B. für Docker-Netzprüfung und Issue-Listen */
 let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
 /** Optionale Antwort auf das Lesen der .factory/Dockerfile (sonst 404: keine Datei) */
@@ -570,6 +572,8 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
   let head = "abc";
   // Inhalt der setup.json im geklonten PR-Head; null = Datei fehlt. Der Fremdinhalt darf nirgends im Protokoll landen.
   let setup: string | null = '{"install": "FREMDER-INHALT", "preview": ""}';
+  let fragment: string | undefined;
+  let setupLink: string | undefined;
   let created = 0;
   const routes: number[][] = [];
   respond = (cmd) => {
@@ -593,6 +597,15 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
       if (setup !== null) {
         mkdirSync(join(src, "app", ".factory"), { recursive: true });
         writeFileSync(join(src, "app", ".factory", "setup.json"), setup);
+        if (setupLink) {
+          renameSync(join(src, "app", setupLink), join(src, "app", "setup-ziel"));
+          symlinkSync(setupLink === ".factory" ? "setup-ziel" : "../setup-ziel", join(src, "app", setupLink));
+        }
+      }
+      if (fragment !== undefined) {
+        const dir = join(src, "app", ".factory", "setup.d");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "feature.json"), fragment);
       }
     }
     if (cmd[1] === "run" && cmd.includes("--name")) {
@@ -637,11 +650,19 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
 
   head = "def"; // Neuer SHA prüft erneut; false wirkt wie ""
   setup = '{"preview": false}';
-  await poll();
+  fragment = '{FREMDER-INHALT';
   await poll();
   assert.equal(clones().length, 2);
   assert.equal(runs(), 0);
+  assert.equal(existsSync(cloneDir), false);
+  assert.match(logs.map((l) => JSON.parse(l)).findLast((l) => l.event === "preview:error")?.error ?? "", /setup\.d\/feature\.json/);
+  fragment = '{"checks": {}}';
+  await poll();
+  await poll();
+  assert.equal(clones().length, 3);
+  assert.equal(runs(), 0);
   assert.equal(comments.length, 1);
+  fragment = undefined;
 
   head = "ghi"; // Neuer SHA ohne Schlüssel: Start wie bisher mit npm-Standard
   setup = '{"install": "npm ci"}';
@@ -663,7 +684,26 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
   await poll();
   assert.equal(runs(), 2);
 
-  assert.equal(logs.filter((l) => l.includes("FREMDER-INHALT")).length, 0, "Kein Rohinhalt der setup.json im Protokoll");
+  head = "pqr";
+  setup = '{"preview":"echo START"}';
+  fragment = fragmentMitSurrogat;
+  await poll();
+  assert.equal(runs(), 2, "Ungültiges Fragment muss App-Start verhindern");
+  assert.equal(existsSync(cloneDir), false);
+  assert.match(logs.map((l) => JSON.parse(l)).findLast((l) => l.event === "preview:error")?.error ?? "", /setup\.d\/feature\.json.*Surrogat/);
+  fragment = undefined;
+  for (const [sha, datei] of [["stu", ".factory"], ["vwx", ".factory/setup.json"]]) {
+    await t.test(`Setup-Symlink ${datei} stoppt Runner vor App-Start`, async () => {
+      head = sha;
+      setupLink = datei;
+      await poll();
+      assert.equal(runs(), 2, "Setup-Symlink muss App-Start verhindern");
+      assert.equal(existsSync(cloneDir), false);
+      const error = logs.map((l) => JSON.parse(l)).findLast((l) => l.event === "preview:error")?.error ?? "";
+      assert.ok(error.includes(JSON.stringify(datei) + ":") && error.includes("Symlink"), error);
+    });
+  }
+  assert.equal(logs.filter((l) => l.includes("FREMDER-INHALT")).length, 0, "Kein Rohinhalt im Protokoll");
   assert.equal(logs.map((l) => JSON.parse(l)).filter((l) => l.event === "preview:keine-vorschau").length, 3);
 });
 
@@ -816,12 +856,41 @@ async function finishRun(phase: "check" | "build" | "accept", files: Record<stri
       JSON.stringify(extra.guard ?? { issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: headSha }));
   }
   calls.length = 0;
-  await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
-    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
+  const vorher = respond;
+  const standardSetup = setupApi({ "setup.json": '{"checks":{"t":"true"}}' });
+  respond = (cmd) => vorher?.(cmd) ?? standardSetup(cmd);
+  try {
+    await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+      startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
+  } finally { respond = vorher; }
   const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
   const failedComment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
   return { metric, failedComment, dir };
 }
+// GitHub-Bäume und Blobs aus einer vom Nachweis unabhängigen Setup-Fixture.
+function setupApi(files: Record<string, string>) {
+  const id = (n: number) => String(n).padStart(40, "0");
+  const tree = (path: string, n: number) => ({ path, sha: id(n), mode: "040000", type: "tree" });
+  const blobs = Object.entries(files).map(([path, text], i) => ({ path, text, sha: id(i + 10),
+    mode: "100644", type: "blob", size: Buffer.byteLength(text) }));
+  const dir = (entries: unknown[]) => ({ truncated: false, tree: entries });
+  return (cmd: string[]) => {
+    if (cmd[0] !== "gh" || cmd[1] !== "api") return;
+    const endpoint = cmd[2];
+    let payload;
+    if (endpoint === `repos/a/b/git/commits/${headSha}`) payload = { tree: { sha: id(1) } };
+    if (endpoint === `repos/a/b/git/trees/${id(1)}`) payload = dir([tree(".factory", 2)]);
+    if (endpoint === `repos/a/b/git/trees/${id(2)}`) payload = dir([
+      ...blobs.filter((b) => !b.path.includes("/")), ...blobs.some((b) => b.path.startsWith("setup.d/")) ? [tree("setup.d", 3)] : [],
+    ]);
+    if (endpoint === `repos/a/b/git/trees/${id(3)}`) payload = dir(blobs.filter((b) => b.path.startsWith("setup.d/"))
+      .map((b) => ({ ...b, path: b.path.slice("setup.d/".length) })));
+    const blob = blobs.find((b) => endpoint === `repos/a/b/git/blobs/${b.sha}`);
+    if (blob) payload = { size: blob.size, encoding: "base64", content: Buffer.from(blob.text).toString("base64") };
+    return payload === undefined ? undefined : { out: JSON.stringify(payload) };
+  };
+}
+
 const result = (extra = {}) => JSON.stringify({ type: "result", result: "fertig", num_turns: 3, ...extra }) + "\n";
 
 test("Bau ohne Prüfergebnis gilt nicht als gebaut", async () => {
@@ -832,13 +901,13 @@ test("Bau ohne Prüfergebnis gilt nicht als gebaut", async () => {
 });
 
 test("Bau mit grünen Checks auf einem älteren Commit gilt nicht als gebaut", async () => {
-  const verify = JSON.stringify({ sha: "0000000", ok: true, results: [{ name: "lint", exit: 0 }] });
+  const verify = JSON.stringify({ sha: "0".repeat(40), ok: true, results: [{ name: "lint", cmd: "true", exit: 0, tail: "" }] });
   const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
   assert.equal(r.metric.status, "failed");
 });
 
 test("Bau mit grünen Checks auf dem gepushten Commit geht in die Abnahme", async () => {
-  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] });
   const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
   assert.equal(r.metric.status, "accepting");
   assert.equal(r.failedComment, "");
@@ -2239,14 +2308,114 @@ test("OpenAI-Lauf mit unvollständigem Verbrauch: bekannte Summe bleibt, Metrik 
 });
 
 test("OpenAI-Bau: grüne Checks auf genau dem gepushten Commit → Abnahme", async () => {
-  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] });
   const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
   assert.equal(r.metric.status, "accepting");
   assert.equal(r.failedComment, "");
 });
 
+test("OpenAI-Bau: Nachweis muss alle Checks aus Basis und Fragment am gepushten SHA abdecken", async (t) => {
+  const basis = { name: "base", cmd: "true", exit: 0, tail: "" };
+  const fragment = { name: "frag", cmd: "false", exit: 0, tail: "" };
+  const setup = setupApi({ "setup.json": '{"checks":{"base":"true"}}',
+    "setup.d/feature.json": '{"checks":{"frag":"false"}}' });
+  respond = setup;
+  t.after(() => { respond = null; });
+  for (const [results, fehler] of [
+    [[basis], /fehlt.*"frag"/],
+    [[basis, basis], /Pflicht-Checks/],
+    [[basis, { ...fragment, name: "unknown" }], /fehlt.*"frag"/],
+    [[basis, fragment, { ...basis, name: "extra" }], /unerwartet.*"extra"/],
+    [[basis, { ...fragment, cmd: "true" }], /Befehl.*"frag"/],
+    [[basis, { ...fragment, exit: "0" }], /Pflicht-Checks/],
+    [[basis, fragment], null],
+    [[fragment, basis], null], // Identität und Vollständigkeit zählen, nicht die Reihenfolge im Nachweis.
+  ] as const) {
+    const verify = JSON.stringify({ sha: headSha, ok: true, results });
+    const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+    assert.equal(r.metric.status, fehler ? "failed" : "accepting", r.failedComment);
+    if (fehler) assert.match(r.failedComment, fehler);
+    else assert.ok(calls.some(({ cmd }) => cmd[2] === `repos/a/b/git/commits/${headSha}`));
+  }
+  respond = (cmd) => cmd[2]?.includes("/git/blobs/") ? { out: "nicht lesbar", code: 1 } : setup(cmd);
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [basis, fragment] });
+  const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+  assert.equal(r.metric.status, "failed");
+  assert.match(r.failedComment, /Setup.*\.factory\/setup\.json/);
+});
+
+test("OpenAI-Bau: widersprüchliche Verify-Ergebnisse werden kontrolliert abgelehnt", async () => {
+  const gut = { name: "test", cmd: "true", exit: 0, tail: "" };
+  for (const results of [null, "kein Array", [], [null], [false], [{}], [{ ...gut, exit: true }],
+    [gut, { ...gut, name: "zweiter", exit: 1 }], [{ ...gut, exit: "0" }], [{ ...gut, exit: -1 }],
+    [{ ...gut, name: " " }], [{ ...gut, cmd: "" }], [{ ...gut, tail: null }]]) {
+    const verify = JSON.stringify({ sha: headSha, ok: true, results });
+    const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+    assert.equal(r.metric.status, "failed", verify);
+    assert.match(r.failedComment, /Pflicht-Checks/);
+  }
+});
+
+test("OpenAI-Bau: Verify-SHA mit falschem Typ wird ohne Ausnahme abgelehnt", async () => {
+  const verify = JSON.stringify({ sha: { toString: 0 }, ok: true, results: [{ name: "test", cmd: "true", exit: 0, tail: "" }] });
+  const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+  assert.equal(r.metric.status, "failed");
+  assert.match(r.failedComment, /Pflicht-Checks/);
+});
+
+test("OpenAI-Bau: großer Verify-Nachweis wird vollständig gelesen", async () => {
+  const checks = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`check-${i}`, "true"]));
+  const results = Object.keys(checks).map((name) => ({ name, cmd: "true", exit: 0, tail: "x".repeat(65_536) }));
+  const verify = JSON.stringify({ sha: headSha, ok: true, results });
+  assert.ok(Buffer.byteLength(verify) > 1_000_000);
+  respond = setupApi({ "setup.json": JSON.stringify({ checks }) });
+  let r;
+  try { r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai); }
+  finally { respond = null; }
+  assert.equal(r.metric.status, "accepting", r.failedComment);
+});
+
+test("OpenAI-Bau: Verify-Nachweis mit mehr als 32 MiB Ausgabe-Enden geht vollständig in die Abnahme", async (t) => {
+  const work = tmp();
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const repo = join(work, "repo");
+  git(work, "init", "-q", repo);
+  mkdirSync(join(repo, ".factory", "setup.d"), { recursive: true });
+  writeFileSync(join(repo, ".factory", "setup.json"), "{}");
+  const cmd = String.raw`head -c 65536 /dev/zero | tr '\000' x`;
+  const entries = Array.from({ length: 513 }, (_, i) => [`check-${i}`, cmd]);
+  // Schon die Tail-Rohbytes allein liegen über der unveränderten Lesegrenze.
+  assert.ok(entries.length * 65_536 > 32 * 1024 * 1024);
+  writeFileSync(join(repo, ".factory", "setup.d", "feature.json"), JSON.stringify({ checks: Object.fromEntries(entries) }));
+  git(repo, "add", ".factory");
+  git(repo, "commit", "-qm", "Viele Pflichtchecks");
+  const sha = git(repo, "rev-parse", "HEAD");
+  const v = spawnSync("bash", [join(IMAGE_BIN, "factory-verify"), repo], {
+    env: { ...process.env, FACTORY_WORK: work }, encoding: "utf8", timeout: 90_000,
+  });
+  assert.equal(v.status, 0, v.error?.message ?? v.stderr);
+  const verify = readFileSync(join(work, "verify.json"), "utf8");
+  const vorher = headSha;
+  headSha = sha;
+  respond = setupApi({ "setup.json": "{}", "setup.d/feature.json": readFileSync(join(repo, ".factory/setup.d/feature.json"), "utf8") });
+  try {
+    const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() },
+      0, undefined, { ...oai, config: { ...oai.config, dataDir: join(work, "runner") } });
+    assert.equal(r.metric.status, "accepting", r.failedComment);
+  } finally { headSha = vorher; respond = null; }
+  assert.ok(Buffer.byteLength(verify) <= 32 * 1024 * 1024);
+  const proof = JSON.parse(verify);
+  assert.equal(proof.sha, sha);
+  assert.equal(proof.ok, true);
+  assert.deepEqual(proof.results.map(({ name, cmd, exit }: { name: string; cmd: string; exit: number }) => [name, cmd, exit]),
+    entries.map(([name, cmd]) => [name, cmd, 0]));
+  assert.match(proof.ausgabeHinweis, /\(gekürzt\).*Gesamtgrenze/);
+  assert.ok(proof.results.every(({ tail }: { tail: string }) => tail === ""));
+  assert.match(readFileSync(join(work, "verify.md"), "utf8"), /\| check-512 \|.*✅/);
+});
+
 test("OpenAI-Prüftore: geänderte Spec, Push auf den Standardzweig, Merge/Auto-Merge → Fehlschlag mit klarer Meldung", async () => {
-  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] });
   const files = { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() };
   const cases: [object | null, ((cmd: string[]) => { out: string } | undefined) | null, RegExp][] = [
     [{ issueBodyHash: hashText("Spec vorher"), defaultBranch: "main", defaultSha: headSha }, null, /Issue-Text/],
@@ -2268,7 +2437,7 @@ test("OpenAI-Prüftore: geänderte Spec, Push auf den Standardzweig, Merge/Auto-
 });
 
 test("Claude-Lauf: keine Prüftore (unverändert)", async () => {
-  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] });
   const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "claude.jsonl": result() });
   assert.equal(r.metric.status, "accepting");
 });
@@ -2291,8 +2460,8 @@ test("Anbieter-Prüfungen vor Status, Board und Kommentaren; verlorener Lauf ver
 });
 
 test("OpenAI-Bau: Checks auf anderer SHA, rot oder ohne verify.json → Fehlschlag", async () => {
-  for (const verify of [JSON.stringify({ sha: "0000000", ok: true, results: [{ name: "t", exit: 0 }] }),
-    JSON.stringify({ sha: headSha, ok: false, results: [{ name: "t", exit: 1 }] }), undefined]) {
+  for (const verify of [JSON.stringify({ sha: "0".repeat(40), ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] }),
+    JSON.stringify({ sha: headSha, ok: false, results: [{ name: "t", cmd: "true", exit: 1, tail: "" }] }), undefined]) {
     const files: Record<string, string> = { "status.json": builtStatus, "openai-result.json": oaiResult() };
     if (verify) files["verify.json"] = verify;
     const r = await finishRun("build", files, 0, undefined, oai);
@@ -2302,7 +2471,7 @@ test("OpenAI-Bau: Checks auf anderer SHA, rot oder ohne verify.json → Fehlschl
 });
 
 test("OpenAI-Bau: PR ändert die Spec → Fehlschlag (Spec-Schutz)", async () => {
-  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", exit: 0 }] });
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] });
   respond = (cmd) => cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff" ? { out: "features/PROJ-1-x/spec.md\nsrc/a.ts\n" } : undefined;
   let r;
   try { r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai); }

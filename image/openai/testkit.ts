@@ -53,6 +53,25 @@ case "$1" in
     case "$2" in
       user) case "$*" in *login*) echo bot ;; *) echo 1 ;; esac ;;
       repos/*/git/ref/heads/*) git --git-dir "$BARE" rev-parse --verify -q "refs/heads/\${2#*/git/ref/heads/}" || exit 1 ;;
+      repos/a/b/git/commits/*)
+        sha=\${2##*/}
+        tree=$(git --git-dir "$BARE" rev-parse --verify "\${sha}^{tree}") || exit 1
+        jq -n --arg sha "$tree" '{tree:{sha:$sha}}' ;;
+      repos/a/b/git/trees/*)
+        set -o pipefail
+        git --git-dir "$BARE" ls-tree -z -l "\${2##*/}" | node -e '
+          const raw = require("node:fs").readFileSync(0, "utf8");
+          const tree = raw.split("\\0").filter(Boolean).map(row => {
+            const i = row.indexOf("\\t");
+            const [mode, type, sha, size] = row.slice(0, i).trim().split(/ +/);
+            return {path: row.slice(i + 1), mode, type, sha, size: size === "-" ? undefined : Number(size)};
+          });
+          console.log(JSON.stringify({truncated: false, tree}));' ;;
+      repos/a/b/git/blobs/*)
+        set -o pipefail
+        sha=\${2##*/}
+        size=$(git --git-dir "$BARE" cat-file -s "$sha") || exit 1
+        git --git-dir "$BARE" cat-file blob "$sha" | base64 | jq -Rs --argjson size "$size" '{size:$size,encoding:"base64",content:.}' ;;
       repos/a/b) case "$*" in *default_branch*) echo main ;; *) exit 1 ;; esac ;;
       *) exit 1 ;;
     esac ;;
