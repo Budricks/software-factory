@@ -1,9 +1,28 @@
-# Stapelzweige (#164)
+# Stapelzweige
 
-Ein Abschnitt `## Abhängigkeit` oder `## Vorgänger` nennt lokale Karten (z. B. `- #42`). Gibt es keinen solchen Abschnitt, verwendet der Runner native GitHub-Abhängigkeiten. Ein bereits in den Standardzweig gemergter Vorgänger braucht keinen Stapelzweig. Offene Vorgänger müssen auf einer Kette liegen; die Folgekarte ist in den höchstens drei Ebenen enthalten. Der Runner protokolliert Wartegründe und übergibt dem Job Basiszweig und SHA. Der Standardzweig bleibt in `FACTORY_DEFAULT_BRANCH`, das PR-Ziel steht in `FACTORY_BASE_BRANCH`.
+Eine Folgekarte kann auf dem Kopf eines offenen Vorgänger-PRs bauen, wenn für den Vorgänger kein Job läuft. Die Factory protokolliert Basiszweig und Basis-SHA; der Folge-PR zielt auf den Vorgängerzweig und nennt die Vorgängerkarte. Mehrere offene Vorgänger müssen auf derselben Kette liegen. Der Stapel ist auf drei Karten begrenzt.
 
-Der Runner erkennt Vorgänger-PRs am gleichnamigen Factory-Kopf im selben Repo oder am Verweis in der GitHub-Timeline der Vorgängerkarte, wenn der PR im selben Repo liegt und sie im PR-Text auf eigener Zeile nennt (z. B. `Closes #42`). Er verwendet den tatsächlichen PR-Kopf; bloße Erwähnungen reichen nicht. Ist die Suche unvollständig oder sind mehrere offene oder gemergte PRs zugeordnet, wartet die Folgekarte. Ein Merge ins Zwischenziel wird nur nachgezogen, wenn sich das tatsächliche Ziel eindeutig aus den Abhängigkeiten des gemergten Vorgängers zuordnen lässt. Der Runner registriert neue Folge-Zweige beim Start. Für vorhandene, nicht registrierte Zweige und bei mehrdeutigen PRs nimmt er keinen automatischen Nachzug vor. Nach einem Vorgänger-Merge arbeitet der Runner nur am registrierten direkten Folge-Zweig und dessen offenem PR, ohne laufenden Job auf der Folgekarte. Ein Nachzug prüft die Git-Abstammung und Konflikte lokal in einem temporären Bare-Repo (`git merge-tree --write-tree`, Git ≥ 2.38). Der Push ist ausschließlich Fast-Forward. Danach wird das PR-Ziel auf das tatsächliche Merge-Ziel des Vorgängers gesetzt, und Bau-Checks und Abnahme laufen für die Folgekarte erneut. Der Runner mergt keinen PR und löscht keinen Zweig.
+## Eine Karte auf einen Vorgänger setzen
 
-GitHub aktualisiert Zweig und PR getrennt. Kann der Runner den zweiten Schritt nicht abschließen, bleibt der Push stehen. Die Rückfrage nennt PR, bisheriges und geplantes Ziel sowie die beobachteten Stände. Nach einem Kommentar mit der eigenen Zeile `factory-stack-resume` von einer berechtigten Person darf der Runner das Ziel nur ändern, wenn der PR noch offen und eindeutig zugeordnet ist und die geprüften Zweigstände übereinstimmen. Der Runner pusht in diesem Teilzustand nicht erneut. Bei Konflikten und nicht eindeutigen Ständen bleibt der Stapel stehen.
+Verwende im Kartentext eine Markdown-Überschrift und darunter GitHub-Issue-Nummern **aus demselben Repo**:
 
-Bei Stapelläufen schützt ein zusätzliches Prüftor den Kopf des Basiszweigs. Das bestehende Prüftor für den Standardzweig bleibt aktiv: Ein GitHub-Login und ein als gemergt markierter PR unterscheiden keinen Menschen von einem Job, der denselben Login verwendet. Die verwendeten GitHub-Metadaten liefern keinen eindeutigen menschlichen Merge-Nachweis; deshalb führt ein SHA-Wechsel am Standardzweig auch im Stapel zum Fehlschlag. Ein Merge in einen Zwischenzweig berührt das Standardzweig-Tor nicht.
+```markdown
+## Vorgänger
+- #42
+```
+
+`## Abhängigkeit` funktioniert ebenfalls. Ohne einen solchen Abschnitt verwendet die Factory die nativen GitHub-Abhängigkeiten der Karte („blocked by“). Offene native Abhängigkeiten aus anderen Repos blockieren den Start auch dann, wenn ein Abschnitt vorhanden ist. Freitext wie `Vorgänger: E02, C02` wird nicht ausgewertet; für die OpenClaw-Karten müssten die Kennungen durch die entsprechenden GitHub-Nummern im Abschnitt oder durch native Abhängigkeiten ersetzt werden.
+
+Für einen abweichenden PR-Kopf im selben Repo muss der PR eindeutig zugeordnet sein. Verwende z. B. eine eigene Zeile `Closes #42` im PR-Text, sodass der PR auch in der Timeline auffindbar ist. Bei geschlossenen Karten berücksichtigt die Factory auch GitHubs Zuordnung zum schließenden PR.
+
+## Nach dem Merge
+
+Die Factory prüft für die direkte Folgekarte die Historie und zieht sie höchstens eine Ebene nach. Bei einem Zwischenmerge muss das tatsächliche Ziel eindeutig aus den Abhängigkeiten des Vorgängers hervorgehen. Die Factory startet den Nachzug nur für einen registrierten Folge-Zweig ohne laufenden Job. Git ≥ 2.38 ist auf dem Läufer nötig (`git --version`, für `git merge-tree --write-tree`). Der Fetch holt die vollständige Historie der zwei benötigten Zweige und hat fünf Minuten Zeit. Der Push erfolgt nur als Fast-Forward; die Factory löscht keine Zweige und mergt keinen PR.
+
+Im normalen Ablauf starten nach dem Nachzug Bau und Abnahme der Folgekarte erneut, auch aus `review`. Pausen, Rückfragen, Fehlschläge und Ablehnungen bleiben stehen. Außerdem fallen für einen typischen offenen Vorgänger pro Poll (standardmäßig minütlich) mindestens drei GitHub-Abrufe für PR-Liste, Timeline und Zweigstand an. Lange Timelines, alternative PR-Köpfe und der Nachzug können weitere Abrufe benötigen.
+
+Bei einem Konflikt oder geänderten Ständen nennt die Factory in einer Stapel-Rückfrage den Grund. Nach manueller Klärung antwortet eine berechtigte Person mit `factory-stack-resume` auf einer eigenen Zeile. Diese Bestätigung ersetzt weder `factory-resume` noch `factory-retry` oder die Antwort auf eine fachliche Rückfrage. Wurde die Abhängigkeit geändert oder fehlt der PR, prüfe vor der Bestätigung den Zielstand und ggf. das PR-Ziel. Hat GitHub das Ziel nach „Delete branch“ bereits korrekt umgestellt, prüft die Factory nach Bestätigung noch die Zweighistorie und ändert das PR-Ziel nicht erneut. Ein bereits gepushter Nachzug wird nicht nochmals gepusht. Ist der Push erfolgreich, aber der Zielwechsel scheitert, bleibt der Push stehen. Die Rückfrage nennt PR, bisheriges und geplantes Ziel und die beobachteten Zweigstände.
+
+## Prüftore
+
+Zusätzlich zum Standardzweig prüft die Factory bei Stapelläufen den Kopf des Basiszweigs. Ein gemeinsamer GitHub-Login und ein gemergter PR belegen nicht, dass der Merge von einem Menschen stammt. Ohne eindeutigen Nachweis lässt ein SHA-Wechsel am Standardzweig daher auch einen Stapellauf scheitern. Ein Merge in einen Zwischenzweig ändert den Standardzweig nicht.

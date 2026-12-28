@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeApi, respond, functionCall, message } from "../openai-worker/fake-api.ts";
@@ -196,5 +196,53 @@ test("Bau-Prompts ohne pocock legen den PR bei Entwurfs-Vorgabe mit --draft an (
     assert.match(t, /kein `gh pr ready`/, f);
     assert.match(t, /PR bleibt (ein )?Entwurf/, f);
     assert.match(t, /`built` auch (mit|bei) Entwurfs-PR/, f);
+  }
+});
+
+for (const missing of [false, true]) test(`Claude-Stapelbasis: ${missing ? "fehlende Basis im gepushten Zweig meldet Rückfrage" : "Checkout und Variablen stimmen"}`, async (t) => {
+  const d = mkdtempSync(join(tmpdir(), "sf-claude-stack-"));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const work = join(d, "work"), home = join(d, "home");
+  mkdirSync(work); mkdirSync(home);
+  writeFileSync(join(work, "prompt.md"), "CLAUDE-STAPELAUFTRAG");
+  const remote = bareRepo(d), src = join(d, "src"), branch = "feature/vorgaenger";
+  if (missing) git(src, "push", remote, "main:refs/heads/factory/7");
+  git(src, "switch", "-c", branch);
+  git(src, "commit", "--allow-empty", "-m", "Vorgänger");
+  git(src, "push", remote, branch);
+  const sha = git(src, "rev-parse", "HEAD");
+  const gh = fakeGh(d, remote);
+  const claude = join(gh.bin, "claude");
+  const seen = join(d, "claude-basis");
+  writeFileSync(claude, `#!/usr/bin/env bash
+printf '%s\\n' "$FACTORY_DEFAULT_BRANCH" "$FACTORY_BASE_BRANCH" "$FACTORY_BASE_SHA" "$FACTORY_STACK_PREDECESSOR" "$(git rev-parse HEAD)" > '${seen}'
+cat >/dev/null
+echo '{"type":"result","result":"fertig","num_turns":1}'
+`);
+  chmodSync(claude, 0o755);
+  const r = await runEntrypoint({ PATH: `${gh.bin}:${IMAGE_BIN}:${process.env.PATH}`, HOME: home, FACTORY_WORK: work,
+    REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", MODEL: "opus", PROVIDER: "claude", PHASE: missing ? "build" : "check",
+    MODE: "new", WORKFLOW: "starter-kit", GH_TOKEN: "ghs_synthetisch", CLAUDE_CODE_OAUTH_TOKEN: "synthetisch",
+    FACTORY_BASE_BRANCH: branch, FACTORY_BASE_SHA: sha, FACTORY_STACK_PREDECESSOR: "3" });
+  assert.equal(r.code, 0, r.out);
+  assert.ok(r.out.includes(`Basiszweig: ${branch} · Basis-SHA: ${sha}`), r.out);
+  if (missing) {
+    assert.equal(existsSync(seen), false, "Claude wird nicht gestartet");
+    assert.equal(JSON.parse(readFileSync(join(work, "status.json"), "utf8")).status, "question");
+    assert.match(gh.comments(), /Stapelbasis fehlt im Folge-Zweig|enthält feature\/vorgaenger/);
+  } else {
+    assert.equal(readFileSync(seen, "utf8"), `main\n${branch}\n${sha}\n3\n${sha}\n`);
+  }
+});
+
+test("Opus Stapeldoku: Operator findet Beispiel, Git-Version und alle Variablen für die Werkzeuge", () => {
+  const stackPath = join(REPO_ROOT, "docs", "stapelzweige.md");
+  assert.ok(existsSync(stackPath), "Bedienanleitung für Stapelzweige fehlt");
+  const stack = readFileSync(stackPath, "utf8");
+  assert.match(stack, /^## Vorgänger\n- #\d+/m);
+  assert.match(stack, /Git ≥ 2\.38/);
+  const providers = readFileSync(join(REPO_ROOT, "docs", "providers.md"), "utf8");
+  for (const name of ["FACTORY_BASE_BRANCH", "FACTORY_BASE_SHA", "FACTORY_STACK_PREDECESSOR"]) {
+    assert.equal(providers.split(name).length - 1, 2, name);
   }
 });

@@ -262,7 +262,8 @@ Schlüssel nur den Prozess, der die API aufruft – nicht die Werkzeuge (Tests, 
 4. **Arbeiter** (`image/openai-worker/`): liest den Schlüssel nur von stdin und nutzt ihn nur im `Authorization`-Header. Jedes Werkzeug
    (`run_command`) startet über den Wrapper (`--tool-wrapper`, obiges `setpriv`) als `pwuser` mit einer explizit aufgebauten Umgebung:
    feste Grundwerte plus `--pass-env`-Namen (`GH_TOKEN`, `REPO`, `ISSUE`, `BRANCH`, `MODEL`, `WORKFLOW`, `PHASE`, `MODE`, `PROVIDER`,
-   `FACTORY_WORK`, `FACTORY_DEFAULT_BRANCH`, `NODE_PATH`, `PLAYWRIGHT_BROWSERS_PATH`); Schlüsselnamen werden immer verworfen. Dateiwerkzeuge, Verlauf und
+   `FACTORY_WORK`, `FACTORY_DEFAULT_BRANCH`, `FACTORY_BASE_BRANCH`, `FACTORY_BASE_SHA`, `FACTORY_STACK_PREDECESSOR`,
+   `NODE_PATH`, `PLAYWRIGHT_BROWSERS_PATH`); Schlüsselnamen werden immer verworfen. Dateiwerkzeuge, Verlauf und
    Ergebnis laufen per `seteuid(pwuser)` (`--file-user`). Als root startet der Arbeiter nur mit Wrapper und Datei-Nutzer.
    Damit kann ein Werkzeug den Schlüssel weder aus seiner Umgebung noch aus `/proc/<pid>/environ|mem` des Arbeiters (fremde UID, nicht
    dumpbar) noch aus einer Datei lesen – er liegt in keiner.
@@ -483,7 +484,7 @@ Der Entrypoint wählt den Arbeiter nach `PROVIDER` (fehlt die Variable: Claude, 
 | Instruktionen (`/work/openai-anweisungen.md`) | Playbook des Workflows (bzw. Factory-Playbook) + `zusatz.md` (Slash-Commands/Skills/Sub-Agents gibt es nicht, Werkzeuge, Regeln) |
 
 Den Standard-Branch ermittelt die Vorbereitung (als `pwuser`, `gh repo view`) und legt ihn in `/work/default-branch`; Stufe 2 gibt ihn als
-`FACTORY_DEFAULT_BRANCH` an die Werkzeuge weiter.
+`FACTORY_DEFAULT_BRANCH` an die Werkzeuge weiter. `FACTORY_BASE_BRANCH` und `FACTORY_BASE_SHA` bezeichnen die tatsächlich ausgecheckte Basis; bei Stapelläufen enthält `FACTORY_STACK_PREDECESSOR` zusätzlich die Kartennummer des direkten Vorgängers. Siehe [Stapelzweige](stapelzweige.md).
 
 **Bau im Workflow pocock: ein Lauf.** Bei Claude ruft die Factory mehrere Befehle nacheinander auf. Für OpenAI gibt es genau einen
 Arbeiter-Aufruf mit ausdrücklicher Schrittfolge (Tickets lesen, umsetzen, committen, pushen, `factory-verify`, PR nach Vorlage,
