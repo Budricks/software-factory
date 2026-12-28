@@ -10,6 +10,7 @@ import {
 import { join, resolve } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
+import { grueneVerifySha, istCommitSha } from "./verify.ts";
 import { mergeSetup } from "../image/setup-config.mjs";
 import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
@@ -1091,16 +1092,14 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
   // Vertrag mit image/bin/factory-verify: maximal 32 MiB serialisiertes JSON;
   // bei Übergröße kürzt der Erzeuger die Tails, nicht die Ergebnisliste.
   // Vollständig lesen, nicht als Dateiende; den Speicherbedarf des Runners begrenzen.
-  let verify: any;
-  try { verify = JSON.parse(readJobFile(join(dir, "verify.json"), 32 * 1024 * 1024, true) ?? ""); }
-  catch { return "Der Nachweis der Pflicht-Checks fehlt, ist ungültig oder überschreitet 32 MiB (`factory-verify`)."; }
-  if (!verify || verify.ok !== true || !Array.isArray(verify.results) || verify.results.length === 0) {
-    return "Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).";
+  const sha = grueneVerifySha(() => readJobFile(join(dir, "verify.json"), 32 * 1024 * 1024, true));
+  if (sha === null) {
+    return "Der Nachweis der Pflicht-Checks fehlt, ist ungültig, nicht grün oder überschreitet 32 MiB (`factory-verify`).";
   }
   let head = "";
   try { head = await remoteBranchSha(repo, `factory/${issue}`); } catch {}
-  if (!head) return `Der Branch \`factory/${issue}\` wurde nicht gepusht.`;
-  if (verify.sha !== head) return `Die Checks liefen auf \`${String(verify.sha).slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
+  if (!istCommitSha(head)) return `Die gepushte SHA von \`factory/${issue}\` konnte nicht ermittelt werden.`;
+  if (sha !== head) return `Die Checks liefen auf \`${sha.slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
   if (prUrl) {
     try {
       const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n");

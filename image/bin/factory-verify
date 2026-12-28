@@ -16,15 +16,16 @@ cd "${1:-$WORKDIR/repo}" || exit 2
 GIT_STATUS=$(git status --porcelain) || exit 2
 # Fehlende Leserechte können bereits als Git-Änderung erscheinen. Zuerst die
 # Setup-Diagnose ausgeben, aber auch bei gültigem Setup keinen schmutzigen Stand prüfen.
-SETUP=$(node "$SETUP_LOADER") || exit 2
+SETUP=$(node "$SETUP_LOADER" --verify) || exit 2
 if [ -n "$GIT_STATUS" ]; then
   echo "Es gibt uncommittete Änderungen. Erst committen und pushen, dann prüfen." >&2
   exit 2
 fi
-SETUP_DATEI=(.factory/setup.json)
-if [ -n "$SETUP" ]; then
-  SETUP_DATEI=()
-elif [ ! -f .factory/setup.json ]; then
+SETUP_ALT=""
+if [[ "$SETUP" == $'ALT\n'* ]]; then
+  SETUP_ALT=${SETUP#*$'\n'}
+  SETUP=""
+elif [ -z "$SETUP" ]; then
   echo "Keine .factory/setup.json gefunden. Lege sie an (install + checks) und committe sie." >&2
   exit 2
 fi
@@ -34,15 +35,15 @@ keine_checks() {
   echo ".factory/setup.json ist ungültig oder enthält keine Checks (\"checks\": {\"name\": \"befehl\"}). Ohne Checks gilt nichts als geprüft." >&2
   exit 2
 }
-CHECK_FILTER='.checks | select(type == "object") | to_entries | map(select((.value | type) == "string" and (.value | length) > 0)) | select(length > 0) | .[]'
+CHECK_FILTER='.checks | select(type == "object") | to_entries[]'
 if [ -n "$SETUP" ]; then
   # Nullbytes trennen die rohen Felder; der Lader verbietet sie in den Feldern selbst.
   # lastpipe hält das Array in dieser Shell, pipefail prüft jq vor jedem Checklauf.
   shopt -s lastpipe
-  jq -ej "$CHECK_FILTER | select(.key != \"\") | .key, \"\\u0000\", .value, \"\\u0000\"" 2>/dev/null <<<"$SETUP" |
+  jq -ej "$CHECK_FILTER | .key, \"\\u0000\", .value, \"\\u0000\"" 2>/dev/null <<<"$SETUP" |
     mapfile -d '' -t CHECK_FELDER || keine_checks
 else
-  CHECKS=$(jq -er "$CHECK_FILTER | [.key, .value] | @tsv" "${SETUP_DATEI[@]}" 2>/dev/null <<<"$SETUP") || keine_checks
+  CHECKS=$(jq -er "$CHECK_FILTER | [.key, .value] | @tsv" 2>/dev/null <<<"$SETUP_ALT") || keine_checks
 fi
 
 # Worker-Grenze für Testläufe (docs/scheduler.md, „Worker-Grenze in factory-verify“):

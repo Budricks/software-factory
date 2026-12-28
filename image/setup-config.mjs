@@ -12,13 +12,24 @@ const MAX_CHECK_BYTES = 128 * 1024;
 const AUSNAHMEN = new Set(["README.md", ".gitkeep"]);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const objekt = (wert) => wert !== null && typeof wert === "object" && !Array.isArray(wert);
-const fehler = (datei, meldung) => new Error(`${JSON.stringify(datei)}: ${meldung}`);
+class SetupFehler extends Error {}
+class SetupSyntaxfehler extends SetupFehler {}
+const fehler = (datei, meldung) => new SetupFehler(`${JSON.stringify(datei)}: ${meldung}`);
+const nichtLeer = (wert) => typeof wert === "string" && wert.trim().length > 0;
+
+function quelleLesen(datei, meldung, lesen) {
+  try { return lesen(); }
+  catch (e) {
+    if (e instanceof SetupFehler) throw e;
+    throw fehler(datei, meldung);
+  }
+}
 
 function pfadInfo(repo, datei) {
-  try { return lstatSync(join(repo, datei)); }
-  catch (e) {
-    if (e.code !== "ENOENT") throw fehler(datei, "Pfad nicht lesbar.");
-  }
+  return quelleLesen(datei, "Pfad nicht lesbar.", () => {
+    try { return lstatSync(join(repo, datei)); }
+    catch (e) { if (e?.code !== "ENOENT") throw e; }
+  });
 }
 
 // Auf bereits geparstem JSON: Ein Backslash überspringt das nächste Zeichen.
@@ -41,27 +52,31 @@ function unicodePruefen(text, datei) {
 }
 
 function jqPruefen(text, diagnose) {
-  const { status } = spawnSync("jq", ["-e", 'type == "object"'], {
-    input: text, stdio: ["pipe", "ignore", "ignore"], timeout: 5_000,
-  });
+  const meldung = `${diagnose}: JSON konnte mit jq nicht als Objekt validiert werden.`;
+  let status;
+  try {
+    ({ status } = spawnSync("jq", ["-e", 'type == "object"'], {
+      input: text, stdio: ["pipe", "ignore", "ignore"], timeout: 5_000,
+    }));
+  } catch { throw new SetupFehler(meldung); }
   // Keine Parserausgabe übernehmen: Sie kann fremden Rohinhalt enthalten.
-  if (status !== 0) throw new Error(`${diagnose}: JSON konnte mit jq nicht als Objekt validiert werden.`);
+  if (status !== 0) throw new SetupFehler(meldung);
 }
 
-function checkTransportPruefen(name, befehl, datei) {
+function checkTransportPruefen(name, befehl, datei, altpfad = false) {
   if (name.includes("\0") || befehl.includes("\0")) {
     throw fehler(datei, "Check-Name und Befehl dürfen kein Nullzeichen enthalten (Bash kann es nicht übernehmen).");
   }
   // Linux mit 4-KiB-Seiten erlaubt pro argv-String 128 KiB inklusive Abschluss-Nullbyte.
-  // Name und Befehl gehen an jq --arg, der Befehl außerdem an bash -lc.
-  if ([name, befehl].some((wert) => Buffer.byteLength(wert) >= MAX_CHECK_BYTES)) {
+  // Bash erhält den Befehl als Argument; ohne Fragmente gilt die alte TSV-Maskierung.
+  const argumente = altpfad ? [befehl.replace(/[\\\t\r\n]/g, "xx")] : [name, befehl];
+  if (argumente.some((wert) => Buffer.byteLength(wert) >= MAX_CHECK_BYTES)) {
     throw fehler(datei, "Check-Name oder Befehl ist für die Übergabe an Bash/jq zu lang (weniger als 128 KiB UTF-8 erwartet).");
   }
 }
 
-function lesen(repo, datei, budget) {
-  let roh;
-  try {
+function lesen(repo, datei, budget = { bytes: Infinity }) {
+  const roh = quelleLesen(datei, "Datei nicht lesbar (reguläre Datei ohne Symlink erwartet).", () => {
     const fd = openSync(join(repo, datei), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd);
@@ -76,17 +91,14 @@ function lesen(repo, datei, budget) {
       }
       if (n !== stat.size) throw fehler(datei, "Dateigröße hat sich beim Lesen geändert.");
       budget.bytes -= n;
-      roh = buf.subarray(0, n);
+      return buf.subarray(0, n);
     } finally { closeSync(fd); }
-  } catch (e) {
-    if (e.code) throw fehler(datei, "Datei nicht lesbar (reguläre Datei ohne Symlink erwartet).");
-    throw e;
-  }
+  });
   let text, inhalt;
   try {
     text = utf8.decode(roh);
     inhalt = JSON.parse(text);
-  } catch { throw fehler(datei, "leere Datei oder ungültiges UTF-8-JSON."); }
+  } catch { throw new SetupSyntaxfehler(`${JSON.stringify(datei)}: leere Datei oder ungültiges UTF-8-JSON.`); }
   unicodePruefen(text, datei);
   return { text, inhalt };
 }
@@ -126,6 +138,34 @@ function geordneteChecks(text, checks, datei) {
   return [...namen].map((name) => [name, checks[name]]);
 }
 
+function validierteChecks(text, checks, datei, altpfad = false) {
+  return geordneteChecks(text, checks, datei).map(([name, befehl]) => {
+    if (!nichtLeer(name) || !nichtLeer(befehl)) {
+      throw fehler(datei, `Check ${JSON.stringify(name)} braucht einen nicht leeren Namen und einen nicht leeren Befehl (Strings).`);
+    }
+    // Der Altpfad transportiert den Namen per TSV und nicht als Argument.
+    checkTransportPruefen(name, befehl, datei, altpfad);
+    return { name, befehl, datei };
+  });
+}
+
+function basisChecksLesen(text, basis, altpfad = false) {
+  if (!objekt(basis) || (Object.hasOwn(basis, "checks") && !objekt(basis.checks))) {
+    throw fehler(BASIS, 'JSON-Objekt mit optionalem "checks"-Objekt erwartet.');
+  }
+  return validierteChecks(text, basis.checks ?? {}, BASIS, altpfad);
+}
+
+function basisBefehlePruefen(basis) {
+  for (const name of ["install", "preview"]) {
+    if (!Object.hasOwn(basis, name)) continue;
+    const befehl = basis[name];
+    if (befehl === "" || (name === "preview" && befehl === false)) continue;
+    if (!nichtLeer(befehl)) throw fehler(BASIS, `"${name}" braucht einen nicht leeren Befehl oder einen unterstützten Leer-/Aus-Wert.`);
+    checkTransportPruefen(name, befehl, BASIS);
+  }
+}
+
 // Reserviere zuerst alle Originalnamen, damit ein Alias keinen anderen Check verdrängt.
 function checkNamenAufloesen(checks) {
   const belegt = new Set(), mehrfach = new Set();
@@ -145,18 +185,30 @@ function checkNamenAufloesen(checks) {
   });
 }
 
-/** Liefert zusammengesetztes JSON oder null für den unveränderten Altpfad (keine *.json-Fragmente). */
-export function mergeSetup(repo) {
+function verifyAltpfad(repo) {
+  if (!pfadInfo(repo, BASIS)?.isFile()) return null; // Verify meldet die fehlende Basis wie bisher.
+  let quelle;
+  try { quelle = lesen(repo, BASIS); }
+  catch (e) {
+    if (!(e instanceof SetupSyntaxfehler)) throw e;
+    throw new SetupFehler('.factory/setup.json ist ungültig oder enthält keine Checks ("checks": {"name": "befehl"}). Ohne Checks gilt nichts als geprüft.');
+  }
+  basisChecksLesen(quelle.text, quelle.inhalt, true);
+  return `ALT\n${quelle.text}`; // Validierte Eingabe für den bisherigen TSV-Transport.
+}
+
+/** Liefert zusammengesetztes JSON oder null für den Altpfad (keine *.json-Fragmente). */
+export function mergeSetup(repo, { verify = false } = {}) {
   const factory = pfadInfo(repo, ".factory");
   if (factory?.isSymbolicLink()) throw fehler(".factory", "Verzeichnis darf kein Symlink sein.");
   if (!factory?.isDirectory()) return null;
   if (pfadInfo(repo, BASIS)?.isSymbolicLink()) throw fehler(BASIS, "Datei darf kein Symlink sein.");
   const dir = pfadInfo(repo, SETUP_D);
-  if (!dir) return null;
+  if (!dir) return verify ? verifyAltpfad(repo) : null;
   if (!dir.isDirectory()) throw fehler(SETUP_D, "reguläres Verzeichnis ohne Symlink erwartet.");
 
   const dateien = [];
-  try {
+  quelleLesen(SETUP_D, "Verzeichnis nicht lesbar.", () => {
     const ordner = opendirSync(join(repo, SETUP_D));
     try {
       for (let eintrag; (eintrag = ordner.readSync()) !== null;) {
@@ -169,25 +221,16 @@ export function mergeSetup(repo) {
         if (dateien.length > MAX_FRAGMENTS) throw fehler(SETUP_D, `höchstens ${MAX_FRAGMENTS} Fragmente erlaubt.`);
       }
     } finally { ordner.closeSync(); }
-  } catch (e) {
-    if (e.code) throw fehler(SETUP_D, "Verzeichnis nicht lesbar.");
-    throw e;
-  }
-  if (!dateien.length) return null;
+  });
+  if (!dateien.length) return verify ? verifyAltpfad(repo) : null;
   dateien.sort();
 
   const budget = { bytes: MAX_BYTES };
   const { text: basisText, inhalt: basis } = lesen(repo, BASIS, budget);
-  if (!objekt(basis) || (basis.checks !== undefined && !objekt(basis.checks))) {
-    throw fehler(BASIS, 'JSON-Objekt mit optionalem "checks"-Objekt erwartet.');
-  }
+  const checks = basisChecksLesen(basisText, basis);
+  basisBefehlePruefen(basis);
   jqPruefen(basisText, JSON.stringify(BASIS));
-  const { checks: basisChecks = {}, ...rest } = basis;
-  const checks = [];
-  for (const [name, befehl] of geordneteChecks(basisText, basisChecks, BASIS)) {
-    if (name && typeof befehl === "string" && befehl.length) checkTransportPruefen(name, befehl, BASIS);
-    checks.push({ name, befehl, datei: BASIS });
-  }
+  const { checks: _basisChecks, ...rest } = basis;
   for (const name of dateien) {
     const datei = `${SETUP_D}/${name}`;
     const { text, inhalt: fragment } = lesen(repo, datei, budget);
@@ -197,13 +240,7 @@ export function mergeSetup(repo) {
     }
     if (!objekt(fragment.checks)) throw fehler(datei, '"checks"-Objekt erwartet.');
     jqPruefen(text, JSON.stringify(datei));
-    for (const [check, befehl] of geordneteChecks(text, fragment.checks, datei)) {
-      if (!check || typeof befehl !== "string" || !befehl.length) {
-        throw fehler(datei, "Checks brauchen einen Namen und einen nicht leeren Befehl.");
-      }
-      checkTransportPruefen(check, befehl, datei);
-      checks.push({ name: check, befehl, datei });
-    }
+    for (const check of validierteChecks(text, fragment.checks, datei)) checks.push(check);
   }
   // Direkt als JSON schreiben: Ein JS-Objekt würde numerische Namen vorziehen und die Dateireihenfolge verlieren.
   const eintraege = checkNamenAufloesen(checks).map(([name, befehl]) => `${JSON.stringify(name)}:${JSON.stringify(befehl)}`);
@@ -217,7 +254,7 @@ export function mergeSetup(repo) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
-    const setup = mergeSetup(process.cwd());
+    const setup = mergeSetup(process.cwd(), { verify: process.argv[2] === "--verify" });
     if (setup !== null) process.stdout.write(setup);
   } catch (e) {
     console.error(e.message);

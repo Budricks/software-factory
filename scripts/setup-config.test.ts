@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -74,6 +75,63 @@ test("verify vereinigt Basis und Fragmente in Dateireihenfolge (auch numerische 
   assert.equal(v.status, 0, v.stderr);
   assert.deepEqual(results(), [["9", "NINE"], ["2", "TWO"], ["basis", "BASIS"], ["8", "A"], ["3", "B"], ["extra", "EXTRA"], ["1", "Z"]]);
   assert.equal(f.preview().stdout, previewLog);
+});
+
+test("Fehlerhafte Basis-Pflichtchecks stoppen Verify statt einen grünen Teilnachweis zu schreiben", (t) => {
+  for (const mitFragment of [true, false]) {
+    const f = fixture(t);
+    if (mitFragment) f.add("feature.json", check({ feature: "touch feature-marker" }));
+    for (const command of [null, true, false, 42, [], {}, "", " \t\n"]) {
+      writeFileSync(join(f.repo, ".factory/setup.json"), JSON.stringify({ checks: { gut: "touch basis-marker", defekt: command } }));
+      const v = f.verify();
+      assert.equal(v.status, 2, `${JSON.stringify(command)}: ${v.stdout}${v.stderr}`);
+      assert.match(v.stderr, /setup\.json.*defekt/);
+      assert.equal(existsSync(join(f.work, "verify.json")), false);
+      for (const marker of ["basis-marker", "feature-marker"]) assert.equal(existsSync(join(f.repo, marker)), false);
+    }
+  }
+});
+
+test("Zufallsprobe: Setup-Grenze weist Fremdtypen in Basis und Fragment zurück", (t) => {
+  const f = fixture(t);
+  const basis = join(f.repo, ".factory/setup.json");
+  const fremd = [null, false, true, Buffer.from("true"), [], {}, 0, -1, "", " \t\n"];
+  let seed = 162;
+  const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 16;
+  for (const wert of [...fremd, ...Array.from({ length: 24 }, () => fremd[next() % fremd.length])]) {
+    for (const inBasis of [true, false]) {
+      const name = inBasis ? "setup.json" : "feature.json";
+      const gut = check({ gut: "true" });
+      const schlecht = JSON.stringify(next() % 2 ? { checks: { defekt: wert } } : { checks: { " \t": "true", defekt: wert } });
+      writeFileSync(basis, inBasis ? schlecht : gut);
+      f.add("feature.json", inBasis ? gut : schlecht);
+      assert.throws(() => mergeSetup(f.repo), new RegExp(`${name}.*Check`));
+    }
+  }
+  for (const checks of ["kein Objekt", [], null, false, -1]) {
+    writeFileSync(basis, JSON.stringify({ checks }));
+    assert.throws(() => mergeSetup(f.repo), /setup\.json.*checks/);
+  }
+});
+
+test("Setup-Leseausnahmen ohne Fehlercode nennen nur die betroffene Datei", (t) => {
+  const f = fixture(t);
+  f.add("feature.json", check({ feature: "true" }));
+  const open = fs.openSync;
+  try {
+    for (const fehler of [new RangeError("FREMDER-INHALT"), null]) {
+      fs.openSync = (...args: Parameters<typeof open>) => {
+        if (args[0] === join(f.dir, "feature.json")) throw fehler;
+        return open(...args);
+      };
+      syncBuiltinESMExports();
+      assert.throws(() => mergeSetup(f.repo), { message: /^"\.factory\/setup\.d\/feature\.json": Datei nicht lesbar/ });
+    }
+  } finally {
+    fs.openSync = open;
+    syncBuiltinESMExports();
+  }
+  assert.equal(JSON.parse(mergeSetup(f.repo)).checks.feature, "true");
 });
 
 test("Mehrzeiliger Fragmentcheck läuft unverändert und steht dekodiert im Nachweis", (t) => {
