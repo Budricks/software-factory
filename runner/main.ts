@@ -10,7 +10,8 @@ import {
 import { join, resolve } from "node:path";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
-import { grueneVerifySha, istCommitSha } from "./verify.ts";
+import { gruenerVerifyNachweis, istCommitSha, verifyAbweichung } from "./verify.ts";
+import { gepushteVerifyVorgaben } from "./verify-setup.ts";
 import { mergeSetup } from "../image/setup-config.mjs";
 import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
@@ -1092,14 +1093,21 @@ async function checkBuild(repo: string, issue: number, dir: string, prUrl?: stri
   // Vertrag mit image/bin/factory-verify: maximal 32 MiB serialisiertes JSON;
   // bei Übergröße kürzt der Erzeuger die Tails, nicht die Ergebnisliste.
   // Vollständig lesen, nicht als Dateiende; den Speicherbedarf des Runners begrenzen.
-  const sha = grueneVerifySha(() => readJobFile(join(dir, "verify.json"), 32 * 1024 * 1024, true));
-  if (sha === null) {
+  const nachweis = gruenerVerifyNachweis(() => readJobFile(join(dir, "verify.json"), 32 * 1024 * 1024, true, true));
+  if (!nachweis) {
     return "Der Nachweis der Pflicht-Checks fehlt, ist ungültig, nicht grün oder überschreitet 32 MiB (`factory-verify`).";
   }
   let head = "";
   try { head = await remoteBranchSha(repo, `factory/${issue}`); } catch {}
   if (!istCommitSha(head)) return `Die gepushte SHA von \`factory/${issue}\` konnte nicht ermittelt werden.`;
-  if (sha !== head) return `Die Checks liefen auf \`${sha.slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
+  if (nachweis.sha !== head) return `Die Checks liefen auf \`${nachweis.sha.slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
+  try {
+    const vorgaben = await gepushteVerifyVorgaben(repo, head, gh);
+    const abweichung = verifyAbweichung(vorgaben, nachweis.checks);
+    if (abweichung) return abweichung;
+  } catch (e) {
+    return `Das Setup der Pflicht-Checks am gepushten Stand konnte nicht geprüft werden. ${e instanceof Error ? e.message : ""}`;
+  }
   if (prUrl) {
     try {
       const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n");

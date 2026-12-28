@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { bareRepo, ENTRYPOINT, fakeGh, git, IMAGE_BIN } from "../image/openai/testkit.ts";
 import { fragmentMitSurrogat } from "./setup-config-fixtures.ts";
-import { mergeSetup } from "../image/setup-config.mjs";
+import { mergeSetup, verifyVorgaben } from "../image/setup-config.mjs";
 
 const base = '{"install":"echo INSTALL","preview":"echo START","checks":{"basis":"echo BASIS"}}';
 const check = (checks: Record<string, string>) => JSON.stringify({ checks });
@@ -65,6 +65,15 @@ test("Ohne setup.d: Verify-Ausgaben einschließlich beider Nachweise und Vorscha
 
 test("Ohne setup.d mit UTF-8-BOM: Ausgaben und Nachweise bleiben bytegleich", (t) => {
   pruefeAltpfadBytegleich(t, `\uFEFF${base}`);
+});
+
+test("Verify-Vorgaben stimmen mit dem unveränderten TSV-Altpfad einschließlich Escapes überein", (t) => {
+  const f = fixture(t, check({ "mit\tTab\\und\nZeile": "true # \\\\ und\nKommentar" }));
+  const v = f.verify();
+  assert.equal(v.status, 0, v.stderr);
+  const { results } = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.deepEqual([...verifyVorgaben(f.repo)], results.map(({ name, cmd }) => [name, cmd]));
+  assert.match(results[0].name, /\\tTab/);
 });
 
 test("verify vereinigt Basis und Fragmente in Dateireihenfolge (auch numerische Check-Namen)", (t) => {
@@ -448,9 +457,9 @@ test("Bun run lädt den Setup-Import des Runners und setzt Fragmente zusammen", 
   const r = spawnSync("bun", ["run", smoke, f.repo], { encoding: "utf8", timeout: 15_000 });
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return t.skip("Bun nicht installiert; separat mit Bun ausführen");
   assert.equal(r.status, 0, r.stderr || r.error?.message);
+  const checks = { ".factory/setup.json: basis": "echo BASIS", ".factory/setup.d/a.json: basis": "echo A" };
   assert.deepEqual(JSON.parse(r.stdout), {
-    install: "echo INSTALL", preview: "echo START",
-    checks: { ".factory/setup.json: basis": "echo BASIS", ".factory/setup.d/a.json: basis": "echo A" },
+    setup: { install: "echo INSTALL", preview: "echo START", checks }, vorgaben: Object.entries(checks),
   });
 });
 

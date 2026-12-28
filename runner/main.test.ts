@@ -856,12 +856,41 @@ async function finishRun(phase: "check" | "build" | "accept", files: Record<stri
       JSON.stringify(extra.guard ?? { issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: headSha }));
   }
   calls.length = 0;
-  await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
-    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
+  const vorher = respond;
+  const standardSetup = setupApi({ "setup.json": '{"checks":{"t":"true"}}' });
+  respond = (cmd) => vorher?.(cmd) ?? standardSetup(cmd);
+  try {
+    await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+      startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
+  } finally { respond = vorher; }
   const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
   const failedComment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
   return { metric, failedComment, dir };
 }
+// GitHub-Bäume und Blobs aus einer vom Nachweis unabhängigen Setup-Fixture.
+function setupApi(files: Record<string, string>) {
+  const id = (n: number) => String(n).padStart(40, "0");
+  const tree = (path: string, n: number) => ({ path, sha: id(n), mode: "040000", type: "tree" });
+  const blobs = Object.entries(files).map(([path, text], i) => ({ path, text, sha: id(i + 10),
+    mode: "100644", type: "blob", size: Buffer.byteLength(text) }));
+  const dir = (entries: unknown[]) => ({ truncated: false, tree: entries });
+  return (cmd: string[]) => {
+    if (cmd[0] !== "gh" || cmd[1] !== "api") return;
+    const endpoint = cmd[2];
+    let payload;
+    if (endpoint === `repos/a/b/git/commits/${headSha}`) payload = { tree: { sha: id(1) } };
+    if (endpoint === `repos/a/b/git/trees/${id(1)}`) payload = dir([tree(".factory", 2)]);
+    if (endpoint === `repos/a/b/git/trees/${id(2)}`) payload = dir([
+      ...blobs.filter((b) => !b.path.includes("/")), ...blobs.some((b) => b.path.startsWith("setup.d/")) ? [tree("setup.d", 3)] : [],
+    ]);
+    if (endpoint === `repos/a/b/git/trees/${id(3)}`) payload = dir(blobs.filter((b) => b.path.startsWith("setup.d/"))
+      .map((b) => ({ ...b, path: b.path.slice("setup.d/".length) })));
+    const blob = blobs.find((b) => endpoint === `repos/a/b/git/blobs/${b.sha}`);
+    if (blob) payload = { size: blob.size, encoding: "base64", content: Buffer.from(blob.text).toString("base64") };
+    return payload === undefined ? undefined : { out: JSON.stringify(payload) };
+  };
+}
+
 const result = (extra = {}) => JSON.stringify({ type: "result", result: "fertig", num_turns: 3, ...extra }) + "\n";
 
 test("Bau ohne Prüfergebnis gilt nicht als gebaut", async () => {
@@ -878,7 +907,7 @@ test("Bau mit grünen Checks auf einem älteren Commit gilt nicht als gebaut", a
 });
 
 test("Bau mit grünen Checks auf dem gepushten Commit geht in die Abnahme", async () => {
-  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", cmd: "true", exit: 0, tail: "" }] });
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] });
   const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
   assert.equal(r.metric.status, "accepting");
   assert.equal(r.failedComment, "");
@@ -2285,6 +2314,36 @@ test("OpenAI-Bau: grüne Checks auf genau dem gepushten Commit → Abnahme", asy
   assert.equal(r.failedComment, "");
 });
 
+test("OpenAI-Bau: Nachweis muss alle Checks aus Basis und Fragment am gepushten SHA abdecken", async (t) => {
+  const basis = { name: "base", cmd: "true", exit: 0, tail: "" };
+  const fragment = { name: "frag", cmd: "false", exit: 0, tail: "" };
+  const setup = setupApi({ "setup.json": '{"checks":{"base":"true"}}',
+    "setup.d/feature.json": '{"checks":{"frag":"false"}}' });
+  respond = setup;
+  t.after(() => { respond = null; });
+  for (const [results, fehler] of [
+    [[basis], /fehlt.*"frag"/],
+    [[basis, basis], /Pflicht-Checks/],
+    [[basis, { ...fragment, name: "unknown" }], /fehlt.*"frag"/],
+    [[basis, fragment, { ...basis, name: "extra" }], /unerwartet.*"extra"/],
+    [[basis, { ...fragment, cmd: "true" }], /Befehl.*"frag"/],
+    [[basis, { ...fragment, exit: "0" }], /Pflicht-Checks/],
+    [[basis, fragment], null],
+    [[fragment, basis], null], // Identität und Vollständigkeit zählen, nicht die Reihenfolge im Nachweis.
+  ] as const) {
+    const verify = JSON.stringify({ sha: headSha, ok: true, results });
+    const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+    assert.equal(r.metric.status, fehler ? "failed" : "accepting", r.failedComment);
+    if (fehler) assert.match(r.failedComment, fehler);
+    else assert.ok(calls.some(({ cmd }) => cmd[2] === `repos/a/b/git/commits/${headSha}`));
+  }
+  respond = (cmd) => cmd[2]?.includes("/git/blobs/") ? { out: "nicht lesbar", code: 1 } : setup(cmd);
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [basis, fragment] });
+  const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+  assert.equal(r.metric.status, "failed");
+  assert.match(r.failedComment, /Setup.*\.factory\/setup\.json/);
+});
+
 test("OpenAI-Bau: widersprüchliche Verify-Ergebnisse werden kontrolliert abgelehnt", async () => {
   const gut = { name: "test", cmd: "true", exit: 0, tail: "" };
   for (const results of [null, "kein Array", [], [null], [false], [{}], [{ ...gut, exit: true }],
@@ -2305,10 +2364,14 @@ test("OpenAI-Bau: Verify-SHA mit falschem Typ wird ohne Ausnahme abgelehnt", asy
 });
 
 test("OpenAI-Bau: großer Verify-Nachweis wird vollständig gelesen", async () => {
-  const results = Array.from({ length: 17 }, (_, i) => ({ name: `check-${i}`, cmd: "true", exit: 0, tail: "x".repeat(65_536) }));
+  const checks = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`check-${i}`, "true"]));
+  const results = Object.keys(checks).map((name) => ({ name, cmd: "true", exit: 0, tail: "x".repeat(65_536) }));
   const verify = JSON.stringify({ sha: headSha, ok: true, results });
   assert.ok(Buffer.byteLength(verify) > 1_000_000);
-  const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+  respond = setupApi({ "setup.json": JSON.stringify({ checks }) });
+  let r;
+  try { r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai); }
+  finally { respond = null; }
   assert.equal(r.metric.status, "accepting", r.failedComment);
 });
 
@@ -2334,11 +2397,12 @@ test("OpenAI-Bau: Verify-Nachweis mit mehr als 32 MiB Ausgabe-Enden geht vollst�
   const verify = readFileSync(join(work, "verify.json"), "utf8");
   const vorher = headSha;
   headSha = sha;
+  respond = setupApi({ "setup.json": "{}", "setup.d/feature.json": readFileSync(join(repo, ".factory/setup.d/feature.json"), "utf8") });
   try {
     const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() },
       0, undefined, { ...oai, config: { ...oai.config, dataDir: join(work, "runner") } });
     assert.equal(r.metric.status, "accepting", r.failedComment);
-  } finally { headSha = vorher; }
+  } finally { headSha = vorher; respond = null; }
   assert.ok(Buffer.byteLength(verify) <= 32 * 1024 * 1024);
   const proof = JSON.parse(verify);
   assert.equal(proof.sha, sha);

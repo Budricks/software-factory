@@ -170,9 +170,11 @@ fi
 if [ "$PHASE" != "check" ]; then
   SETUP=$(node "$ENTRYPOINT_DIR/setup-config.mjs")
   if [ -n "$SETUP" ] || [ -f .factory/setup.json ]; then
-    SETUP_DATEI=(.factory/setup.json)
-    [ -z "$SETUP" ] || SETUP_DATEI=()
-    INSTALL=$(jq -r '.install // empty' "${SETUP_DATEI[@]}" <<<"$SETUP")
+    if [ -n "$SETUP" ]; then
+      INSTALL=$(jq -r '.install // empty' <<<"$SETUP")
+    else
+      INSTALL=$(jq -r '.install // empty' .factory/setup.json)
+    fi
     if [ -n "$INSTALL" ]; then
       log "Setup: $INSTALL"
       bash -lc "$INSTALL" > "$WORK_DIR/setup.log" 2>&1 || log "Setup fehlgeschlagen (siehe $WORK_DIR/setup.log), der Agent kümmert sich"

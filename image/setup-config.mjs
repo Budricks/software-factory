@@ -6,10 +6,11 @@ import { pathToFileURL } from "node:url";
 
 const BASIS = ".factory/setup.json";
 const SETUP_D = ".factory/setup.d";
-const MAX_BYTES = 4 * 1024 * 1024; // Gesamtbudget für fremde Dateien im Runner
-const MAX_FRAGMENTS = 64;
+export const MAX_BYTES = 4 * 1024 * 1024; // Gesamtbudget für zusammengesetzte Setup-Dateien
+export const MAX_FRAGMENTS = 64;
 const MAX_CHECK_BYTES = 128 * 1024;
 const AUSNAHMEN = new Set(["README.md", ".gitkeep"]);
+export const istSetupBegleitdatei = (name) => AUSNAHMEN.has(name);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const objekt = (wert) => wert !== null && typeof wert === "object" && !Array.isArray(wert);
 class SetupFehler extends Error {}
@@ -251,6 +252,18 @@ export function mergeSetup(repo, { verify = false } = {}) {
   // fehl, sind die Eingabedateien zusammen die Quelle der Diagnose.
   jqPruefen(setup, `Zusammengesetztes Setup (${[BASIS, ...dateien.map((name) => `${SETUP_D}/${name}`)].map(JSON.stringify).join(", ")})`);
   return setup;
+}
+
+// Dieselbe Vorgabe wie factory-verify, einschließlich des historischen @tsv-Transports
+// ohne Fragmente. Im Fragmentpfad gehen die dekodierten JSON-Strings unverändert an Bash.
+export function verifyVorgaben(repo) {
+  const setup = mergeSetup(repo, { verify: true });
+  if (setup === null) return new Map();
+  if (!setup.startsWith("ALT\n")) return new Map(Object.entries(JSON.parse(setup).checks));
+  const text = setup.slice(4).replace(/^\uFEFF/, "");
+  const escapes = { "\\": "\\\\", "\t": "\\t", "\r": "\\r", "\n": "\\n" };
+  const tsv = (s) => s.replace(/[\\\t\r\n]/g, (c) => escapes[c]);
+  return new Map(Object.entries(JSON.parse(text).checks ?? {}).map(([name, cmd]) => [tsv(name), tsv(cmd)]));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
