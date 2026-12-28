@@ -325,7 +325,8 @@ for (const [datei, diagnose] of [[".factory", /"\.factory".*Symlink/], [".factor
       PATH: `${gh.bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work,
       REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", PROVIDER: "openai", FACTORY_STAGE: "prepare",
     } });
-    assert.deepEqual([r.status, r.stdout], [2, "[factory] Klone a/b\n"]);
+    const basisSha = git(src, "rev-parse", "refs/heads/main");
+    assert.deepEqual([r.status, r.stdout], [2, `[factory] Klone a/b\n[factory] Basiszweig: main · Basis-SHA: ${basisSha}\n`]);
     assert.match(r.stderr, diagnose);
     assert.ok(!existsSync(join(work, "setup.log")));
   });
