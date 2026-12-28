@@ -4,8 +4,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { bareRepo, ENTRYPOINT, fakeGh, git, IMAGE_BIN } from "../image/openai/testkit.ts";
 import { fragmentMitSurrogat } from "./setup-config-fixtures.ts";
+import { mergeSetup } from "../image/setup-config.mjs";
 
 const base = '{"install":"echo INSTALL","preview":"echo START","checks":{"basis":"echo BASIS"}}';
 const check = (checks: Record<string, string>) => JSON.stringify({ checks });
@@ -290,17 +292,86 @@ fi`));
   for (const name of ["verify.json", "verify.md"]) assert.ok(!existsSync(join(f.work, name)));
 });
 
-test("Doppelname zwischen Basis und Fragment nennt Check und beide Dateien", (t) => {
+test("Verify entfernt bei Exit 2 den alten grünen Nachweis derselben SHA", (t) => {
   const f = fixture(t);
-  f.add("a.json", check({ basis: "false" }));
-  rejected(f, /"basis".*\.factory\/setup\.json.*\.factory\/setup\.d\/a\.json/);
+  const v = f.verify();
+  assert.equal(v.status, 0, v.stderr);
+  assert.equal(JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8")).sha, git(f.repo, "rev-parse", "HEAD"));
+  const env = jqAttrappe(f, "");
+  writeFileSync(join(env.TEST_BIN, "mktemp"), "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+  const r = f.runVerify(env);
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  for (const name of ["verify.json", "verify.md"]) assert.ok(!existsSync(join(f.work, name)), name);
 });
 
-test("Doppelname zwischen zwei Fragmenten nennt Check und beide Dateien", (t) => {
+test("Verify erzeugt bei 32 MiB plus einem Byte einen neuen Nachweis statt der Ersatzdatei", (t) => {
+  const f = fixture(t, check({ basis: "echo AKTUELL" }));
+  f.commit();
+  // Simuliere einen alten Entwurf und fülle die Ergebnisdatei exakt bis zur ersten Übergröße.
+  const v = f.runVerify(jqAttrappe(f, `if [[ "$1" == '-cn' ]]; then
+  printf '%s\\n' '{"ok":true,"results":[]}' > "\${4%/*}/verify.json" || exit 90
+  row=$(PATH="$TEST_REAL_PATH" jq "$@") || exit 91
+  LC_ALL=C; printf '%s%*s\\n' "$row" "$((33554433 - \${#row} - 1))" ''
+  exit 0
+fi`));
+  assert.equal(v.status, 0, v.stdout + v.stderr);
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.equal(proof.ok, true);
+  assert.equal(proof.sha, git(f.repo, "rev-parse", "HEAD"));
+  assert.match(proof.ausgabeHinweis, /gekürzt/);
+  assert.deepEqual(proof.results, [{ name: "basis", cmd: "echo AKTUELL", exit: 0, tail: "" }]);
+});
+
+test("Doppelname zwischen Dateien behält alle Befehle in Reihenfolge und verdrängt keine echten Namen", (t) => {
+  const reserviert = ".factory/setup.d/a.json: basis";
+  const f = fixture(t, check({ basis: "echo BASIS", [reserviert]: "echo RESERVIERT" }));
+  f.add("z.json", check({ basis: "echo Z; exit 7" }));
+  f.add("a.json", check({ basis: "echo A" }));
+  const erwartet = [
+    [".factory/setup.json: basis", "echo BASIS", 0, "BASIS"],
+    [reserviert, "echo RESERVIERT", 0, "RESERVIERT"],
+    [`${reserviert} #2`, "echo A", 0, "A"],
+    [".factory/setup.d/z.json: basis", "echo Z; exit 7", 7, "Z"],
+  ];
+  assert.deepEqual(Object.entries(JSON.parse(mergeSetup(f.repo)!).checks), erwartet.map(([name, cmd]) => [name, cmd]));
+  const v = f.verify();
+  assert.equal(v.status, 1, v.stdout + v.stderr);
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.equal(proof.ok, false);
+  assert.deepEqual(proof.results.map(({ name, cmd, exit, tail }) => [name, cmd, exit, tail]), erwartet);
+});
+
+test("Doppelname zwischen zwei Fragmenten blockiert die Entrypoint-Vorbereitung nicht", { skip: process.getuid?.() === 0 }, (t) => {
   const f = fixture(t);
-  f.add("z.json", check({ doppelt: "false" }));
-  f.add("a.json", check({ doppelt: "true" }));
-  rejected(f, /"doppelt".*a\.json.*z\.json/);
+  const bare = bareRepo(f.work, {
+    ".factory/setup.json": base,
+    ".factory/setup.d/a.json": check({ test: "echo A" }),
+    ".factory/setup.d/b.json": check({ test: "echo B" }),
+  });
+  const gh = fakeGh(f.work, bare);
+  // Der Entrypoint klont selbst; unser Fixture-Repo liegt deshalb in einem anderen Verzeichnis.
+  const work = join(f.work, "prepare");
+  mkdirSync(work);
+  const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", timeout: 15_000, env: {
+    PATH: `${gh.bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work,
+    REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", PROVIDER: "openai", FACTORY_STAGE: "prepare",
+  } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(readFileSync(join(work, "setup.log"), "utf8"), "INSTALL\n");
+  assert.equal(readFileSync(join(work, "default-branch"), "utf8"), "main\n");
+});
+
+test("Bun run lädt den Setup-Import des Runners und setzt Fragmente zusammen", (t) => {
+  const f = fixture(t);
+  f.add("a.json", check({ basis: "echo A" }));
+  const smoke = fileURLToPath(new URL("./setup-config-bun.ts", import.meta.url));
+  const r = spawnSync("bun", ["run", smoke, f.repo], { encoding: "utf8", timeout: 15_000 });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return t.skip("Bun nicht installiert; separat mit Bun ausführen");
+  assert.equal(r.status, 0, r.stderr || r.error?.message);
+  assert.deepEqual(JSON.parse(r.stdout), {
+    install: "echo INSTALL", preview: "echo START",
+    checks: { ".factory/setup.json: basis": "echo BASIS", ".factory/setup.d/a.json: basis": "echo A" },
+  });
 });
 
 for (const [name, raw] of [["ungültiges JSON", "{kaputt"], ["leeres Fragment", " \n"], ["ungültige Form", '{"checks":{"leer":""}}']]) {

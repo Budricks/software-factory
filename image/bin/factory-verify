@@ -7,10 +7,13 @@
 set -uo pipefail
 
 WORKDIR="${FACTORY_WORK:-/work}"
+[[ "$WORKDIR" == /* ]] || WORKDIR="$PWD/$WORKDIR"
+# Kein Abbruch in diesem Lauf darf den Nachweis eines früheren Laufs stehen lassen.
+rm -f -- "$WORKDIR/verify.json" "$WORKDIR/verify.md" || exit 2
 SETUP_LOADER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../setup-config.mjs"
 [ -f "$SETUP_LOADER" ] || SETUP_LOADER=/factory/setup-config.mjs
-cd "${1:-$WORKDIR/repo}"
-GIT_STATUS=$(git status --porcelain)
+cd "${1:-$WORKDIR/repo}" || exit 2
+GIT_STATUS=$(git status --porcelain) || exit 2
 # Fehlende Leserechte können bereits als Git-Änderung erscheinen. Zuerst die
 # Setup-Diagnose ausgeben, aber auch bei gültigem Setup keinen schmutzigen Stand prüfen.
 SETUP=$(node "$SETUP_LOADER") || exit 2
@@ -82,8 +85,9 @@ else VITEST_JSON=$(jq -n --arg v "$VITEST_MAX_WORKERS" '$v'); fi
 PLAYWRIGHT_HINWEIS="keine Umgebungsvariable, Repo-Config gilt"
 echo "CPUs: $CPUS (Quelle: $CPU_QUELLE) · $VITEST_TEXT · Playwright: $PLAYWRIGHT_HINWEIS"
 
-SHA=$(git rev-parse HEAD)
-NACHWEIS_TMP=$(mktemp -d) || exit 2
+SHA=$(git rev-parse HEAD) || exit 2
+# Gleicher Dateisystempfad wie die Ziele: erst vollständige Dateien veröffentlichen.
+NACHWEIS_TMP=$(mktemp -d -- "$WORKDIR/.verify.XXXXXXXX") || exit 2
 trap 'rm -rf -- "$NACHWEIS_TMP"' EXIT
 : > "$NACHWEIS_TMP/results" || exit 2
 FAILED=0
@@ -165,17 +169,19 @@ json_nachweis() {
 }
 # Große Ergebnislisten nicht mit jq -s in den Speicher laden. Nur bei Übergröße
 # die Tails zeilenweise ersetzen und kompakt schreiben; Check-Felder bleiben erhalten.
+rm -f -- "$NACHWEIS_TMP/verify.json" && : > "$NACHWEIS_TMP/verify.json" || exit 2
+NORMAL_ERZEUGT=false
 if passt_in_nachweis "$NACHWEIS_TMP/results"; then
   json_nachweis -s "$NACHWEIS_TMP/results"
+  if passt_in_nachweis "$NACHWEIS_TMP/verify.json"; then NORMAL_ERZEUGT=true; fi
 fi
-if [ ! -f "$NACHWEIS_TMP/verify.json" ] || ! passt_in_nachweis "$NACHWEIS_TMP/verify.json"; then
+if ! "$NORMAL_ERZEUGT"; then
   jq -c '.tail = ""' \
     "$NACHWEIS_TMP/results" > "$NACHWEIS_TMP/kurz" || exit 2
   passt_in_nachweis "$NACHWEIS_TMP/kurz" || nachweis_zu_gross
   json_nachweis -cs "$NACHWEIS_TMP/kurz"
   passt_in_nachweis "$NACHWEIS_TMP/verify.json" || nachweis_zu_gross
 fi
-cat -- "$NACHWEIS_TMP/verify.json" > "$WORKDIR/verify.json" || exit 2
 {
   if [ -n "$SETUP" ]; then
     printf '**Checks auf Commit `%s`**\n\n| Check | Befehl | Ergebnis |\n|---|---|---|\n%s' "${SHA:0:7}" "$MD"
@@ -186,6 +192,12 @@ cat -- "$NACHWEIS_TMP/verify.json" > "$WORKDIR/verify.json" || exit 2
   else VITEST_MD="\`VITEST_MAX_WORKERS=$VITEST_MAX_WORKERS\` ($VITEST_QUELLE)"; fi
   printf "\n**Parallelität:** CPUs %s (Quelle: %s), %s, Playwright: %s\n" \
     "$CPUS" "$CPU_QUELLE" "$VITEST_MD" "$PLAYWRIGHT_HINWEIS"
-} > "$WORKDIR/verify.md"
+} > "$NACHWEIS_TMP/verify.md" || exit 2
+# JSON zuletzt: Der Runner sieht erst nach vollständiger Erzeugung einen gültigen Nachweis.
+mv -T -- "$NACHWEIS_TMP/verify.md" "$WORKDIR/verify.md" || exit 2
+if ! mv -T -- "$NACHWEIS_TMP/verify.json" "$WORKDIR/verify.json"; then
+  rm -f -- "$WORKDIR/verify.md"
+  exit 2
+fi
 echo; [ $FAILED -eq 0 ] && echo "Alle Checks bestanden auf ${SHA:0:7}." || echo "Mindestens ein Check ist fehlgeschlagen."
 exit $FAILED

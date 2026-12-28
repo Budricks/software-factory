@@ -8,6 +8,7 @@ const BASIS = ".factory/setup.json";
 const SETUP_D = ".factory/setup.d";
 const MAX_BYTES = 4 * 1024 * 1024; // Gesamtbudget für fremde Dateien im Runner
 const MAX_FRAGMENTS = 64;
+const MAX_CHECK_BYTES = 128 * 1024;
 const AUSNAHMEN = new Set(["README.md", ".gitkeep"]);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const objekt = (wert) => wert !== null && typeof wert === "object" && !Array.isArray(wert);
@@ -53,7 +54,7 @@ function checkTransportPruefen(name, befehl, datei) {
   }
   // Linux mit 4-KiB-Seiten erlaubt pro argv-String 128 KiB inklusive Abschluss-Nullbyte.
   // Name und Befehl gehen an jq --arg, der Befehl außerdem an bash -lc.
-  if ([name, befehl].some((wert) => Buffer.byteLength(wert) >= 128 * 1024)) {
+  if ([name, befehl].some((wert) => Buffer.byteLength(wert) >= MAX_CHECK_BYTES)) {
     throw fehler(datei, "Check-Name oder Befehl ist für die Übergabe an Bash/jq zu lang (weniger als 128 KiB UTF-8 erwartet).");
   }
 }
@@ -125,6 +126,25 @@ function geordneteChecks(text, checks, datei) {
   return [...namen].map((name) => [name, checks[name]]);
 }
 
+// Reserviere zuerst alle Originalnamen, damit ein Alias keinen anderen Check verdrängt.
+function checkNamenAufloesen(checks) {
+  const belegt = new Set(), mehrfach = new Set();
+  for (const { name } of checks) {
+    if (belegt.has(name)) mehrfach.add(name);
+    belegt.add(name);
+  }
+  return checks.map(({ name, befehl, datei }, i) => {
+    if (!mehrfach.has(name)) return [name, befehl];
+    const lesbar = `${datei}: ${name}`;
+    // Platz für einen eindeutigen Suffix lassen, auch bei sehr langen Originalnamen.
+    const stamm = Buffer.byteLength(lesbar) < MAX_CHECK_BYTES - 16 ? lesbar : `${datei}: Check ${i + 1}`;
+    let alias = stamm;
+    for (let n = 2; belegt.has(alias); n++) alias = `${stamm} #${n}`;
+    belegt.add(alias);
+    return [alias, befehl];
+  });
+}
+
 /** Liefert zusammengesetztes JSON oder null für den unveränderten Altpfad (keine *.json-Fragmente). */
 export function mergeSetup(repo) {
   const factory = pfadInfo(repo, ".factory");
@@ -163,10 +183,10 @@ export function mergeSetup(repo) {
   }
   jqPruefen(basisText, JSON.stringify(BASIS));
   const { checks: basisChecks = {}, ...rest } = basis;
-  const checks = new Map();
+  const checks = [];
   for (const [name, befehl] of geordneteChecks(basisText, basisChecks, BASIS)) {
     if (name && typeof befehl === "string" && befehl.length) checkTransportPruefen(name, befehl, BASIS);
-    checks.set(name, { befehl, datei: BASIS });
+    checks.push({ name, befehl, datei: BASIS });
   }
   for (const name of dateien) {
     const datei = `${SETUP_D}/${name}`;
@@ -182,13 +202,11 @@ export function mergeSetup(repo) {
         throw fehler(datei, "Checks brauchen einen Namen und einen nicht leeren Befehl.");
       }
       checkTransportPruefen(check, befehl, datei);
-      const vorhanden = checks.get(check);
-      if (vorhanden) throw new Error(`Doppelter Check ${JSON.stringify(check)} in ${JSON.stringify(vorhanden.datei)} und ${JSON.stringify(datei)}.`);
-      checks.set(check, { befehl, datei });
+      checks.push({ name: check, befehl, datei });
     }
   }
   // Direkt als JSON schreiben: Ein JS-Objekt würde numerische Namen vorziehen und die Dateireihenfolge verlieren.
-  const eintraege = [...checks].map(([name, { befehl }]) => `${JSON.stringify(name)}:${JSON.stringify(befehl)}`);
+  const eintraege = checkNamenAufloesen(checks).map(([name, befehl]) => `${JSON.stringify(name)}:${JSON.stringify(befehl)}`);
   const kopf = JSON.stringify(rest);
   const setup = `${kopf.slice(0, -1)}${kopf === "{}" ? "" : ","}"checks":{${eintraege.join(",")}}}`;
   // Die Einzelproben benennen die fehlerhafte Datei. Schlägt erst das Ergebnis
