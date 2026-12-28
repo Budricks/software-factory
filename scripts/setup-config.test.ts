@@ -206,6 +206,20 @@ for (const mitFragment of [true, false]) {
   });
 }
 
+test("Checkausgabe an der 64-KiB-Grenze bleibt unverändert; ein Byte mehr wird gekürzt", (t) => {
+  const f = fixture(t, "{}");
+  const cmd = (bytes: number) => `head -c ${bytes} /dev/zero | tr -c x x`;
+  f.add("feature.json", check({ grenze: cmd(65_536), darueber: cmd(65_537) }));
+  const v = f.verify();
+  assert.deepEqual([v.status, v.stderr], [0, ""]);
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  const hinweis = "(gekürzt)\n";
+  assert.deepEqual(proof.results, [
+    { name: "grenze", cmd: cmd(65_536), exit: 0, tail: "x".repeat(65_536) },
+    { name: "darueber", cmd: cmd(65_537), exit: 0, tail: hinweis + "x".repeat(65_536 - Buffer.byteLength(hinweis)) },
+  ]);
+});
+
 test("Kurze Checkausgabe bleibt im Nachweis und bei einem Fehler unverändert", (t) => {
   const cmd = "echo erste; echo zweite; echo; exit 7";
   const f = fixture(t, check({ kurz: cmd }));
