@@ -3,13 +3,13 @@
 
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
-/** Liest eine normale Datei (keine Symlinks, keine Geräte oder Pipes). Bei großen Dateien das Ende. */
-export function readJobFile(path: string, maxBytes = 1_000_000): string | null {
+/** Liest eine normale Datei (keine Symlinks, keine Geräte oder Pipes). Bei großen Dateien das Ende oder bei ganz=true nichts. */
+export function readJobFile(path: string, maxBytes = 1_000_000, ganz = false): string | null {
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { return null; }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile()) return null;
+    if (!st.isFile() || (ganz && st.size > maxBytes)) return null;
     const len = Math.min(st.size, maxBytes);
     const start = st.size - len;
     const buf = Buffer.alloc(len);

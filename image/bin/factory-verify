@@ -87,6 +87,7 @@ NACHWEIS_TMP=$(mktemp -d) || exit 2
 trap 'rm -rf -- "$NACHWEIS_TMP"' EXIT
 : > "$NACHWEIS_TMP/results" || exit 2
 FAILED=0
+ANZAHL_CHECKS=0
 MD=""
 # Wie bisher die letzten 25 Zeilen, zusätzlich höchstens 64 KiB Rohbytes
 # inklusive Kürzungshinweis (jq ersetzt ungültige UTF-8-Bytes beim JSON-Export).
@@ -106,6 +107,7 @@ md_zelle() {
 }
 check_ausfuehren() {
   local NAME="$1" CMD="$2" OUT CODE TAIL ICON ZEILE
+  ANZAHL_CHECKS=$((ANZAHL_CHECKS + 1))
   if [ -n "$SETUP" ]; then printf '▶ %s: %s\n' "$NAME" "$CMD"; else echo "▶ $NAME: $CMD"; fi
   OUT=$(bash -lc "$CMD" </dev/null 2>&1); CODE=$?
   TAIL=$(printf "%s" "$OUT" | tail -n 25) || exit 2
@@ -141,9 +143,12 @@ fi
 
 jq -s --arg sha "$SHA" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
   --argjson cpus "$CPUS" --arg cq "$CPU_QUELLE" --argjson vw "$VITEST_JSON" --arg vq "$VITEST_QUELLE" --arg pw "$PLAYWRIGHT_HINWEIS" \
-  '{sha:$sha, ok:$ok, results:., at:(now|todate),
-    parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}}' \
-  "$NACHWEIS_TMP/results" > "$WORKDIR/verify.json" || exit 2
+  --argjson anzahl "$ANZAHL_CHECKS" \
+  'if length != $anzahl then error("\(length) Ergebnisse für \($anzahl) Checks; Nachweis wird nicht geschrieben.")
+   else {sha:$sha, ok:$ok, results:., at:(now|todate),
+    parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}} end' \
+  "$NACHWEIS_TMP/results" > "$NACHWEIS_TMP/verify.json" || exit 2
+cat -- "$NACHWEIS_TMP/verify.json" > "$WORKDIR/verify.json" || exit 2
 {
   if [ -n "$SETUP" ]; then
     printf '**Checks auf Commit `%s`**\n\n| Check | Befehl | Ergebnis |\n|---|---|---|\n%s' "${SHA:0:7}" "$MD"

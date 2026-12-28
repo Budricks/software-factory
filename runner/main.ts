@@ -1088,7 +1088,11 @@ export function draftProblem(required: boolean, isDraft: boolean | null): string
  * und ist der PR ein Entwurf, falls das Issue einen Entwurfs-PR verlangt (`checkDraft`)?
  */
 async function checkBuild(repo: string, issue: number, dir: string, prUrl?: string): Promise<string | null> {
-  const verify = readJobJson(join(dir, "verify.json"));
+  // Nachweise enthalten pro Check bis zu 64 KiB Tail vor der JSON-Kodierung.
+  // Vollständig lesen, nicht als Dateiende; den Speicherbedarf des Runners begrenzen.
+  let verify: any;
+  try { verify = JSON.parse(readJobFile(join(dir, "verify.json"), 32 * 1024 * 1024, true) ?? ""); }
+  catch { return "Der Nachweis der Pflicht-Checks fehlt, ist ungültig oder überschreitet 32 MiB (`factory-verify`)."; }
   if (!verify || verify.ok !== true || !Array.isArray(verify.results) || verify.results.length === 0) {
     return "Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).";
   }
@@ -1591,7 +1595,7 @@ async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { nu
   return "started";
 }
 
-/** `.factory/setup.json` eines Klons; ein Symlink als `.factory` zählt wie eine fehlende Datei. */
+/** Basis im Altpfad nach der Symlink-Prüfung des gemeinsamen Laders. */
 function readSetupJson(app: string): string | null {
   try { if (!lstatSync(join(app, ".factory")).isDirectory()) return null; } catch { return null; }
   return readJobFile(join(app, ".factory", "setup.json"), 64_000);

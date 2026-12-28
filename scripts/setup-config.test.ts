@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -18,15 +18,15 @@ function fixture(t: TestContext, setup = base) {
   mkdirSync(join(repo, ".factory"));
   writeFileSync(join(repo, ".factory", "setup.json"), setup);
   const add = (name: string, raw: string) => {
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(dir, name, ".."), { recursive: true });
     writeFileSync(join(dir, name), raw);
   };
   const commit = () => {
     git(repo, "add", "-A");
     git(repo, "commit", "-qm", "Setup", "--allow-empty");
   };
-  const runVerify = () => spawnSync(join(IMAGE_BIN, "factory-verify"), [repo], {
-    env: { ...process.env, FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "" }, encoding: "utf8", timeout: 15_000,
+  const runVerify = (env?: NodeJS.ProcessEnv) => spawnSync(join(IMAGE_BIN, "factory-verify"), [repo], {
+    env: { ...process.env, FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "", ...env }, encoding: "utf8", timeout: 15_000,
   });
   const verify = () => { commit(); return runVerify(); };
   const preview = (env?: NodeJS.ProcessEnv) => spawnSync(join(IMAGE_BIN, "..", "preview.sh"), [], {
@@ -66,7 +66,8 @@ test("verify vereinigt Basis und Fragmente in Dateireihenfolge (auch numerische 
   assert.deepEqual(results(), [["9", "NINE"], ["2", "TWO"], ["basis", "BASIS"]]);
   f.add("z.json", check({ "1": "echo Z" }));
   f.add("a.json", '{"checks":{"8":"echo A", "3":"echo B", "extra":"echo EXTRA"}}');
-  f.add("README.txt", "kein Fragment");
+  f.add("README.md", "kein Fragment");
+  f.add(".gitkeep", "");
   const v = f.verify();
   assert.equal(v.status, 0, v.stderr);
   assert.deepEqual(results(), [["9", "NINE"], ["2", "TWO"], ["basis", "BASIS"], ["8", "A"], ["3", "B"], ["extra", "EXTRA"], ["1", "Z"]]);
@@ -175,10 +176,104 @@ function rejected(f: ReturnType<typeof fixture>, diagnostic: RegExp) {
   assert.equal(v.stdout, "");
   assert.equal(existsSync(join(f.work, "verify.json")), false);
   const p = f.preview();
-  assert.notEqual(p.status, 0, p.stdout + p.stderr);
+  assert.equal(p.status, 2, p.stdout + p.stderr);
   assert.match(p.stderr, diagnostic);
   assert.equal(p.stdout, "");
 }
+
+function verlinkeSetup(repo: string, datei: string) {
+  renameSync(join(repo, datei), join(repo, "setup-ziel"));
+  symlinkSync(datei === ".factory" ? "setup-ziel" : "../setup-ziel", join(repo, datei));
+}
+
+for (const [datei, diagnose] of [[".factory", /"\.factory".*Symlink/], [".factory/setup.json", /"\.factory\/setup\.json".*Symlink/]] as const) {
+  test(`Setup-Symlink ${datei} stoppt Verify und Vorschau ohne Fragmente`, (t) => {
+    const f = fixture(t);
+    verlinkeSetup(f.repo, datei);
+    rejected(f, diagnose);
+  });
+  test(`Setup-Symlink ${datei} stoppt Installation`, { skip: process.getuid?.() === 0 }, (t) => {
+    const work = mkdtempSync(join(tmpdir(), "sf-setup-link-"));
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    const bare = bareRepo(work, { ".factory/setup.json": base });
+    const src = join(work, "src");
+    verlinkeSetup(src, datei);
+    git(src, "add", "-A");
+    git(src, "commit", "-qm", "Setup-Link");
+    git(src, "push", bare, "main");
+    const gh = fakeGh(work, bare);
+    const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", timeout: 15_000, env: {
+      PATH: `${gh.bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work,
+      REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", PROVIDER: "openai", FACTORY_STAGE: "prepare",
+    } });
+    assert.deepEqual([r.status, r.stdout], [2, "[factory] Klone a/b\n"]);
+    assert.match(r.stderr, diagnose);
+    assert.ok(!existsSync(join(work, "setup.log")));
+  });
+}
+
+for (const [raw, diagnose] of [
+  [String.raw`{"checks":{"a":"false","\u0061":"true"}}`, /Doppelter Check "a"/],
+  [String.raw`{"checks":{"a":"false"},"ch\u0065cks":{"b":"true"}}`, /Doppelter Schlüssel "checks"/],
+] as const) {
+  test(`Doppelte Schlüssel in einer Datei: ${diagnose.source}`, (t) => {
+    for (const inBasis of [false, true]) {
+      const f = fixture(t, inBasis ? raw : base);
+      f.add("feature.json", inBasis ? check({ extra: "true" }) : raw);
+      rejected(f, new RegExp(`${inBasis ? "setup\\.json" : "feature\\.json"}.*${diagnose.source}`));
+    }
+  });
+}
+
+test("Lader-CLI über einen Symlink-Pfad liefert das vollständige Setup", (t) => {
+  const f = fixture(t);
+  f.add("feature.json", check({ extra: "true" }));
+  const link = join(f.work, "lader.mjs");
+  symlinkSync(join(IMAGE_BIN, "..", "setup-config.mjs"), link);
+  const r = spawnSync(process.execPath, [link], { cwd: f.repo, encoding: "utf8" });
+  assert.deepEqual([r.status, r.stderr], [0, ""]);
+  assert.ok(r.stdout, "Lader darf nicht ohne Ausgabe erfolgreich enden");
+  assert.deepEqual(JSON.parse(r.stdout).checks, { basis: "echo BASIS", extra: "true" });
+});
+
+test("Unerwartete Endungen und Unterordner werden mit Pfad abgelehnt", (t) => {
+  for (const name of ["x.JSON", "x.jsonc", "x.json.bak", "unterordner", "ordner.json"]) {
+    const f = fixture(t);
+    if (name.includes("ordner")) f.add(`${name}/.gitkeep`, "");
+    else f.add(name, check({ extra: "true" }));
+    rejected(f, /setup\.d\/(?:x\.(?:JSON|jsonc|json\.bak)|unterordner|ordner\.json)/);
+  }
+});
+
+test("64 Fragmente sind erlaubt, das 65. scheitert vor jedem Check", (t) => {
+  const f = fixture(t);
+  for (let i = 0; i < 64; i++) f.add(`${i}.json`, check({}));
+  const v = f.verify();
+  assert.equal(v.status, 0, v.stderr);
+  rmSync(join(f.work, "verify.json"));
+  f.add("z.json", check({}));
+  rejected(f, /setup\.d.*höchstens 64/);
+});
+
+test("Ein an der Tail-Grenze geteiltes Multibyte-Zeichen ergibt Ersatzzeichen", (t) => {
+  const f = fixture(t, "{}");
+  // Hinter dem é genau so viele Bytes lassen, dass nur sein letztes Byte in den Tail passt.
+  f.add("grenze.json", check({ grenze: String.raw`printf 'Langer Vorspann: é'; head -c 65524 /dev/zero | tr '\000' x` }));
+  const v = f.verify();
+  assert.deepEqual([v.status, v.stderr], [0, ""]);
+  const { tail } = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8")).results[0];
+  assert.equal(tail, "(gekürzt)\n\uFFFD" + "x".repeat(65524));
+});
+
+test("Verify weist fehlende Ergebniszeilen vor dem Nachweis zurück", (t) => {
+  const f = fixture(t, check({ erster: "true", zweiter: "echo OK > zweiter" }));
+  f.commit();
+  const r = f.runVerify(jqAttrappe(f, `if [[ "$1" == '-cn' && "$(cat "$4")" == erster ]]; then exit 0; fi`));
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /Ergebnisse.*2 Checks/);
+  assert.ok(existsSync(join(f.repo, "zweiter")));
+  for (const name of ["verify.json", "verify.md"]) assert.ok(!existsSync(join(f.work, name)));
+});
 
 test("Doppelname zwischen Basis und Fragment nennt Check und beide Dateien", (t) => {
   const f = fixture(t);

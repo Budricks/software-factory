@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -572,6 +572,7 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
   // Inhalt der setup.json im geklonten PR-Head; null = Datei fehlt. Der Fremdinhalt darf nirgends im Protokoll landen.
   let setup: string | null = '{"install": "FREMDER-INHALT", "preview": ""}';
   let fragment: string | undefined;
+  let setupLink: string | undefined;
   let created = 0;
   const routes: number[][] = [];
   respond = (cmd) => {
@@ -595,6 +596,10 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
       if (setup !== null) {
         mkdirSync(join(src, "app", ".factory"), { recursive: true });
         writeFileSync(join(src, "app", ".factory", "setup.json"), setup);
+        if (setupLink) {
+          renameSync(join(src, "app", setupLink), join(src, "app", "setup-ziel"));
+          symlinkSync(setupLink === ".factory" ? "setup-ziel" : "../setup-ziel", join(src, "app", setupLink));
+        }
       }
       if (fragment !== undefined) {
         const dir = join(src, "app", ".factory", "setup.d");
@@ -685,6 +690,18 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
   assert.equal(runs(), 2, "Ungültiges Fragment muss App-Start verhindern");
   assert.equal(existsSync(cloneDir), false);
   assert.match(logs.map((l) => JSON.parse(l)).findLast((l) => l.event === "preview:error")?.error ?? "", /setup\.d\/feature\.json.*Surrogat/);
+  fragment = undefined;
+  for (const [sha, datei] of [["stu", ".factory"], ["vwx", ".factory/setup.json"]]) {
+    await t.test(`Setup-Symlink ${datei} stoppt Runner vor App-Start`, async () => {
+      head = sha;
+      setupLink = datei;
+      await poll();
+      assert.equal(runs(), 2, "Setup-Symlink muss App-Start verhindern");
+      assert.equal(existsSync(cloneDir), false);
+      const error = logs.map((l) => JSON.parse(l)).findLast((l) => l.event === "preview:error")?.error ?? "";
+      assert.ok(error.includes(JSON.stringify(datei) + ":") && error.includes("Symlink"), error);
+    });
+  }
   assert.equal(logs.filter((l) => l.includes("FREMDER-INHALT")).length, 0, "Kein Rohinhalt im Protokoll");
   assert.equal(logs.map((l) => JSON.parse(l)).filter((l) => l.event === "preview:keine-vorschau").length, 3);
 });
@@ -2265,6 +2282,14 @@ test("OpenAI-Bau: grüne Checks auf genau dem gepushten Commit → Abnahme", asy
   const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
   assert.equal(r.metric.status, "accepting");
   assert.equal(r.failedComment, "");
+});
+
+test("OpenAI-Bau: großer Verify-Nachweis wird vollständig gelesen", async () => {
+  const results = Array.from({ length: 17 }, (_, i) => ({ name: `check-${i}`, exit: 0, tail: "x".repeat(65_536) }));
+  const verify = JSON.stringify({ sha: headSha, ok: true, results });
+  assert.ok(Buffer.byteLength(verify) > 1_000_000);
+  const r = await finishRun("build", { "status.json": builtStatus, "verify.json": verify, "openai-result.json": oaiResult() }, 0, undefined, oai);
+  assert.equal(r.metric.status, "accepting", r.failedComment);
 });
 
 test("OpenAI-Prüftore: geänderte Spec, Push auf den Standardzweig, Merge/Auto-Merge → Fehlschlag mit klarer Meldung", async () => {

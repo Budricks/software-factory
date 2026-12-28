@@ -1,19 +1,23 @@
 // Einziger Setup-Merge für Job-Skripte (CLI) und Runner (Import).
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const BASIS = ".factory/setup.json";
 const SETUP_D = ".factory/setup.d";
 const MAX_BYTES = 4 * 1024 * 1024; // Gesamtbudget für fremde Dateien im Runner
+const MAX_FRAGMENTS = 64;
+const AUSNAHMEN = new Set(["README.md", ".gitkeep"]);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const objekt = (wert) => wert !== null && typeof wert === "object" && !Array.isArray(wert);
 const fehler = (datei, meldung) => new Error(`${JSON.stringify(datei)}: ${meldung}`);
 
-function verzeichnis(pfad) {
-  try { return lstatSync(pfad); }
-  catch (e) { if (e.code !== "ENOENT") throw e; }
+function pfadInfo(repo, datei) {
+  try { return lstatSync(join(repo, datei)); }
+  catch (e) {
+    if (e.code !== "ENOENT") throw fehler(datei, "Pfad nicht lesbar.");
+  }
 }
 
 // Auf bereits geparstem JSON: Ein Backslash überspringt das nächste Zeichen.
@@ -88,12 +92,13 @@ function lesen(repo, datei, budget) {
 
 // JSON.parse liefert die Werte, aber JS sortiert ganzzahlige Schlüssel um.
 // Im bereits validierten Text nur die direkten Schlüssel des checks-Objekts sammeln.
-function geordneteChecks(text, checks) {
+function geordneteChecks(text, checks, datei) {
   const namen = new Set();
   const tokens = /["{}\[\]]/g;
   const doppelpunkt = /[ \t\r\n]*:/y;
   let tiefe = 0;
   let inChecks = false;
+  let checksGesehen = false;
   for (let token; (token = tokens.exec(text)); ) {
     switch (token[0]) {
       case "{": case "[": tiefe++; break;
@@ -107,8 +112,10 @@ function geordneteChecks(text, checks) {
         const name = JSON.parse(text.slice(token.index, ende + 1));
         if (tiefe === 1) {
           inChecks = name === "checks";
-          if (inChecks) namen.clear(); // Wie JSON.parse zählt das letzte checks-Objekt.
+          if (inChecks && checksGesehen) throw fehler(datei, 'Doppelter Schlüssel "checks".');
+          checksGesehen ||= inChecks;
         } else {
+          if (namen.has(name)) throw fehler(datei, `Doppelter Check ${JSON.stringify(name)}.`);
           namen.add(name);
         }
         break;
@@ -120,19 +127,34 @@ function geordneteChecks(text, checks) {
 
 /** Liefert zusammengesetztes JSON oder null für den unveränderten Altpfad (keine *.json-Fragmente). */
 export function mergeSetup(repo) {
-  let dateien;
+  const factory = pfadInfo(repo, ".factory");
+  if (factory?.isSymbolicLink()) throw fehler(".factory", "Verzeichnis darf kein Symlink sein.");
+  if (!factory?.isDirectory()) return null;
+  if (pfadInfo(repo, BASIS)?.isSymbolicLink()) throw fehler(BASIS, "Datei darf kein Symlink sein.");
+  const dir = pfadInfo(repo, SETUP_D);
+  if (!dir) return null;
+  if (!dir.isDirectory()) throw fehler(SETUP_D, "reguläres Verzeichnis ohne Symlink erwartet.");
+
+  const dateien = [];
   try {
-    // Wie der Runner bisher: Einer verlinkten .factory nicht folgen.
-    if (!verzeichnis(join(repo, ".factory"))?.isDirectory()) return null;
-    const dir = verzeichnis(join(repo, SETUP_D));
-    if (!dir) return null;
-    if (!dir.isDirectory()) throw fehler(SETUP_D, "reguläres Verzeichnis ohne Symlink erwartet.");
-    dateien = readdirSync(join(repo, SETUP_D)).filter((name) => name.endsWith(".json")).sort();
+    const ordner = opendirSync(join(repo, SETUP_D));
+    try {
+      for (let eintrag; (eintrag = ordner.readSync()) !== null;) {
+        const { name } = eintrag;
+        if (AUSNAHMEN.has(name) && eintrag.isFile()) continue;
+        const datei = `${SETUP_D}/${name}`;
+        if (!name.endsWith(".json")) throw fehler(datei, 'unerwarteter Eintrag (Endung ".json" erwartet).');
+        if (!eintrag.isFile()) throw fehler(datei, "reguläre Datei ohne Symlink erwartet.");
+        dateien.push(name);
+        if (dateien.length > MAX_FRAGMENTS) throw fehler(SETUP_D, `höchstens ${MAX_FRAGMENTS} Fragmente erlaubt.`);
+      }
+    } finally { ordner.closeSync(); }
   } catch (e) {
     if (e.code) throw fehler(SETUP_D, "Verzeichnis nicht lesbar.");
     throw e;
   }
   if (!dateien.length) return null;
+  dateien.sort();
 
   const budget = { bytes: MAX_BYTES };
   const { text: basisText, inhalt: basis } = lesen(repo, BASIS, budget);
@@ -142,7 +164,7 @@ export function mergeSetup(repo) {
   jqPruefen(basisText, JSON.stringify(BASIS));
   const { checks: basisChecks = {}, ...rest } = basis;
   const checks = new Map();
-  for (const [name, befehl] of geordneteChecks(basisText, basisChecks)) {
+  for (const [name, befehl] of geordneteChecks(basisText, basisChecks, BASIS)) {
     if (name && typeof befehl === "string" && befehl.length) checkTransportPruefen(name, befehl, BASIS);
     checks.set(name, { befehl, datei: BASIS });
   }
@@ -155,7 +177,7 @@ export function mergeSetup(repo) {
     }
     if (!objekt(fragment.checks)) throw fehler(datei, '"checks"-Objekt erwartet.');
     jqPruefen(text, JSON.stringify(datei));
-    for (const [check, befehl] of geordneteChecks(text, fragment.checks)) {
+    for (const [check, befehl] of geordneteChecks(text, fragment.checks, datei)) {
       if (!check || typeof befehl !== "string" || !befehl.length) {
         throw fehler(datei, "Checks brauchen einen Namen und einen nicht leeren Befehl.");
       }
@@ -175,7 +197,7 @@ export function mergeSetup(repo) {
   return setup;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     const setup = mergeSetup(process.cwd());
     if (setup !== null) process.stdout.write(setup);
