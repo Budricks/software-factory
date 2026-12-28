@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dependencies, selectBase, nextTarget, moveStack, type Card, type Move, type StackPr } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
+import { predecessorPr } from "./stack-github.ts";
 
 const sha = (n: number) => n.toString(16).padStart(40, "0");
 const base = (n: number) => n ? `factory/${n}` : "main";
@@ -141,3 +142,16 @@ for (const { conflict, intermediate, clean } of [{ clean: true }, {}, { conflict
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 }
+
+test("Opus2 G2: eindeutiger abweichender PR trotz vieler Erwähnungen und zweiter Timeline-Seite", async () => {
+  const mention = (number: number) => ({ event: "cross-referenced", source: { issue: { number, pull_request: { url: `https://api.github.com/repos/a/b/pulls/${number}` } } } });
+  const result = await predecessorPr(async ([, path]) => {
+    if (path.includes("/pulls?")) return "[]";
+    if (path.endsWith("&page=1")) return JSON.stringify([...Array.from({ length: 21 }, (_, i) => mention(i + 10)), ...Array(79).fill({ event: "labeled" })]);
+    if (path.endsWith("&page=2")) return JSON.stringify([mention(42)]);
+    const number = Number(path.split("/").at(-1));
+    return JSON.stringify({ number, state: "open", head: { ref: "feature/a", sha: sha(1), repo: { full_name: "a/b" } },
+      base: { ref: "main", repo: { full_name: "a/b" } }, body: number === 42 ? "Closes #1" : "Erwähnung #1" });
+  }, "a/b", 1);
+  assert.equal(result?.number, 42);
+});

@@ -53,6 +53,7 @@ export async function predecessorPr(gh: Gh, repo: string, n: number, closedBy?: 
   const prs = await factoryPrs(gh, repo, n);
   const references = new Set<number>();
   for (let page = 1; ; page++) {
+    if (page > 1000) throw Error("Vorgänger-Timeline nicht vollständig prüfbar");
     const events = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/timeline?per_page=100&page=${page}`]));
     if (!Array.isArray(events) || events.length > 100) throw Error("Vorgänger-Timeline nicht vollständig prüfbar");
     for (const event of events) {
@@ -62,10 +63,8 @@ export async function predecessorPr(gh: Gh, repo: string, n: number, closedBy?: 
       // Nur Referenzen aus PRs desselben Repos. Niemals eine URL aus einem Ereignis aufrufen.
       if (source.pull_request?.url?.toLowerCase() === `https://api.github.com/repos/${repo.toLowerCase()}/pulls/${number}`) references.add(number);
     }
-    if (references.size > 20) throw Error("Zu viele PR-Verweise auf den Vorgänger");
     if (events.length < 100) break;
   }
-  if (references.size > 20) throw Error("Zu viele PR-Verweise auf den Vorgänger");
   for (const number of references) {
     const candidate = JSON.parse(await gh(["api", `repos/${repo}/pulls/${number}`]));
     if (candidate.number !== number) throw Error("PR-Nummer passt nicht zur Timeline");

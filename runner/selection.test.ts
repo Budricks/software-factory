@@ -266,3 +266,9 @@ test("Festgehaltener Wert im Runner gewinnt gegen einen abweichenden Bestätigun
     iss("x", [claimed, confirmed("provider=claude")])),
     { kind: "run", sel: { provider: "openai", model: "gpt-6.2-sol" }, confirm: false });
 });
+
+test("Opus2 G6: Stapel-Rückfrage zählt nicht als erster Lauf", () => {
+  const q = cm(FACTORY, "<!-- software-factory:stack-question -->\nStapel klären");
+  const i = iss("x", [q, confirmed("provider=openai model=gpt-6.2-sol")]);
+  assert.deepEqual(decideSelection(ctx({ status: "approved" }), i), { kind: "run", sel: { provider: "openai", model: "gpt-6.2-sol" }, confirm: false });
+});

@@ -37,7 +37,14 @@ export function explicitDependencies(body: string, repo: string): number[] | und
   return level ? [...numbers].filter((n) => Number.isSafeInteger(n) && n > 0) : undefined;
 }
 
-export const dependencies = (body: string, fallback: number[], repo: string) => explicitDependencies(body, repo) ?? fallback;
+export function dependencies(body: string, fallback: number[], repo: string): number[] {
+  const explicit = explicitDependencies(body, repo);
+  return explicit?.length ? explicit : fallback;
+}
+
+export const stoppedPredecessor = (n: number) => `Vorgänger #${n} ist geschlossen oder abgelehnt ohne Merge. ` +
+  `Abhängigkeit aus dem Kartentext und gegebenenfalls aus „blocked by“ entfernen oder den Vorgänger durch einen gemergten PR abschließen ` +
+  `(falls nötig zuerst wieder öffnen). Eine Bestätigung allein ersetzt keinen Merge.`;
 
 export async function nextTarget(pr: StackPr, standard: string, deps: number[], load: (n: number) => Promise<Card>): Promise<Basis | undefined> {
   let reads = 0;
@@ -109,7 +116,7 @@ export async function selectBase(child: number, deps: number[], standard: string
       if (!target) return unsure(`Merge-Ziel von Vorgänger #${n} ist nicht eindeutig`);
       result = target.predecessor ? await visit(target.predecessor) : [];
     } else {
-      if (c.stopped || c.pr?.state === "closed") return unsure(`Vorgänger #${n} ist geschlossen oder abgelehnt ohne Merge`);
+      if (c.stopped || c.pr?.state === "closed") return unsure(stoppedPredecessor(n));
       if (c.running) throw Error(`Vorgänger #${n} hat noch einen laufenden Job`);
       if (!c.pr) throw Error(`Vorgänger #${n} hat noch keinen offenen PR`);
       const parents = await chain(c.deps);
@@ -148,12 +155,19 @@ type MoveIo = {
   save(move: Move): void; prepare(move: Move): Promise<PreparedPush>; edit(pr: number, target: string): Promise<void>;
 };
 
-/** Ein Schritt, keine Kaskade und kein Rollback. Bei Wiederaufnahme wird niemals erneut gepusht. */
-export async function moveStack(move: Move, io: MoveIo, confirmed = false): Promise<string | undefined> {
+/** Ein Schritt, keine Kaskade und kein Rollback. Ein nachweislich angekommener Push wird bei Wiederaufnahme nicht wiederholt. */
+export async function moveStack(move: Move, io: MoveIo, confirmed = false, recheckTarget = false): Promise<string | undefined> {
   const branch = factoryBranch(move.child);
   let prepared: PreparedPush | undefined;
-  const check = async (head: string, target: string, allowDone = false) => {
-    const pr = await io.read();
+  const check = async (head: string, target: string, allowDone = false, afterPush = false) => {
+    let pr = await io.read();
+    // Nur einen nachlaufenden PR-Kopf erneut lesen, keine geschlossenen oder umgehängten PRs.
+    for (let attempt = 0; afterPush && attempt < 2 && pr?.state === "open" && pr.number === move.pr &&
+        pr.head === branch && pr.base === target && pr.sha === move.head && pr.sha !== head; attempt++) {
+      if (await io.ref(branch) !== head || await io.ref(move.to) !== move.targetSha) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      pr = await io.read();
+    }
     if (!pr || pr.state !== "open") throw Error("PR nicht mehr offen");
     if (pr.number !== move.pr || pr.head !== branch || pr.sha !== head || (pr.base !== target && !(allowDone && pr.base === move.to))) {
       throw Error("PR-Zuordnung, Kopf oder Ziel hat sich geändert");
@@ -167,6 +181,12 @@ export async function moveStack(move: Move, io: MoveIo, confirmed = false): Prom
     if (move.pushedSha) {
       if (!confirmed) throw Error("Bestätigte Fortsetzung fehlt");
       if (await check(move.pushedSha, move.from, true) === move.to) return;
+      if (recheckTarget) {
+        // Der neue Zielstand kann mit dem bereits gepushten Zweig kollidieren.
+        // Nur prüfen, nie den dabei entstehenden Probe-Commit pushen.
+        prepared = await io.prepare({ ...move, head: move.pushedSha });
+        await check(move.pushedSha, move.from);
+      }
     } else {
       await check(move.head, move.from);
       prepared = await io.prepare(move);
@@ -176,9 +196,14 @@ export async function moveStack(move: Move, io: MoveIo, confirmed = false): Prom
       writing = true;
       if (prepared.sha !== move.head) await prepared.push();
       // PR-Metadaten können dem Push kurz nachlaufen. Ist der Stand nicht eindeutig, nicht schreiben.
-      await check(prepared.sha, move.from);
+      await check(prepared.sha, move.from, false, true);
     }
     if (move.from !== move.to) {
+      if (move.pushedSha) {
+        // Die Bestätigung gilt nur für diesen Versuch, auch wenn die nächste Rückfrage nicht gepostet werden kann.
+        planned = { ...move, journal: randomUUID() };
+        io.save(planned);
+      }
       writing = true;
       await io.edit(move.pr, move.to);
     }
