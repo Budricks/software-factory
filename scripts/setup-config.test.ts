@@ -113,6 +113,61 @@ test("Nachweis kann zusammen größer als ein Linux-Befehlsargument sein", (t) =
   assert.deepEqual(proof.results.map((r: { cmd: string }) => r.cmd), [cmd, cmd]);
 });
 
+for (const mitFragment of [true, false]) {
+  test(`Lange Checkausgabe lässt Folgecheck und Nachweise zu (${mitFragment ? "Fragment" : "Basis"})`, (t) => {
+    // Der Altpfad maskiert Backslashes per TSV; dort dasselbe Ergebnis ohne Escape erzeugen.
+    const lang = mitFragment ? String.raw`head -c 140000 /dev/zero | tr '\000' x` : "head -c 140000 /dev/zero | tr -c x x";
+    const checks = { "lange-ausgabe": `${lang}; echo OK > erster`, danach: "echo OK > zweiter" };
+    const f = fixture(t, mitFragment ? "{}" : check(checks));
+    if (mitFragment) f.add("feature.json", check(checks));
+    const v = f.verify();
+    assert.equal(v.status, 0, v.stdout + v.stderr);
+    assert.equal(v.stderr, "");
+    for (const marker of ["erster", "zweiter"]) assert.equal(readFileSync(join(f.repo, marker), "utf8"), "OK\n");
+    const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+    const hinweis = "(gekürzt)\n";
+    const tail = hinweis + "x".repeat(65_536 - Buffer.byteLength(hinweis));
+    assert.equal(proof.ok, true);
+    assert.deepEqual(proof.results, [
+      { name: "lange-ausgabe", cmd: checks["lange-ausgabe"], exit: 0, tail },
+      { name: "danach", cmd: checks.danach, exit: 0, tail: "" },
+    ]);
+    const md = readFileSync(join(f.work, "verify.md"), "utf8");
+    for (const name of Object.keys(checks)) assert.match(md, new RegExp(`\\| ${name} \\| .+ \\| ✅ \\|`));
+  });
+}
+
+test("Kurze Checkausgabe bleibt im Nachweis und bei einem Fehler unverändert", (t) => {
+  const cmd = "echo erste; echo zweite; echo; exit 7";
+  const f = fixture(t, check({ kurz: cmd }));
+  const v = f.verify();
+  assert.equal(v.status, 1, v.stderr);
+  assert.ok(v.stdout.includes("  ✗ fehlgeschlagen (Exit 7)\nerste\nzweite\n"));
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.deepEqual(proof.results, [{ name: "kurz", cmd, exit: 7, tail: "erste\nzweite" }]);
+});
+
+test("Viele Basischecks und ein langer Basisname passen ohne argv-Limit in den Nachweis", (t) => {
+  const name = "n".repeat(140_000);
+  const checks = { [name]: "true", ...Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`check-${i}`, "head -c 2000 /dev/zero | tr -c x x"])) };
+  const f = fixture(t, check(checks));
+  const v = f.verify();
+  assert.deepEqual([v.status, v.stderr], [0, ""]);
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.deepEqual(proof.results.map((r: { name: string }) => r.name), Object.keys(checks));
+  assert.equal(proof.results.at(-1).tail, "x".repeat(2000));
+});
+
+test("Nicht-UTF-8-Checkausgabe steht mit Ersatzzeichen im JSON-Nachweis", (t) => {
+  const cmd = String.raw`printf 'vor\377nach\n'`;
+  const f = fixture(t, "{}");
+  f.add("feature.json", check({ bytes: cmd }));
+  const v = f.verify();
+  assert.deepEqual([v.status, v.stderr], [0, ""]);
+  const proof = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
+  assert.deepEqual(proof.results, [{ name: "bytes", cmd, exit: 0, tail: "vor\uFFFDnach" }]);
+});
+
 function rejected(f: ReturnType<typeof fixture>, diagnostic: RegExp) {
   const v = f.verify();
   assert.equal(v.status, 2, v.stdout + v.stderr);

@@ -83,8 +83,21 @@ PLAYWRIGHT_HINWEIS="keine Umgebungsvariable, Repo-Config gilt"
 echo "CPUs: $CPUS (Quelle: $CPU_QUELLE) · $VITEST_TEXT · Playwright: $PLAYWRIGHT_HINWEIS"
 
 SHA=$(git rev-parse HEAD)
-RESULTS="[]"; FAILED=0
+NACHWEIS_TMP=$(mktemp -d) || exit 2
+trap 'rm -rf -- "$NACHWEIS_TMP"' EXIT
+: > "$NACHWEIS_TMP/results" || exit 2
+FAILED=0
 MD=""
+# Wie bisher die letzten 25 Zeilen, zusätzlich höchstens 64 KiB Rohbytes
+# inklusive Kürzungshinweis (jq ersetzt ungültige UTF-8-Bytes beim JSON-Export).
+ausgabe_ende() {
+  local LC_ALL=C text="$1" hinweis=$'(gekürzt)\n' grenze=65536
+  if [ "${#text}" -gt "$grenze" ]; then
+    printf '%s%s' "$hinweis" "${text: -(grenze - ${#hinweis})}"
+  else
+    printf '%s' "$text"
+  fi
+}
 # Die Tabelle bleibt einzeilig pro Check. verify.json enthält die unveränderten Strings.
 md_zelle() {
   local text="${1//\\/\\\\}"
@@ -95,17 +108,25 @@ check_ausfuehren() {
   local NAME="$1" CMD="$2" OUT CODE TAIL ICON ZEILE
   if [ -n "$SETUP" ]; then printf '▶ %s: %s\n' "$NAME" "$CMD"; else echo "▶ $NAME: $CMD"; fi
   OUT=$(bash -lc "$CMD" </dev/null 2>&1); CODE=$?
-  TAIL=$(printf "%s" "$OUT" | tail -n 25)
-  if [ $CODE -eq 0 ]; then echo "  ✓ bestanden"; ICON="✅"; else echo "  ✗ fehlgeschlagen (Exit $CODE)"; printf "%s\n" "$TAIL"; ICON="❌ Exit $CODE"; FAILED=1; fi
+  TAIL=$(printf "%s" "$OUT" | tail -n 25) || exit 2
+  ausgabe_ende "$TAIL" > "$NACHWEIS_TMP/tail" || exit 2
+  if [ $CODE -eq 0 ]; then
+    echo "  ✓ bestanden"; ICON="✅"
+  else
+    echo "  ✗ fehlgeschlagen (Exit $CODE)"
+    cat -- "$NACHWEIS_TMP/tail"; printf '\n'
+    ICON="❌ Exit $CODE"; FAILED=1
+  fi
   if [ -n "$SETUP" ]; then
     printf -v ZEILE '| %s | `%s` | %s |\n' "$(md_zelle "$NAME")" "$(md_zelle "$CMD")" "$ICON"
     MD+="$ZEILE"
   else
     MD+="| $NAME | \`$CMD\` | $ICON |\n"
   fi
-  if ! RESULTS=$(jq --arg n "$NAME" --arg c "$CMD" --argjson e $CODE --arg t "$TAIL" '. + [{name:$n, cmd:$c, exit:$e, tail:$t}]' <<<"$RESULTS"); then
-    [ -z "$SETUP" ] || exit 2
-  fi
+  # Weder einzelne Felder noch die gesamte Ergebnisliste über argv transportieren.
+  printf '%s' "$NAME" > "$NACHWEIS_TMP/name" && printf '%s' "$CMD" > "$NACHWEIS_TMP/cmd" || exit 2
+  jq -cn --rawfile n "$NACHWEIS_TMP/name" --rawfile c "$NACHWEIS_TMP/cmd" --argjson e "$CODE" \
+    --rawfile t "$NACHWEIS_TMP/tail" '{name:$n, cmd:$c, exit:$e, tail:$t}' >> "$NACHWEIS_TMP/results" || exit 2
 }
 if [ -n "$SETUP" ]; then
   for ((i = 0; i < ${#CHECK_FELDER[@]}; i += 2)); do
@@ -118,18 +139,11 @@ else
   done <<< "$CHECKS"
 fi
 
-verify_json() {
-  jq "$@" --arg sha "$SHA" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
-    --argjson cpus "$CPUS" --arg cq "$CPU_QUELLE" --argjson vw "$VITEST_JSON" --arg vq "$VITEST_QUELLE" --arg pw "$PLAYWRIGHT_HINWEIS" \
-    '($ARGS.named.r // .) as $r | {sha:$sha, ok:$ok, results:$r, at:(now|todate),
-      parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}}' > "$WORKDIR/verify.json"
-}
-if [ -n "$SETUP" ]; then
-  # Der gesamte Nachweis kann größer sein als das Linux-Limit pro Argument.
-  verify_json <<<"$RESULTS" || exit 2
-else
-  verify_json -n --argjson r "$RESULTS"
-fi
+jq -s --arg sha "$SHA" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
+  --argjson cpus "$CPUS" --arg cq "$CPU_QUELLE" --argjson vw "$VITEST_JSON" --arg vq "$VITEST_QUELLE" --arg pw "$PLAYWRIGHT_HINWEIS" \
+  '{sha:$sha, ok:$ok, results:., at:(now|todate),
+    parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}}' \
+  "$NACHWEIS_TMP/results" > "$WORKDIR/verify.json" || exit 2
 {
   if [ -n "$SETUP" ]; then
     printf '**Checks auf Commit `%s`**\n\n| Check | Befehl | Ergebnis |\n|---|---|---|\n%s' "${SHA:0:7}" "$MD"
