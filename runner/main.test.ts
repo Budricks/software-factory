@@ -15,6 +15,7 @@ import {
 import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access.ts";
 import { getProvider } from "./provider.ts";
 import { hasCommandLine, RETRY_COMMAND } from "./command.ts";
+import { fragmentMitSurrogat } from "../scripts/setup-config-fixtures.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -677,7 +678,14 @@ test("preview \"\" bzw. false in der setup.json des PR-Heads: kein App-Container
   await poll();
   assert.equal(runs(), 2);
 
-  assert.equal(logs.filter((l) => l.includes("FREMDER-INHALT")).length, 0, "Kein Rohinhalt der setup.json im Protokoll");
+  head = "pqr";
+  setup = '{"preview":"echo START"}';
+  fragment = fragmentMitSurrogat;
+  await poll();
+  assert.equal(runs(), 2, "Ungültiges Fragment muss App-Start verhindern");
+  assert.equal(existsSync(cloneDir), false);
+  assert.match(logs.map((l) => JSON.parse(l)).findLast((l) => l.event === "preview:error")?.error ?? "", /setup\.d\/feature\.json.*Surrogat/);
+  assert.equal(logs.filter((l) => l.includes("FREMDER-INHALT")).length, 0, "Kein Rohinhalt im Protokoll");
   assert.equal(logs.map((l) => JSON.parse(l)).filter((l) => l.event === "preview:keine-vorschau").length, 3);
 });
 

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { bareRepo, ENTRYPOINT, fakeGh, git, IMAGE_BIN } from "../image/openai/testkit.ts";
+import { fragmentMitSurrogat } from "./setup-config-fixtures.ts";
 
 const base = '{"install":"echo INSTALL","preview":"echo START","checks":{"basis":"echo BASIS"}}';
 const check = (checks: Record<string, string>) => JSON.stringify({ checks });
@@ -28,8 +29,8 @@ function fixture(t: TestContext, setup = base) {
     env: { ...process.env, FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "" }, encoding: "utf8", timeout: 15_000,
   });
   const verify = () => { commit(); return runVerify(); };
-  const preview = () => spawnSync(join(IMAGE_BIN, "..", "preview.sh"), [], {
-    env: { ...process.env, PREVIEW_APP_DIR: repo, PREVIEW_STATUS_DIR: work }, encoding: "utf8", timeout: 15_000,
+  const preview = (env?: NodeJS.ProcessEnv) => spawnSync(join(IMAGE_BIN, "..", "preview.sh"), [], {
+    env: { ...process.env, PREVIEW_APP_DIR: repo, PREVIEW_STATUS_DIR: work, ...env }, encoding: "utf8", timeout: 15_000,
   });
   return { work, repo, dir, add, commit, runVerify, verify, preview };
 }
@@ -105,6 +106,96 @@ for (const [name, raw] of [["ungültiges JSON", "{kaputt"], ["leeres Fragment", 
   });
 }
 
+function jqAttrappe(f: ReturnType<typeof fixture>, zweig: string) {
+  const bin = join(f.work, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "jq"), `#!/bin/bash\n${zweig}\nPATH="$TEST_REAL_PATH" exec jq "$@"\n`, { mode: 0o755 });
+  // Auch die Login-Shell für Install/Start erreicht nie das echte npm.
+  writeFileSync(join(bin, "npm"), "#!/bin/bash\necho UNERWARTETER_NPM_AUFRUF\nexit 1\n", { mode: 0o755 });
+  const bashEnv = join(f.work, "bash-env");
+  writeFileSync(bashEnv, 'export PATH="$TEST_BIN:$PATH"\n');
+  return { PATH: `${bin}:${process.env.PATH}`, TEST_BIN: bin, TEST_REAL_PATH: process.env.PATH, BASH_ENV: bashEnv };
+}
+
+test("Surrogat im Fragment stoppt verify und Vorschau vor jedem Befehl", async (t) => {
+  const f = fixture(t);
+  f.add("bad.json", fragmentMitSurrogat);
+  f.commit();
+  const env = jqAttrappe(f, "");
+  for (const [name, run] of [["verify", f.runVerify], ["preview", () => f.preview(env)]] as const) {
+    await t.test(name, () => {
+      const r = run();
+      assert.equal(r.status, 2, r.stdout + r.stderr);
+      assert.match(r.stderr, /setup\.d\/bad\.json.*Surrogat/);
+      assert.doesNotMatch(r.stderr, /FREMDER-INHALT/);
+      assert.equal(r.stdout, "");
+      for (const file of ["verify.json", "verify.md", "phase"]) assert.equal(existsSync(join(f.work, file)), false);
+    });
+  }
+});
+
+for (const raw of [
+  String.raw`{"checks":{"\udc00":"echo CHECK"}}`,
+  String.raw`{"checks":{},"meta":[{"\ud800":"überschrieben"}],"meta":null}`,
+  String.raw`{"checks":{},"meta":[{"name":"\udc00"}]}`,
+]) {
+  test(`Isoliertes Surrogat in Schlüssel oder Metadaten: ${raw}`, (t) => {
+    const f = fixture(t);
+    f.add("bad.json", raw);
+    rejected(f, /bad\.json.*Surrogat/);
+  });
+}
+
+test("Nullzeichen im Check würden beim Übergang zu Bash verloren gehen", (t) => {
+  const f = fixture(t);
+  f.add("bad.json", check({ feature: "echo \0FEATURE" }));
+  rejected(f, /bad\.json.*Nullzeichen/);
+});
+
+test("Surrogatpaar und wörtlicher Backslash bleiben gültig", (t) => {
+  const f = fixture(t);
+  f.add("emoji.json", String.raw`{"checks":{"\ud83d\ude00":"echo EMOJI"},"meta":"\\ud800"}`);
+  const r = f.verify();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /😀: echo EMOJI/);
+});
+
+test("jq-Gegenprobe verwirft nicht lesbares Fragment auch außerhalb von checks", (t) => {
+  const f = fixture(t);
+  f.add("tief.json", `{"checks":{},"meta":${"[".repeat(20_000)}null${"]".repeat(20_000)}}`);
+  rejected(f, /tief\.json.*jq/);
+});
+
+test("jq-Gegenprobe prüft die tatsächliche Merge-Ausgabe vor der Weitergabe", (t) => {
+  const f = fixture(t);
+  f.add("feature.json", check({ feature: "echo FEATURE" }));
+  const env = jqAttrappe(f, `input=$(cat)
+if [[ "$input" == *'"basis"'* && "$input" == *'"feature"'* ]]; then
+  echo FREMDER-INHALT >&2
+  exit 4
+fi
+PATH="$TEST_REAL_PATH" exec jq "$@" <<<"$input"`);
+  const r = f.preview(env);
+  assert.equal(r.status, 2, r.stdout + r.stderr);
+  assert.match(r.stderr, /feature\.json.*jq/);
+  assert.doesNotMatch(r.stderr, /FREMDER-INHALT/);
+  assert.equal(r.stdout, "");
+  assert.equal(existsSync(join(f.work, "phase")), false);
+});
+
+for (const [label, filter] of [["Opt-out", 'has("preview")'], ["Installation", ".install // empty"], ["Start", ".preview // empty"]]) {
+  test(`Vorschau bricht bei jq-Fehler beim Lesen ab: ${label}`, (t) => {
+    const f = fixture(t);
+    f.add("feature.json", check({}));
+    const env = jqAttrappe(f, `if [[ "$1" == -r && "$2" == *'${filter}'* ]]; then exit 4; fi`);
+    const r = f.preview(env);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /\[preview\].*jq/);
+    assert.equal(r.stdout, "");
+    assert.equal(existsSync(join(f.work, "phase")), false);
+  });
+}
+
 test("Nicht lesbares Fragment nennt die Datei (kein Folgen von Links)", (t) => {
   const f = fixture(t);
   mkdirSync(f.dir, { recursive: true });
@@ -154,8 +245,13 @@ test("Leere Gesamtmenge blockiert nur verify, auch bei vorhandenen Fragmenten", 
   }
 });
 
-test("Entrypoint: Installation ohne Checks bleibt bytegleich; ungültiges Fragment stoppt vorher", { skip: process.getuid?.() === 0 }, (t) => {
-  for (const fragment of [undefined, check({}), "{kaputt"]) {
+for (const [fall, fragment, diagnose] of [
+  ["Installation ohne Fragmente bleibt bytegleich", undefined, null],
+  ["Installation mit leerer Checkmenge", check({}), null],
+  ["Ungültiges JSON im Fragment stoppt Installation", "{kaputt", /a\.json/],
+  ["Surrogat im Fragment stoppt Installation", fragmentMitSurrogat, /a\.json.*Surrogat/],
+] as const) {
+  test(`Entrypoint: ${fall}`, { skip: process.getuid?.() === 0 }, (t) => {
     const work = mkdtempSync(join(tmpdir(), "sf-setup-install-"));
     t.after(() => rmSync(work, { recursive: true, force: true }));
     chmodSync(work, 0o700);
@@ -166,14 +262,15 @@ test("Entrypoint: Installation ohne Checks bleibt bytegleich; ungültiges Fragme
       PATH: `${gh.bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work,
       REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", PROVIDER: "openai", FACTORY_STAGE: "prepare",
     } });
-    if (fragment === "{kaputt") {
+    if (diagnose) {
       assert.notEqual(r.status, 0, r.stdout + r.stderr);
       assert.equal(r.stdout, "[factory] Klone a/b\n");
-      assert.match(r.stderr, /\.factory\/setup\.d\/a\.json/);
+      assert.match(r.stderr, diagnose);
+      assert.doesNotMatch(r.stderr, /FREMDER-INHALT/);
       assert.equal(existsSync(join(work, "setup.log")), false);
     } else {
       assert.deepEqual([r.status, r.stdout, r.stderr], [0, "[factory] Klone a/b\n[factory] Setup: echo INSTALL\n", ""]);
       assert.equal(readFileSync(join(work, "setup.log"), "utf8"), "INSTALL\n");
     }
-  }
-});
+  });
+}

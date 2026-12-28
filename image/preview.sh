@@ -6,19 +6,27 @@ set -euo pipefail
 PREVIEW_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 cd "${PREVIEW_APP_DIR:-/app}" # PREVIEW_APP_DIR nur für Tests
 SETUP=$(node "$PREVIEW_DIR/setup-config.mjs")
-SETUP_DATEI=(.factory/setup.json)
-[ -z "$SETUP" ] || SETUP_DATEI=()
+setup_wert() {
+  if [ -n "$SETUP" ]; then
+    if ! jq -r "$1" 2>/dev/null <<<"$SETUP"; then
+      echo '[preview] Zusammengesetztes Setup konnte mit jq nicht gelesen werden.' >&2
+      return 2
+    fi
+  else
+    # Nur im Altpfad zählt ungültiges JSON wie ein fehlender Schlüssel.
+    jq -r "$1" .factory/setup.json 2>/dev/null <<<"$SETUP" || true
+  fi
+}
 
-# Ausdrücklich leerer Wert oder false heißt „keine Vorschau“, nicht npm-Standard. Im Altpfad zählt ungültiges JSON wie ein fehlender Schlüssel.
-OFF=$(jq -r 'if type == "object" and has("preview") and (.preview == "" or .preview == false) then "ja" else empty end' \
-  "${SETUP_DATEI[@]}" 2>/dev/null <<<"$SETUP" || true)
+# Ausdrücklich leerer Wert oder false heißt „keine Vorschau“, nicht npm-Standard.
+OFF=$(setup_wert 'if type == "object" and has("preview") and (.preview == "" or .preview == false) then "ja" else empty end')
 if [ "$OFF" = "ja" ]; then
   echo "[preview] Für dieses Projekt ist keine Vorschau vorgesehen (preview in .factory/setup.json)."
   exit 0
 fi
 
-INSTALL=$(jq -r '.install // empty' "${SETUP_DATEI[@]}" 2>/dev/null <<<"$SETUP" || true)
-PREVIEW=$(jq -r '.preview // empty' "${SETUP_DATEI[@]}" 2>/dev/null <<<"$SETUP" || true)
+INSTALL=$(setup_wert '.install // empty')
+PREVIEW=$(setup_wert '.preview // empty')
 INSTALL="${INSTALL:-npm ci}"
 PREVIEW="${PREVIEW:-npm run build && npm run start -- -p \$PORT -H 0.0.0.0}"
 export PORT=3000

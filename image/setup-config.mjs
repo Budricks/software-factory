@@ -1,4 +1,5 @@
 // Einziger Setup-Merge für Job-Skripte (CLI) und Runner (Import).
+import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,6 +14,33 @@ const fehler = (datei, meldung) => new Error(`${JSON.stringify(datei)}: ${meldun
 function verzeichnis(pfad) {
   try { return lstatSync(pfad); }
   catch (e) { if (e.code !== "ENOENT") throw e; }
+}
+
+// Auf bereits geparstem JSON: Ein Backslash überspringt das nächste Zeichen.
+function stringEnde(text, start) {
+  let ende = start + 1;
+  while (text[ende] !== '"') ende += text[ende] === "\\" ? 2 : 1;
+  return ende;
+}
+
+function unicodePruefen(text, datei) {
+  // Im Rohtext prüfen: JSON.parse verwirft bei doppelten Schlüsseln den früheren Wert.
+  for (let start = text.indexOf('"'); start !== -1;) {
+    const ende = stringEnde(text, start);
+    const token = text.slice(start, ende + 1);
+    if (token.includes("\\u") && !JSON.parse(token).isWellFormed()) {
+      throw fehler(datei, "JSON-String enthält ein isoliertes UTF-16-Surrogat.");
+    }
+    start = text.indexOf('"', ende + 1);
+  }
+}
+
+function jqPruefen(text, diagnose) {
+  const { status } = spawnSync("jq", ["-e", 'type == "object"'], {
+    input: text, stdio: ["pipe", "ignore", "ignore"], timeout: 5_000,
+  });
+  // Keine Parserausgabe übernehmen: Sie kann fremden Rohinhalt enthalten.
+  if (status !== 0) throw new Error(`${diagnose}: JSON konnte mit jq nicht als Objekt validiert werden.`);
 }
 
 function lesen(repo, datei, budget) {
@@ -38,10 +66,13 @@ function lesen(repo, datei, budget) {
     if (e.code) throw fehler(datei, "Datei nicht lesbar (reguläre Datei ohne Symlink erwartet).");
     throw e;
   }
+  let text, inhalt;
   try {
-    const text = utf8.decode(roh);
-    return { text, inhalt: JSON.parse(text) };
+    text = utf8.decode(roh);
+    inhalt = JSON.parse(text);
   } catch { throw fehler(datei, "leere Datei oder ungültiges UTF-8-JSON."); }
+  unicodePruefen(text, datei);
+  return { text, inhalt };
 }
 
 // JSON.parse liefert die Werte, aber JS sortiert ganzzahlige Schlüssel um.
@@ -57,8 +88,7 @@ function geordneteChecks(text, checks) {
       case "{": case "[": tiefe++; break;
       case "}": case "]": tiefe--; break;
       case '"': {
-        let ende = tokens.lastIndex;
-        while (text[ende] !== '"') ende += text[ende] === "\\" ? 2 : 1;
+        const ende = stringEnde(text, token.index);
         tokens.lastIndex = ende + 1;
         if (tiefe !== 1 && !(tiefe === 2 && inChecks)) break;
         doppelpunkt.lastIndex = ende + 1;
@@ -98,6 +128,7 @@ export function mergeSetup(repo) {
   if (!objekt(basis) || (basis.checks !== undefined && !objekt(basis.checks))) {
     throw fehler(BASIS, 'JSON-Objekt mit optionalem "checks"-Objekt erwartet.');
   }
+  jqPruefen(basisText, JSON.stringify(BASIS));
   const { checks: basisChecks = {}, ...rest } = basis;
   const checks = new Map(geordneteChecks(basisText, basisChecks).map(([name, befehl]) => [name, { befehl, datei: BASIS }]));
   for (const name of dateien) {
@@ -108,9 +139,13 @@ export function mergeSetup(repo) {
       if (Object.hasOwn(fragment, schluessel)) throw fehler(datei, `"${schluessel}" ist nur in ${BASIS} erlaubt.`);
     }
     if (!objekt(fragment.checks)) throw fehler(datei, '"checks"-Objekt erwartet.');
+    jqPruefen(text, JSON.stringify(datei));
     for (const [check, befehl] of geordneteChecks(text, fragment.checks)) {
       if (!check || typeof befehl !== "string" || !befehl.length) {
         throw fehler(datei, "Checks brauchen einen Namen und einen nicht leeren Befehl.");
+      }
+      if (check.includes("\0") || befehl.includes("\0")) {
+        throw fehler(datei, "Check-Name und Befehl dürfen kein Nullzeichen enthalten (Bash kann es nicht übernehmen).");
       }
       const vorhanden = checks.get(check);
       if (vorhanden) throw new Error(`Doppelter Check ${JSON.stringify(check)} in ${JSON.stringify(vorhanden.datei)} und ${JSON.stringify(datei)}.`);
@@ -120,7 +155,11 @@ export function mergeSetup(repo) {
   // Direkt als JSON schreiben: Ein JS-Objekt würde numerische Namen vorziehen und die Dateireihenfolge verlieren.
   const eintraege = [...checks].map(([name, { befehl }]) => `${JSON.stringify(name)}:${JSON.stringify(befehl)}`);
   const kopf = JSON.stringify(rest);
-  return `${kopf.slice(0, -1)}${kopf === "{}" ? "" : ","}"checks":{${eintraege.join(",")}}}`;
+  const setup = `${kopf.slice(0, -1)}${kopf === "{}" ? "" : ","}"checks":{${eintraege.join(",")}}}`;
+  // Die Einzelproben benennen die fehlerhafte Datei. Schlägt erst das Ergebnis
+  // fehl, sind die Eingabedateien zusammen die Quelle der Diagnose.
+  jqPruefen(setup, `Zusammengesetztes Setup (${[BASIS, ...dateien.map((name) => `${SETUP_D}/${name}`)].map(JSON.stringify).join(", ")})`);
+  return setup;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
