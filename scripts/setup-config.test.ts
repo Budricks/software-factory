@@ -20,17 +20,18 @@ function fixture(t: TestContext, setup = base) {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, name), raw);
   };
-  const verify = () => {
+  const commit = () => {
     git(repo, "add", "-A");
     git(repo, "commit", "-qm", "Setup", "--allow-empty");
-    return spawnSync(join(IMAGE_BIN, "factory-verify"), [repo], {
-      env: { ...process.env, FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "" }, encoding: "utf8", timeout: 15_000,
-    });
   };
+  const runVerify = () => spawnSync(join(IMAGE_BIN, "factory-verify"), [repo], {
+    env: { ...process.env, FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "" }, encoding: "utf8", timeout: 15_000,
+  });
+  const verify = () => { commit(); return runVerify(); };
   const preview = () => spawnSync(join(IMAGE_BIN, "..", "preview.sh"), [], {
     env: { ...process.env, PREVIEW_APP_DIR: repo, PREVIEW_STATUS_DIR: work }, encoding: "utf8", timeout: 15_000,
   });
-  return { work, repo, dir, add, verify, preview };
+  return { work, repo, dir, add, commit, runVerify, verify, preview };
 }
 
 const cpu = "CPUs: 2 (Quelle: FACTORY_CPUS) · VITEST_MAX_WORKERS=1 (abgeleitet) · Playwright: keine Umgebungsvariable, Repo-Config gilt\n";
@@ -109,6 +110,30 @@ test("Nicht lesbares Fragment nennt die Datei (kein Folgen von Links)", (t) => {
   mkdirSync(f.dir, { recursive: true });
   symlinkSync("fehlt", join(f.dir, "link.json"));
   rejected(f, /\.factory\/setup\.d\/link\.json/);
+});
+
+test("Standardaufruf nennt Fragment ohne Leserecht statt nur den Git-Status", { skip: process.getuid?.() === 0 }, (t) => {
+  const f = fixture(t);
+  f.add("bad.json", check({ feature: "echo FEATURE" }));
+  f.commit();
+  const datei = join(f.dir, "bad.json");
+  chmodSync(datei, 0o000);
+  assert.equal(spawnSync("test", ["-r", datei]).status, 1);
+  const v = f.runVerify();
+  assert.equal(v.status, 2, v.stdout + v.stderr);
+  assert.match(v.stderr, /\.factory\/setup\.d\/bad\.json.*nicht lesbar/);
+  assert.equal(v.stdout, "");
+  assert.equal(existsSync(join(f.work, "verify.json")), false);
+});
+
+test("Gültiges Fragment hebt das Clean-Tree-Prüftor nicht auf", (t) => {
+  const f = fixture(t);
+  f.add("feature.json", check({ feature: "echo FEATURE" }));
+  f.commit();
+  f.add("feature.json", check({ feature: "echo UNCOMMITTED" }));
+  const v = f.runVerify();
+  assert.deepEqual([v.status, v.stdout, v.stderr], [2, "", "Es gibt uncommittete Änderungen. Erst committen und pushen, dann prüfen.\n"]);
+  assert.equal(existsSync(join(f.work, "verify.json")), false);
 });
 
 for (const key of ["install", "preview"]) {

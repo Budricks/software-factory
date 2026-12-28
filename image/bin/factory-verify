@@ -10,11 +10,14 @@ WORKDIR="${FACTORY_WORK:-/work}"
 SETUP_LOADER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../setup-config.mjs"
 [ -f "$SETUP_LOADER" ] || SETUP_LOADER=/factory/setup-config.mjs
 cd "${1:-$WORKDIR/repo}"
-if [ -n "$(git status --porcelain)" ]; then
+GIT_STATUS=$(git status --porcelain)
+# Fehlende Leserechte können bereits als Git-Änderung erscheinen. Zuerst die
+# Setup-Diagnose ausgeben, aber auch bei gültigem Setup keinen schmutzigen Stand prüfen.
+SETUP=$(node "$SETUP_LOADER") || exit 2
+if [ -n "$GIT_STATUS" ]; then
   echo "Es gibt uncommittete Änderungen. Erst committen und pushen, dann prüfen." >&2
   exit 2
 fi
-SETUP=$(node "$SETUP_LOADER") || exit 2
 SETUP_DATEI=(.factory/setup.json)
 if [ -n "$SETUP" ]; then
   SETUP_DATEI=()
