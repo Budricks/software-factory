@@ -148,6 +148,8 @@ export type Move = {
   /** Vor dem ersten Remote-Schreibvorgang journalisiert. Unklarer Ausgang verlangt eine Bestätigung. */
   pushedSha?: string;
   journal?: string;
+  /** Der angekommene Push braucht eine manuelle Integration des Zwischenziels. */
+  manualIntegration?: boolean;
 };
 export type PreparedPush = { sha: string; push(): Promise<void>; cleanup(): void };
 type MoveIo = {

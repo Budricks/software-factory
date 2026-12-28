@@ -8,6 +8,7 @@ import {
   lstatSync, rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { DockerfileRejected, projectImage } from "./image.ts";
@@ -2017,22 +2018,32 @@ async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: Sta
       issue.comments[lastStackQuestion(issue)].body.includes(`Nachzug-ID: ${move.journal}.`)) {
     return { reason: "Nachzug wartet auf bestätigte Fortsetzung", waiting: true };
   }
+  const manualIntegration = () => `PR #${move.pr}: Der angekommene Stand ${move.pushedSha} bleibt erhalten. ` +
+    `Bitte ${move.to} (${targetSha}) manuell in ${factoryBranch(n)} integrieren und ohne Force-Push veröffentlichen; ` +
+    `danach erneut bestätigen. Beobachteter Zweig-SHA: ${head}, PR-Ziel: ${pull.base}. Nachzug-ID: ${move.journal}.`;
   const confirmed = stackConfirmed(cfg, issue, move);
-  if (move.pushedSha && !confirmed) return { reason: `PR #${move.pr}: Nachzug wartet auf bestätigte Fortsetzung (Zweig-SHA ${head}, Ziel ${move.from} → ${move.to}). Nachzug-ID: ${move.journal}.` };
+  if (move.pushedSha && !confirmed) return { reason: move.manualIntegration ? manualIntegration() :
+    `PR #${move.pr}: Nachzug wartet auf bestätigte Fortsetzung (Zweig-SHA ${head}, Ziel ${move.from} → ${move.to}). Nachzug-ID: ${move.journal}.` };
   let recheckTarget = false;
   if (move.pushedSha && confirmed) {
-    // Alte Bestätigung gilt nur für denselben PR und den journalisierten Schreibversuch.
-    // Nur der unveränderte Ausgangskopf belegt, dass kein Push angekommen ist.
+    const didNotArrive = !move.manualIntegration && head === move.head && move.head !== move.pushedSha;
+    // Nur denselben offenen PR fortsetzen. Ein manuell aktualisierter Zweig muss den angekommenen Push behalten.
     if (pull.number !== move.pr || pull.state !== "open" || pull.head !== factoryBranch(n) || pull.sha !== head ||
-        (pull.base !== move.from && pull.base !== move.to) || (head !== move.head && head !== move.pushedSha)) {
+        (pull.base !== move.from && pull.base !== move.to) || (!didNotArrive && head !== move.pushedSha &&
+          (!move.manualIntegration || !await io.contains(move.pushedSha, head)))) {
       return { reason: `Begonnener Nachzug für PR #${move.pr} passt nicht mehr zur beobachteten Lage (PR #${pull.number}, ${pull.state}, Ziel ${pull.base}, Zweig-SHA ${head}). Keine Änderung.` };
     }
     if (!await io.contains(move.mergeSha, targetSha) || (targetSha !== move.targetSha && !await io.contains(move.targetSha, targetSha))) {
       return { reason: `Zielzweig ${move.to} wurde nicht nachweislich vorwärts bewegt (${move.targetSha} → ${targetSha}); keine Änderung.` };
     }
-    const didNotArrive = head === move.head && move.head !== move.pushedSha;
-    recheckTarget = !didNotArrive && targetSha !== move.targetSha;
-    move = { ...move, targetSha, ...(didNotArrive ? { from: pull.base, pushedSha: undefined } : {}) };
+    // Ein Probe-Merge reicht beim Zwischenziel nicht aus: Der nächste Stapellauf braucht den Ziel-SHA im Folge-Zweig.
+    if (!didNotArrive && target.predecessor && !await io.contains(targetSha, head)) {
+      move = { ...move, manualIntegration: true, journal: randomUUID() };
+      writeStack(cfg, repo, n, { ...link, pending: move });
+      return { reason: manualIntegration() };
+    }
+    recheckTarget = !didNotArrive && !target.predecessor && targetSha !== move.targetSha;
+    move = { ...move, targetSha, ...(didNotArrive ? { from: pull.base, pushedSha: undefined } : { pushedSha: head }) };
   }
   const reason = await moveStack(move, {
     read: () => io.pr(n), ref: async (branch) => (await io.ref(branch)) ?? "",

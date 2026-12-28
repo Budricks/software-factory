@@ -2494,7 +2494,7 @@ for (const scenario of ["kein Vorgänger", "gemergter Vorgänger", "gleicher Sta
   });
 }
 
-for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt", "Zielwechsel abgelehnt", "PR nach Push geschlossen", "paused bleibt", "failed bleibt", "question bleibt", "rejected bleibt", "Delete branch", "Abhängigkeit geändert", "PR fehlt", "Opus2 Ziel bewegt", "Opus2 Push nicht angekommen", "Opus2 PR-Kopf verzögert", "Opus2 neue Lage", "Opus2 neuer Konflikt", "Opus2 andere Abhängigkeit"]) {
+for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt", "Zielwechsel abgelehnt", "PR nach Push geschlossen", "paused bleibt", "failed bleibt", "question bleibt", "rejected bleibt", "Delete branch", "Abhängigkeit geändert", "PR fehlt", "Opus2 Ziel bewegt", "Opus2 Push nicht angekommen", "Opus2 PR-Kopf verzögert", "Opus2 neue Lage", "Opus2 neuer Konflikt", "Opus2 andere Abhängigkeit", "Abnahme Zwischenziel vorgerückt", "Abnahme Zwischenziel vorgerückt und PR schon umgestellt"]) {
   test(`Stapel-Poll Nachzug: ${scenario}`, async (t) => {
     const dir = tmp();
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -2508,7 +2508,8 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
     commit("Start", "datei"); git("switch", "-qc", "factory/1"); const a = commit("A");
     git("switch", "-qc", "factory/2"); const b = commit("B", "datei");
     git("switch", "-qc", "factory/3"); const third = commit("C");
-    const intermediate = scenario === "B ins Zwischenziel A";
+    const advancedIntermediate = scenario.startsWith("Abnahme Zwischenziel vorgerückt");
+    const intermediate = scenario === "B ins Zwischenziel A" || advancedIntermediate;
     const target = intermediate ? "factory/1" : "main";
     const child = intermediate ? 3 : 2;
     git("switch", "-q", target); git("merge", "--ff-only", intermediate ? "factory/2" : "factory/1");
@@ -2550,8 +2551,9 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
         if (n === 4) return stackReply([]);
         if (n === child && scenario === "PR fehlt") return stackReply([]);
         const state = merged.has(n) ? "merged" : n === child && pushes > 0 && scenario === "PR nach Push geschlossen" ? "closed" : "open";
-        const sha = n === child && pushes && scenario === "Opus2 PR-Kopf verzögert" && delayed++ < 2 ? b : n === 1 ? a : ref(`factory/${n}`);
-        const pr = stackPull(n, bases[n], sha, state, state === "merged" ? ["Opus2 Ziel bewegt", "Opus2 neuer Konflikt"].includes(scenario) ? destination : ref(bases[n]) : undefined);
+        const sha = n === child && pushes && scenario === "Opus2 PR-Kopf verzögert" && delayed++ < 2 ? b : n === 1 && !intermediate ? a : ref(`factory/${n}`);
+        const mergeSha = state === "merged" ? (advancedIntermediate || ["Opus2 Ziel bewegt", "Opus2 neuer Konflikt"].includes(scenario) ? destination : ref(bases[n])) : undefined;
+        const pr = stackPull(n, bases[n], sha, state, mergeSha);
         return stackReply([{ ...pr, number: n === child ? prOverride ?? pr.number : pr.number }]);
       }
       if (cmd[2]?.includes("/timeline?")) return stackReply([]);
@@ -2567,13 +2569,62 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
       }
       if (cmd[2] === "--method" && cmd[3] === "PATCH") {
         edits++;
-        if (scenario === "Zielwechsel abgelehnt" || (["Opus2 Ziel bewegt", "Opus2 neue Lage", "Opus2 neuer Konflikt"].includes(scenario) && edits === 1)) return { out: "Zieländerung abgelehnt", code: 1 };
+        if (scenario === "Zielwechsel abgelehnt" || ((advancedIntermediate || ["Opus2 Ziel bewegt", "Opus2 neue Lage", "Opus2 neuer Konflikt"].includes(scenario)) && edits === 1)) return { out: "Zieländerung abgelehnt", code: 1 };
         bases[Number(cmd[4].split("/").at(-1)) - 100] = ghField(cmd, "base")!;
         return { out: "" };
       }
     });
     await poll();
     const question = () => calls.find(({ stdin }) => stdin.includes("Rückfrage zum Stapel"))?.stdin ?? "keine Rückfrage";
+    if (advancedIntermediate) {
+      const card = issues[2];
+      const statePath = join(dataDir, "state", "a__b__3.stack.json");
+      const arrived = ref("factory/3");
+      assert.notEqual(arrived, third);
+      assert.match(question(), /Nachzug-ID:/);
+      assert.equal(bases[3], "factory/2");
+      const advanced = commit("Neuer Stand A");
+      git("push", "-q", remote, target);
+      if (scenario.endsWith("schon umgestellt")) bases[3] = target;
+      const first = c("alex", question());
+      const resume = c("alex", "factory-stack-resume");
+      card.comments = [first, resume];
+      const editsBefore = edits;
+      const blocked = await poll();
+      assert.equal(blocked.logs.some((l) => l.event === "stack:moved"), false, "kein Abschluss ohne integrierte Basis");
+      assert.match(question(), /manuell.*in.*factory\/3/i);
+      assert.ok(question().includes(advanced));
+      assert.notEqual(question().match(/Nachzug-ID: ([\w-]+)/)?.[1], first.body.match(/Nachzug-ID: ([\w-]+)/)?.[1]);
+      assert.equal(edits, editsBefore, "kein Zielwechsel ohne integrierte Basis");
+      assert.equal(ref("factory/3"), arrived);
+      assert.ok(JSON.parse(readFileSync(statePath, "utf8")).pending);
+      assert.ok(!blocked.logs.some((l) => l.event === "job:started"));
+      assert.ok(!calls.some(({ cmd }) => cmd[2] === "edit" && cmd[3] === "3" && cmd.includes("factory:approved")));
+      card.comments = [first, resume, c("alex", question())];
+      git("switch", "-q", "factory/3");
+      git("fetch", "-q", remote, "factory/3"); git("merge", "--ff-only", "FETCH_HEAD");
+      git("merge", "--no-edit", target); git("push", "-q", remote, "factory/3");
+      const integrated = ref("factory/3");
+      const waiting = await poll();
+      assert.ok(!waiting.logs.some((l) => l.event === "stack:moved"));
+      card.comments.push(resume);
+      const completed = await poll();
+      assert.equal(completed.logs.find((l) => l.event === "stack:moved")?.baseSha, advanced, question());
+      assert.equal(bases[3], target);
+      assert.equal(edits, editsBefore + (scenario.endsWith("schon umgestellt") ? 0 : 1));
+      assert.equal(pushAttempts, 1);
+      assert.equal(ref("factory/3"), integrated);
+      assert.equal(ref("main"), oldMain);
+      card.status = "approved";
+      const started = await poll();
+      const job = started.logs.find((l) => l.event === "job:started" && l.issue === 3);
+      assert.equal(job?.baseBranch, target);
+      assert.equal(job?.baseSha, advanced);
+      // Dieselbe Vorfahrenprüfung wie im Entrypoint, am tatsächlich gestarteten Zweig.
+      git("--git-dir", remote, "merge-base", "--is-ancestor", job.baseSha, integrated);
+      git("--git-dir", remote, "merge-base", "--is-ancestor", arrived, integrated);
+      return;
+    }
     if (scenario === "Opus2 andere Abhängigkeit") {
       assert.match(question(), /Abhängigkeit/);
       issues[1].comments = [c("alex", question()), c("alex", "factory-stack-resume")];
