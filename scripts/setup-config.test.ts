@@ -663,18 +663,20 @@ for (const [fall, fragment, diagnose] of [
     const files = { ".factory/setup.json": '{"install":"echo INSTALL"}' };
     if (fragment !== undefined) files[".factory/setup.d/a.json"] = fragment;
     const gh = fakeGh(work, bareRepo(work, files));
+    const basisSha = git(join(work, "src"), "rev-parse", "refs/heads/main");
+    const startLog = `[factory] Klone a/b\n[factory] Basiszweig: main · Basis-SHA: ${basisSha}\n`;
     const r = spawnSync("bash", [ENTRYPOINT], { encoding: "utf8", timeout: 15_000, env: {
       PATH: `${gh.bin}:${process.env.PATH}`, HOME: work, FACTORY_WORK: work,
       REPO: "a/b", ISSUE: "7", BRANCH: "factory/7", PROVIDER: "openai", FACTORY_STAGE: "prepare",
     } });
     if (diagnose) {
       assert.notEqual(r.status, 0, r.stdout + r.stderr);
-      assert.equal(r.stdout, "[factory] Klone a/b\n");
+      assert.equal(r.stdout, startLog);
       assert.match(r.stderr, diagnose);
       assert.doesNotMatch(r.stderr, /FREMDER-INHALT/);
       assert.equal(existsSync(join(work, "setup.log")), false);
     } else {
-      assert.deepEqual([r.status, r.stdout, r.stderr], [0, "[factory] Klone a/b\n[factory] Setup: echo INSTALL\n", ""]);
+      assert.deepEqual([r.status, r.stdout, r.stderr], [0, `${startLog}[factory] Setup: echo INSTALL\n`, ""]);
       assert.equal(readFileSync(join(work, "setup.log"), "utf8"), "INSTALL\n");
     }
   });
