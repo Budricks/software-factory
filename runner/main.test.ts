@@ -5374,6 +5374,24 @@ for (const [parent, child, middle] of [[7, 1, undefined], [1, 7, undefined], [7,
   });
 }
 
+test("Abnahme-Poll: Review-Leseausfall vertagt nur den Abschluss und wird erneut versucht", async (t) => {
+  const dataDir = tmp();
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  let outage = true;
+  const poll = (standard: FakeIssue[]) => tickRepos({ "a/b": [{ number: 1, status: "review" }, ...standard] }, [], { dataDir }, (cmd) => {
+    if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: "main" }]);
+    if (outage && cmd[1] === "api" && cmd[2] === "repos/a/b" && cmd.includes(".default_branch")) return { code: 1, out: "HTTP 503" };
+  });
+  const first = await poll([{ number: 7 }]);
+  assert.deepEqual(first.attempted, ["a/b#7"]);
+  assert.ok(first.logs.some((l) => l.event === "stack:read-retry" && l.issue === 1 && /503/.test(l.error)));
+  assert.ok(!first.logs.some((l) => l.event === "repo:error" || l.event === "job:done"));
+  assert.ok(!calls.some(({ stdin }) => stdin.includes("Rückfrage zum Stapel")));
+  outage = false;
+  const next = await poll([]);
+  assert.ok(next.logs.some((l) => l.event === "job:done" && l.issue === 1));
+});
+
 for (const target of ["main", "factory/1"]) test(`Opus Stapelabschluss: Merge nach ${target}`, async () => {
   const r = await tickRepos({ "a/b": [{ number: 7, status: "review" }] }, [], {}, (cmd) => {
     if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: target }]);

@@ -2035,27 +2035,36 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   // Review abgeschlossen: PR gemergt → Fertig
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
-  const mergedElsewhere = new Set<number>();
+  const reviewBlocked = new Set<number>();
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
-    const pull = await findPr(repo, issue.number, "merged");
-    if (pull) {
-      if (pull.baseRefName !== await io.defaultBranch()) {
-        mergedElsewhere.add(issue.number);
-        await stackQuestion(cfg, repo, issue, `PR #${pull.number} ist nicht nachweislich in den Standardzweig gemergt (Ziel: ${pull.baseRefName ?? "unbekannt"}). Bitte prüfen, wie die Änderungen in den Standardzweig gelangen.`);
-        continue;
-      }
-      if (readStack(cfg, repo, issue.number)?.pending) continue;
-      await setStage(repo, issue, "done");
-      await syncBoard(cfg, issue.url, "done");
-      rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
-      rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
-      rmSync(stateFile(cfg, repo, issue.number), { force: true });
-      writeStack(cfg, repo, issue.number);
-      rmSync(selectionFile(cfg, repo, issue.number), { force: true });
-      rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
-      rmSync(previewStateFile(cfg, repo, issue.number), { force: true });
-      log("job:done", { repo, issue: issue.number });
+    let pull: Awaited<ReturnType<typeof findPr>>;
+    let standard: string;
+    try {
+      pull = await findPr(repo, issue.number, "merged");
+      if (!pull) continue;
+      standard = await io.defaultBranch();
+    } catch (e) {
+      // Nur diesen Abschluss vertagen. Andere Karten des Repos bleiben in diesem Poll startfähig.
+      reviewBlocked.add(issue.number);
+      log("stack:read-retry", { repo, issue: issue.number, error: redact(String(e)) });
+      continue;
     }
+    if (pull.baseRefName !== standard) {
+      reviewBlocked.add(issue.number);
+      await stackQuestion(cfg, repo, issue, `PR #${pull.number} ist nicht nachweislich in den Standardzweig gemergt (Ziel: ${pull.baseRefName ?? "unbekannt"}). Bitte prüfen, wie die Änderungen in den Standardzweig gelangen.`);
+      continue;
+    }
+    if (readStack(cfg, repo, issue.number)?.pending) continue;
+    await setStage(repo, issue, "done");
+    await syncBoard(cfg, issue.url, "done");
+    rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
+    rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
+    rmSync(stateFile(cfg, repo, issue.number), { force: true });
+    writeStack(cfg, repo, issue.number);
+    rmSync(selectionFile(cfg, repo, issue.number), { force: true });
+    rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
+    rmSync(previewStateFile(cfg, repo, issue.number), { force: true });
+    log("job:done", { repo, issue: issue.number });
   }
 
   for (const issue of issues) {
@@ -2070,7 +2079,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (!status) { await setStage(repo, issue, "new"); }
     const current = stageOf(issue)!;
     if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
-    if (mergedElsewhere.has(issue.number)) continue;
+    if (reviewBlocked.has(issue.number)) continue;
 
     const deps = issueDeps(issue, repo);
     const block = async (detail: string, question = false) => {
