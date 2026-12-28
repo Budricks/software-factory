@@ -11,6 +11,9 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
+import { gruenerVerifyNachweis, istCommitSha, verifyAbweichung } from "./verify.ts";
+import { gepushteVerifyVorgaben } from "./verify-setup.ts";
+import { mergeSetup } from "../image/setup-config.mjs";
 import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
@@ -1102,14 +1105,24 @@ export function draftProblem(required: boolean, isDraft: boolean | null): string
  * und ist der PR ein Entwurf, falls das Issue einen Entwurfs-PR verlangt (`checkDraft`)?
  */
 async function checkBuild(repo: string, issue: number, dir: string, prUrl?: string): Promise<string | null> {
-  const verify = readJobJson(join(dir, "verify.json"));
-  if (!verify || verify.ok !== true || !Array.isArray(verify.results) || verify.results.length === 0) {
-    return "Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).";
+  // Vertrag mit image/bin/factory-verify: maximal 32 MiB serialisiertes JSON;
+  // bei Übergröße kürzt der Erzeuger die Tails, nicht die Ergebnisliste.
+  // Vollständig lesen, nicht als Dateiende; den Speicherbedarf des Runners begrenzen.
+  const nachweis = gruenerVerifyNachweis(() => readJobFile(join(dir, "verify.json"), 32 * 1024 * 1024, true, true));
+  if (!nachweis) {
+    return "Der Nachweis der Pflicht-Checks fehlt, ist ungültig, nicht grün oder überschreitet 32 MiB (`factory-verify`).";
   }
   let head = "";
   try { head = await remoteBranchSha(repo, `factory/${issue}`); } catch {}
-  if (!head) return `Der Branch \`factory/${issue}\` wurde nicht gepusht.`;
-  if (verify.sha !== head) return `Die Checks liefen auf \`${String(verify.sha).slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
+  if (!istCommitSha(head)) return `Die gepushte SHA von \`factory/${issue}\` konnte nicht ermittelt werden.`;
+  if (nachweis.sha !== head) return `Die Checks liefen auf \`${nachweis.sha.slice(0, 7)}\`, gepusht ist aber \`${head.slice(0, 7)}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`;
+  try {
+    const vorgaben = await gepushteVerifyVorgaben(repo, head, gh);
+    const abweichung = verifyAbweichung(vorgaben, nachweis.checks);
+    if (abweichung) return abweichung;
+  } catch (e) {
+    return `Das Setup der Pflicht-Checks am gepushten Stand konnte nicht geprüft werden. ${e instanceof Error ? e.message : ""}`;
+  }
   if (prUrl) {
     try {
       const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n");
@@ -1605,7 +1618,14 @@ async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { nu
 
   // 2. Sieht die setup.json genau dieses PR-Heads keine Vorschau vor, startet kein App-Container (vor dem Start, nicht erst
   // durch einen Absturz). Fremder Inhalt: Kein Link-Verzeichnis, keine Links, begrenzt gelesen, nie protokolliert.
-  if (previewDisabledBySetup(readSetupJson(join(src, "app")))) {
+  const app = join(src, "app");
+  let setup: string | null;
+  try { setup = mergeSetup(app) ?? readSetupJson(app); }
+  catch (e) {
+    rmSync(src, { recursive: true, force: true });
+    throw e;
+  }
+  if (previewDisabledBySetup(setup)) {
     rmSync(src, { recursive: true, force: true });
     return "disabled";
   }
@@ -1621,7 +1641,7 @@ async function startPreview(cfg: Config, repo: string, issueNr: number, pr: { nu
   return "started";
 }
 
-/** `.factory/setup.json` eines Klons; ein Symlink als `.factory` zählt wie eine fehlende Datei. */
+/** Basis im Altpfad nach der Symlink-Prüfung des gemeinsamen Laders. */
 function readSetupJson(app: string): string | null {
   try { if (!lstatSync(join(app, ".factory")).isDirectory()) return null; } catch { return null; }
   return readJobFile(join(app, ".factory", "setup.json"), 64_000);

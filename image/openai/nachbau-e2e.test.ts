@@ -55,6 +55,7 @@ test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit d
   const bare = bareRepo(d, {
     "README.md": "# Ziel\n",
     ".factory/setup.json": JSON.stringify({ install: "true", checks: { "hallo-da": "test -f hallo.txt" } }),
+    ".factory/setup.d/hallo.json": JSON.stringify({ checks: { "hallo-inhalt": "grep -qx hallo hallo.txt" } }),
   });
   gh = fakeGh(d, bare);
   const mainBefore = refOf(bare, "refs/heads/main");
@@ -151,6 +152,7 @@ test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit d
   const verify = JSON.parse(readFileSync(join(jobDir, "verify.json"), "utf8"));
   assert.equal(verify.ok, true);
   assert.equal(verify.sha, pushed, "verify.json-SHA == gepushter Branch");
+  assert.deepEqual(verify.results.map(({ name }: { name: string }) => name), ["hallo-da", "hallo-inhalt"]);
   const builtMetric = await evaluate("build");
   assert.equal(builtMetric.status, "accepting", JSON.stringify(builtMetric));
   const savedStatus = readFileSync(join(jobDir, "status.json"), "utf8"), savedVerify = readFileSync(join(jobDir, "verify.json"), "utf8");

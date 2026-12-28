@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Führt die Pflicht-Checks aus .factory/setup.json auf dem aktuellen Commit aus
+# Führt die Pflicht-Checks aus .factory/setup.json und .factory/setup.d/ auf dem aktuellen Commit aus
 # und schreibt das Ergebnis nach /work/verify.json und /work/verify.md.
 # Der Runner akzeptiert einen Bau nur, wenn verify.json grün ist und zum gepushten Commit passt.
 #
@@ -7,20 +7,43 @@
 set -uo pipefail
 
 WORKDIR="${FACTORY_WORK:-/work}"
-cd "${1:-$WORKDIR/repo}"
-if [ -n "$(git status --porcelain)" ]; then
+[[ "$WORKDIR" == /* ]] || WORKDIR="$PWD/$WORKDIR"
+# Kein Abbruch in diesem Lauf darf den Nachweis eines früheren Laufs stehen lassen.
+rm -f -- "$WORKDIR/verify.json" "$WORKDIR/verify.md" || exit 2
+SETUP_LOADER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../setup-config.mjs"
+[ -f "$SETUP_LOADER" ] || SETUP_LOADER=/factory/setup-config.mjs
+cd "${1:-$WORKDIR/repo}" || exit 2
+GIT_STATUS=$(git status --porcelain) || exit 2
+# Fehlende Leserechte können bereits als Git-Änderung erscheinen. Zuerst die
+# Setup-Diagnose ausgeben, aber auch bei gültigem Setup keinen schmutzigen Stand prüfen.
+SETUP=$(node "$SETUP_LOADER" --verify) || exit 2
+if [ -n "$GIT_STATUS" ]; then
   echo "Es gibt uncommittete Änderungen. Erst committen und pushen, dann prüfen." >&2
   exit 2
 fi
-if [ ! -f .factory/setup.json ]; then
+SETUP_ALT=""
+if [[ "$SETUP" == $'ALT\n'* ]]; then
+  SETUP_ALT=${SETUP#*$'\n'}
+  SETUP=""
+elif [ -z "$SETUP" ]; then
   echo "Keine .factory/setup.json gefunden. Lege sie an (install + checks) und committe sie." >&2
   exit 2
 fi
 
-# Prüfvorgaben streng lesen: gültiges JSON und mindestens ein Check, sonst ist nichts geprüft
-if ! CHECKS=$(jq -er '.checks | select(type == "object") | to_entries | map(select((.value | type) == "string" and (.value | length) > 0)) | select(length > 0) | .[] | [.key, .value] | @tsv' .factory/setup.json 2>/dev/null); then
+# Prüfvorgaben streng lesen: gültiges JSON und mindestens ein Check, sonst ist nichts geprüft.
+keine_checks() {
   echo ".factory/setup.json ist ungültig oder enthält keine Checks (\"checks\": {\"name\": \"befehl\"}). Ohne Checks gilt nichts als geprüft." >&2
   exit 2
+}
+CHECK_FILTER='.checks | select(type == "object") | to_entries[]'
+if [ -n "$SETUP" ]; then
+  # Nullbytes trennen die rohen Felder; der Lader verbietet sie in den Feldern selbst.
+  # lastpipe hält das Array in dieser Shell, pipefail prüft jq vor jedem Checklauf.
+  shopt -s lastpipe
+  jq -ej "$CHECK_FILTER | .key, \"\\u0000\", .value, \"\\u0000\"" 2>/dev/null <<<"$SETUP" |
+    mapfile -d '' -t CHECK_FELDER || keine_checks
+else
+  CHECKS=$(jq -er "$CHECK_FILTER | [.key, .value] | @tsv" 2>/dev/null <<<"$SETUP_ALT") || keine_checks
 fi
 
 # Worker-Grenze für Testläufe (docs/scheduler.md, „Worker-Grenze in factory-verify“):
@@ -63,25 +86,109 @@ else VITEST_JSON=$(jq -n --arg v "$VITEST_MAX_WORKERS" '$v'); fi
 PLAYWRIGHT_HINWEIS="keine Umgebungsvariable, Repo-Config gilt"
 echo "CPUs: $CPUS (Quelle: $CPU_QUELLE) · $VITEST_TEXT · Playwright: $PLAYWRIGHT_HINWEIS"
 
-SHA=$(git rev-parse HEAD)
-RESULTS="[]"; FAILED=0
-MD="| Check | Befehl | Ergebnis |\n|---|---|---|\n"
-while IFS=$'\t' read -r NAME CMD; do
-  [ -z "$NAME" ] && continue
-  echo "▶ $NAME: $CMD"
+SHA=$(git rev-parse HEAD) || exit 2
+# Gleicher Dateisystempfad wie die Ziele: erst vollständige Dateien veröffentlichen.
+NACHWEIS_TMP=$(mktemp -d -- "$WORKDIR/.verify.XXXXXXXX") || exit 2
+trap 'rm -rf -- "$NACHWEIS_TMP"' EXIT
+: > "$NACHWEIS_TMP/results" || exit 2
+FAILED=0
+ANZAHL_CHECKS=0
+MD=""
+# Wie bisher die letzten 25 Zeilen, zusätzlich höchstens 64 KiB Rohbytes
+# inklusive Kürzungshinweis (jq ersetzt ungültige UTF-8-Bytes beim JSON-Export).
+ausgabe_ende() {
+  local LC_ALL=C text="$1" hinweis=$'(gekürzt)\n' grenze=65536
+  if [ "${#text}" -gt "$grenze" ]; then
+    printf '%s%s' "$hinweis" "${text: -(grenze - ${#hinweis})}"
+  else
+    printf '%s' "$text"
+  fi
+}
+# Die Tabelle bleibt einzeilig pro Check. verify.json enthält die unveränderten Strings.
+md_zelle() {
+  local text="${1//\\/\\\\}"
+  text="${text//$'\n'/\\n}"; text="${text//$'\r'/\\r}"; text="${text//$'\t'/\\t}"
+  printf '%s' "${text//|/\\|}"
+}
+check_ausfuehren() {
+  local NAME="$1" CMD="$2" OUT CODE TAIL ICON ZEILE
+  ANZAHL_CHECKS=$((ANZAHL_CHECKS + 1))
+  if [ -n "$SETUP" ]; then printf '▶ %s: %s\n' "$NAME" "$CMD"; else echo "▶ $NAME: $CMD"; fi
   OUT=$(bash -lc "$CMD" </dev/null 2>&1); CODE=$?
-  TAIL=$(printf "%s" "$OUT" | tail -n 25)
-  if [ $CODE -eq 0 ]; then echo "  ✓ bestanden"; ICON="✅"; else echo "  ✗ fehlgeschlagen (Exit $CODE)"; printf "%s\n" "$TAIL"; ICON="❌ Exit $CODE"; FAILED=1; fi
-  MD+="| $NAME | \`$CMD\` | $ICON |\n"
-  RESULTS=$(jq --arg n "$NAME" --arg c "$CMD" --argjson e $CODE --arg t "$TAIL" '. + [{name:$n, cmd:$c, exit:$e, tail:$t}]' <<<"$RESULTS")
-done <<< "$CHECKS"
+  TAIL=$(printf "%s" "$OUT" | tail -n 25) || exit 2
+  ausgabe_ende "$TAIL" > "$NACHWEIS_TMP/tail" || exit 2
+  if [ $CODE -eq 0 ]; then
+    echo "  ✓ bestanden"; ICON="✅"
+  else
+    echo "  ✗ fehlgeschlagen (Exit $CODE)"
+    cat -- "$NACHWEIS_TMP/tail"; printf '\n'
+    ICON="❌ Exit $CODE"; FAILED=1
+  fi
+  if [ -n "$SETUP" ]; then
+    printf -v ZEILE '| %s | `%s` | %s |\n' "$(md_zelle "$NAME")" "$(md_zelle "$CMD")" "$ICON"
+    MD+="$ZEILE"
+  else
+    MD+="| $NAME | \`$CMD\` | $ICON |\n"
+  fi
+  # Weder einzelne Felder noch die gesamte Ergebnisliste über argv transportieren.
+  printf '%s' "$NAME" > "$NACHWEIS_TMP/name" && printf '%s' "$CMD" > "$NACHWEIS_TMP/cmd" || exit 2
+  jq -cn --rawfile n "$NACHWEIS_TMP/name" --rawfile c "$NACHWEIS_TMP/cmd" --argjson e "$CODE" \
+    --rawfile t "$NACHWEIS_TMP/tail" '{name:$n, cmd:$c, exit:$e, tail:$t}' >> "$NACHWEIS_TMP/results" || exit 2
+}
+if [ -n "$SETUP" ]; then
+  for ((i = 0; i < ${#CHECK_FELDER[@]}; i += 2)); do
+    check_ausfuehren "${CHECK_FELDER[i]}" "${CHECK_FELDER[i+1]}"
+  done
+else
+  while IFS=$'\t' read -r NAME CMD; do
+    [ -z "$NAME" ] && continue
+    check_ausfuehren "$NAME" "$CMD"
+  done <<< "$CHECKS"
+fi
 
-jq -n --arg sha "$SHA" --argjson r "$RESULTS" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
-  --argjson cpus "$CPUS" --arg cq "$CPU_QUELLE" --argjson vw "$VITEST_JSON" --arg vq "$VITEST_QUELLE" --arg pw "$PLAYWRIGHT_HINWEIS" \
-  '{sha:$sha, ok:$ok, results:$r, at:(now|todate),
-    parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}}' > "$WORKDIR/verify.json"
+# Vertrag mit checkBuild in runner/main.ts: Nur einen vollständig lesbaren Nachweis veröffentlichen.
+NACHWEIS_GRENZE=$((32 * 1024 * 1024))
+passt_in_nachweis() {
+  local bytes
+  bytes=$(stat -c %s -- "$1") || exit 2
+  [ "$bytes" -le "$NACHWEIS_GRENZE" ]
+}
+nachweis_zu_gross() {
+  echo 'Der Pflichtcheck-Nachweis überschreitet selbst ohne Ausgabe-Enden 32 MiB. Kein neuer Nachweis geschrieben.' >&2
+  exit 2
+}
+json_nachweis() {
+  jq "$1" --arg sha "$SHA" --argjson ok $([ $FAILED -eq 0 ] && echo true || echo false) \
+    --argjson cpus "$CPUS" --arg cq "$CPU_QUELLE" --argjson vw "$VITEST_JSON" --arg vq "$VITEST_QUELLE" --arg pw "$PLAYWRIGHT_HINWEIS" \
+    --argjson anzahl "$ANZAHL_CHECKS" --arg modus "$1" \
+    'if length != $anzahl then error("\(length) Ergebnisse für \($anzahl) Checks; Nachweis wird nicht geschrieben.")
+     else {sha:$sha, ok:$ok, results:., at:(now|todate),
+      parallelitaet:{cpus:$cpus, cpuQuelle:$cq, vitestMaxWorkers:$vw, vitestQuelle:$vq, playwright:$pw}}
+      | if $modus == "-cs" then . + {ausgabeHinweis:"(gekürzt) Ausgabe-Enden wegen der Gesamtgrenze weggelassen."} else . end
+     end' \
+    "$2" > "$NACHWEIS_TMP/verify.json" || exit 2
+}
+# Große Ergebnislisten nicht mit jq -s in den Speicher laden. Nur bei Übergröße
+# die Tails zeilenweise ersetzen und kompakt schreiben; Check-Felder bleiben erhalten.
+rm -f -- "$NACHWEIS_TMP/verify.json" && : > "$NACHWEIS_TMP/verify.json" || exit 2
+NORMAL_ERZEUGT=false
+if passt_in_nachweis "$NACHWEIS_TMP/results"; then
+  json_nachweis -s "$NACHWEIS_TMP/results"
+  if passt_in_nachweis "$NACHWEIS_TMP/verify.json"; then NORMAL_ERZEUGT=true; fi
+fi
+if ! "$NORMAL_ERZEUGT"; then
+  jq -c '.tail = ""' \
+    "$NACHWEIS_TMP/results" > "$NACHWEIS_TMP/kurz" || exit 2
+  passt_in_nachweis "$NACHWEIS_TMP/kurz" || nachweis_zu_gross
+  json_nachweis -cs "$NACHWEIS_TMP/kurz"
+  passt_in_nachweis "$NACHWEIS_TMP/verify.json" || nachweis_zu_gross
+fi
 {
-  printf "**Checks auf Commit \`%s\`**\n\n$MD" "${SHA:0:7}"
+  if [ -n "$SETUP" ]; then
+    printf '**Checks auf Commit `%s`**\n\n| Check | Befehl | Ergebnis |\n|---|---|---|\n%s' "${SHA:0:7}" "$MD"
+  else
+    printf "**Checks auf Commit \`%s\`**\n\n| Check | Befehl | Ergebnis |\n|---|---|---|\n$MD" "${SHA:0:7}"
+  fi
   if [ -n "${FACTORY_BASE_BRANCH:-}" ] && [ -n "${FACTORY_BASE_SHA:-}" ]; then
     printf "\n**Basiszweig:** \`%s\` · **Basis-SHA:** \`%s\`\n" "$FACTORY_BASE_BRANCH" "$FACTORY_BASE_SHA"
   fi
@@ -89,6 +196,12 @@ jq -n --arg sha "$SHA" --argjson r "$RESULTS" --argjson ok $([ $FAILED -eq 0 ] &
   else VITEST_MD="\`VITEST_MAX_WORKERS=$VITEST_MAX_WORKERS\` ($VITEST_QUELLE)"; fi
   printf "\n**Parallelität:** CPUs %s (Quelle: %s), %s, Playwright: %s\n" \
     "$CPUS" "$CPU_QUELLE" "$VITEST_MD" "$PLAYWRIGHT_HINWEIS"
-} > "$WORKDIR/verify.md"
+} > "$NACHWEIS_TMP/verify.md" || exit 2
+# JSON zuletzt: Der Runner sieht erst nach vollständiger Erzeugung einen gültigen Nachweis.
+mv -T -- "$NACHWEIS_TMP/verify.md" "$WORKDIR/verify.md" || exit 2
+if ! mv -T -- "$NACHWEIS_TMP/verify.json" "$WORKDIR/verify.json"; then
+  rm -f -- "$WORKDIR/verify.md"
+  exit 2
+fi
 echo; [ $FAILED -eq 0 ] && echo "Alle Checks bestanden auf ${SHA:0:7}." || echo "Mindestens ein Check ist fehlgeschlagen."
 exit $FAILED
