@@ -291,7 +291,7 @@ type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
 let headSha = "abc1234";
 /** Optionale Antwort pro Aufruf (Vorrang vor den Standardantworten), z. B. für Docker-Netzprüfung und Issue-Listen */
-let respond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
+let respond: ((cmd: string[], cwd?: string) => { out: string; code?: number } | undefined) | null = null;
 /** Optionale Antwort auf das Lesen der .factory/Dockerfile (sonst 404: keine Datei) */
 let dockerfileRespond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
 const ghField = (cmd: string[], key: string) => cmd.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
@@ -324,7 +324,7 @@ const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCurs
     // Test-Repos haben keine .factory/Dockerfile: so meldet gh die fehlende Datei (Projekt-Images: runner/image.test.ts)
     const noDockerfile = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).endsWith("/contents/.factory/Dockerfile");
     if (noDockerfile) { out = "gh: Not Found (HTTP 404)"; code = 1; }
-    const r = noDockerfile ? dockerfileRespond?.(cmd) ?? null : respond?.(cmd);
+    const r = noDockerfile ? dockerfileRespond?.(cmd) ?? null : respond?.(cmd, opts.cwd);
     if (r) { out = r.out; code = r.code ?? 0; }
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
@@ -2339,18 +2339,20 @@ test("OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlg
 
 const issueUrl = (repo: string, n: number) => `https://github.com/${repo}/issues/${n}`;
 const prUrl = (repo: string, n: number) => `https://github.com/${repo}/pull/${n}`;
-type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[]; blockers?: string[]; body?: string };
-const blockersOf = (i: FakeIssue) => ({ totalCount: i.blockers?.length ?? 0, nodes: (i.blockers ?? []).map((state) => ({ state })) });
+type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[]; blockers?: (string | number)[]; body?: string };
+const blockersOf = (i: FakeIssue, repo: string) => ({ totalCount: i.blockers?.length ?? 0,
+  nodes: (i.blockers ?? []).map((blocker) => typeof blocker === "string" ? { state: blocker } :
+    { state: "OPEN", number: blocker, repository: { nameWithOwner: repo } }) });
 /**
  * Ein Durchlauf über mehrere Repos. `issues` je Repo, `running` sind laufende Job-Container.
  * Ein versuchter Start ist am angelegten Job-Ordner erkennbar (der Start selbst kann im Test am chown scheitern).
  */
 async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: string; issue: number }[], config: Partial<Config>,
-  more?: (cmd: string[]) => { out: string; code?: number } | undefined) {
+  more?: NonNullable<typeof respond>) {
   const conf = cfg({ repos: Object.keys(issues), netCheck: { enabled: false }, ...config });
   const name = (r: { repo: string; issue: number }) => `sf-${r.repo.replace("/", "-")}-${r.issue}`;
-  respond = (cmd) => {
-    const m = more?.(cmd);
+  respond = (cmd, cwd) => {
+    const m = more?.(cmd, cwd);
     if (m) return m;
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? running.map(name).join("\n") : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
@@ -2363,7 +2365,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
       return issuePage((issues[repo] ?? []).map((i) => ({
         ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
         url: issueUrl(repo, i.number), body: i.body ?? "B",
-        labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
+        labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i, repo),
       })));
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list" && cmd.includes("closed")) return { out: "[]" };
@@ -2439,6 +2441,145 @@ for (const [head, ambiguous] of [["factory/1", false], ["feature/vorgaenger", fa
   assert.match(prompt, /PR-Ziel ist die Stapelbasis; im PR-Text muss `Stapel-Vorgänger: #1`/);
 });
 
+// Diese Poll-Tests importieren keine Stapelmodule: dieselben Assertions laufen auch auf der Voränderungsbasis.
+const stackReply = (value: unknown) => ({ out: JSON.stringify(value) });
+const stackPull = (n: number, base: string, sha: string, state = "open", mergeSha = sha) => ({
+  number: 100 + n, state: state === "merged" ? "closed" : state,
+  ...(state === "merged" ? { merged_at: "2026-12-28T12:00:00Z", merge_commit_sha: mergeSha } : {}),
+  body: `Closes #${n}\nStapel-Vorgänger: #${n - 1}`,
+  head: { ref: `factory/${n}`, sha, repo: { full_name: "a/b" } }, base: { ref: base, repo: { full_name: "a/b" } },
+});
+const depsBody = (...numbers: number[]) => `## Vorgänger\n${numbers.map((n) => `- #${n}`).join("\n")}`;
+const queriedStackNumber = (cmd: string[]) => Number(decodeURIComponent(cmd[2]?.split("&head=")[1] ?? "").split("/")[1]);
+
+for (const scenario of ["kein Vorgänger", "gemergter Vorgänger", "gleicher Stapel", "verschiedene Stapel", "vierte Ebene", "geschlossen", "abgelehnt", "native Abhängigkeit", "Text vor nativer Abhängigkeit"]) {
+  test(`Stapel-Poll Basiswahl: ${scenario}`, async (t) => {
+    const sha = "a".repeat(40);
+    const deps = scenario === "kein Vorgänger" ? [] : scenario === "vierte Ebene" ? [3] : scenario.endsWith("Stapel") ? [1, 2] : [1];
+    const chain = scenario === "gleicher Stapel" || scenario === "vierte Ebene";
+    const parents: FakeIssue[] = [{ number: 1, status: scenario === "abgelehnt" ? "rejected" : "done" },
+      { number: 2, status: "done", body: chain ? depsBody(1) : undefined }, { number: 3, status: "done", body: depsBody(2) }];
+    const native = scenario === "native Abhängigkeit", textFirst = scenario === "Text vor nativer Abhängigkeit";
+    const dataDir = tmp();
+    t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+    const r = await tickRepos({ "a/b": [...parents, { number: 7, body: native ? undefined : depsBody(...deps),
+      blockers: native ? [1] : textFirst ? [2] : undefined }] }, [], { maxParallel: 1, dataDir }, (cmd) => {
+      if (cmd[1] !== "api") return;
+      if (cmd[2]?.includes("/pulls?")) {
+        const n = queriedStackNumber(cmd);
+        if (n === 7) return stackReply([]);
+        const state = n !== 1 ? "open" : scenario === "gemergter Vorgänger" ? "merged" : scenario === "geschlossen" ? "closed" : "open";
+        return stackReply([stackPull(n, n === 1 || !chain ? "main" : `factory/${n - 1}`, sha, state)]);
+      }
+      if (cmd[2]?.includes("/timeline?")) return stackReply([]);
+      if (cmd[2]?.endsWith("/git/ref/heads/factory/7")) return { out: "HTTP 404", code: 1 };
+      if (cmd[2]?.includes("/git/ref/heads/")) return { out: sha };
+    });
+    if (scenario === "kein Vorgänger" || scenario === "gemergter Vorgänger" || scenario === "gleicher Stapel" || native || textFirst) {
+      assert.deepEqual(r.attempted, ["a/b#7"], JSON.stringify(r.logs));
+      const docker = calls.find(({ cmd }) => cmd[0] === "docker" && cmd[1] === "run")!.cmd;
+      assert.equal(docker.find((arg) => arg.startsWith("FACTORY_BASE_BRANCH=")),
+        scenario === "gleicher Stapel" ? "FACTORY_BASE_BRANCH=factory/2" : native || textFirst ? "FACTORY_BASE_BRANCH=factory/1" : undefined);
+      return;
+    }
+    const waiting = r.logs.find((l) => l.event === "plan:result").waiting;
+    const reason = scenario === "verschiedene Stapel" ? /verschiedenen Stapeln/ : scenario === "vierte Ebene" ? /drei Ebenen/ : /ohne Merge/;
+    assert.match(waiting.find((w: { job: string }) => w.job === "a/b#7")?.detail ?? "kein Wartegrund", reason);
+    assert.deepEqual(r.attempted, []);
+    if (scenario === "geschlossen" || scenario === "abgelehnt") assert.ok(calls.some(({ stdin }) => stdin.includes("Rückfrage zum Stapel")));
+  });
+}
+
+for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt", "Zielwechsel abgelehnt", "PR nach Push geschlossen"]) {
+  test(`Stapel-Poll Nachzug: ${scenario}`, async (t) => {
+    const dir = tmp();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const dataDir = join(dir, "data"), remote = join(dir, "remote.git");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const commit = (name: string, file = name) => {
+      writeFileSync(join(dir, file), `${name}\n`); git("add", file); git("commit", "-qm", name); return git("rev-parse", "HEAD");
+    };
+    git("init", "-qb", "main"); git("init", "--bare", "-q", remote);
+    git("config", "user.name", "Factory Test"); git("config", "user.email", "factory@example.test");
+    commit("Start", "datei"); git("switch", "-qc", "factory/1"); const a = commit("A");
+    git("switch", "-qc", "factory/2"); const b = commit("B", "datei");
+    git("switch", "-qc", "factory/3"); const third = commit("C");
+    const intermediate = scenario === "B ins Zwischenziel A";
+    const target = intermediate ? "factory/1" : "main";
+    const child = intermediate ? 3 : 2;
+    git("switch", "-q", target); git("merge", "--ff-only", intermediate ? "factory/2" : "factory/1");
+    const destination = commit("Ziel", scenario === "Konflikt" ? "datei" : "ziel");
+    git("push", "-q", remote, "main", "factory/1", "factory/2", "factory/3");
+    const ref = (name: string) => git("--git-dir", remote, "rev-parse", `refs/heads/${name}`);
+    const oldMain = ref("main");
+    const refs = () => ["main", "factory/1", "factory/2", "factory/3"].map(ref);
+    const before = refs();
+    mkdirSync(join(dataDir, "state"), { recursive: true });
+    const link = (n: number, sha: string) => writeFileSync(join(dataDir, "state", `a__b__${n}.stack.json`),
+      JSON.stringify({ predecessor: n - 1, branch: `factory/${n - 1}`, sha, deps: [n - 1] }));
+    if (!intermediate) link(2, a);
+    link(3, b);
+    const bases = ["", "main", "factory/1", "factory/2"];
+    const merged = new Set([intermediate ? 2 : 1]);
+    const issues: FakeIssue[] = [{ number: 1, status: "done" },
+      { number: 2, status: intermediate ? "done" : "review", body: depsBody(1) },
+      { number: 3, status: "review", body: depsBody(2) }];
+    let pushes = 0, edits = 0;
+    const poll = () => tickRepos({ "a/b": issues }, [], { dataDir }, (cmd, cwd) => {
+      if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return stackReply([]);
+      if (cmd[0] === "git") {
+        // Ausschließlich das lokale Bare-Remote verwenden; keine Credentials und kein Netzwerk.
+        assert.ok(cwd);
+        const args = cmd.slice(5).map((arg) => arg === "https://github.com/a/b.git" ? remote : arg);
+        const result = spawnSync("git", ["-c", "protocol.allow=never", "-c", "protocol.file.allow=always", ...args], { cwd, encoding: "utf8" });
+        if (args.includes("push") && result.status === 0) pushes++;
+        return { out: result.status === 0 ? result.stdout : result.stderr, code: result.status ?? 1 };
+      }
+      if (cmd[1] !== "api") return;
+      if (cmd[2]?.includes("/pulls?")) {
+        const n = queriedStackNumber(cmd);
+        const state = merged.has(n) ? "merged" : n === child && pushes > 0 && scenario === "PR nach Push geschlossen" ? "closed" : "open";
+        return stackReply([stackPull(n, bases[n], ref(`factory/${n}`), state, ref(bases[n]))]);
+      }
+      if (cmd[2]?.includes("/timeline?")) return stackReply([]);
+      if (cmd[2]?.includes("/git/ref/heads/")) return { out: ref(cmd[2].split("/heads/")[1]) };
+      if (cmd[2] === "--method" && cmd[3] === "PATCH") {
+        edits++;
+        if (scenario === "Zielwechsel abgelehnt") return { out: "Zieländerung abgelehnt", code: 1 };
+        bases[Number(cmd[4].split("/").at(-1)) - 100] = ghField(cmd, "base")!;
+        return { out: "" };
+      }
+    });
+    await poll();
+    const question = () => calls.find(({ stdin }) => stdin.includes("Rückfrage zum Stapel"))?.stdin ?? "keine Rückfrage";
+    if (scenario === "Konflikt") {
+      assert.match(question(), /Konflikt/);
+      assert.deepEqual(refs(), before); assert.equal(bases[child], "factory/1");
+      assert.equal(pushes, 0); assert.equal(edits, 0);
+    } else if (scenario === "Zielwechsel abgelehnt" || scenario === "PR nach Push geschlossen") {
+      assert.match(question(), scenario === "Zielwechsel abgelehnt" ? /Zieländerung abgelehnt/ : /PR nicht mehr offen/);
+      assert.match(question(), new RegExp(`PR #102[\\s\\S]*${ref("factory/2")}[\\s\\S]*Ziel factory/1 → main`));
+      assert.notEqual(ref("factory/2"), b); assert.equal(bases[2], "factory/1");
+      assert.equal(pushes, 1); assert.equal(edits, scenario === "Zielwechsel abgelehnt" ? 1 : 0);
+    } else {
+      assert.equal(bases[child], target, "nur das PR-Ziel der direkten Folgekarte ändert sich");
+      assert.equal(pushes, 1); assert.equal(edits, 1);
+      git("--git-dir", remote, "merge-base", "--is-ancestor", destination, ref(`factory/${child}`));
+      git("--git-dir", remote, "merge-base", "--is-ancestor", child === 2 ? b : third, ref(`factory/${child}`));
+      assert.equal(ref("main"), oldMain);
+      if (!intermediate) {
+        assert.equal(ref("factory/3"), third); assert.equal(bases[3], "factory/2");
+        git("fetch", "-q", remote, "factory/2"); git("merge", "--ff-only", "FETCH_HEAD");
+        git("push", "-q", remote, "main"); // Simulierter menschlicher Merge, nur am lokalen Test-Remote.
+        merged.add(2); issues[1].status = "done";
+        await poll();
+        assert.equal(bases[3], "main"); assert.equal(pushes, 2); assert.equal(edits, 2);
+        git("--git-dir", remote, "merge-base", "--is-ancestor", third, ref("factory/3"));
+      }
+    }
+  });
+}
+
 test("Vergabe: Reihum-Reihenfolge übersteht einen Neustart (letzter Start je Repo liegt im Datenordner)", async () => {
   const dataDir = tmp();
   writeFileSync(join(dataDir, "last-started.json"), JSON.stringify({ "a/b": "2026-12-01T10:00:00.000Z" }));
@@ -2507,7 +2648,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     const materialize = (repo: string, i: FakeIssue) => ({
       ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
       author: { login: "chefin" }, body: i.body ?? "B", url: issueUrl(repo, i.number),
-      labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i),
+      labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i, repo),
     });
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") {
       const repo = cmd[cmd.indexOf("-R") + 1];

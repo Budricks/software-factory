@@ -107,13 +107,19 @@ for (const k of CASES) {
       if (k.phase === "build") assert.ok(input.includes("factory/7") && input.includes("`main`"), input);
       const out = api.requests[1].body.input.find((i: any) => i.type === "function_call_output")?.output ?? "";
       assert.ok(out.includes(`base=main issue=7 phase=${k.phase}`), out);
-      assert.ok(out.includes(`stack=${gitBase} sha=${baseSha} head=${baseSha}`), out);
-      assert.ok(r.out.includes(`Basiszweig: ${gitBase} · Basis-SHA: ${baseSha}`), r.out);
-      if (k.stack) {
-        assert.equal(readFileSync(join(gh.state, "pr-base"), "utf8").trim(), gitBase);
-      } else {
-        assert.equal(git(join(work, "repo"), "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/main");
-      }
+      if (!k.stack) assert.equal(git(join(work, "repo"), "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/main");
+      const prBase = join(gh.state, "pr-base");
+      assert.deepEqual({
+        checkout: git(join(work, "repo"), "rev-parse", "HEAD"),
+        werkzeug: out.split("\n").find((line: string) => line.startsWith("stack=")),
+        protokoll: r.out.includes(`Basiszweig: ${gitBase} · Basis-SHA: ${baseSha}`),
+        prZiel: existsSync(prBase) ? readFileSync(prBase, "utf8").trim() : undefined,
+      }, {
+        checkout: baseSha,
+        werkzeug: `stack=${gitBase} sha=${baseSha} head=${baseSha}`,
+        protokoll: true,
+        prZiel: k.stack,
+      });
     } finally { await api.close(); }
   });
 }
