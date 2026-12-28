@@ -29,7 +29,10 @@ function fixture(t: TestContext, setup = base) {
     git(repo, "commit", "-qm", "Setup", "--allow-empty");
   };
   const runVerify = (env?: NodeJS.ProcessEnv) => spawnSync(join(IMAGE_BIN, "factory-verify"), [repo], {
-    env: { ...process.env, FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "", ...env }, encoding: "utf8", timeout: 15_000,
+    // Der Nachweis gehört zum Testrepo, nicht zum Basisstand des äußeren Factory-Laufs.
+    env: { ...process.env, FACTORY_BASE_BRANCH: undefined, FACTORY_BASE_SHA: undefined,
+      FACTORY_WORK: work, FACTORY_CPUS: "2", VITEST_MAX_WORKERS: "", ...env },
+    encoding: "utf8", timeout: 15_000,
   });
   const verify = () => { commit(); return runVerify(); };
   const preview = (env?: NodeJS.ProcessEnv) => spawnSync(join(IMAGE_BIN, "..", "preview.sh"), [], {
@@ -64,10 +67,20 @@ for (const mitFragment of [false, true]) {
     const f = fixture(t);
     if (mitFragment) f.add("feature.json", check({ feature: "echo FEATURE" }));
     f.commit();
-    const ohneBasis = { FACTORY_BASE_BRANCH: "", FACTORY_BASE_SHA: "" };
-    const standard = f.runVerify(ohneBasis);
+    // Der äußere Entrypoint setzt Basiswerte, die nicht zum lokalen Testrepo gehören.
+    const umgebung = { FACTORY_BASE_BRANCH: "main", FACTORY_BASE_SHA: "b".repeat(40) };
+    for (const [name, value] of Object.entries(umgebung)) {
+      const vorher = process.env[name];
+      t.after(() => {
+        if (vorher === undefined) delete process.env[name];
+        else process.env[name] = vorher;
+      });
+      process.env[name] = value;
+    }
+    const standard = f.runVerify();
     assert.equal(standard.status, 0, standard.stderr);
     const md = readFileSync(join(f.work, "verify.md"), "utf8");
+    assert.doesNotMatch(md, /\*\*Basiszweig:\*\*/, "Äußere Basiswerte dürfen nicht im lokalen Nachweis stehen");
     const nachweis = () => {
       const { at, ...rest } = JSON.parse(readFileSync(join(f.work, "verify.json"), "utf8"));
       return rest;
