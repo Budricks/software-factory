@@ -109,7 +109,11 @@ for (const k of CASES) {
       assert.ok(out.includes(`base=main issue=7 phase=${k.phase}`), out);
       assert.ok(out.includes(`stack=${gitBase} sha=${baseSha} head=${baseSha}`), out);
       assert.ok(r.out.includes(`Basiszweig: ${gitBase} · Basis-SHA: ${baseSha}`), r.out);
-      if (k.stack) assert.equal(readFileSync(join(gh.state, "pr-base"), "utf8").trim(), gitBase);
+      if (k.stack) {
+        assert.equal(readFileSync(join(gh.state, "pr-base"), "utf8").trim(), gitBase);
+      } else {
+        assert.equal(git(join(work, "repo"), "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/main");
+      }
     } finally { await api.close(); }
   });
 }
