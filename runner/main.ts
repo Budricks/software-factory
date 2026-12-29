@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
+import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type Blocked, type BlockedReason, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { gruenerVerifyNachweis, istCommitSha, verifyAbweichung } from "./verify.ts";
 import { gepushteVerifyVorgaben } from "./verify-setup.ts";
@@ -135,7 +135,7 @@ const STEPS: Record<string, string> = { architecture: "Architektur", implementin
 // Wartegrund als Schritt auf dem Board (Bedeutung: docs/scheduler.md, „Wartegründe“). Gilt in jeder Spalte, nicht nur „In Arbeit“.
 const WAIT_STEPS: Record<WaitReason, string> = {
   "global-limit": "Wartet: globales Limit", "repo-limit": "Wartet: Projektlimit",
-  "next-round": "Wartet: nächste Runde", dependency: "Wartet: Abhängigkeit/Antwort",
+  "next-round": "Wartet: nächste Runde", dependency: "Wartet: Abhängigkeit/Antwort", question: "Wartet: Antwort",
 };
 // Alte Labels (vor dem neuen Status-Modell) → neue
 const LEGACY: Record<string, string> = {
@@ -2149,13 +2149,17 @@ const quietReviews = new Map<string, { revision: string; until: number }>();
 const reviewRevision = (i: Issue) => i.updatedAt && JSON.stringify([i.updatedAt, i.blockedBy]);
 
 /** Pflege eines Repos (Stoppen, Labels, Fertig, Board, Vorschau) und Einsammeln der startfähigen Aufträge. Startet selbst nichts. */
-async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; blocked: StartCandidate[] }> {
+async function tickRepo(cfg: Config, repo: string, containers: Container[]): Promise<{ candidates: StartCandidate[]; blocked: Blocked<StartCandidate>[] }> {
   const candidates: StartCandidate[] = [];
-  const blocked: StartCandidate[] = []; // warten auf Antwort: nur für Wartegrund in Log und Board, starten nie
+  const blocked: Blocked<StartCandidate>[] = []; // nur für Wartegründe in Log und Board, starten nie
   const listed = await listOpenIssues(cfg, repo);
   const openNumbers = new Set(listed.map((i) => i.number));
-  // Sub-Issues sind keine Kandidaten. Ihr Ausschluss ist aber kein Grund, einen Altjob zu stoppen.
-  const issues = listed.filter((i) => !i.parent).sort((a, b) => a.number - b.number);
+  // Die Abfrage liefert nur Issues mit dem Factory-Label. Sub-Issues ausschließen, ohne Altjobs zu stoppen.
+  const issues = listed.filter((i) => {
+    if (!i.parent) return true;
+    log("sub-issue:ignoriert", { repo, issue: i.number, parent: i.parent.number });
+    return false;
+  }).sort((a, b) => a.number - b.number);
   const io = stackIo(cfg, repo, listed, new Set(containers.filter((c) => c.repo === repo && c.running).map((c) => c.issue)));
 
   // Ein fehlender Listeneintrag allein rechtfertigt keinen Stopp (z. B. bei Änderungen während der Paginierung).
@@ -2243,8 +2247,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
     if (reviewBlocked.has(issue.number) || idle.has(issue.number)) continue;
 
+    const waitFor = (reason: BlockedReason, detail?: string) => blocked.push({ reason,
+      candidate: { repo, issue: issue.number, kind: "resume", url: issue.url, status: current, detail, start: async () => false },
+    });
     const block = async (detail: string, question = false) => {
-      blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, detail, start: async () => false });
+      waitFor("dependency", detail);
       if (question) await stackQuestion(cfg, repo, issue, detail);
     };
     let context: ReturnType<typeof stackContext>;
@@ -2256,7 +2263,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         // Ohne Stapel zählt wie zuvor der Issue-Zustand der nativen Abhängigkeiten, nicht deren PR-Historie.
         const native = issue.blockedBy;
         if (native && (native.totalCount > native.nodes.length || native.nodes.some((d) => d.state !== "CLOSED"))) {
-          blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
+          waitFor("dependency");
           continue;
         }
       } else {
@@ -2351,9 +2358,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         quietReviews.set(reviewKey(issue.number), { revision, until: Date.now() + REVIEW_IDLE_MS });
       }
       // Board von Kandidaten und Wartenden schreibt tick() samt Wartegrund, nur bei Änderung
-      if (current === "question" || current === "rejected") {
-        blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
-      } else await syncBoard(cfg, issue.url, current);
+      if (current === "question") waitFor("question");
+      else if (current === "rejected") waitFor("dependency");
+      else await syncBoard(cfg, issue.url, current);
       continue;
     }
     // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
@@ -2500,7 +2507,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const ready = candidates.filter((c) => {
     const predecessor = c.openPredecessors?.find((n) => startable.has(n));
     if (predecessor === undefined) return true;
-    blocked.push({ ...c, detail: `Vorgänger #${predecessor} ist in diesem Durchlauf startbereit` });
+    blocked.push({ candidate: { ...c, detail: `Vorgänger #${predecessor} ist in diesem Durchlauf startbereit` }, reason: "dependency" });
     return false;
   });
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
@@ -2548,7 +2555,7 @@ async function tickOnce(cfg: Config) {
 
   // 2. Alle Repos pflegen und ihre startfähigen Aufträge einsammeln. Ein fehlerhaftes Repo darf die anderen nicht blockieren.
   const candidates: StartCandidate[] = [];
-  const blocked: StartCandidate[] = [];
+  const blocked: Blocked<StartCandidate>[] = [];
   const seenRepos: string[] = [];
   for (const repo of cfg.repos) {
     try {
@@ -2633,7 +2640,7 @@ async function tickOnce(cfg: Config) {
     waiting.push({ candidate: c, reason });
   }
   const regularWaiting = waiting.length > 0;
-  for (const c of blocked) if (!live.has(jobKey(c))) waiting.push({ candidate: c, reason: "dependency" });
+  for (const entry of blocked) if (!live.has(jobKey(entry.candidate))) waiting.push(entry);
   if (candidates.length || blocked.length) {
     log("plan:result", { waiting: waiting.map((w) => ({ job: jobKey(w.candidate), reason: w.reason, ...(w.candidate.detail ? { detail: w.candidate.detail } : {}) })) });
   }

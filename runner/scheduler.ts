@@ -35,10 +35,13 @@ export type RunningJob = { repo: string; issue: number };
 /**
  * Warum ein Auftrag in diesem Durchlauf nicht startet (genau ein Grund je Auftrag, Bedeutung: docs/scheduler.md, „Wartegründe“).
  * global-limit: schon vor der Vergabe alle globalen Plätze belegt · repo-limit: sein Repo hat das Projektlimit erreicht ·
- * next-round: es gab freie Plätze, die gingen aber nach Fairness/Priorität an andere · dependency: bekannt, aber nicht
- * startfähig (wartet auf Antwort oder Abhängigkeit).
+ * next-round: es gab freie Plätze, die gingen aber nach Fairness/Priorität an andere.
  */
-export type WaitReason = "global-limit" | "repo-limit" | "next-round" | "dependency";
+export type WaitReason = "global-limit" | "repo-limit" | "next-round" | BlockedReason;
+
+// Nicht startfähig: Abhängigkeit (bzw. Ablehnung) oder unbeantwortete Rückfrage ohne wirksamen Blocker.
+export type BlockedReason = "dependency" | "question";
+export type Blocked<C extends Candidate> = { candidate: C; reason: BlockedReason };
 
 export type PlanInput<C extends Candidate> = {
   /** Konfigurierte Repositories; ihre Reihenfolge entscheidet nur bei vollständigem Gleichstand. */
@@ -46,7 +49,7 @@ export type PlanInput<C extends Candidate> = {
   /** Startfähige Aufträge aller Repos. Die Reihenfolge je Repo bestimmt der Planer (Priorität und Alterung). */
   candidates: C[];
   /** Bekannte, aber nicht startfähige Aufträge (warten auf Antwort/Abhängigkeit). Starten nie, zählen nicht für `spare`. */
-  blocked?: C[];
+  blocked?: Blocked<C>[];
   running: RunningJob[];
   /** Weitere belegte globale Plätze ohne Repo (z. B. ein laufender Verbesserungs-Lauf). */
   otherBusy?: number;
@@ -116,7 +119,7 @@ export function plan<C extends Candidate>(input: PlanInput<C>): Plan<C> {
     }
   }
   const spare = waiting.length ? 0 : Math.max(0, free);
-  for (const candidate of input.blocked ?? []) waiting.push({ candidate, reason: "dependency" });
+  waiting.push(...(input.blocked ?? []));
   return { start, waiting, spare };
 }
 

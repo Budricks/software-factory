@@ -221,21 +221,28 @@ test("Wartegrund: genau ein Grund je nicht gestartetem Kandidaten – globales L
   assert.deepEqual(started(full), []);
   assert.deepEqual(reasons(full), { "a/a#3": "repo-limit", "c/c#4": "global-limit" });
 
-  // Plätze waren frei, gingen aber fair an andere → nächste faire Runde; Bekannte, nicht startfähige → Abhängigkeit/Antwort
+  // Plätze waren frei, gingen aber fair an andere → nächste faire Runde; ein blockierter Auftrag meldet seine Abhängigkeit.
   const round = plan(input({
     maxParallel: 3, running: [{ repo: "a/a", issue: 1 }],
     candidates: [cand("a/a", 2), cand("a/a", 3), cand("c/c", 9)],
-    blocked: [cand("b/b", 5)],
+    blocked: [{ candidate: cand("b/b", 5), reason: "dependency" }],
   }));
   assert.deepEqual(started(round), ["c/c#9", "a/a#2"]);
   assert.deepEqual(reasons(round), { "a/a#3": "next-round", "b/b#5": "dependency" });
   assert.equal(round.waiting.length, 2, "kein Kandidat doppelt");
 });
 
-test("Wartegrund Abhängigkeit/Antwort: wird nie gestartet und hält Improve nicht auf", () => {
-  const p = plan(input({ maxParallel: 4, blocked: [cand("a/a", 1)], candidates: [cand("b/b", 2)] }));
+test("Wartegründe Abhängigkeit und Rückfrage: starten nie und beeinflussen weder Platzvergabe noch Improve", () => {
+  const ready = input({ maxParallel: 4, candidates: [cand("b/b", 2)] });
+  const p = plan({ ...ready, blocked: [
+    { candidate: cand("a/a", 1), reason: "dependency" },
+    { candidate: cand("b/b", 1), reason: "question" },
+  ] });
+  const baseline = plan(ready);
   assert.deepEqual(started(p), ["b/b#2"]);
-  assert.deepEqual(reasons(p), { "a/a#1": "dependency" });
+  assert.deepEqual(p.start, baseline.start);
+  assert.deepEqual(reasons(p), { "a/a#1": "dependency", "b/b#1": "question" });
+  assert.equal(p.spare, baseline.spare);
   assert.equal(p.spare, 3);
 });
 

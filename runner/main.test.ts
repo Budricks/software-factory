@@ -2570,7 +2570,10 @@ test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidate
   assert.ok(!r.logs.some((l) => l.event === "repo:error"));
   assert.deepEqual(r.logs.find((l) => l.event === "plan").start, ["c/d#6"]);
   assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting,
-    [{ job: "a/b#1", reason: "dependency" }, { job: "a/b#2", reason: "dependency" }]);
+    [{ job: "a/b#1", reason: "question" }, { job: "a/b#2", reason: "dependency" }]);
+  assert.deepEqual(r.logs.filter((l) => l.event === "sub-issue:ignoriert")
+    .map(({ repo, issue, parent }) => ({ repo, issue, parent })), [{ repo: "a/b", issue: 4, parent: 1 }]);
+  assert.deepEqual(r.attempted, ["c/d#6"]);
 });
 
 test("Vergabe: offene nicht zuordenbare GitHub-Abhängigkeit blockiert, geschlossene nicht", async () => {
@@ -3625,7 +3628,7 @@ const boardRespond = (cmd: string[]): { out: string; code?: number } | undefined
     const opts = (p: string, names: string[]) => names.map((n) => ({ id: `${p}:${n}`, name: n }));
     return { out: JSON.stringify({ fields: [
       { id: "F-status", name: "Status", options: opts("S", ["Neu", "In Prüfung", "Rückfrage", "Abgelehnt", "Freigegeben", "In Arbeit", "Abnahme", "Review", "Fertig", "Fehlgeschlagen", "Pausiert"]) },
-      { id: "F-step", name: "Schritt", options: opts("T", ["Architektur", "Umsetzung", "Tests", "Wartet: globales Limit", "Wartet: Projektlimit", "Wartet: nächste Runde", "Wartet: Abhängigkeit/Antwort"]) },
+      { id: "F-step", name: "Schritt", options: opts("T", ["Architektur", "Umsetzung", "Tests", "Wartet: globales Limit", "Wartet: Projektlimit", "Wartet: nächste Runde", "Wartet: Abhängigkeit/Antwort", "Wartet: Antwort"]) },
     ] }) };
   }
   if (cmd[2] === "item-add") return { out: JSON.stringify({ id: `item:${cmd[cmd.indexOf("--url") + 1]}` }) };
@@ -3695,6 +3698,7 @@ test("Board: Ergänzen der Wartegrund-Schritte behält die IDs vorhandener Schri
   assert.equal(graphql.length, 1, "nur die Schritte werden ergänzt, die Spalten sind vollständig");
   for (const step of ["Architektur", "Umsetzung", "Tests"]) assert.ok(graphql[0].includes(`{id: "T:${step}", name: "${step}"`), step);
   assert.ok(graphql[0].includes(`{name: "Wartet: globales Limit"`));
+  assert.ok(graphql[0].includes(`{name: "Wartet: Antwort"`));
   // Vollständiges Board: keine Änderung
   graphql.length = 0;
   respond = (cmd) => cmd[1] === "api" ? (graphql.push(cmd.join(" ")), { out: "{}" }) : boardRespond(cmd);
@@ -3702,12 +3706,27 @@ test("Board: Ergänzen der Wartegrund-Schritte behält die IDs vorhandener Schri
   assert.equal(graphql.length, 0);
 });
 
-test("Wartegrund Antwort: Rückfrage ohne Antwort steht als Abhängigkeit/Antwort auf dem Board und startet nicht", async () => {
+test("Wartegrund Rückfrage: eigener Board-Schritt ohne wirksame Abhängigkeit, offene Blocker haben Vorrang", async () => {
   await freshBoard();
-  const r = await tickRepos({ "a/b": [{ number: 1, status: "question", comments: [] }] }, [], { project, maxParallel: 2 }, boardRespond);
+  const dataDir = tmp();
+  const file = join(dataDir, "wait-reasons.json");
+  writeFileSync(file, JSON.stringify({ "a/b#1": "question:dependency" }));
+  const r = await tickRepos({ "a/b": [
+    { number: 1, status: "question", comments: [] },
+    { number: 2, status: "question", comments: [], blockers: ["OPEN"] },
+    { number: 3, status: "question", comments: [], blockers: ["CLOSED"] },
+  ] }, [], { project, dataDir, maxParallel: 2 }, boardRespond);
   assert.deepEqual(r.attempted, []);
-  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#1", reason: "dependency" }]);
-  assert.deepEqual(boardCalls(calls, "a/b", 1), ["add", "S:Rückfrage", "T:Wartet: Abhängigkeit/Antwort"]);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [
+    { job: "a/b#1", reason: "question" },
+    { job: "a/b#2", reason: "dependency" },
+    { job: "a/b#3", reason: "question" },
+  ]);
+  assert.deepEqual(boardCalls(calls, "a/b", 1), ["add", "S:Rückfrage", "T:Wartet: Antwort"]);
+  assert.deepEqual(boardCalls(calls, "a/b", 2), ["add", "S:Rückfrage", "T:Wartet: Abhängigkeit/Antwort"]);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+    "a/b#1": "question:question", "a/b#2": "question:dependency", "a/b#3": "question:question",
+  });
 });
 
 test("Freier Platz ohne gestarteten Job setzt keinen Fortschritts- oder Erfolgsstatus", async () => {
