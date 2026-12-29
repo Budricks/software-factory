@@ -306,7 +306,7 @@ const commentPage = (all: unknown[], offset = 0) => ({
 const isIssueComments = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryIssueComments"));
 /** Antwort auf eine Folgeseite der Kommentare (`number` per -F, Cursor per -f endCursor). */
 const issueCommentsPage = (cmd: string[], all: unknown[]) =>
-  ({ out: JSON.stringify({ data: { repository: { issue: { comments: commentPage(all, Number(ghField(cmd, "endCursor"))) } } } }) });
+  ({ out: JSON.stringify({ data: { repository: { issue: { comments: commentPage(all, Number(ghField(cmd, "endCursor") ?? 0)) } } } }) });
 const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCursor: string | null = null) => ({
   out: JSON.stringify({ data: { repository: { issues: {
     nodes: issues.map((i) => ({ ...i, labels: { nodes: i.labels }, comments: commentPage(i.comments) })),
@@ -2576,7 +2576,7 @@ test("Vergabe: Fragen, Ablehnungen, Fertiges und Sub-Issues sind keine Kandidate
 test("Vergabe: offene nicht zuordenbare GitHub-Abhängigkeit blockiert, geschlossene nicht", async () => {
   const r = await tickRepos({ "a/b": [{ number: 7, blockers: ["OPEN"] }, { number: 8, blockers: ["CLOSED"] }] }, [], { maxParallel: 2 });
   assert.deepEqual(r.attempted, ["a/b#8"]);
-  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "dependency", detail: "Abhängigkeiten offen oder nicht vollständig ermittelbar" }]);
+  assert.deepEqual(r.logs.find((l) => l.event === "plan:result").waiting, [{ job: "a/b#7", reason: "dependency" }]);
 });
 
 for (const [head, ambiguous] of [["factory/1", false], ["feature/vorgaenger", false], ["feature/vorgaenger", true]] as const) test(
@@ -2585,7 +2585,7 @@ for (const [head, ambiguous] of [["factory/1", false], ["feature/vorgaenger", fa
   const pull = (number: number, ref: string) => ({ number, state: "open", body: "Closes #1",
     head: { ref, sha, repo: { full_name: "a/b" } }, base: { ref: "main", repo: { full_name: "a/b" } },
   });
-  const r = await tickRepos({ "a/b": [{ number: 1, status: "done" }, { number: 7, body: "## Abhängigkeit\n#1" }] },
+  const r = await tickRepos({ "a/b": [{ number: 1, status: "done" }, { number: 7, body: "## Vorgänger\n#1" }] },
     [], { maxParallel: 2 }, (cmd) => {
       if (cmd[1] !== "api") return;
       if (cmd[2]?.includes("/pulls?")) return { out: JSON.stringify(head === "factory/1" && queriedStackNumber(cmd) === 1 ? [pull(20, head)] : []) };
@@ -2635,7 +2635,7 @@ for (const scenario of ["kein Vorgänger", "gemergter Vorgänger", "gleicher Sta
     const native = scenario === "native Abhängigkeit", textFirst = scenario === "Text vor nativer Abhängigkeit";
     const dataDir = tmp();
     t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-    const r = await tickRepos({ "a/b": [...parents, { number: 7, body: native ? undefined : depsBody(...deps),
+    const r = await tickRepos({ "a/b": [...parents, { number: 7, body: native ? depsBody() : depsBody(...deps),
       blockers: native ? [1] : textFirst ? [2] : undefined }] }, [], { maxParallel: 1, dataDir }, (cmd) => {
       if (cmd[1] !== "api") return;
       if (cmd[2]?.includes("/pulls?")) {
@@ -5747,6 +5747,40 @@ test("Abnahme-Poll: Review-Leseausfall vertagt nur den Abschluss und wird erneut
   assert.ok(next.logs.some((l) => l.event === "job:done" && l.issue === 1));
 });
 
+test("#166 Zwischenziel ohne Stapeldatei: Frage nennt Merge-Commit und manuellen Ausweg", async (t) => {
+  const dataDir = tmp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const merge = "b".repeat(40);
+  let integrated = false;
+  const poll = () => tickRepos({ "a/b": [{ number: 7, status: "review" }] }, [], { dataDir }, (cmd) => {
+    if (cmd[1] === "pr" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: "factory/2", mergeCommit: { oid: merge } }]);
+    if (cmd[2]?.includes("/compare/")) return stackReply({ merge_base_commit: { sha: merge }, status: integrated ? "ahead" : "diverged" });
+  });
+  assert.ok(!(await poll()).logs.some((l) => l.event === "job:done"));
+  const question = calls.find(({ stdin }) => stdin.includes("Rückfrage zum Stapel"))?.stdin ?? "";
+  assert.match(question, new RegExp(`Merge-Commit \\x60${merge}\\x60.*von Hand.*\\x60main\\x60.*danach.*bestätig`, "is"));
+  integrated = true;
+  assert.ok((await poll()).logs.some((l) => l.event === "job:done"));
+});
+
+test("#166 geschlossenes Review: identische Stapelfrage hinter Kommentar 100 wird nicht wiederholt", async (t) => {
+  const dataDir = tmp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const comments = Array.from({ length: 100 }, (_, i) => c("alex", `Kommentar ${i + 1}`));
+  const poll = () => tickRepos({ "a/b": [] }, [], { dataDir }, (cmd) => {
+    if (cmd[1] === "issue" && cmd.includes("closed")) return stackReply([{ ...issue(comments.slice(0, 100)), labels: [{ name: "factory:review" }] }]);
+    if (isIssueComments(cmd)) return issueCommentsPage(cmd, comments);
+    if (cmd[1] === "pr" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: "factory/2", mergeCommit: { oid: "b".repeat(40) } }]);
+    if (cmd[2]?.includes("/compare/")) return stackReply({ status: "diverged" });
+  });
+  await poll();
+  const questions = () => calls.filter(({ stdin }) => stdin.includes("Rückfrage zum Stapel"));
+  assert.equal(questions().length, 1);
+  comments.push(c("alex", questions()[0].stdin), c("reviewer", "factory-stack-resume"));
+  const second = await poll();
+  assert.ok(!second.logs.some((l) => l.event === "job:done"));
+  assert.equal(questions().length, 0);
+  assert.ok(calls.some(({ cmd }) => isIssueComments(cmd) && ghField(cmd, "endCursor") === "100"));
+});
+
 for (const target of ["main", "factory/1"]) test(`Opus Stapelabschluss: Merge nach ${target}`, async () => {
   const r = await tickRepos({ "a/b": [{ number: 7, status: "review" }] }, [], {}, (cmd) => {
     if (cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: target, mergeCommit: { oid: "a".repeat(40) } }]);
@@ -5823,7 +5857,7 @@ test("Codex Historie: Review bleibt offen, wenn der direkte main-Merge dort nich
 
 test("Opus2 W5: geschlossener nativer Vorgänger nennt den Ausweg und Wegfall wird neu bewertet", async (t) => {
   const dataDir = tmp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  const child: FakeIssue = { number: 7, blockers: [1] };
+  const child: FakeIssue = { number: 7, body: depsBody(), blockers: [1] };
   const poll = () => tickRepos({ "a/b": [child] }, [], { dataDir }, (cmd) => {
     if (cmd.some((s) => s.includes("FactoryStackIssue"))) return stackReply({ data: { repository: { issue: { number: 1, state: "CLOSED", labels: { nodes: [] } } } } });
     if (cmd[2]?.includes("/pulls?") || cmd[2]?.includes("/timeline?")) return stackReply([]);
@@ -5855,9 +5889,22 @@ test("Opus2 W6: gemeinsame Vorgängerdaten einmal pro Poll, ruhende Reviews nich
   await poll(); assert.equal(parentReads(), 1); assert.equal(reviewReads(), 2);
 });
 
-test("Opus2 G1: kombinierte Bestätigung verwirft weder Befehl noch Antwort", () => {
-  const i = issue([c("alex", "factory-stack-resume"), c("alex", "factory-stack-resume\nfactory-retry"), c("alex", "A, bitte fortsetzen\nfactory-stack-resume")]);
-  assert.deepEqual(humanCommentsSinceFactory(cfg(), i).map(({ body }) => body), ["factory-stack-resume\nfactory-retry", "A, bitte fortsetzen\nfactory-stack-resume"]);
+test("#166 Stapelbefehl allein ist keine fachliche Antwort; Zusatztext und andere Befehle bleiben wirksam", async (t) => {
+  const dataDir = tmp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const marker = c("alex", "<!-- software-factory:question:build -->\nFachliche Frage");
+  const stackOnly = c("alex", "factory-stack-resume");
+  const combined = [c("alex", "factory-stack-resume\nfactory-retry"), c("alex", "A, bitte fortsetzen\nfactory-stack-resume")];
+  assert.deepEqual(humanCommentsSinceFactory(cfg(), issue([marker, stackOnly, ...combined])), combined);
+  const card = { number: 7, status: "question", comments: [marker, stackOnly] };
+  const poll = () => tickRepos({ "a/b": [card] }, [], { dataDir });
+  assert.deepEqual((await poll()).attempted, []);
+  card.comments.push(combined[1]);
+  assert.deepEqual((await poll()).attempted, ["a/b#7"]);
+});
+
+test("#166 Vergleich 012b2ab: leere Kommentare sind nicht der Stapelbefehl", () => {
+  const empty = c("alex", " \n");
+  assert.deepEqual(humanCommentsSinceFactory(cfg(), issue([empty])), [empty]);
 });
 
 for (const guard of [null, { defaultBranch: "main", defaultSha: headSha, issueBodyHash: hashText("B") }]) {
@@ -5886,6 +5933,39 @@ for (const size of [0, 1, 10]) test(`Stapel-Abruflast: ${size} ruhende Reviews m
   assert.equal(idle, 2);
 });
 
+test("#166 Vergleich 012b2ab: Start, Warten und Abschluss ohne Stapel", async (t) => {
+  const dataDir = tmp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const alias = "## Abhängigkeiten\n- #1";
+  const cards: FakeIssue[] = [
+    { number: 1, status: "done" },
+    { number: 7 }, { number: 8, body: alias }, { number: 9, blockers: [1] },
+    { number: 10, blockers: ["CLOSED"] },
+    { number: 11, status: "review", blockers: [1], body: alias },
+    { number: 12, status: "question" },
+  ];
+  const r = await tickRepos({ "a/b": cards }, [], { dataDir, maxParallel: 4, maxParallelPerRepo: 4 }, (cmd) => {
+    if (cmd[2]?.includes("/pulls?") || cmd[2]?.includes("/timeline?")) return stackReply([]);
+    if (cmd.some((s) => s.includes("FactoryStackIssue"))) return stackReply({ data: { repository: { issue: { number: 2, state: "CLOSED", labels: { nodes: [] } } } } });
+    if (cmd[1] === "pr" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: "feature/ziel", mergeCommit: { oid: "b".repeat(40) } }]);
+    if (cmd[2]?.includes("/compare/")) return stackReply({ status: "diverged" });
+    if (isOpenIssues(cmd)) return issuePage(cards.map((i) => ({
+      ...issue([]), number: i.number, url: issueUrl("a/b", i.number), body: i.body ?? "B",
+      labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }],
+      blockedBy: i.number === 10 ? { totalCount: 1, nodes: [{ state: "CLOSED", number: 2, repository: { nameWithOwner: "a/b" } }] } : blockersOf(i, "a/b"),
+    })));
+  });
+  assert.deepEqual({
+    starts: r.logs.filter((l) => l.event === "job:started").map((l) => l.issue),
+    done: r.logs.filter((l) => l.event === "job:done").map((l) => l.issue),
+    waiting: r.logs.find((l) => l.event === "plan:result")?.waiting,
+  }, {
+    starts: [7, 8, 10], done: [11],
+    waiting: [{ job: "a/b#9", reason: "dependency" }, { job: "a/b#12", reason: "dependency" }],
+  });
+  assert.ok(!calls.some(({ cmd, stdin }) => /\/pulls\?|\/timeline\?|\/compare\//.test(cmd[2] ?? "") || stdin.includes("Rückfrage zum Stapel")));
+  assert.ok(!calls.some(({ cmd }) => cmd[0] === "docker" && cmd.some((arg) => /^FACTORY_(BASE_|STACK_)/.test(arg))));
+});
+
 for (const kind of ["Standard", "Stapel", "geschlossener Stapel"]) test(`Nachprüfung Standardvergleich: ${kind} bei Merge ins Nicht-Standardziel`, async (t) => {
   const dataDir = tmp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const target = "claude/skills-schalter-00ffba";
@@ -5893,11 +5973,11 @@ for (const kind of ["Standard", "Stapel", "geschlossener Stapel"]) test(`Nachpr�
   assert.deepEqual(start.attempted, ["a/b#142"]);
   assert.ok(!calls.find(({ cmd }) => cmd[0] === "docker" && cmd[1] === "run")!.cmd.some((arg) => /^FACTORY_(BASE_|STACK_)/.test(arg)));
   const stacked = kind !== "Standard", closed = kind === "geschlossener Stapel";
-  const result = await tickRepos({ "a/b": closed ? [] : [{ number: 138, status: "review", ...(stacked ? { blockers: [1] } : {}) }] }, [], { dataDir }, (cmd) => {
+  const result = await tickRepos({ "a/b": closed ? [] : [{ number: 138, status: "review", ...(stacked ? { body: depsBody(1) } : {}) }] }, [], { dataDir }, (cmd) => {
     if (closed && cmd[1] === "issue" && cmd.includes("closed")) {
-      return stackReply([{ ...issue([]), number: 138, labels: [{ name: "factory:review" }],
-        ...(cmd.some((arg) => arg.includes("blockedBy")) ? { blockedBy: { totalCount: 1, nodes: [{ number: 1, state: "CLOSED", url: issueUrl("a/b", 1) }] } } : {}) }]);
+      return stackReply([{ ...issue([]), number: 138, body: depsBody(1), labels: [{ name: "factory:review" }] }]);
     }
+    if (closed && isIssueComments(cmd)) return issueCommentsPage(cmd, []);
     if (cmd[1] === "pr" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: target, mergeCommit: { oid: "b".repeat(40) } }]);
     if (cmd[2]?.endsWith("/git/ref/heads/main")) return { out: "a".repeat(40) };
     if (cmd[2]?.includes("/compare/")) return stackReply({ status: "diverged" });

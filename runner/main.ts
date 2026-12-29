@@ -23,7 +23,7 @@ import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK,
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
-import { dependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis } from "./stack.ts";
+import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
@@ -381,7 +381,11 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] 
   issue.comments.forEach((c, i) => {
     if (isFactoryComment(c) && ![ACCESS_MARK, HINT_MARK, STACK_QUESTION_MARK].some((mark) => c.body.startsWith(mark))) last = i;
   });
-  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && c.body.split(/\r?\n/).some((line) => line.trim() && line.trim() !== STACK_CONTINUE) && isTrusted(cfg, loginOf(c)));
+  return issue.comments.slice(last + 1).filter((c) => {
+    if (c.body.includes(MARK) || !isTrusted(cfg, loginOf(c))) return false;
+    const lines = c.body.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    return !lines.length || lines.some((line) => line !== STACK_CONTINUE);
+  });
 }
 
 // Repository-Verbindung statt GitHub-Suche: `gh issue list --label` nutzt die auf 1000 Treffer begrenzte Suche.
@@ -421,7 +425,21 @@ const isCommentPage = (page: CommentPage | undefined): page is CommentPage =>
 /** Harte Grenze für Kommentar-Folgeseiten (#151): Selbst wenn GitHub stets neue Cursor liefert, endet der Abruf. */
 const MAX_COMMENT_PAGES = 1000;
 
-/** Alle Kommentare eines Issues in zeitlicher Reihenfolge: erste Seite aus der Issue-Liste, Folgeseiten nur bei Bedarf. */
+async function readCommentPage(owner: string, name: string, n: number, cursor?: string): Promise<CommentPage> {
+  let output: string;
+  try {
+    output = await gh(["api", "graphql", "-f", `query=${ISSUE_COMMENTS_QUERY}`,
+      "-f", `owner=${owner}`, "-f", `repo=${name}`, "-F", `number=${n}`, ...(cursor ? ["-f", `endCursor=${cursor}`] : [])]);
+  } catch (e) {
+    throw new Error(`GitHub-Kommentarabruf fehlgeschlagen (#${n}): ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const response = JSON.parse(output);
+  const page: CommentPage | undefined = response.data?.repository?.issue?.comments;
+  if (response.errors?.length || !isCommentPage(page)) throw new Error(`Unvollständige GitHub-Kommentar-Seite (#${n})`);
+  return page;
+}
+
+/** Alle Kommentare in zeitlicher Reihenfolge: erste Seite aus der Issue-Liste oder einzeln gelesen. */
 async function allComments(owner: string, name: string, n: number, first: CommentPage): Promise<Comment[]> {
   const comments = [...first.nodes];
   const cursors = new Set<string>();
@@ -432,19 +450,9 @@ async function allComments(owner: string, name: string, n: number, first: Commen
     const cursor = page.pageInfo.endCursor;
     if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) throw new Error(`Ungültiger GitHub-Kommentar-Cursor (#${n})`);
     cursors.add(cursor);
-    let output: string;
-    try {
-      output = await gh(["api", "graphql", "-f", `query=${ISSUE_COMMENTS_QUERY}`,
-        "-f", `owner=${owner}`, "-f", `repo=${name}`, "-F", `number=${n}`, "-f", `endCursor=${cursor}`]);
-    } catch (e) {
-      throw new Error(`GitHub-Kommentarabruf fehlgeschlagen (#${n}): ${e instanceof Error ? e.message : String(e)}`);
-    }
-    const response = JSON.parse(output);
-    const next: CommentPage | undefined = response.data?.repository?.issue?.comments;
-    // Keine Teilmenge: Fehlt eine Folgeseite, gilt das Issue wie eine fehlende Issue-Seite als unvollständig.
-    if (response.errors?.length || !isCommentPage(next)) throw new Error(`Unvollständige GitHub-Kommentar-Seite (#${n})`);
-    comments.push(...next.nodes);
-    page = next;
+    // Keine Teilmenge: Fehlt eine Folgeseite, gilt das Issue als unvollständig.
+    page = await readCommentPage(owner, name, n, cursor);
+    comments.push(...page.nodes);
   }
   return comments;
 }
@@ -1867,24 +1875,30 @@ function writeStack(cfg: Config, repo: string, n: number, link?: StackLink) {
   renameSync(`${file}.tmp`, file);
 }
 
-function issueDeps(issue: Pick<Issue, "body" | "blockedBy">, repo: string): { numbers: number[]; incomplete: boolean } {
+function stackDeps(issue: Pick<Issue, "blockedBy">, repo: string, explicit: number[]) {
   const native = issue.blockedBy;
   const local = (d: NonNullable<Issue["blockedBy"]>["nodes"][number]) => Number.isSafeInteger(d.number) &&
     (d.repository ? d.repository.nameWithOwner.toLowerCase() === repo.toLowerCase() :
       d.url?.toLowerCase() === `https://github.com/${repo.toLowerCase()}/issues/${d.number}`);
   const fallback = native?.nodes.filter(local).map((d) => d.number!) ?? [];
-  return { numbers: dependencies(issue.body ?? "", [...new Set(fallback)], repo).sort((a, b) => a - b),
+  return { numbers: (explicit.length ? explicit : [...new Set(fallback)]).sort((a, b) => a - b),
     incomplete: !!native && (native.totalCount !== native.nodes.length || native.nodes.some((d) => !local(d) && d.state !== "CLOSED")) };
 }
 
-function stackContext(cfg: Config, repo: string, issue: Issue) {
+function stackContext(cfg: Config, repo: string, issue: Issue, prTarget?: string) {
   const stack = readStack(cfg, repo, issue.number);
-  const deps = issueDeps(issue, repo);
-  const isStackCard = (prTarget?: string) => !!stack || deps.numbers.length > 0 || deps.incomplete || /^factory\/[1-9]\d*$/.test(prTarget ?? "");
-  return { stack, deps, isStackCard };
+  const body = issue.body ?? "";
+  const explicit = explicitDependencies(body, repo);
+  const established = !!stack || /^factory\/[1-9]\d*$/.test(prTarget ?? "");
+  // Nur ein eigener Vorgänger-Abschnitt oder ein bestehender Stapel aktiviert Stapellogik.
+  // Für bestehende Stapel bleibt der alte Abschnitts-Alias lesbar.
+  const deps = established || explicit !== undefined
+    ? stackDeps(issue, repo, explicit ?? explicitDependencies(body, repo, true) ?? [])
+    : undefined;
+  return { stack, deps };
 }
 
-function stackIo(repo: string, issues: Issue[], running: Set<number>) {
+function stackIo(cfg: Config, repo: string, issues: Issue[], running: Set<number>) {
   const [owner, name] = repo.split("/");
   const get = async (args: string[]) => {
     try { return await gh(args); }
@@ -1931,11 +1945,11 @@ function stackIo(repo: string, issues: Issue[], running: Set<number>) {
     }
     const pull = await predecessorPr(get, repo, n, closedBy);
     const stopped = issue.state === "CLOSED" || stageOf(issue) === "rejected";
-    const deps = issueDeps(issue, repo);
-    if (deps.incomplete && (pull?.state === "merged" ? pull.base !== await defaultBranch() : !stopped && pull?.state !== "closed")) {
+    const { deps } = stackContext(cfg, repo, issue, pull?.base);
+    if (deps?.incomplete && (pull?.state === "merged" ? pull.base !== await defaultBranch() : !stopped && pull?.state !== "closed")) {
       throw Error("Vorgänger-Abhängigkeiten nicht vollständig");
     }
-    return { deps: deps.numbers, pr: pull, stopped, running: running.has(n), sha: !stopped && pull?.state === "open" ? await ref(pull.head) : undefined };
+    return { deps: deps?.numbers ?? [], pr: pull, stopped, running: running.has(n), sha: !stopped && pull?.state === "open" ? await ref(pull.head) : undefined };
   };
   // Nur Beobachtungen der Planungsphase teilen; vor Start und nach Schreibvorgängen frisch lesen.
   const cards = new Map<number, Promise<Card>>();
@@ -1960,16 +1974,17 @@ function stackConfirmed(cfg: Config, issue: Issue, move?: Move, reason?: string)
   });
 }
 
-async function stackQuestion(cfg: Config, repo: string, issue: Issue, reason: string) {
-  const message = `### ❓ Rückfrage zum Stapel\n\n${redact(reason)}\n\n` +
+async function stackQuestion(cfg: Config, repo: string, issue: Issue, reason: string, reviewInstructions?: string) {
+  const instructions = reviewInstructions ?? (
     `**A (empfohlen):** Thomas prüft die Stände, führt den nötigen Nachzug bei Bedarf von Hand aus (ohne Force-Push) und bestätigt im Dialog auf dem Issue. ` +
     `Für die automatische Fortsetzung zählt nur ein neuer, unbearbeiteter Kommentar mit der eigenen Zeile \`${STACK_CONTINUE}\` ` +
     `von einem bereits berechtigten, vom Factory-Login getrennten Konto (z. B. Leitstand). Der gemeinsame Login zählt nie. ` +
     `Ist kein solches Konto vorhanden, bleibt die Factory wartend; Nachzug und weitere Prüfung bleiben bei Thomas. ` +
     `Ein nachweislich angekommener Push wird nicht wiederholt. Das Ziel ändert sich nur bei eindeutig zugeordnetem, offenem PR.\n\n` +
-    `**B:** Karte stehen lassen und den Stapel später klären.`;
+    `**B:** Karte stehen lassen und den Stapel später klären.`);
+  const message = `### ❓ Rückfrage zum Stapel\n\n${redact(reason)}\n\n${redact(instructions)}`;
   const previous = issue.comments[lastStackQuestion(issue)];
-  if (previous?.body === `${STACK_QUESTION_MARK}\n${message}` && !stackConfirmed(cfg, issue)) return;
+  if (previous?.body === `${STACK_QUESTION_MARK}\n${message}` && (reviewInstructions !== undefined || !stackConfirmed(cfg, issue))) return;
   await comment(repo, issue.number, "stack-question", message);
 }
 
@@ -2141,7 +2156,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const openNumbers = new Set(listed.map((i) => i.number));
   // Sub-Issues sind keine Kandidaten. Ihr Ausschluss ist aber kein Grund, einen Altjob zu stoppen.
   const issues = listed.filter((i) => !i.parent).sort((a, b) => a.number - b.number);
-  const io = stackIo(repo, listed, new Set(containers.filter((c) => c.repo === repo && c.running).map((c) => c.issue)));
+  const io = stackIo(cfg, repo, listed, new Set(containers.filter((c) => c.repo === repo && c.running).map((c) => c.issue)));
 
   // Ein fehlender Listeneintrag allein rechtfertigt keinen Stopp (z. B. bei Änderungen während der Paginierung).
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
@@ -2159,37 +2174,47 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   }
 
   // Review abgeschlossen: PR gemergt → Fertig
-  const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
-    "--json", "number,title,body,url,labels,comments,blockedBy", "--limit", "20"]));
+  const closed: Omit<Issue, "comments">[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
+    "--json", "number,title,body,url,labels", "--limit", "20"]));
+  const closedReviews: Issue[] = closed.map((issue) => ({ ...issue, state: "CLOSED", comments: [] }));
+  const [owner, name] = repo.split("/");
   const reviewBlocked = new Set<number>();
   const noMerge = new Set<number>();
   const idle = new Set<number>();
   const reviewKey = (n: number) => `${cfg.dataDir}:${repo}#${n}`;
   for (const [key, saved] of quietReviews) if (saved.until <= Date.now()) quietReviews.delete(key);
-  for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
+  for (const issue of [...closedReviews, ...issues.filter((i) => stageOf(i) === "review")]) {
     const revision = reviewRevision(issue);
     const key = reviewKey(issue.number);
     if (revision && quietReviews.get(key)?.revision === revision) { idle.add(issue.number); continue; }
     quietReviews.delete(key);
     let pull: Awaited<ReturnType<typeof findPr>>;
-    let integrated = true;
     try {
-      const { isStackCard } = stackContext(cfg, repo, issue);
       pull = await findPr(repo, issue.number, "merged");
+      const { deps } = stackContext(cfg, repo, issue, pull?.baseRefName);
       if (!pull) { noMerge.add(issue.number); continue; }
-      if (isStackCard(pull.baseRefName)) {
-        integrated = await mergeIncluded(pull.mergeCommit?.oid, await io.defaultBranch(), io.branchContains);
+      if (deps) {
+        const standard = await io.defaultBranch();
+        const merge = pull.mergeCommit?.oid;
+        if (!await mergeIncluded(merge, standard, io.branchContains)) {
+          reviewBlocked.add(issue.number);
+          if (issue.state === "CLOSED") {
+            // Die geschlossene Issue-Liste liefert keine vollständige Kommentarhistorie.
+            issue.comments = await allComments(owner, name, issue.number, await readCommentPage(owner, name, issue.number));
+          }
+          const commit = isSha(merge) ? `Merge-Commit \`${merge}\`` : `tatsächlichen Merge-Commit von PR #${pull.number}`;
+          await stackQuestion(cfg, repo, issue, `PR #${pull.number} ist nicht nachweislich in den Standardzweig gemergt (Ziel: ${pull.baseRefName ?? "unbekannt"}).`,
+            `**A (empfohlen):** Thomas prüft den ${commit}, integriert ihn von Hand in \`${standard}\` (ohne Force-Push und so, dass der Merge-Commit ` +
+            `in der Historie enthalten ist) und bestätigt die Integration danach im Issue-Dialog. Die Factory prüft die Historie im nächsten Poll erneut; ` +
+            `eine Bestätigung allein ersetzt den Nachweis nicht. \`${CHANGE_COMMAND}\` kann den gemergten PR nicht mehr ändern.\n\n` +
+            `**B:** Karte im Review stehen lassen und die Integration später klären.`);
+          continue;
+        }
       }
     } catch (e) {
       // Nur diesen Abschluss vertagen. Andere Karten des Repos bleiben in diesem Poll startfähig.
       reviewBlocked.add(issue.number);
       log(e instanceof StackStateError ? "stack:state-error" : "stack:read-retry", { repo, issue: issue.number, error: redact(String(e)) });
-      continue;
-    }
-    if (!integrated) {
-      reviewBlocked.add(issue.number);
-      await stackQuestion(cfg, repo, issue, `PR #${pull.number} ist nicht nachweislich in den Standardzweig gemergt (Ziel: ${pull.baseRefName ?? "unbekannt"}). ` +
-        `Die Factory prüft die Integration erneut. \`${CHANGE_COMMAND}\` kann diesen gemergten PR nicht mehr ändern; falls ein weiterer PR nötig ist, bitte separat öffnen.`);
       continue;
     }
     await setStage(repo, issue, "done");
@@ -2226,9 +2251,16 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     let basis: SelectedBasis | undefined;
     try {
       context = stackContext(cfg, repo, issue);
-      const { stack, deps, isStackCard } = context;
-      if (deps.incomplete) { await block("Abhängigkeiten offen oder nicht vollständig ermittelbar"); continue; }
-      if (isStackCard()) {
+      const { stack, deps } = context;
+      if (!deps) {
+        // Ohne Stapel zählt wie zuvor der Issue-Zustand der nativen Abhängigkeiten, nicht deren PR-Historie.
+        const native = issue.blockedBy;
+        if (native && (native.totalCount > native.nodes.length || native.nodes.some((d) => d.state !== "CLOSED"))) {
+          blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
+          continue;
+        }
+      } else {
+        if (deps.incomplete) { await block("Abhängigkeiten offen oder nicht vollständig ermittelbar"); continue; }
         if (stack) {
           // Ohne begonnenen Nachzug zählt die aktuelle Lage, nicht eine alte Rückfrage.
           const result = await reconcileStack(cfg, repo, issue, stack, deps.numbers, io);
@@ -2253,7 +2285,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       }
       continue;
     }
-    const { stack, deps, isStackCard } = context;
+    const { stack, deps } = context;
 
     // Was als Nächstes zu tun ist
     let phase: Phase | null = null;
@@ -2315,7 +2347,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     }
     if (!phase) {
       const revision = reviewRevision(issue);
-      if (current === "review" && isStackCard() && revision && noMerge.has(issue.number) && !stack?.pending) {
+      if (current === "review" && deps && revision && noMerge.has(issue.number) && !stack?.pending) {
         quietReviews.set(reviewKey(issue.number), { revision, until: Date.now() + REVIEW_IDLE_MS });
       }
       // Board von Kandidaten und Wartenden schreibt tick() samt Wartegrund, nur bei Änderung
@@ -2330,7 +2362,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current,
       openPredecessors: basis?.openPredecessors, start: async (runningNow) => {
       const stacked = basis?.predecessor ? basis : undefined;
-      if (basis) {
+      if (basis && deps) {
         const fresh = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), async (n) => ({
           ...await io.readCard(n), running: runningNow.some((c) => c.repo === repo && c.issue === n),
         }), io.branchContains);
@@ -2419,7 +2451,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }, !!cascade));
 
       try {
-        if (stacked?.predecessor && stacked.sha && !stack && nextPhase === "build") {
+        if (stacked?.predecessor && stacked.sha && deps && !stack && nextPhase === "build") {
           writeStack(cfg, repo, issue.number, { predecessor: stacked.predecessor, sha: stacked.sha, branch: stacked.branch, deps: deps.numbers });
         }
         if (nextPhase === "accept") {

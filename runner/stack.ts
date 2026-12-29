@@ -10,7 +10,7 @@ export type Basis = { branch: string; predecessor?: number; sha?: string; reason
 export const factoryBranch = (n: number) => `factory/${n}`;
 export const isSha = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9]{40}$/.test(x) && !/^0+$/.test(x);
 
-export function explicitDependencies(body: string, repo: string): number[] | undefined {
+export function explicitDependencies(body: string, repo: string, legacy = false): number[] | undefined {
   const lines = body.split(/\r?\n/);
   const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
   let level = 0, fence: string | undefined;
@@ -24,9 +24,11 @@ export function explicitDependencies(body: string, repo: string): number[] | und
     }
     if (fence) continue;
     const h = heading.exec(line);
-    const section = h && /^(Abhängigkeit(en)?|Vorgänger)$/i.test(h[2].replace(/[*_:]/g, "").trim());
-    if (level && h && (h[1].length <= level || section)) break;
-    if (section) { level = h![1].length; continue; }
+    const title = h?.[2].replace(/[*_:]/g, "").trim();
+    const predecessor = /^Vorgänger$/i.test(title ?? "");
+    const alias = /^Abhängigkeit(en)?$/i.test(title ?? "");
+    if (level && h && (h[1].length <= level || predecessor || alias)) break;
+    if (predecessor || (legacy && alias)) { level = h![1].length; continue; }
     if (!level || h) continue;
     for (const m of line.matchAll(/https?:\/\/[^\s<>()]+\/issues\/(\d+)|([\w.-]+\/[\w.-]+)?#(\d+)/g)) {
       if (m[1] && !m[0].toLowerCase().startsWith(`https://github.com/${repo.toLowerCase()}/issues/`)) continue;
@@ -37,11 +39,6 @@ export function explicitDependencies(body: string, repo: string): number[] | und
     if (bare) numbers.add(Number(bare[1]));
   }
   return level ? [...numbers].filter((n) => Number.isSafeInteger(n) && n > 0) : undefined;
-}
-
-export function dependencies(body: string, fallback: number[], repo: string): number[] {
-  const explicit = explicitDependencies(body, repo);
-  return explicit?.length ? explicit : fallback;
 }
 
 export const stoppedPredecessor = (n: number) => `Vorgänger #${n} ist geschlossen oder abgelehnt ohne Merge. ` +

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dependencies, selectBase, nextTarget, moveStack, type Card, type Move, type StackPr } from "./stack.ts";
+import { explicitDependencies, selectBase, nextTarget, moveStack, type Card, type Move, type StackPr } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
 import { predecessorPr } from "./stack-github.ts";
 
@@ -18,10 +18,13 @@ const card = (n: number, deps: number[] = [], parent = 0): Card => ({ deps, pr: 
 const choose = (deps: number[], cards: Record<number, Card>) => selectBase(99, deps, "main", async (n) => cards[n],
   async (commit, branch) => Object.values(cards).some(({ pr }) => pr?.base === branch && pr.mergeSha === commit));
 
-test("expliziter Abschnitt vor nativen Abhängigkeiten, nur lokale Karten", () => {
-  assert.deepEqual(dependencies("## Vorgänger\n- #4, #5\n- fremd/repo#7\n\n## Ziel\n#6", [1], "eigen/repo"), [4, 5]);
-  assert.deepEqual(dependencies("### **Abhängigkeit**\n8\n- eigen/repo#9", [], "eigen/repo"), [8, 9]);
-  assert.deepEqual(dependencies("Sonstiger Text mit #4", [1], "eigen/repo"), [1]);
+test("Vorgänger-Abschnitt liest nur lokale Karten; alter Alias nur für bestehende Stapel", () => {
+  assert.deepEqual(explicitDependencies("## Vorgänger\n- #4, #5\n- fremd/repo#7\n\n## Ziel\n#6", "eigen/repo"), [4, 5]);
+  const alias = "### **Abhängigkeit**\n8\n- eigen/repo#9";
+  assert.equal(explicitDependencies(alias, "eigen/repo"), undefined);
+  assert.deepEqual(explicitDependencies(alias, "eigen/repo", true), [8, 9]);
+  assert.deepEqual(explicitDependencies(`${alias}\n## Vorgänger\n- #1`, "eigen/repo"), [1]);
+  assert.equal(explicitDependencies("Sonstiger Text mit #4", "eigen/repo"), undefined);
 });
 
 test("ohne Vorgänger und nach Merge in main unveränderte Standardbasis", async () => {
