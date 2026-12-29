@@ -5979,7 +5979,7 @@ test("#166 Vergleich 012b2ab: Start, Warten und Abschluss ohne Stapel", async (t
     waiting: r.logs.find((l) => l.event === "plan:result")?.waiting,
   }, {
     starts: [7, 8, 10], done: [11],
-    waiting: [{ job: "a/b#9", reason: "dependency" }, { job: "a/b#12", reason: "dependency" }],
+    waiting: [{ job: "a/b#9", reason: "dependency" }, { job: "a/b#12", reason: "question" }],
   });
   assert.ok(!calls.some(({ cmd, stdin }) => /\/pulls\?|\/timeline\?|\/compare\//.test(cmd[2] ?? "") || stdin.includes("Rückfrage zum Stapel")));
   assert.ok(!calls.some(({ cmd }) => cmd[0] === "docker" && cmd.some((arg) => /^FACTORY_(BASE_|STACK_)/.test(arg))));
