@@ -120,7 +120,8 @@ Bekommt ein Auftrag in einem Durchlauf keinen Platz, nennt der Runner genau **ei
 | `global-limit`   | Wartet: globales Limit         | Alle globalen Plätze (`maxParallel`) waren bereits belegt oder wurden nach dem fehlgeschlagenen Startversuch anderweitig belegt. | Abwarten, bis ein Job endet. |
 | `repo-limit`     | Wartet: Projektlimit           | Das Repo hat bereits `maxParallelPerRepo` laufende Jobs. Hat Vorrang vor den anderen Gründen.               | Abwarten, bis ein Job dieses Repos endet. |
 | `next-round`     | Wartet: nächste Runde          | Andere Aufträge kamen bei der fairen Vergabe zuerst, oder trotz freiem Platz kam kein Start zustande und der Runner versucht es erst in der nächsten Runde erneut. | Abwarten; bei wiederholten Ausfällen `job:start-failed` bzw. `net:down` prüfen. |
-| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Offene GitHub-Abhängigkeit, Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Blocker schließen, auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
+| `dependency`     | Wartet: Abhängigkeit/Antwort   | Wirksamer Abhängigkeitsblocker (auch bei Rückfragen) oder Ablehnung (`factory:rejected`) ohne neue Antwort. Der bisherige Board-Schritt bleibt dafür bestehen. | Blocker klären bzw. die Spec überarbeiten und kommentieren. |
+| `question`       | Wartet: Antwort                | Unbeantwortete Rückfrage (`factory:question`) ohne wirksamen Abhängigkeitsblocker. | Auf dem Issue antworten. |
 
 Regeln:
 
@@ -135,8 +136,10 @@ Regeln:
   Start oder ein bestandenes Tor voraus.
 - Die GitHub-GraphQL-Abfrage benötigt die Felder `parent` und `blockedBy` (mit `gh` 2.106.0 geprüft).
   Eine fehlgeschlagene Repo-Abfrage startet dort keine Jobs. Nicht vollständig gelistete Abhängigkeiten blockieren vorsorglich.
-- `dependency`-Aufträge zählen nicht als wartende Warteschlange: Sie halten Improve nicht auf und
-  bekommen keine Wartemarke für die Alterung.
+- Aufträge mit `dependency` oder `question` stehen nicht in der Warteschlange für freie Plätze: Sie halten Improve
+  nicht auf und bekommen keine Wartemarke für die Alterung.
+- Offene Sub-Issues mit dem Factory-Label werden nicht eingeplant. Der Runner protokolliert sie bei der Abfrage
+  als `sub-issue:ignoriert` mit Repo, Issue-Nummer und Nummer des Eltern-Issues.
 - Ältere Boards bekommen die Schritte „Wartet: …“ beim Start des Runners automatisch ergänzt (einmalig, nur wenn
   Schritte fehlen). Die vorhandenen Schritte behalten dabei ihre IDs, gesetzte Werte auf den Items bleiben also stehen;
   nur ihre Farbe wird auf Grau und ihre Beschreibung auf leer gesetzt.
