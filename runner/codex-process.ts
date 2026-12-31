@@ -1,7 +1,7 @@
 // Ein Programm samt Kindprozessen starten, zeilenweise auslesen und sicher beenden (#170).
 // Bewusst über node:child_process: läuft gleich unter Bun und node, und `detached` gibt dem Aufruf eine eigene Prozessgruppe.
 
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 
 const MAX_LINE = 16_000_000;
 const STDERR_TAIL = 64_000;
@@ -18,21 +18,47 @@ export type ProcessEnd = {
   stopped: boolean;
 };
 
-type Proc = { pid: number; ppid: number; start: string };
+/** Abstand, in dem ein laufendes Programm seine Nachfahren erfasst. Kurze Aufrufe kommen so ganz ohne `ps` aus. */
+const TRACK_MS = 1_000;
 
-/** Prozessliste; leer, wenn `ps` fehlt. Die Startzeit schützt vor inzwischen neu vergebenen Nummern. */
-function processes(): Proc[] {
-  const out = spawnSync("ps", ["-A", "-o", "pid=,ppid=,lstart="], { encoding: "utf8", timeout: 3_000, maxBuffer: 16_000_000 }).stdout ?? "";
-  return [...out.matchAll(/^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/gm)].map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), start: m[3] }));
+/** Ein Prozess, eindeutig über Nummer und Startzeit: Nummern werden wieder vergeben, die Nummer allein genügt nicht. */
+export type ProcessId = { pid: number; start: string };
+type Listed = ProcessId & { ppid: number; pgid: number; args: string };
+
+/** Aufruf der Prozessliste. Feste Sprache und Zeitzone, damit Startzeiten über Runner-Neustarts vergleichbar bleiben. */
+const psCall = (args: boolean) => ["-A", ...(args ? ["-ww"] : []), ...["pid=", "ppid=", "pgid=", "stat=", "lstart=", ...(args ? ["args="] : [])].flatMap((c) => ["-o", c])];
+const psOptions = () => ({ encoding: "utf8" as const, timeout: 5_000, maxBuffer: 64_000_000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } });
+/** Laufende Prozesse; leer, wenn `ps` fehlt oder die Ausgabe unvollständig ist (der eigene Prozess steht immer darin). */
+function parseList(out: string | null): Listed[] {
+  const all = [...(out ?? "").matchAll(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})[^\S\n]?(.*)$/gm)]
+    .filter((m) => !m[4].startsWith("Z")) // beendet, nur noch nicht abgeholt
+    .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), start: m[5], args: m[6] }));
+  return all.some((p) => p.pid === process.pid) ? all : [];
+}
+const listAll = (args = false): Listed[] => parseList(spawnSync("ps", psCall(args), psOptions()).stdout);
+
+/** Linux rechnet die Startzeit bei jedem Aufruf neu aus, sie schwankt dabei um eine Sekunde. */
+const sameProcess = (a: ProcessId, b: ProcessId) => a.pid === b.pid && Math.abs(Date.parse(`${a.start} UTC`) - Date.parse(`${b.start} UTC`)) <= 2_000;
+
+/** Prozesse aus `now`, auf die `own` zutrifft, samt Nachfahren und Prozessgruppen, deren Anführer dazugehört. Nie der Runner selbst. */
+function family(now: Listed[], own: (p: Listed) => boolean): Listed[] {
+  const found = new Set<number>();
+  for (let size = -1; size !== found.size;) {
+    size = found.size;
+    for (const p of now) if (p.pid !== process.pid && p.pid > 1 && (own(p) || found.has(p.ppid) || found.has(p.pgid))) found.add(p.pid);
+  }
+  return now.filter((p) => found.has(p.pid));
 }
 
 /**
  * Startet `command`, übergibt `input` per stdin (Text oder offener Dateigriff) und liefert jede stdout-Zeile an `onLine` (null: Zeile zu lang). Bricht `signal` ab,
  * bekommt die Prozessgruppe SIGTERM (Codex räumt damit selbst auf) und nach `graceMs` alles Übrige SIGKILL. Codex startet
- * Befehle in eigenen Sitzungen, die Gruppe allein genügt deshalb nicht: Zusätzlich zählen alle Nachfahren laut Prozessliste.
+ * Befehle in eigenen Sitzungen, die Gruppe allein genügt deshalb nicht: Zusätzlich zählen alle Nachfahren laut Prozessliste. Sie wird schon
+ * während des Laufs alle `trackMs` gelesen: Endet ein Elternprozess, ist sein Kind danach nur noch an Nummer und Startzeit zu erkennen.
+ * Auch nach regulärem Ende werden übrige Nachfahren beendet. Unentdeckt bleibt nur, wessen Elternprozess zwischen zwei Lesungen kam und ging.
  * Wirft nie. `command.env` ist die vollständige Umgebung, vom Runner wird nichts geerbt.
  */
-export function runProcess(command: ProcessCommand, o: { input: string | number; signal: AbortSignal; graceMs: number; onLine: (line: string | null) => void }): Promise<ProcessEnd> {
+export function runProcess(command: ProcessCommand, o: { input: string | number; signal: AbortSignal; graceMs: number; trackMs?: number; onLine: (line: string | null) => void }): Promise<ProcessEnd> {
   return new Promise((resolve) => {
     const end: ProcessEnd = { code: null, spawnError: null, stderrTail: "", stopped: true };
     const failed = (e: unknown) => ({ ...end, spawnError: (e as NodeJS.ErrnoException)?.code ?? "unbekannt" });
@@ -42,34 +68,41 @@ export function runProcess(command: ProcessCommand, o: { input: string | number;
     } catch (e) { resolve(failed(e)); return; }
 
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let known: Proc[] = [];
-    let settled = false, exited = false;
+    let known: Listed[] = [];
+    let settled = false, exited = false, groupKilled = false;
 
-    const send = (pid: number, sig: NodeJS.Signals) => {
-      try { process.kill(pid, sig); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") end.stopped = false; }
-    };
     // Fehler der Gruppe zählen nicht: Der Startprozess steht auch einzeln in der Prozessliste, und macOS meldet EPERM für Zombies
     const sendGroup = (sig: NodeJS.Signals) => { try { process.kill(-child.pid!, sig); } catch {} };
-    /** Bekannte Prozesse, die noch laufen, samt inzwischen hinzugekommenen Nachfahren */
-    const track = () => {
-      const now = processes();
-      const found = new Map<number, Proc>();
-      for (const p of now) if ((p.pid === child.pid && !exited) || known.some((k) => k.pid === p.pid && k.start === p.start)) found.set(p.pid, p);
-      for (let size = -1; size !== found.size;) {
-        size = found.size;
-        for (const p of now) if (found.has(p.ppid)) found.set(p.pid, p);
-      }
-      known = [...found.values()];
+    /** Bekannte Prozesse, die noch laufen, samt inzwischen hinzugekommenen Nachfahren. Ohne lesbare Liste bleibt der letzte Stand. */
+    const track = (now: Listed[]): Listed[] => {
+      if (!now.length) return [];
+      // Direkt nach dem Ende gehört die Gruppe noch sicher zum Lauf, danach zählen nur noch die Bekannten
+      return known = family(now, (p) => (exited ? p.pgid === child.pid && !groupKilled : p.pid === child.pid) || known.some((k) => sameProcess(k, p)));
     };
+    let reading = false, reads = 0;
+    const tracker = setInterval(() => {
+      if (reading || exited || settled) return;
+      reading = true;
+      const read = ++reads;
+      // Nebenher statt mit spawnSync, damit der Runner nicht wartet. Hat inzwischen ein Abbruch selbst gelesen, ist diese Liste veraltet.
+      execFile("ps", psCall(false), psOptions(), (e, out) => { reading = false; if (!e && read === reads && !exited && !settled) track(parseList(out)); });
+    }, o.trackMs ?? TRACK_MS);
     const killAll = () => {
-      track();
-      sendGroup("SIGKILL");
-      for (const p of known) send(p.pid, "SIGKILL");
+      // Erst lesen, dann beenden: Mit den Eltern ginge die Zuordnung ihrer Kinder verloren. Mehrfach, falls ein Prozess währenddessen noch einen weiteren startet
+      for (let i = 0; i < 3; i++) {
+        reads++;
+        const rest = track(listAll());
+        if (!groupKilled) sendGroup("SIGKILL");
+        groupKilled = true;
+        if (!rest.length) return;
+        for (const p of rest) try { process.kill(p.pid, "SIGKILL"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") end.stopped = false; }
+      }
     };
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearInterval(tracker);
       o.signal.removeEventListener("abort", stop);
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -78,7 +111,8 @@ export function runProcess(command: ProcessCommand, o: { input: string | number;
     };
     function stop() {
       if (child.pid === undefined || exited || settled) return;
-      track();
+      reads++;
+      track(listAll());
       sendGroup("SIGTERM");
       clearTimeout(timer);
       timer = setTimeout(() => {
@@ -105,8 +139,8 @@ export function runProcess(command: ProcessCommand, o: { input: string | number;
       end.code = code;
       if (settled) return;
       clearTimeout(timer);
-      // Übrig gebliebene Kinder beenden: nach einem Abbruch alle bekannten, sonst den Rest der Prozessgruppe
-      if (o.signal.aborted) killAll(); else sendGroup("SIGKILL");
+      // Übrig gebliebene Nachfahren beenden. Wurde während eines kurzen Laufs keiner erfasst, genügt die Prozessgruppe
+      if (known.length) killAll(); else sendGroup("SIGKILL");
       timer = setTimeout(finish, DRAIN_MS);
     });
     child.on("close", finish);
@@ -118,22 +152,6 @@ export function runProcess(command: ProcessCommand, o: { input: string | number;
 }
 
 // ---------- Prozesse eines früheren Runners ----------
-
-/** Ein Prozess, eindeutig über Nummer und Startzeit: Nummern werden wieder vergeben, die Nummer allein genügt nicht. */
-export type ProcessId = { pid: number; start: string };
-type Listed = Proc & { pgid: number; args: string };
-
-/** Alle Prozesse samt Argumenten. Feste Sprache und Zeitzone, damit Startzeiten über Runner-Neustarts vergleichbar bleiben. */
-function listAll(): Listed[] {
-  const out = spawnSync("ps", ["-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,lstart=,args="], {
-    encoding: "utf8", timeout: 5_000, maxBuffer: 64_000_000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-  }).stdout ?? "";
-  return [...out.matchAll(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s?(.*)$/gm)]
-    .filter((m) => !m[4].startsWith("Z")) // beendet, nur noch nicht abgeholt
-    .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), start: m[5], args: m[6] }));
-}
-/** Linux rechnet die Startzeit bei jedem Aufruf neu aus, sie schwankt dabei um eine Sekunde. */
-const sameProcess = (a: ProcessId, b: ProcessId) => a.pid === b.pid && Math.abs(Date.parse(`${a.start} UTC`) - Date.parse(`${b.start} UTC`)) <= 2_000;
 
 let self: ProcessId | null = null;
 /** Kennung dieses Runners; null, wenn `ps` sie nicht liefert. */
@@ -153,17 +171,9 @@ export async function stopProcessesWith(needles: string[], graceMs: number): Pro
   if (!needles.length) return true;
   let known: Listed[] = [];
   const track = (): boolean => {
-    const now = listAll();
-    if (!now.some((p) => p.pid === process.pid)) return false;
-    const found = new Map<number, Listed>();
-    const add = (p: Listed) => { if (p.pid !== process.pid && p.pid > 1) found.set(p.pid, p); };
-    for (const p of now) if (needles.some((n) => ` ${p.args} `.includes(` ${n} `)) || known.some((k) => sameProcess(k, p))) add(p);
-    for (let size = -1; size !== found.size;) {
-      size = found.size;
-      for (const p of now) if (found.has(p.ppid) || found.has(p.pgid)) add(p); // die Gruppe zählt nur, wenn ihr Anführer dazugehört
-    }
-    known = [...found.values()];
-    return true;
+    const now = listAll(true);
+    known = family(now, (p) => needles.some((n) => ` ${p.args} `.includes(` ${n} `)) || known.some((k) => sameProcess(k, p)));
+    return now.length > 0;
   };
   const signal = (sig: NodeJS.Signals) => { for (const p of known) try { process.kill(p.pid, sig); } catch {} };
   for (const [sig, waitMs] of [["SIGTERM", graceMs], ["SIGKILL", 2_000]] as const) {
