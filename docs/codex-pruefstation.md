@@ -112,7 +112,7 @@ War eine Prüfung mit `factory-codex-retry` verlangt, meldet die Factory einmal,
 
 - **Wiedereinschalten** behält Rundenzähler und Urteile. Nichts Verworfenes startet nach, Karten in `review` prüft nur `factory-codex-retry`.
 - **Auch ungültige Angaben schalten ab**, zum Beispiel ein nicht eingehängter Berichtsordner (`config:warning`). Dann gilt dieselbe Tabelle: Vormerkungen und Rückfragen sind verworfen
-  und kommen nicht zurück.
+  und kommen nicht zurück. Bei eingeschalteter, aber nicht verfügbarer Station bleibt die PASS-Pflicht für offene Vorgänger bestehen. Die Folgekarte wartet mit Angabe des Grundes.
 - **Runner hart beendet, Neustart mit ausgeschalteter Station:** Der Runner sucht verwaiste Codex-Prozesse und Checkouts trotzdem und räumt sie auf. Die Angaben dazu merkt er sich beim Start jeder Prüfung in
   `state/codex-station.json` im Datenordner (Pfade und Kontoname, keine Zugänge). Das geht deshalb auch, wenn die Felder aus der Config entfernt sind. Gelingt es nicht, stehen `codex:orphan` oder
   `codex:cleanup-error` im Log, und jeder Durchlauf versucht es erneut.

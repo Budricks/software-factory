@@ -2060,8 +2060,15 @@ function stackContext(cfg: Config, repo: string, issue: Issue, prTarget?: string
 }
 
 /** Regeln der Basiswahl: Mit eingeschalteter Prüfstation vier Karten und ein PASS je offenem Vorgänger, sonst drei ohne PASS (#175). */
-const stackRules = (cfg: Config, repo: string, station: boolean): StackRules =>
-  station ? { maxCards: 4, hasPass: (n, pr, sha) => hasCodexPass(cfg.dataDir, repo, n, pr, sha) } : { maxCards: 3 };
+function stackRules(cfg: Config, repo: string): StackRules {
+  if (cfg.codexStation?.enabled !== true) return { maxCards: 3 };
+  // Sollzustand und Verfügbarkeit trennen. Auch unmittelbar vor dem Start erneut prüfen.
+  return {
+    maxCards: 4,
+    passBlocker: () => stationConfig(cfg.codexStation).warning,
+    hasPass: (n, pr, sha) => hasCodexPass(cfg.dataDir, repo, n, pr, sha),
+  };
+}
 
 function stackIo(cfg: Config, repo: string, issues: Issue[], running: Set<number>) {
   const [owner, name] = repo.split("/");
@@ -2175,7 +2182,7 @@ type ReconcileResult = { reason?: string; moved?: boolean; waiting?: boolean };
 async function registerCurrentStack(cfg: Config, repo: string, issue: Issue, numbers: number[], io: ReturnType<typeof stackIo>, pending?: Move): Promise<ReconcileResult> {
   const standard = await io.defaultBranch();
   // Nur die Tiefe: Hier startet kein Lauf. Das PASS der Vorgänger verlangt erst der nächste Lauf der Karte.
-  const { maxCards } = stackRules(cfg, repo, !!codexStation(cfg));
+  const { maxCards } = stackRules(cfg, repo);
   const basis = await selectBase(issue.number, numbers, standard, io.load, io.branchContains, { maxCards });
   if (basis.reason) return { reason: basis.reason, waiting: !basis.question };
   const head = await io.ref(factoryBranch(issue.number));
@@ -2336,7 +2343,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const io = stackIo(cfg, repo, listed, new Set(containers.filter((c) => c.repo === repo && c.running).map((c) => c.issue)));
 
   const codex = codexStation(cfg);
-  const rules = stackRules(cfg, repo, !!codex);
+  const rules = stackRules(cfg, repo);
   if (codex) for (const r of runningReviews(cfg.dataDir)) {
     if (r.repo !== repo || openNumbers.has(r.issue)) continue;
     const reason = await confirmedStopReason(cfg, repo, r.issue);
@@ -2653,7 +2660,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           // Eine laufende Codex-Prüfung ist kein Job. Mit eingeschalteter Station hält sie die Karte über das fehlende PASS auf.
           ...await io.readCard(n), running: runningNow.some((c) => !c.codex && c.repo === repo && c.issue === n),
         }), io.branchContains, rules);
-        if (codex && fresh.reason) log("stack:start-wait", { repo, issue: issue.number, reason: fresh.reason });
+        if (rules.hasPass && fresh.reason) log("stack:start-wait", { repo, issue: issue.number, reason: fresh.reason });
         if (fresh.branch !== basis.branch || fresh.predecessor !== basis.predecessor || fresh.sha !== basis.sha || fresh.reason) return false;
         if (stacked && nextPhase !== "check") {
           const head = await io.ref(factoryBranch(issue.number));

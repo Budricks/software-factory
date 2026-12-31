@@ -3,7 +3,7 @@
 // GitHub, Metrik und Codex selbst kommen über `StationIo` herein; Label setzt die Station nie.
 // Ablauf je Durchlauf: settleReviews → (Repo-Pflege) prepareCard → startDueReview, sobald der Planer einen Platz vergibt.
 
-import { chownSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { accessSync, constants, chownSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { acceptedText, askDecision, askText, bothText, isAskCommand, voidText, type AskReply, type CodexAsk } from "./codex-ask.ts";
 import { defuse, fixPrompt, isPlanned, quoteFindings, readFindings, type CodexFix } from "./codex-fix.ts";
@@ -35,6 +35,15 @@ export type CodexStationSettings = {
 };
 export type StationConfig = { reportDir: string; account: string; codexBin: string; workRoot: string };
 
+function readableFolder(dir: string): boolean {
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || !(st.mode & 0o444) || !(st.mode & 0o111)) return false;
+    accessSync(dir, constants.R_OK | constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
 /** Geprüfte Angaben. Wirft nie: Ein Fehler lässt nur die Station aus, nicht die Factory. */
 export function stationConfig(raw: unknown): { station: StationConfig | null; warning: string | null } {
   if (raw === undefined || raw === null) return { station: null, warning: null };
@@ -49,9 +58,7 @@ export function stationConfig(raw: unknown): { station: StationConfig | null; wa
   if (!isAccountName(account)) return off("`codexStation.account` fehlt, ist ungültig oder root.");
   if (!path(codexBin)) return off("`codexStation.codexBin` fehlt oder ist kein absoluter Pfad.");
   if (!path(workRoot)) return off("`codexStation.workRoot` fehlt oder ist kein absoluter Pfad.");
-  let found = false;
-  try { found = lstatSync(reportDir).isDirectory(); } catch {}
-  if (!found) return off("Der Berichtsordner aus `codexStation.reportDir` ist kein vorhandener Ordner.");
+  if (!readableFolder(reportDir)) return off("Der Berichtsordner fehlt oder ist nicht lesbar.");
   return { station: { reportDir, account, codexBin, workRoot }, warning: null };
 }
 
