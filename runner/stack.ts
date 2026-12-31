@@ -72,7 +72,15 @@ export async function nextTarget(pr: StackPr, standard: string, deps: number[], 
   return resolve(pr, deps);
 }
 
-export type SelectedBasis = Basis & { openPredecessors?: number[] };
+/** `awaitsPass`: Die Basis ist vollständig bestimmt, nur ein Codex-PASS fehlt. `reason` ist dann auch gesetzt: Es darf kein Lauf starten. */
+export type SelectedBasis = Basis & { openPredecessors?: number[]; awaitsPass?: true };
+/** Regeln je Stellung der Codex-Prüfstation (docs/stapelzweige.md). Ohne Angabe: Station aus. */
+export type StackRules = {
+  /** Höchstens so viele Karten im Stapel, einschließlich der neuen Folgekarte */
+  maxCards?: 3 | 4;
+  /** Hat genau dieser Kopf des Vorgänger-PRs ein PASS? Ohne Angabe ist keines nötig. */
+  hasPass?: (n: number, pr: number, sha: string) => boolean;
+};
 
 type BranchContains = (commit: string, branch: string, head?: string) => Promise<boolean>;
 
@@ -80,8 +88,9 @@ type BranchContains = (commit: string, branch: string, head?: string) => Promise
 export const mergeIncluded = async (mergeSha: string | undefined, branch: string, contains: BranchContains, head?: string): Promise<boolean> =>
   isSha(mergeSha) && await contains(mergeSha, branch, head);
 
-export async function selectBase(child: number, deps: number[], standard: string, load: (n: number) => Promise<Card>, contains: BranchContains): Promise<SelectedBasis> {
-  type Link = { n: number; branch: string; sha: string };
+export async function selectBase(child: number, deps: number[], standard: string, load: (n: number) => Promise<Card>, contains: BranchContains,
+  { maxCards = 3, hasPass }: StackRules = {}): Promise<SelectedBasis> {
+  type Link = { n: number; branch: string; sha: string; pr: number };
   const memo = new Map<number, Link[]>();
   const active = new Set([child]);
   const cards = new Map<number, Promise<Card>>();
@@ -141,8 +150,10 @@ export async function selectBase(child: number, deps: number[], standard: string
       if (c.pr.sha !== c.sha || c.pr.base !== (parents.at(-1)?.branch ?? standard)) {
         throw Error(`Vorgänger #${n}: PR und Stapelbasis stimmen noch nicht überein`);
       }
-      result = [...parents, { n, branch, sha: c.sha }];
-      if (result.length >= 3) throw Error("Stapel tiefer als drei Ebenen");
+      result = [...parents, { n, branch, sha: c.sha, pr: c.pr.number }];
+      if (result.length >= maxCards) {
+        throw Error(maxCards === 3 ? "Stapel tiefer als drei Ebenen" : "Stapel tiefer als vier Karten (einschließlich dieser): wartet, bis ein Vorgänger gemergt ist");
+      }
     }
     active.delete(n);
     memo.set(n, result);
@@ -151,7 +162,13 @@ export async function selectBase(child: number, deps: number[], standard: string
   try {
     const links = await chain(deps);
     const leaf = links.at(-1);
-    return leaf ? { branch: leaf.branch, predecessor: leaf.n, sha: leaf.sha, openPredecessors: links.map((link) => link.n) } : { branch: standard };
+    if (!leaf) return { branch: standard };
+    const basis = { branch: leaf.branch, predecessor: leaf.n, sha: leaf.sha, openPredecessors: links.map((link) => link.n) };
+    // Die ganze Kette zählt, je Karte genau der Kopf, aus dem die Basis bestimmt wurde
+    const missing = hasPass ? links.filter((link) => !hasPass(link.n, link.pr, link.sha)) : [];
+    if (!missing.length) return basis;
+    return { ...basis, awaitsPass: true, question: false,
+      reason: `Codex-PASS fehlt für den aktuellen Kopf von ${missing.map((link) => `Vorgänger #${link.n} (${link.sha.slice(0, 7)})`).join(", ")}` };
   } catch (e) {
     if (e instanceof StackReadError) throw e;
     return { branch: standard, reason: (e as Error).message, question };

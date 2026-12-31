@@ -2663,7 +2663,7 @@ for (const scenario of ["kein Vorgänger", "gemergter Vorgänger", "gleicher Sta
   });
 }
 
-for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt", "Zielwechsel abgelehnt", "PR nach Push geschlossen", "paused bleibt", "failed bleibt", "question bleibt", "rejected bleibt", "Delete branch", "Abhängigkeit geändert", "PR fehlt", "Opus2 Ziel bewegt", "Opus2 Push nicht angekommen", "Opus2 PR-Kopf verzögert", "Opus2 neue Lage", "Opus2 neuer Konflikt", "Opus2 andere Abhängigkeit", "Abnahme Zwischenziel vorgerückt", "Abnahme Zwischenziel vorgerückt und PR schon umgestellt", "Codex manuelle Vorwärtsintegration", "Codex gemeinsamer Login alex", "Codex gemeinsamer Login AlEx", "Codex fremder Login", "Codex bearbeiteter Kommentar", "Nachprüfung erledigte Rückfrage", ...[0, 2, 3, 5].map((n) => `Nachprüfung PR-Kopf ${n} alte Lesungen`),
+for (const scenario of ["A dann B nach main", "Prüfstation an", "B ins Zwischenziel A", "Konflikt", "Zielwechsel abgelehnt", "PR nach Push geschlossen", "paused bleibt", "failed bleibt", "question bleibt", "rejected bleibt", "Delete branch", "Abhängigkeit geändert", "PR fehlt", "Opus2 Ziel bewegt", "Opus2 Push nicht angekommen", "Opus2 PR-Kopf verzögert", "Opus2 neue Lage", "Opus2 neuer Konflikt", "Opus2 andere Abhängigkeit", "Abnahme Zwischenziel vorgerückt", "Abnahme Zwischenziel vorgerückt und PR schon umgestellt", "Codex manuelle Vorwärtsintegration", "Codex gemeinsamer Login alex", "Codex gemeinsamer Login AlEx", "Codex fremder Login", "Codex bearbeiteter Kommentar", "Nachprüfung erledigte Rückfrage", ...[0, 2, 3, 5].map((n) => `Nachprüfung PR-Kopf ${n} alte Lesungen`),
   ...["PR getauscht", "Ziel vorgerückt", "Zielwechsel abgelehnt"].map((change) => `Nachprüfung PR-Kopf anschließend ${change}`)]) {
   test(`Stapel-Poll Nachzug: ${scenario}`, async (t) => {
     const dir = tmp();
@@ -2713,9 +2713,13 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
       issues[1].status = "approved";
       rmSync(join(dataDir, "state", "a__b__2.stack.json"));
     }
+    // Prüfstation an: B hat sein PASS für den Kopf vor dem Nachzug, C möchte weiterlaufen
+    const checked = scenario === "Prüfstation an";
+    if (checked) { fakeCodex(t); mkdirSync(join(dir, "berichte")); seedVerdict(dataDir, 2, b); issues[2].status = "approved"; }
+    const codexStation = checked ? { enabled: true, reportDir: join(dir, "berichte"), account: "pruefer", codexBin: "/opt/codex", workRoot: join(dir, "arbeit") } : undefined;
     let pushes = 0, edits = 0, pushAttempts = 0, delayed = 0;
     let prOverride: number | undefined;
-    const poll = () => tickRepos({ "a/b": issues }, [], { dataDir, allowedUsers: ["reviewer", "alex"] }, (cmd, cwd) => {
+    const poll = () => tickRepos({ "a/b": issues }, [], { dataDir, allowedUsers: ["reviewer", "alex"], codexStation }, (cmd, cwd) => {
       if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return stackReply([]);
       if (cmd[0] === "git") {
         // Ausschließlich das lokale Bare-Remote verwenden; keine Credentials und kein Netzwerk.
@@ -2756,8 +2760,18 @@ for (const scenario of ["A dann B nach main", "B ins Zwischenziel A", "Konflikt"
         return { out: "" };
       }
     });
-    await poll();
+    const firstPoll = await poll();
     const question = () => calls.find(({ stdin }) => stdin.includes("Rückfrage zum Stapel"))?.stdin ?? "keine Rückfrage";
+    if (checked) {
+      assert.deepEqual([hasCodexPass(dataDir, "a/b", 2, 102, b), hasCodexPass(dataDir, "a/b", 2, 102, ref("factory/2"))], [true, false]);
+      issues[1].status = "review"; // Der neue Kopf ist gebaut und abgenommen, aber noch ohne PASS
+      const next = await poll();
+      for (const { logs, attempted } of [firstPoll, next]) {
+        assert.ok(!attempted.includes("a/b#3"));
+        assert.match(logs.find((l) => l.event === "plan:result").waiting.find((w: { job: string }) => w.job === "a/b#3")?.detail ?? "", /Codex-PASS fehlt.*#2/);
+      }
+      assert.equal(question(), "keine Rückfrage");
+    }
     if (reopened) {
       assert.match(question(), /Vorgänger #1 ist geschlossen/);
       issues[1].comments = [c("alex", question())];
@@ -6022,7 +6036,7 @@ for (const [status, broken] of [["approved", "{ungueltig"], ["review", "{}"]]) t
 // ---------- Codex-Prüfstation nach bestandener Abnahme (#172) ----------
 
 import { fakeCodex } from "./fixtures/codex-fake.ts";
-import { codexStateFile, hasCodexPass, readCodexState } from "./codex-station.ts";
+import { codexStateFile, hasCodexPass, readCodexState, writeCodexState, type CodexState } from "./codex-station.ts";
 import type { TestContext } from "node:test";
 
 const CODEX = "<!-- software-factory:codex -->";
@@ -7142,4 +7156,208 @@ test("Rückfrage: Nachbessern gestartet, Label blieb stehen, Container verloren:
   await s.poll();
   assert.deepEqual([s.w.starts.length, jobLabels(s)["sf.phase"], jobLabels(s)["sf.mode"]], [3, "build", "change-request"]);
   assertFindings(fixPrompt(s));
+});
+
+// ---------- Stapeltiefe und PASS-Pflicht (#175) ----------
+
+/** Gespeichertes Urteil von Karte n (PR 100+n) für diesen Kopf */
+function seedVerdict(dataDir: string, n: number, head: string, outcome: "PASS" | "FAIL" | "unklar" = "PASS", extra: Partial<CodexState> = {}) {
+  writeCodexState(codexStateFile(dataDir, "a/b", n), { version: 1, rounds: { [100 + n]: 1 }, handled: [], notices: [],
+    verdict: { pr: 100 + n, head, round: 1, outcome, report: `codex-pr${100 + n}-r1.txt`, runId: `lauf-${n}`, at: at(1) }, ...extra });
+}
+/**
+ * Kette aus `size` Karten 1 ← 2 ← 3 …; alle außer der letzten liegen im Review und haben ein PASS. Die letzte Karte ist neu (kein Zweig, kein PR)
+ * oder mit `begun` schon begonnen, dann mit PR und Stapeldatei.
+ */
+function stackWorld(t: TestContext, size: number, o: { station?: null; begun?: boolean; last?: Partial<FakeIssue> } = {}) {
+  const issues: FakeIssue[] = Array.from({ length: size }, (_, i) => ({ number: i + 1, status: i + 1 < size ? "review" : "approved",
+    body: i ? depsBody(i) : undefined, comments: acceptReady() }));
+  Object.assign(issues[size - 1], o.last);
+  const s = codexWorld(t, { issues, station: o.station, config: { maxParallel: 4 } });
+  const gone = new Set(o.begun ? [] : [size]);
+  for (let n = 2; n <= size; n++) s.pr(n).base = `factory/${n - 1}`;
+  for (let n = 1; n < size; n++) seedVerdict(s.conf.dataDir, n, s.pr(n).sha);
+  const stackFile = (n: number) => join(s.conf.dataDir, "state", `a__b__${n}.stack.json`);
+  if (o.begun) writeFileSync(stackFile(size), JSON.stringify({ predecessor: size - 1, branch: `factory/${size - 1}`, sha: s.pr(size - 1).sha, deps: [size - 1] }));
+  const base = s.w.more;
+  /** Läuft vor jedem Lesen eines Vorgängers; `reads` zählt je Durchlauf (1: Planung, 2: unmittelbar vor dem Start) */
+  const hooks = { onRead: (_n: number, _reads: number) => {} };
+  let reads = new Map<number, number>();
+  s.w.more = (cmd) => {
+    const path = cmd[1] === "api" ? cmd[2] ?? "" : "";
+    if (path.includes("/timeline?")) return stackReply([]);
+    if (path.includes("/compare/")) return stackReply({ status: "diverged" });
+    if (path.includes("/pulls?")) {
+      const n = queriedStackNumber(cmd);
+      reads.set(n, (reads.get(n) ?? 0) + 1);
+      hooks.onRead(n, reads.get(n)!);
+      if (gone.has(n)) return stackReply([]);
+      const p = s.pr(n), merged = p.state === "merged";
+      return stackReply([{ ...stackPull(n, p.base, p.sha, p.state), body: `Closes #${n}\nStapel-Vorgänger: #${n - 1}`, ...(merged ? { merge_commit_sha: p.sha } : {}) }]);
+    }
+    const ref = /\/git\/ref\/heads\/factory\/(\d+)$/.exec(path);
+    if (ref && gone.has(Number(ref[1]))) return { out: "HTTP 404", code: 1 };
+    return base(cmd);
+  };
+  const poll = async (conf = s.conf) => { reads = new Map(); s.w.logs.length = 0; await s.poll(conf); };
+  return { ...s, poll, hooks, stackFile,
+    /** Der erste Bau hat Zweig und PR angelegt */
+    published: (n: number) => gone.delete(n),
+    waits: (n: number) => s.w.logs.findLast((l) => l.event === "plan:result")?.waiting.find((w: { job: string }) => w.job === `a/b#${n}`)?.detail as string | undefined,
+    writes: () => s.w.calls.filter(({ cmd }) => cmd[0] === "gh" && (["comment", "edit"].includes(cmd[2]) || cmd.includes("PATCH")) || cmd[0] === "git").map(({ cmd }) => cmd.join(" ")),
+  };
+}
+
+test("Stapeltiefe, Station an: die vierte Karte startet auf der dritten, die fünfte wartet mit Grund und ohne Kommentar", async (t) => {
+  const s = stackWorld(t, 4);
+  await s.poll();
+  assert.deepEqual(s.w.starts, ["a/b#4"], JSON.stringify(s.w.logs));
+  assert.ok(s.containers.get("sf-a-b-4")!.env!.includes("FACTORY_BASE_BRANCH=factory/3"));
+  assert.equal(JSON.parse(readFileSync(s.stackFile(4), "utf8")).predecessor, 3);
+  const five = stackWorld(t, 5);
+  await five.poll(); await five.poll();
+  assert.deepEqual([five.w.starts, five.writes()], [[], []]);
+  assert.match(five.waits(5) ?? "", /tiefer als vier Karten/);
+});
+
+const running = (n: number, head: string) => ({ verdict: undefined, running: { runId: "r", trigger: "befehl" as const, pr: 100 + n, head, round: 2, startedAt: at(1), owner: null } });
+for (const [name, spoil] of [
+  ["nie geprüft", (s) => rmSync(codexStateFile(s.conf.dataDir, "a/b", 1))],
+  ["PASS nur als Kommentar", (s) => { rmSync(codexStateFile(s.conf.dataDir, "a/b", 1)); s.say("alex", `${CODEX}\n### ✅ Codex-Prüfung: PASS\n\nKopf \`${s.pr(1).sha}\`\nURTEIL: PASS`, 1); }],
+  ["neuer Kopf nach PASS", (s) => { s.pr(1).sha = "e".repeat(40); }],
+  ["unklar", (s) => seedVerdict(s.conf.dataDir, 1, s.pr(1).sha, "unklar")],
+  ["FAIL akzeptiert", (s) => seedVerdict(s.conf.dataDir, 1, s.pr(1).sha, "FAIL")],
+  ["nicht ausgeführt", (s) => seedVerdict(s.conf.dataDir, 1, s.pr(1).sha, "PASS", { verdict: undefined })],
+  ["Prüfung läuft", (s) => seedVerdict(s.conf.dataDir, 1, s.pr(1).sha, "PASS", running(1, s.pr(1).sha))],
+  ["Zustand nicht lesbar", (s) => writeFileSync(codexStateFile(s.conf.dataDir, "a/b", 1), "{kaputt")],
+] as [string, (s: ReturnType<typeof stackWorld>) => void][]) {
+  test(`PASS-Pflicht: unterster Vorgänger ohne PASS (${name}): Folgekarte wartet ohne Rückfrage, danach startet sie`, async (t) => {
+    const s = stackWorld(t, 4);
+    spoil(s);
+    await s.poll(); await s.poll();
+    assert.deepEqual([s.w.starts, s.card(4).comments!.length], [[], acceptReady()!.length]);
+    assert.match(s.waits(4) ?? "", /Codex-PASS fehlt.*#1 /);
+    assert.ok(!s.w.calls.some(({ stdin }) => stdin.includes("Rückfrage zum Stapel")));
+    seedVerdict(s.conf.dataDir, 1, s.pr(1).sha);
+    await s.poll();
+    assert.deepEqual(s.w.starts, ["a/b#4"]);
+  });
+}
+
+test("PASS-Pflicht: geht das PASS zwischen Planung und Start verloren, startet nichts", async (t) => {
+  for (const lose of ["Neustart der Prüfung", "neuer Kopf"]) {
+    const s = stackWorld(t, 4);
+    s.hooks.onRead = (n, reads) => {
+      if (n !== 1 || reads !== 2) return;
+      if (lose === "neuer Kopf") s.pr(1).sha = "e".repeat(40);
+      else seedVerdict(s.conf.dataDir, 1, s.pr(1).sha, "PASS", { due: { trigger: "befehl", head: null } });
+    };
+    await s.poll();
+    assert.deepEqual(s.w.logs.find((l) => l.event === "plan")?.start, ["a/b#4"], "war eingeplant");
+    assert.deepEqual(s.w.starts, [], lose);
+    assert.match(s.w.logs.find((l) => l.event === "stack:start-wait")?.reason ?? "", /Codex-PASS fehlt.*#1 /);
+  }
+});
+
+test("PASS-Pflicht: Prüfung eines Vorgängers startet im selben Durchlauf und hält die Folgekarte auf", async (t) => {
+  const s = stackWorld(t, 2);
+  s.say("chefin", "factory-codex-retry", 1);
+  await s.poll();
+  assert.deepEqual([s.codex.reviews.length, s.w.starts], [1, []]);
+  await s.poll();
+  assert.deepEqual(s.w.starts, []);
+  s.codex.last().end("PASS");
+  await s.poll();
+  assert.deepEqual(s.w.starts, ["a/b#2"]);
+});
+
+test("Stapeltiefe, Station an: die vierte Karte durchläuft Bau, Abnahme, Prüfung und Nachtrag; jeder Lauf braucht das PASS der Kette, die Prüfung nicht", async (t) => {
+  const s = stackWorld(t, 4);
+  const lost = () => seedVerdict(s.conf.dataDir, 2, s.pr(2).sha, "FAIL"), back = () => seedVerdict(s.conf.dataDir, 2, s.pr(2).sha);
+  await s.poll();
+  s.published(4);
+  s.stop(4, { status: "accepting", pr: 1 }, "accepting", "accepting:build");
+  s.containers.delete("sf-a-b-4");
+  lost();
+  await s.poll();
+  assert.deepEqual([s.w.starts.length, s.card(4).status], [1, "accepting"], "Abnahme wartet");
+  assert.match(s.waits(4) ?? "", /Codex-PASS fehlt.*#2 /);
+  back();
+  await s.poll();
+  assert.equal(s.w.starts.length, 2);
+  s.containers.delete("sf-a-b-4");
+  // Bestandene Abnahme: Die Prüfung der Karte selbst wartet nicht auf die Kette
+  seedVerdict(s.conf.dataDir, 4, s.pr(4).sha, "PASS", { rounds: {}, verdict: undefined, due: { trigger: "abnahme", head: s.pr(4).sha } });
+  s.card(4).status = "review";
+  lost();
+  await s.poll();
+  assert.deepEqual([s.codex.reviews.length, s.codex.reviews[0]?.input.pr], [1, 104]);
+  s.codex.last().end("FAIL", FINDINGS);
+  await s.poll();
+  assert.equal(s.w.starts.length, 2, "Nachtrag wartet");
+  assert.match(s.waits(4) ?? "", /Codex-PASS fehlt.*#2 /);
+  back();
+  await s.poll();
+  assert.deepEqual([s.w.starts.length, s.containers.get("sf-a-b-4")?.labels?.["sf.mode"]], [3, "change-request"]);
+});
+
+test("PASS-Pflicht: eine Karte, die im Review ruht, wartet auf nichts", async (t) => {
+  const s = stackWorld(t, 2, { begun: true, last: { status: "review" } });
+  rmSync(codexStateFile(s.conf.dataDir, "a/b", 1));
+  await s.poll();
+  assert.deepEqual([s.waits(2), s.w.starts], [undefined, []]);
+  s.say("chefin", "factory-change\nBitte anders", 2);
+  await s.poll();
+  assert.match(s.waits(2) ?? "", /Codex-PASS fehlt.*#1 /);
+  assert.deepEqual(s.w.starts, []);
+});
+
+test("Station aus: drei Karten wie bisher ohne PASS, auch mit gespeichertem FAIL", async (t) => {
+  const s = stackWorld(t, 3, { station: null });
+  seedVerdict(s.conf.dataDir, 1, s.pr(1).sha, "FAIL");
+  rmSync(codexStateFile(s.conf.dataDir, "a/b", 2));
+  await s.poll();
+  assert.deepEqual(s.w.starts, ["a/b#3"]);
+});
+
+for (const [name, last, prepare] of [
+  ["Bau", { status: "approved" }],
+  ["Abnahme", { status: "accepting" }],
+  ["Rückgabe aus der Abnahme", { status: "working" }, (s) => s.say("alex", "<!-- software-factory:rework:accept -->\nBitte nachbessern", 4)],
+  ["factory-change", { status: "review" }, (s) => s.say("chefin", "factory-change\nBitte anders", 4)],
+  ["vorgemerkter Nachtrag", { status: "review" }, (s) => {
+    seedVerdict(s.conf.dataDir, 4, s.pr(4).sha, "FAIL", { fix: { runId: "lauf-4", pr: 104, head: s.pr(4).sha, round: 1 } });
+    writeFileSync(join(s.reportDir, "codex-pr104-r1.txt"), `Kopf: ${s.pr(4).sha}\n\n${FINDINGS}\nURTEIL: FAIL\n`);
+  }],
+  ["factory-resume", { status: "paused" }, (s) => { s.say("alex", "<!-- software-factory:paused:build -->\nPause", 4); s.say("chefin", "factory-resume", 4); }],
+] as [string, Partial<FakeIssue>, ((s: ReturnType<typeof stackWorld>) => void)?][]) {
+  test(`Station aus: vorhandene vierte Karte bleibt stehen (${name})`, async (t) => {
+    const s = stackWorld(t, 4, { begun: true, last });
+    prepare?.(s);
+    const off = { ...s.conf, codexStation: { ...s.conf.codexStation, enabled: false } };
+    const link = readFileSync(s.stackFile(4), "utf8");
+    await s.poll(off); await s.poll(off);
+    assert.deepEqual([s.w.starts, s.writes(), s.card(4).status], [[], [], last.status]);
+    assert.equal(readFileSync(s.stackFile(4), "utf8"), link);
+    assert.match(s.waits(4) ?? "", /drei Ebenen/);
+    await s.poll(); // Wieder eingeschaltet läuft sie weiter
+    assert.deepEqual(s.w.starts, ["a/b#4"], JSON.stringify(s.w.logs));
+  });
+}
+
+test("PASS-Pflicht: gewöhnliche Karte braucht kein PASS ihrer nativen Abhängigkeiten", async (t) => {
+  const s = codexWorld(t, { issues: [{ number: 1, status: "review", comments: acceptReady() }, { number: 7, blockers: ["CLOSED"] }] });
+  await s.poll();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+});
+
+test("Stapelzyklus startet in keiner Stellung", async (t) => {
+  for (const station of [undefined, null] as const) {
+    const s = stackWorld(t, 3, { station, begun: true });
+    s.card(1).body = depsBody(3);
+    s.pr(1).base = "factory/3";
+    await s.poll();
+    assert.deepEqual(s.w.starts, []);
+    assert.match(s.waits(3) ?? "", /Zyklus/);
+  }
 });

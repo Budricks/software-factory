@@ -19,7 +19,7 @@ import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import {
-  answerAsk, cardsWithAsk, checkFix, clearAsk, CodexStateError, dropAllReviews, dropFix, dropReview, forgetCard, markFixStarted, noteRunEnd, noticeMark, prepareCard, runningReviews, settleReviews, startDueReview,
+  answerAsk, cardsWithAsk, checkFix, clearAsk, CodexStateError, dropAllReviews, dropFix, dropReview, forgetCard, hasCodexPass, markFixStarted, noteRunEnd, noticeMark, prepareCard, runningReviews, settleReviews, startDueReview,
   stationConfig, stopCodexReviews, storedCard,
   type CodexRunRecord, type CodexStationSettings, type StationIo,
 } from "./codex-station.ts";
@@ -30,7 +30,7 @@ import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK,
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
-import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis } from "./stack.ts";
+import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
@@ -1994,6 +1994,10 @@ function stackContext(cfg: Config, repo: string, issue: Issue, prTarget?: string
   return { stack, deps };
 }
 
+/** Regeln der Basiswahl: Mit eingeschalteter Prüfstation vier Karten und ein PASS je offenem Vorgänger, sonst drei ohne PASS (#175). */
+const stackRules = (cfg: Config, repo: string, station: boolean): StackRules =>
+  station ? { maxCards: 4, hasPass: (n, pr, sha) => hasCodexPass(cfg.dataDir, repo, n, pr, sha) } : { maxCards: 3 };
+
 function stackIo(cfg: Config, repo: string, issues: Issue[], running: Set<number>) {
   const [owner, name] = repo.split("/");
   const get = async (args: string[]) => {
@@ -2095,7 +2099,9 @@ type ReconcileResult = { reason?: string; moved?: boolean; waiting?: boolean };
 /** Bestätigte Neuregistrierung ist rein lokal und verwirft niemals einen begonnenen Nachzug. */
 async function registerCurrentStack(cfg: Config, repo: string, issue: Issue, numbers: number[], io: ReturnType<typeof stackIo>, pending?: Move): Promise<ReconcileResult> {
   const standard = await io.defaultBranch();
-  const basis = await selectBase(issue.number, numbers, standard, io.load, io.branchContains);
+  // Nur die Tiefe: Hier startet kein Lauf. Das PASS der Vorgänger verlangt erst der nächste Lauf der Karte.
+  const { maxCards } = stackRules(cfg, repo, !!codexStation(cfg));
+  const basis = await selectBase(issue.number, numbers, standard, io.load, io.branchContains, { maxCards });
   if (basis.reason) return { reason: basis.reason, waiting: !basis.question };
   const head = await io.ref(factoryBranch(issue.number));
   const pull = await io.pr(issue.number);
@@ -2255,6 +2261,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const io = stackIo(cfg, repo, listed, new Set(containers.filter((c) => c.repo === repo && c.running).map((c) => c.issue)));
 
   const codex = codexStation(cfg);
+  const rules = stackRules(cfg, repo, !!codex);
   if (codex) for (const r of runningReviews(cfg.dataDir)) {
     if (r.repo !== repo || openNumbers.has(r.issue)) continue;
     const reason = await confirmedStopReason(cfg, repo, r.issue);
@@ -2456,8 +2463,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           if (result.reason) { await block(result.reason, !result.waiting); continue; }
           if (result.moved) continue; // Höchstens eine Ebene pro Durchlauf.
         }
-        basis = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), io.load, io.branchContains);
-        if (basis.reason) { await block(basis.reason, basis.question); continue; }
+        basis = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), io.load, io.branchContains, rules);
+        // Ein fehlendes PASS hält nur einen Lauf auf, nicht eine Karte, die ruht (siehe unten)
+        if (basis.reason && !basis.awaitsPass) { await block(basis.reason, basis.question); continue; }
         if (stack && (basis.branch !== stack.branch || basis.predecessor !== stack.predecessor)) {
           await block("Ermittelte Basis passt nicht zur registrierten Stapelbasis", true); continue;
         }
@@ -2560,6 +2568,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       } else if (!codexDue.has(issue.number)) await syncBoard(cfg, issue.url, current);
       continue;
     }
+    // Gilt für jeden Lauf der Karte, auch Abnahme, Rückgabe und Nachtrag. Ihre eigene Codex-Prüfung ist davon unabhängig (unten).
+    if (basis?.reason) { await block(basis.reason); continue; }
     // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
     // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
     const nextPhase = phase;
@@ -2568,8 +2578,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       const stacked = basis?.predecessor ? basis : undefined;
       if (basis && deps) {
         const fresh = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), async (n) => ({
+          // Eine laufende Codex-Prüfung ist kein Job. Mit eingeschalteter Station hält sie die Karte über das fehlende PASS auf.
           ...await io.readCard(n), running: runningNow.some((c) => !c.codex && c.repo === repo && c.issue === n),
-        }), io.branchContains);
+        }), io.branchContains, rules);
+        if (codex && fresh.reason) log("stack:start-wait", { repo, issue: issue.number, reason: fresh.reason });
         if (fresh.branch !== basis.branch || fresh.predecessor !== basis.predecessor || fresh.sha !== basis.sha || fresh.reason) return false;
         if (stacked && nextPhase !== "check") {
           const head = await io.ref(factoryBranch(issue.number));
