@@ -1,0 +1,67 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+
+// Der Testläufer isoliert jede Datei in einem eigenen Prozess. Vor dem ersten Test
+// alle Gruppen und Rechte abgeben, damit auch die Attrappen unprivilegiert laufen.
+if (process.getuid?.() === 0) {
+  process.setgroups!([]);
+  process.setgid!(65534);
+  process.setuid!(65534);
+  assert.notEqual(process.getuid(), 0);
+}
+for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "accept", "moved", "dirty"]) {
+  test(`Job mit Attrappen: ${mode}`, t => {
+    const dir = mkdtempSync(join(tmpdir(), "job-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const at = (...p: string[]) => join(dir, ...p);
+    mkdirSync(at("bin"));
+    mkdirSync(at("worker"));
+    copyFileSync(join(import.meta.dirname, "extra.mjs"), at("worker/extra.mjs"));
+    copyFileSync(join(import.meta.dirname, "../setup-config.mjs"), at("setup-config.mjs"));
+    writeFileSync(at("playbook.md"), "Test");
+    const id = randomUUID(), head = "7".repeat(40);
+    const cmd = (name: string, script: string) => writeFileSync(at("bin", name), `#!/bin/sh
+echo "${name} $*" >> "$FACTORY_WORK/calls"
+${script}
+`, { mode: 0o700 });
+    const accept = ["accept", "dirty", "moved"].includes(mode);
+    const pr = JSON.stringify([{ url: "pr", headRefOid: head, baseRefName: "main" }]);
+    cmd("git", `case "$1" in
+      rev-parse) echo ${head} ;;
+      apply) cat > "$FACTORY_WORK/patch" ;;
+      status) if [ "${mode}" = dirty ] && [ -f verified ]; then echo dirty; fi ;;
+    esac`);
+    cmd("gh", `case "$2" in
+      list) if [ "${mode}" = moved ] && [ -f verified ]; then echo '${pr.replace(head, "8".repeat(40))}';
+            elif [ "${accept}" = true ] || [ -f created ]; then echo '${pr}'; else echo '[]'; fi ;;
+      create) touch created; echo pr ;;
+    esac`);
+    cmd("factory-verify", mode === "failed" ? "exit 1" : 'test -z "$GH_TOKEN" && test "$1" = "$PWD" && touch verified');
+    cmd("factory-report", "exit 0");
+    const response = mode === "limit" ? { errorKind: "limit", resetAt: 123 } : {
+      headSha: mode === "wrong-head" ? "a".repeat(40) : head, patch: "test", summary: "ok", body: "ok",
+      stage: accept || mode === "wrong-stage" ? "accepted" : "built",
+    };
+    writeFileSync(at(`reply-${id}`), JSON.stringify(response));
+    const r = spawnSync(process.execPath, [at("worker/extra.mjs")], { cwd: dir, encoding: "utf8", env: {
+      PATH: at("bin") + ":" + process.env.PATH, FACTORY_TICKET: id, FACTORY_WORK: dir, FACTORY_BASE_SHA: head,
+      FACTORY_DEADLINE: new Date(Date.now() + 10000).toISOString(), FACTORY_BASE_BRANCH: "main",
+      ISSUE: "7", BRANCH: "factory/7", REPO: "a/b", PHASE: accept ? "accept" : "build", GH_TOKEN: "synthetisch",
+    } });
+    const calls = readFileSync(at("calls"), "utf8");
+    assert.equal(r.status, mode === "build" || mode === "accept" ? 0 : 1, calls);
+    assert.doesNotMatch(r.stdout + r.stderr + calls, /synthetisch/);
+    if (mode === "build") {
+      assert.match(calls, /git apply[\s\S]+git commit[\s\S]+factory-verify[\s\S]+git push origin \w+:refs\/heads\/factory\/7[\s\S]+gh pr create[\s\S]+factory-report built/);
+      assert.equal(readFileSync(at("patch"), "utf8"), "test");
+    } else assert.doesNotMatch(calls, /git push|gh pr create/);
+    if (mode === "accept") assert.match(calls, /factory-verify[\s\S]+factory-report accepted/);
+    if (mode === "dirty" || mode === "moved") assert.doesNotMatch(calls, /factory-report/);
+    if (mode === "limit") assert.deepEqual(JSON.parse(readFileSync(at("openai-result.json"), "utf8")), { isError: true, ...response });
+  });
+}

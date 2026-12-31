@@ -29,13 +29,15 @@ import { offUnreadableText } from "./codex-off.ts";
 import { CHANGE_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter, STACK_QUESTION_MARK } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
+import { EXTRA_ID, EXTRA_MODEL, eligibleAccess, isExtra, preferredAccess } from "./extra.ts";
+import { codexBusy, reserveExtra } from "./codex-isolation.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
-import { isPositiveNumber, keepProtocol, protocolRetention, redactPatterns, secretAssignment } from "./protocol.ts";
+import { isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
@@ -990,8 +992,87 @@ export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardS
   else rmSync(guardFile(cfg, repo, n), { force: true });
 }
 
+type Slot = Awaited<ReturnType<typeof reserveExtra>> & { started: boolean };
+
+function available(cfg: Config, repo: string, entries: AccessEntry[], skip = false) {
+  return eligibleAccess(entries, skip ? undefined : cfg.access?.extra, repo,
+    async () => JSON.parse(await gh(["api", `repos/${repo}`])));
+}
+
+async function unavailable(repo: string, issue: number) {
+  await comment(repo, issue, "access", "Zusatzstufe übersprungen. Bitte Verfügbarkeit, Anmeldung und Freigabe prüfen.")
+    .catch(() => log("access:unavailable", { repo, issue }));
+}
+
+// Der Job meldet seinen Stand. Nur der Runner bestimmt Quelle, Kopf, Phase und Rechte.
+async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase, slot: Slot, ticket: string,
+  prompt: string, guard: GuardStart, acceptHead?: string) {
+  const dir = jobDir(cfg, repo, issue);
+  const request = join(dir, `request-${ticket}`), reply = join(dir, `reply-${ticket}`);
+  const stopped = new AbortController();
+  const running = async () => {
+    try {
+      const state = await docker(["inspect", "--format", '{{.State.Running}} {{index .Config.Labels "sf.ticket"}}', containerName(repo, issue)], undefined, 10_000);
+      if (state.trim() === `true ${ticket}`) return true;
+    } catch { /* unbekannter Job */ }
+    stopped.abort();
+    return false;
+  };
+  const allowed = async () => await running() && (await available(cfg, repo, accessCascade(cfg) ?? [])).some(isExtra);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const monitor = async () => {
+    if (await running() && !stopped.signal.aborted) timer = setTimeout(monitor, 5000);
+  };
+  const respond = (value: unknown) => {
+    writeJobFile(reply + ".tmp", JSON.stringify(value));
+    renameSync(reply + ".tmp", reply);
+  };
+  try {
+    const signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(cfg.jobTimeoutMinutes * 60_000)]);
+    let message;
+    while (!(message = readJobJson(request, 500_000))) {
+      if (signal.aborted || !await running()) return;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    await monitor();
+    if (signal.aborted) return;
+    const baseSha = guard.baseSha ?? guard.defaultSha;
+    const branch = await stackRef(gh, repo, factoryBranch(issue));
+    const headSha = branch ?? baseSha;
+    if (!isSha(baseSha) || !isSha(headSha) || headSha !== message.head || message.base !== baseSha ||
+        (phase === "accept" && (!branch || headSha !== acceptHead))) throw Error();
+    const scenarios = phase === "accept" ? readJobFile(join(scenarioDir(cfg, repo, issue), "scenarios.md"), 200_000, true, true) : "";
+    const secrets = await knownSecrets(cfg);
+    const clean = (s: string) => redactProtocol(s, secrets);
+    const task = [
+      "Arbeite nur lokal. Der Job übernimmt Berichte, Checks, Commit und Veröffentlichung. Keine externen Aktionen.",
+      String(message.rules ?? ""), prompt.split("\n").slice(0, -1).join("\n"),
+      `Basis ${baseSha}, Kopf ${headSha}.`,
+      phase === "accept" ? `Prüfe den Diff und diese Szenarien unabhängig:\n${scenarios?.trim() || "Leite Szenarien aus den Akzeptanzkriterien ab und vermerke das im Bericht."}` : "",
+      phase === "build" ? "Implementiere im Checkout. Kein Commit. stage: built oder question." :
+        phase === "check" ? "Nur lesen. stage: approved mit scenarios, question oder rejected mit question." :
+        "Nur lesen. stage: accepted, rework oder in der letzten Runde unresolved. Befunde in body.",
+      "Antworte ausschließlich als JSON mit Zeichenketten stage, summary, body, question, scenarios. Keine Betriebsdetails.",
+    ].join("\n\n");
+    const result = await slot.execute({ headSha, baseSha, remote: `https://github.com/${repo}.git` }, phase, clean(task), signal, allowed);
+    if (signal.aborted) return;
+    if (result.errorKind) return respond(result);
+    if (!await allowed()) return respond({ errorKind: "access" });
+    if (clean(result.patch) !== result.patch) throw Error();
+    const parsed = JSON.parse(result.text);
+    const fields = Object.fromEntries(["stage", "summary", "body", "question", "scenarios"].map(k =>
+      [k, typeof parsed[k] === "string" ? clean(parsed[k]).trim() : ""]));
+    respond({ headSha, ...fields, patch: result.patch, usage: result.usage });
+  } catch { if (!stopped.signal.aborted) respond({ errorKind: "other" }); }
+  finally {
+    stopped.abort();
+    clearTimeout(timer);
+    await slot.release();
+  }
+}
+
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
-  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis, acceptHead?: string, codexFix?: { runId: string; prompt: string }) {
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis, acceptHead?: string, codexFix?: { runId: string; prompt: string }, slot?: Slot) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -999,9 +1080,10 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   for (const f of ["status.json", "verify.json", "verify.md", "run-basis", ...(entry ? ["claude.jsonl", "claude.err", "openai-result.json", "openai.err"] : [])]) {
     rmSync(join(dir, f), { force: true });
   }
-  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra,
+  const prompt = buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra,
     basis?.predecessor ? `Stapelbasis: \`${basis.branch}\` (\`${basis.sha}\`). PR-Ziel ist die Stapelbasis; im PR-Text muss \`${predecessorLine(basis.predecessor)}\` auf eigener Zeile stehen.` : undefined,
-  ].filter(Boolean).join("\n- ") || undefined, codexFix?.prompt));
+  ].filter(Boolean).join("\n- ") || undefined, codexFix?.prompt);
+  writeJobFile(join(dir, "prompt.md"), prompt);
 
   // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
   const scen = scenarioDir(cfg, repo, issue.number);
@@ -1012,10 +1094,22 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis, acceptHead, codexFix: codexFix?.runId }, sel, process.env, entry);
+  const ticket = randomUUID();
+  if (isExtra(entry)) {
+    if (!slot || !guard) throw Error("Reservierung fehlt.");
+    args.splice(-1, 0, "--label", `sf.ticket=${ticket}`, "-e", `FACTORY_TICKET=${ticket}`,
+      "-e", `FACTORY_DRAFT=${draftRequired(issue.labels, issue.body ?? "") ? 1 : 0}`,
+      "-e", `FACTORY_LAST=${reworksSinceApproval(issue) >= cfg.maxReworks ? 1 : 0}`);
+  }
   try { await docker(args, { ...processEnv, GH_TOKEN: ghToken }); }
   catch (e) {
-    if (entry) throw new Error(`Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
+    if (entry) throw new Error(isExtra(entry) ? "Lauf konnte nicht starten." : `Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
     throw e;
+  }
+  if (slot && guard) {
+    slot.started = true;
+    void serveExtra(cfg, repo, issue.number, phase, slot, ticket, prompt, guard, acceptHead)
+      .catch(() => log("job:extra-error", { repo, issue: issue.number }));
   }
   // Erst der laufende Container verbraucht den Nachtrag. Scheitert das Merken, holt es der nächste Durchlauf am Label nach.
   if (codexFix) {
@@ -1089,6 +1183,7 @@ export function dockerRunArgs(
       ...(job.codexFix ? ["--label", `sf.codex-fix=${job.codexFix}`] : []),
       ...(entry ? ["--label", `sf.access=${entry.id}`, "-e", "FACTORY_ACCESS_CASCADE=1"] : []),
       ...agentLimits(cfg),
+      ...(isExtra(entry) ? ["--user", String(CONTAINER_UID)] : []),
       ...p.args,
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue}`, "-e", `BRANCH=factory/${issue}`,
       "-e", `MODEL=${p.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `MODE=${mode}`, ...providerEnv, ...costEnv, ...deadlineEnv,
@@ -1228,7 +1323,7 @@ async function knownSecrets(cfg: Config): Promise<string[]> {
   if ("key" in openaiKey) values.push(openaiKey.key);
   let cascade: AccessEntry[] | undefined;
   try { cascade = accessCascade(cfg); } catch {}
-  for (const e of cascade ?? []) values.push((readJobFile(e.keyFile ?? e.oauthTokenFile, 64_000) ?? "").split(/\r?\n/)[0]);
+  for (const e of cascade ?? []) if (!isExtra(e)) values.push((readJobFile(e.keyFile ?? e.oauthTokenFile, 64_000) ?? "").split(/\r?\n/)[0]);
   return values.filter((v) => v.trim());
 }
 
@@ -1294,6 +1389,13 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   // Eine alte (nicht mit Zugangs-ID gestartete) Instanz darf keinem Dateizugang zugerechnet werden.
   const entry = cascade?.find((e) => e.id === c.accessId && e.provider === provider.id);
   const result = provider.readResult(dir, c.exitCode, !!entry);
+  if (isExtra(entry) && result.isError) {
+    const failure = readJobJson(join(dir, "openai-result.json"));
+    if (failure?.errorKind === "limit") {
+      result.errorKind = "limit";
+      if (Number.isSafeInteger(failure.resetAt) && failure.resetAt > 0) result.resetAt = failure.resetAt;
+    }
+  }
 
   const endStates: Record<Phase, string[]> = {
     check: ["approved", "question", "rejected", "failed"],
@@ -1323,26 +1425,28 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const exhaustion = !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
     ? result.errorKind : undefined;
   let switching = false;
-  if (entry && exhaustion && cascade) {
+  const unavailableNow = !reason && !violation && !ended && isExtra(entry) && result.errorKind === "access";
+  if (entry && (exhaustion || unavailableNow) && cascade) {
+    if (unavailableNow) await unavailable(c.repo, c.issue);
     const finishedAt = Date.parse(c.finishedAt);
-    markAccess(cfg, entry.id, exhaustion, Number.isFinite(finishedAt) ? finishedAt : Date.now(), result.resetAt);
+    if (exhaustion) markAccess(cfg, entry.id, exhaustion, Number.isFinite(finishedAt) ? finishedAt : Date.now(), result.resetAt);
     setAccessProgress(cfg, c.repo, c.issue, {
       active: { id: entry.id, provider: entry.provider, model: c.model },
       pending: { phase: c.phase, mode: c.mode, from: entry.id, reason: exhaustion },
     });
-    switching = !!chooseAccess(cascade, accessMarks(cfg)).entry;
+    switching = !!chooseAccess(await available(cfg, c.repo, cascade, unavailableNow), accessMarks(cfg)).entry;
   } else if (c.accessId && cascade) {
     // Auch nach einem abrupten Ende zwischen Docker-Start und Speicherung gilt der tatsächlich gestartete Zugang.
     setAccessProgress(cfg, c.repo, c.issue, { active: { id: c.accessId, provider: provider.id, model: c.model } });
   }
-  const failStage = violation ? "failed" : entry && exhaustion ? "paused"
+  const failStage = violation ? "failed" : entry && (exhaustion || unavailableNow) ? "paused"
     : provider.id === "openai" ? failureStage(result, reason) : "failed";
   const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status)
     : switching ? "access-retry" : failStage;
   // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
   const requestedModel = c.model ?? getSelection(cfg, c.repo, c.issue)?.model
     ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
-  const estimate = estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
+  const estimate = c.accessId === EXTRA_ID ? null : estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
   const usageReport = {
     provider: provider.id, requestedModel, reportedModel: result.reportedModel,
     job: `${c.repo}#${c.issue}`, runId: `${c.name}@${c.startedAt}`,
@@ -1439,7 +1543,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     if (failStage === "paused") {
       await setStage(c.repo, issue, "paused");
       await syncBoard(cfg, issue.url, "paused");
-      await comment(c.repo, c.issue, `paused:${c.phase}`, entry && exhaustion
+      await comment(c.repo, c.issue, `paused:${c.phase}`, entry && (exhaustion || unavailableNow)
         ? pauseNotice(c.phase, provider.label, "", true) : pauseNotice(c.phase, provider.label, detail));
       await removeFinished().catch(() => {});
       return;
@@ -1911,15 +2015,18 @@ function codexStation(cfg: Config): StationIo | null {
 }
 /** Verbindung zum Aufräumen, wenn die Station aus ist */
 const codexOff = (cfg: Config): StationIo => stationIo(cfg, lastStation(cfg.dataDir, cfg.codexStation));
-function stationIo(cfg: Config, station: StationConfig): StationIo {
+function checkoutAuth() {
   const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
   for (const k of ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"]) if (process.env[k]) env[k] = process.env[k]!;
+  return { args: ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"], env };
+}
+function stationIo(cfg: Config, station: StationConfig): StationIo {
   return {
     dataDir: cfg.dataDir, config: station, log,
     pull: (repo, n) => stackPr(gh, repo, n), ref: (repo, branch) => stackRef(gh, repo, branch),
     comment: (repo, n, text) => comment(repo, n, "codex", text),
     secrets: async () => [...await knownSecrets(cfg), cfg.preview?.password ?? ""].filter((v) => v.trim()),
-    gitAuth: { args: ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"], env },
+    gitAuth: checkoutAuth(),
     record: (r) => recordCodexRun(cfg, r),
   };
 }
@@ -2737,93 +2844,110 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       let entry: AccessEntry | undefined;
       let skipped: ReturnType<typeof chooseAccess>["skipped"] = [];
       let accessError: string | undefined;
-      if (cascade && decision.kind === "run") {
-        const active = progress.active;
-        const preferred = pending ? undefined : active ? cascade.find((e) => e.id === active.id && e.provider === active.provider)
-          : decision.explicit ? cascade.find((e) => e.provider === sel.provider) : undefined;
-        if (decision.explicit && !preferred) accessError = "Für den gewählten Anbieter fehlt ein Eintrag in access.cascade.";
-        else {
-          ({ entry, skipped } = chooseAccess(cascade, accessMarks(cfg), preferred));
-          if (!entry) {
-            if (!pending) {
-              await pinOriginal();
-              setAccessProgress(cfg, repo, issue.number, { ...progress,
-                pending: { phase: nextPhase, mode, from: active?.id, reason: skipped.find((s) => s.id === active?.id)?.reason } });
-            }
-            if (current !== "paused") {
-              await setStage(repo, issue, "paused");
-              await syncBoard(cfg, issue.url, "paused");
-              await comment(repo, issue.number, `paused:${nextPhase}`, pauseNotice(nextPhase, "", "", true));
-            }
-            return false;
-          }
-          const requested = useOriginal ? decision.sel : original;
-          const selected = checkSelection(cfg, entry.id === active?.id && entry.provider === active.provider ? active
-            : requested?.provider === entry.provider ? requested : { provider: entry.provider }, "pinned");
-          if (!selected.ok) accessError = selected.error;
-          else sel = selected.sel!;
-        }
-      }
-      // Fehlkonfiguration und Prüftore lösen keinen Zugangstausch aus.
-      const pre = decision.kind === "error" ? decision : accessError ? { error: accessError } : await preflight(cfg, repo, issue, sel, entry, stacked);
-      if ("error" in pre || decision.kind === "error") {
-        const message = "message" in pre ? pre.message : (pre as { error: string }).error;
-        if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
-        log("selection:error", { repo, issue: issue.number, error: message });
-        return rejectStart(`${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl`,
-          `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
-          `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
-          retryFooter("Korrigiere die Angabe (bzw. den Zugang) und schreib dann einen Kommentar mit dieser eigenen Zeile, dann versucht die Factory es erneut:"));
-      }
-      const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
-      if (lost && !(await lostJob(cfg, repo, issue, lostPhase(current, issue)))) return false;
-      const guard = "guard" in pre ? pre.guard : undefined;
-      await pinOriginal();
-      if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }, !!cascade));
-
+      let slot: Slot | undefined;
       try {
-        if (stacked?.predecessor && stacked.sha && deps && !stack && nextPhase === "build") {
-          writeStack(cfg, repo, issue.number, { predecessor: stacked.predecessor, sha: stacked.sha, branch: stacked.branch, deps: deps.numbers });
+        if (cascade && decision.kind === "run") {
+          const eligible = await available(cfg, repo, cascade, pending?.from === EXTRA_ID && !pending.reason && !resume);
+          const active = progress.active;
+          const preferred = pending ? undefined : active ? eligible.find((e) => e.id === active.id && e.provider === active.provider)
+            : decision.explicit ? preferredAccess(eligible, sel.provider) : undefined;
+          if (decision.explicit && !preferred) accessError = "Für den gewählten Anbieter fehlt ein Eintrag in access.cascade.";
+          else {
+            const marks = accessMarks(cfg);
+            ({ entry, skipped } = chooseAccess(eligible, marks, preferred));
+            if (isExtra(entry)) {
+              const { account, codexBin, workRoot } = cfg.codexStation ?? {};
+              try {
+                if (!account || !codexBin || !workRoot) throw Error();
+                slot = { ...await reserveExtra({ account, codexBin, workRoot, gitAuth: checkoutAuth() }, AbortSignal.timeout(90_000)), started: false };
+              } catch {
+                await unavailable(repo, issue.number);
+                ({ entry, skipped } = chooseAccess(eligible.filter(e => !isExtra(e)), marks, preferred));
+              }
+            }
+            if (!entry) {
+              if (!pending) {
+                await pinOriginal();
+                setAccessProgress(cfg, repo, issue.number, { ...progress,
+                  pending: { phase: nextPhase, mode, from: active?.id, reason: skipped.find((s) => s.id === active?.id)?.reason } });
+              }
+              if (current !== "paused") {
+                await setStage(repo, issue, "paused");
+                await syncBoard(cfg, issue.url, "paused");
+                await comment(repo, issue.number, `paused:${nextPhase}`, pauseNotice(nextPhase, "", "", true));
+              }
+              return false;
+            }
+            const requested = useOriginal ? decision.sel : original;
+            const selected = isExtra(entry) ? { ok: true as const, sel: { provider: "openai" as const, model: EXTRA_MODEL } }
+              : checkSelection(cfg, entry.id === active?.id && entry.provider === active.provider ? active
+              : requested?.provider === entry.provider ? requested : { provider: entry.provider }, "pinned");
+            if (!selected.ok) accessError = selected.error;
+            else sel = selected.sel!;
+          }
         }
-        if (nextPhase === "accept") {
-          if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
-          const reworks = reworksSinceApproval(issue);
-          const last = reworks >= cfg.maxReworks;
-          // Vor dem Start gelesen: Ein Push danach ergibt einen anderen Kopf und gilt nie als abgenommen
-          const head = codexStation(cfg) ? await remoteBranchSha(repo, factoryBranch(issue.number)).catch(() => "") : "";
-          await launch(cfg, repo, issue, "accept", mode, prUrl,
-            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry, stacked, isSha(head) ? head : undefined);
-        } else {
-          await launch(cfg, repo, issue, nextPhase, mode, prUrl, codexNote, sel, guard, entry, stacked, undefined, codexRun);
+        // Fehlkonfiguration und Prüftore lösen keinen Zugangstausch aus.
+        const pre = decision.kind === "error" ? decision : accessError ? { error: accessError } : await preflight(cfg, repo, issue, sel, entry, stacked);
+        if ("error" in pre || decision.kind === "error") {
+          const message = "message" in pre ? pre.message : (pre as { error: string }).error;
+          if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
+          log("selection:error", { repo, issue: issue.number, error: message });
+          return rejectStart(`${PROVIDER_ERROR_MARK}\n### ⚠️ Anbieterwahl`,
+            `**Grund:** ${redact(message)}\n\nDie Factory weicht nicht auf einen anderen Anbieter aus. ` +
+            `Format und erlaubte Werte: \`docs/providers.md\` (Abschnitt Anbieterwahl).\n\n` +
+            retryFooter("Korrigiere die Angabe (bzw. den Zugang) und schreib dann einen Kommentar mit dieser eigenen Zeile, dann versucht die Factory es erneut:"));
         }
-      } catch (e) {
-        // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
-        if (lost && !(await jobRunning(repo, issue.number))) {
-          setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
+        const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
+        if (lost && !(await lostJob(cfg, repo, issue, lostPhase(current, issue)))) return false;
+        const guard = "guard" in pre ? pre.guard : undefined;
+        await pinOriginal();
+        if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }, !!cascade));
+
+        try {
+          if (stacked?.predecessor && stacked.sha && deps && !stack && nextPhase === "build") {
+            writeStack(cfg, repo, issue.number, { predecessor: stacked.predecessor, sha: stacked.sha, branch: stacked.branch, deps: deps.numbers });
+          }
+          if (nextPhase === "accept") {
+            if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
+            const reworks = reworksSinceApproval(issue);
+            const last = reworks >= cfg.maxReworks;
+            // Vor dem Start gelesen: Ein Push danach ergibt einen anderen Kopf und gilt nie als abgenommen
+            const head = codexStation(cfg) || slot ? await remoteBranchSha(repo, factoryBranch(issue.number)).catch(() => "") : "";
+            await launch(cfg, repo, issue, "accept", mode, prUrl,
+              `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry, stacked, isSha(head) ? head : undefined, undefined, slot);
+          } else {
+            await launch(cfg, repo, issue, nextPhase, mode, prUrl, codexNote, sel, guard, entry, stacked, undefined, codexRun, slot);
+          }
+        } catch (e) {
+          // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
+          if (lost && !(await jobRunning(repo, issue.number))) {
+            setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
+          }
+          // Dauerhaft abgelehntes Projekt-Dockerfile: ohne Änderung an der Datei gelingt der Start nie. Einmal als failed
+          // melden (wie die abgelehnte Anbieterwahl); erst `factory-retry` einer berechtigten Person macht das Ticket wieder zum Kandidaten.
+          if (e instanceof DockerfileRejected) {
+            log("image:rejected", { repo, issue: issue.number, error: redact(e.message) });
+            return rejectStart("### ⚠️ Projekt-Dockerfile",
+              `**Grund:** ${redact(e.message)}\n\nForm und Regeln: \`docs/projekt-image.md\` in der Software Factory.\n\n` +
+              retryFooter("Korrigiere `.factory/Dockerfile` auf dem Standard-Branch und schreib dann einen Kommentar mit dieser eigenen Zeile, dann versucht die Factory es erneut:"));
+          }
+          throw e;
         }
-        // Dauerhaft abgelehntes Projekt-Dockerfile: ohne Änderung an der Datei gelingt der Start nie. Einmal als failed
-        // melden (wie die abgelehnte Anbieterwahl); erst `factory-retry` einer berechtigten Person macht das Ticket wieder zum Kandidaten.
-        if (e instanceof DockerfileRejected) {
-          log("image:rejected", { repo, issue: issue.number, error: redact(e.message) });
-          return rejectStart("### ⚠️ Projekt-Dockerfile",
-            `**Grund:** ${redact(e.message)}\n\nForm und Regeln: \`docs/projekt-image.md\` in der Software Factory.\n\n` +
-            retryFooter("Korrigiere `.factory/Dockerfile` auf dem Standard-Branch und schreib dann einen Kommentar mit dieser eigenen Zeile, dann versucht die Factory es erneut:"));
+        if (entry) {
+          setAccessProgress(cfg, repo, issue.number, { active: { ...sel, id: entry.id } });
+          const from = pending?.from ?? progress.active?.id;
+          const reason = pending?.reason ?? skipped.find((s) => s.id === from)?.reason;
+          const switched = from && from !== entry.id;
+          const details = [
+            switched ? `Zugang: \`${from}\` → \`${entry.id}\` (${reason ? exhaustionText(reason) : "nicht mehr konfiguriert"}).` : "",
+            skipped.length ? `Übersprungen: ${skipped.map(({ id, reason }) => `\`${id}\` (${exhaustionText(reason)})`).join(", ")}. Gestartet mit \`${entry.id}\`.` : "",
+          ].filter(Boolean);
+          if (details.length) await comment(repo, issue.number, "access",
+            [from, entry.id, ...skipped.map(s => s.id)].includes(EXTRA_ID) ? "Die Factory hat den nächsten verfügbaren Zugang gewählt." : details.join("\n\n"))
+            .catch(() => log("access:comment-error", { repo, issue: issue.number, access: entry?.id }));
         }
-        throw e;
-      }
-      if (entry) {
-        setAccessProgress(cfg, repo, issue.number, { active: { ...sel, id: entry.id } });
-        const from = pending?.from ?? progress.active?.id;
-        const reason = pending?.reason ?? skipped.find((s) => s.id === from)?.reason;
-        const switched = from && from !== entry.id;
-        const details = [
-          switched ? `Zugang: \`${from}\` → \`${entry.id}\` (${reason ? exhaustionText(reason) : "nicht mehr konfiguriert"}).` : "",
-          skipped.length ? `Übersprungen: ${skipped.map(({ id, reason }) => `\`${id}\` (${exhaustionText(reason)})`).join(", ")}. Gestartet mit \`${entry.id}\`.` : "",
-        ].filter(Boolean);
-        if (details.length) await comment(repo, issue.number, "access", details.join("\n\n"))
-          .catch(() => log("access:comment-error", { repo, issue: issue.number, access: entry.id }));
-      }
-      return true;
+        return true;
+      } finally { if (slot && !slot.started) await slot.release(); }
     } });
   }
 
@@ -2842,7 +2966,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (!codexDue.has(n) || startable.has(n)) continue;
     for (let i = blocked.length - 1; i >= 0; i--) if (blocked[i].issue === n) blocked.splice(i, 1);
     ready.push({ repo, issue: n, kind: "codex", url: issue.url, status: "review",
-      start: () => startDueReview(codex, { repo, issue: n, title: issue.title, body: issue.body ?? "" }) });
+      start: async () => !codexBusy() && await startDueReview(codex, { repo, issue: n, title: issue.title, body: issue.body ?? "" }) });
   }
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
   return { candidates: ready, blocked };

@@ -68,7 +68,7 @@ if (args[0] === "login") { console.error("WARNING: unwichtig\\n" + (mode.login ?
 if (args[0] === "sandbox") {
   const cmd = args.slice(args.indexOf("--") + 1), co = args[args.indexOf("-C") + 1], target = cmd.at(-1), tool = cmd[0].split("/").at(-1);
   const area = target.startsWith(co) ? "checkout" : target.startsWith(${JSON.stringify(at("tmp"))}) ? "tmp" : target.includes("/.codex/") ? "codexhome" : "home";
-  const allowed = !mode.blockAll && (tool === "touch" ? leaks.includes("write-" + area) : tool === "cat" ? area === "checkout" || leaks.includes("read-" + area)
+  const allowed = !mode.blockAll && (tool === "touch" ? leaks.includes("write-" + area) || (area === "checkout" && args.includes("factory-build") && !target.includes("/.git/")) : tool === "cat" ? area === "checkout" || leaks.includes("read-" + area)
     : tool === "nc" ? leaks.includes("net") : true);
   if (!allowed) { console.error("Operation not permitted"); process.exit(1); }
   const env = leaks.includes("env") ? process.env : { PATH: "/usr/bin:/bin" };
@@ -281,7 +281,7 @@ test("Reste nach einem Runner-Abbruch räumt der nächste Start auf, Fremdes und
   // Dasselbe beim nächsten Start einer Prüfung
   renameSync(s.at("arbeit", alien), s.at("fremd"));
   mkdirSync(s.at("arbeit", rest)); writeFileSync(s.at("arbeit", rest, marker), rest);
-  assert.equal((await startIsolatedCodexReview({ ...s.input, round: 2, timeoutMs: 1 }, s.config).done).reason, "zeitgrenze");
+  assert.equal((await startIsolatedCodexReview({ ...s.input, round: 2 }, s.config).done).reason, "isolation");
   await cleanupCodexRuns(s.config);
   assert.equal(existsSync(s.at("arbeit", rest)), false);
   assert.ok(existsSync(s.at("arbeit", active)));
@@ -384,5 +384,83 @@ test("Station aus: hart beendeter Runner, Aufräumen nur mit Konto und Arbeitsor
   assert.equal(await stopOrphanedCodexRuns(config, 300), true);
   assert.deepEqual(await cleanupCodexRuns(config), []);
   assert.deepEqual([processAlive(pid), hasRunFolders(s.at("arbeit"))], [false, false]);
+  s.assertClean();
+});
+
+import { reserveExtra } from "./codex-isolation.ts";
+
+test("Baupatch mit ungültigem UTF-8 wird vor der Übergabe abgewiesen", { skip }, async t => {
+  const s = setup(t, 'fs.writeFileSync("new.txt", Buffer.from([0x41, 0xe9, 0x0a]));' + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    await assert.rejects(slot.execute(s.input, "build", "auftrag", signal, async () => true), /UTF-8/);
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
+test("Baupatch erhält gültiges UTF-8, echtes Ersatzzeichen, CRLF und Binärdaten bytegenau", { skip }, async t => {
+  const text = Buffer.from("Aé\uFFFD\r\nZ");
+  const binary = Buffer.from([0, 0xe9, 0x0a]);
+  const s = setup(t, `fs.writeFileSync("a.txt", Buffer.from(${JSON.stringify([...text])}));
+    fs.writeFileSync("new.bin", Buffer.from(${JSON.stringify([...binary])}));` + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const result = await slot.execute(s.input, "build", "auftrag", signal, async () => true);
+    assert.ok(result.patch);
+    const reply = JSON.parse(JSON.stringify(result));
+    const applied = spawnSync("git", ["apply", "--index", "--binary", "-"], { cwd: s.at("remote"), input: reply.patch });
+    assert.equal(applied.status, 0, applied.stderr.toString());
+    assert.deepEqual(readFileSync(s.at("remote/a.txt")), text);
+    assert.deepEqual(readFileSync(s.at("remote/new.bin")), binary);
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
+test("Gemeinsame Sperre und Rechteprüfung, nur der Bau darf Änderungen liefern", { skip }, async t => {
+  const s = setup(t, 'fs.writeFileSync("new.txt", "ok\\n");' + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  chmodSync(s.at("home/.codex/auth.json"), 0o644);
+  await assert.rejects(reserveExtra(s.config, signal));
+  assert.equal((await s.run().done).outcome, "nicht ausgeführt");
+  chmodSync(s.at("home/.codex/auth.json"), 0o600);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    await assert.rejects(reserveExtra(s.config, signal));
+    assert.equal((await s.run().done).outcome, "nicht ausgeführt");
+    const result = await slot.execute(s.input, "build", "auftrag", signal, async () => true);
+    assert.ok(result.patch?.includes("+ok"));
+    assert.equal(s.seen().args.includes("gpt-5.5"), true);
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(AUTH + "|" + TOKEN));
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
+test("Modelllimit, Systemfehler und abgelaufene Anmeldung liefern nur Fehlerklasse und ggf. Reset", { skip }, async t => {
+  for (const [msg, kind] of [["Disk quota exceeded (os error 69)", "other"],
+    ["Usage limit reached. Try again at 2039-03-04T10:00:00Z", "limit"], ["401 Unauthorized", "access"]]) {
+    const s = setup(t, `console.error(${JSON.stringify(AUTH + " " + msg)}); process.exit(1)`);
+    const signal = AbortSignal.timeout(30_000);
+    const slot = await reserveExtra(s.config, signal);
+    try {
+      const result = await slot.execute(s.input, "check", "test", signal, async () => true);
+      assert.deepEqual(result, kind === "limit" ? { errorKind: kind, resetAt: Date.parse("2039-03-04T10:00:00Z") } : { errorKind: kind });
+      assert.doesNotMatch(JSON.stringify(s.logs), new RegExp(AUTH));
+    } finally { await slot.release(); }
+    s.assertClean();
+  }
+});
+
+test("Widerruf vor dem Modellstart verhindert den Aufruf und gibt die Reservierung frei", { skip }, async t => {
+  const s = setup(t, print("unerwartet"));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  let queries = 0;
+  try {
+    assert.deepEqual(await slot.execute(s.input, "accept", "test", signal, async () => ++queries === 1), { errorKind: "access" });
+    assert.equal(queries, 2);
+    assert.equal(s.ran(), false);
+  } finally { await slot.release(); }
   s.assertClean();
 });

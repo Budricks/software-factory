@@ -579,3 +579,31 @@ Meldungen enthalten keine Zugangswerte: Der Arbeiter entfernt den eigenen Schlü
   `include: ["reasoning.encrypted_content"]` ist ausdrücklich für zustandslose Nutzung mit `store: false` dokumentiert. Der Arbeiter nutzt beides unverändert.
 - Nicht auf diesen Seiten dokumentiert, aber aus der Praxis zusätzlich erkannt: `insufficient_quota` als `error.code`, `rate_limit_exceeded`,
   `model_not_found`, `invalid_api_key`.
+
+## Optionale Zusatzstufe für private Projekte
+
+### User Stories
+
+- Als Betreiber möchte ich jedes Projekt einzeln freigeben. Unklare oder öffentliche Ziele sollen die bisherige Kaskade verwenden.
+- Als Auftraggeber möchte ich Prüfung, Bau und Abnahme fortsetzen können, wenn der erste Zugang erschöpft ist.
+- Als Prüfer möchte ich nur Änderungen am geprüften Stand übernehmen und die Testszenarien vom Bau getrennt halten.
+
+Die Stufe ist standardmäßig aus. Sie gilt ausschließlich für Factory-Aufträge. Nur wenn
+`access.extra.enabled` exakt `true` ist und `access.extra.repos` den vollständigen Projektnamen
+als exakten Eintrag enthält, prüft die Factory die Sichtbarkeit. Keine Platzhalter oder
+Gruppenfreigaben. Der Dienst muss denselben Namen und den privaten Status eindeutig bestätigen.
+Eine fehlende Antwort, ein Namenswechsel oder ein Widerspruch schließt die Stufe aus.
+Vor dem Modellstart wird der Nachweis erneut verlangt. Eine Freigabe setzt voraus, dass
+die Verarbeitung und mögliche Speicherung der Inhalte beim Anbieter zulässig ist.
+
+Die Zusatzstufe folgt auf `anthropic-key-1`. Fehlt dieser Eintrag, bleibt die Reihenfolge unverändert.
+Eine Anbieterwahl zieht ausschließlich reguläre Einträge vor. Die Zusatzstufe nutzt das feste Modell
+`gpt-5.5` und teilt die Startprüfung und einen einzigen freien Platz mit der Prüfstation.
+Bei Belegung oder fehlender Anmeldung wird sie mit einer Meldung übersprungen.
+Ein Nutzungslimit sperrt die Stufe bis zur gemeldeten Ortszeit, bei unklarem Zeitpunkt für 24 Stunden.
+Andere Ausführungsfehler lösen keinen automatischen Wechsel aus.
+
+Nur der Bau darf in einer frischen Arbeitskopie schreiben. Die übrigen Phasen lesen ausschließlich.
+Die Befehle haben keinen Netzzugriff. Der Job übernimmt Änderungen nur am vereinbarten Commit,
+führt die Pflichtprüfungen durch und veröffentlicht auf dem Zweig der Karte. Der Bau erhält
+keine gesonderten Abnahmeszenarien. Eine Freigabe für andere Anwendungen ergibt sich daraus nicht.

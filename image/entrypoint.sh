@@ -38,7 +38,9 @@ esac
 # ---------- OpenAI: Schlüssel vom Rest trennen ----------
 # Stufe 1: Schlüssel aus der Umgebung auf fd 3 legen und den Entrypoint ohne ihn neu starten. Danach steht er in keiner
 # Prozessumgebung mehr (/proc/<pid>/environ zeigt die Startumgebung; die des Neustarts enthält ihn nicht).
-if [ "$PROVIDER" = openai ] && [ -z "${FACTORY_STAGE:-}" ]; then
+if [ "${FACTORY_EXTRA:-}" = 1 ]; then
+  [ "$PROVIDER" = openai ] && [ "$(id -u)" != 0 ] && [ -z "${OPENAI_API_KEY:-}" ] && [ -z "${FACTORY_STAGE:-}" ] || exit 1
+elif [ "$PROVIDER" = openai ] && [ -z "${FACTORY_STAGE:-}" ]; then
   [ -n "${OPENAI_API_KEY:-}" ] || reject_provider openai.err "OpenAI-Schlüssel fehlt im Job (OPENAI_API_KEY). Der Lauf wird abgebrochen, ohne auf Claude auszuweichen."
   exec 3< <(printf '%s\n' "$OPENAI_API_KEY")
   exec env -u OPENAI_API_KEY FACTORY_STAGE=openai bash "$0" "$@"
@@ -157,6 +159,8 @@ git config --global init.defaultBranch main
 
 cd "$WORK_DIR"
 rm -f -- stack-prep-question
+# Unveröffentlichte Änderungen eines früheren Laufs bleiben unberührt.
+if [ "${FACTORY_EXTRA:-}" = 1 ]; then cd "$(mktemp -d)"; fi
 if [ ! -d repo/.git ]; then
   log "Klone $REPO"
   gh repo clone "$REPO" repo -- --quiet
@@ -188,6 +192,11 @@ else
   git checkout --quiet -B "$BRANCH" "$BASE_SHA"
 fi
 export FACTORY_BASE_BRANCH="$BASE_BRANCH" FACTORY_BASE_SHA="$BASE_SHA"
+
+if [ "${FACTORY_EXTRA:-}" = 1 ]; then
+  export FACTORY_WORK="$WORK_DIR" WORKFLOW
+  exec node "$ENTRYPOINT_DIR/openai-worker/extra.mjs"
+fi
 
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
 if [ "$PHASE" != "check" ]; then
