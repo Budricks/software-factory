@@ -46,15 +46,10 @@ export function codexOutputReader(): { line: (line: string | null) => void; resu
 
 export type Verdict = "PASS" | "FAIL" | "unklar";
 
-/**
- * Urteil aus der Abschlussantwort: genau eine Zeile, die exakt `URTEIL: PASS` oder `URTEIL: FAIL` lautet. Jede weitere Zeile, die
- * wie ein Urteil aussieht (andere Schreibweise, Formatierung, Zitat, im Satz), macht das Ergebnis unklar.
- */
+/** Nur die letzte Zeile zählt. Auch ein Widerruf nach einem PASS ist damit kein PASS. */
 export function parseVerdict(text: string | null): Verdict {
-  const like = (text ?? "").split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/)
-    .filter((l) => /^\P{L}*urteil(?!\p{L})|urteil\P{L}*[:=]|urteil.*(?:pass|fail)/iu.test(l.normalize("NFKC")));
-  if (like.length !== 1) return "unklar";
-  return like[0] === "URTEIL: PASS" ? "PASS" : like[0] === "URTEIL: FAIL" ? "FAIL" : "unklar";
+  const last = (text ?? "").trimEnd().split(/[\n\r\v\f\u0085\u2028\u2029]/).at(-1);
+  return last === "URTEIL: PASS" ? "PASS" : last === "URTEIL: FAIL" ? "FAIL" : "unklar";
 }
 
 export type CodexFailure = "nicht-installiert" | "anmeldung" | "kontingent" | "nicht-erreichbar" | "exit-code";

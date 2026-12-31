@@ -10,7 +10,7 @@ Alle Handgriffe hier macht Thomas am Studio, die Factory macht keinen davon. Rei
 ### 1. Vor dem Merge: Prompt vergleichen
 
 `runner/codex-prompt.md` ist neu geschrieben, der bisherige Wortlaut lag der Factory nicht vor. Bitte beide nebeneinander lesen und Fehlendes ergänzen.
-Ausdrücklich bestätigen: **A = gering, B = mittel, C = hoch.** Ohne eindeutige Angabe im Issue gilt C. Die Zeile `URTEIL: PASS` bzw. `URTEIL: FAIL` am Ende muss bleiben.
+Ausdrücklich bestätigen: **A = gering, B = mittel, C = hoch.** Ohne eindeutige Angabe im Issue gilt C. Nur die letzte Zeile zählt. Sie muss exakt `URTEIL: PASS` oder `URTEIL: FAIL` lauten. Danach ist nur Leerraum zulässig. Weiterer Text macht das Urteil unklar.
 
 ### 2. Anmelden und Ordner anlegen
 

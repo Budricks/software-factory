@@ -35,7 +35,7 @@ Die letzte Zeile ist genau eine der beiden folgenden, ohne Formatierung, Anführ
 URTEIL: PASS
 URTEIL: FAIL
 
-PASS nur, wenn kein blockierender Befund offen ist und du alle Akzeptanzkriterien beurteilen konntest, sonst FAIL. Schreibe das Wort „Urteil“ nur in diese eine Zeile, auch beim Zitieren: Mehrere oder abweichend geschriebene Urteilszeilen machen die Prüfung ungültig.
+PASS nur, wenn kein blockierender Befund offen ist und du alle Akzeptanzkriterien beurteilen konntest, sonst FAIL. Schreibe genau eine Urteilszeile ans Ende. Nur die letzte Zeile zählt. Steht danach noch Text, bleibt das Urteil unklar.
 
 ## Daten
 
