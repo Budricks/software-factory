@@ -75,6 +75,7 @@ test("Der Aufruf erbt die Umgebung des Runners nicht", async (t) => {
 
 test("Urteilsende: nur die letzte Zeile der Abschlussantwort zählt", async (t) => {
   const cases: [string, string, string][] = [
+    ["abschließender Zeilenumbruch", "URTEIL: PASS\u0085", "PASS"],
     ["Widerruf", "URTEIL: PASS\nKorrektur: Freigabe zurückgezogen.", "unklar"],
     ["Nachtrag", "URTEIL: FAIL\n\nText", "unklar"],
     ["nur Leerraum", "URTEIL: FAIL\r\nURTEIL: PASS  \t\r\n\n", "PASS"],

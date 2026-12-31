@@ -48,7 +48,7 @@ export type Verdict = "PASS" | "FAIL" | "unklar";
 
 /** Nur die letzte Zeile zählt. Auch ein Widerruf nach einem PASS ist damit kein PASS. */
 export function parseVerdict(text: string | null): Verdict {
-  const last = (text ?? "").trimEnd().split(/[\n\r\v\f\u0085\u2028\u2029]/).at(-1);
+  const last = (text ?? "").split(/[\n\r\v\f\u0085\u2028\u2029]/).findLast(line => line.trimEnd() !== "")?.trimEnd();
   return last === "URTEIL: PASS" ? "PASS" : last === "URTEIL: FAIL" ? "FAIL" : "unklar";
 }
 
