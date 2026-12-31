@@ -1,7 +1,7 @@
 # Codex-Prüfstation
 
 Nach bestandener Abnahme prüft Codex den abgenommenen PR-Kopf unabhängig und meldet das Ergebnis im Issue. Die Karte bleibt dabei in
-`factory:review`, gemergt wird weiter nur von Hand. **Standard: aus.**
+`factory:review`; braucht das Urteil eine Entscheidung, wechselt sie auf `factory:question`. Gemergt wird weiter nur von Hand. **Standard: aus.**
 
 ## Einschalten
 
@@ -37,8 +37,8 @@ Code: `runner/codex-station.ts`, verdrahtet in `runner/main.ts`.
 | Ergebnis | Zählt als Runde | Bedeutung |
 |---|---|---|
 | PASS | ja | gilt nur für genau diesen PR und Kopf |
-| FAIL | ja | wird gemeldet; in Runde 1 folgt der [automatische Nachtrag](#automatischer-nachtrag) |
-| unklar | ja | wird gemeldet, kein Nachtrag |
+| FAIL | ja | wird gemeldet; in Runde 1 folgt der [automatische Nachtrag](#automatischer-nachtrag), ab Runde 2 die [Rückfrage](#rückfrage-nachbessern-oder-akzeptieren) |
+| unklar | ja | wird gemeldet, in jeder Runde folgt die Rückfrage |
 | nicht ausgeführt | nein | Grund steht im Issue, neu nur mit `factory-codex-retry` |
 | verworfen | nein | Bericht heißt danach `….verworfen-<kennung>.txt` |
 
@@ -61,6 +61,28 @@ Ein FAIL in **Runde 1** schickt die Karte genau einmal als Änderungswunsch zur�
 - **Er entfällt** mit einer Meldung, wenn vor dem Start der Kopf neu, der PR geschlossen oder der Bericht nicht lesbar ist (auch über 500 KB).
   Fehlt der Bericht erst beim Fortsetzen, endet die Karte in `failed`; `factory-retry` baut dann ohne die Befunde weiter.
 - **Ein gleichzeitiges `factory-change`** startet mit dem Nachtrag in einem Lauf. Ein vorgemerkter Nachtrag geht `factory-codex-retry` vor.
+
+### Rückfrage: nachbessern oder akzeptieren
+
+Bei FAIL ab Runde 2 und bei „unklar“ geht die Karte auf `factory:question` und ruht. Die Meldung nennt Urteil, Runde, Kopf und Befunde. Weiter geht
+es nur mit einer dieser eigenen Zeilen in einem Kommentar einer berechtigten Person **nach** der Rückfrage. Code: `runner/codex-ask.ts`, `runner/codex-station.ts`.
+
+| Zeile | Wirkung |
+|---|---|
+| `factory-codex-fix` | Bau-Lauf als Änderungswunsch mit den Befunden; der übrige Text des Kommentars geht als Vorgabe mit. Danach Abnahme und nächste Runde; ein weiteres FAIL führt wieder zur Rückfrage. |
+| `factory-codex-accept` | Zurück nach `review`. Person, Runde und Kopf stehen im Issue und als `codex:accepted` im Log. **Kein PASS**, keine Prüfung, kein Lauf. |
+
+- **Alles andere startet nichts**, auch `factory-change`, `factory-retry`, `factory-resume`, `factory-codex-retry` und ein offener Zugangswechsel. Je
+  Kommentar kommt ein Hinweis. Was während der Rückfrage geschrieben wurde, wirkt auch später im Review nicht.
+- **Beide Zeilen** (auch in zwei Kommentaren, solange das Nachbessern nicht läuft): Nichts startet, beide sind verbraucht, die Factory fragt nach.
+- **Neuer Kopf oder geschlossener PR:** Die Rückfrage ist hinfällig. Die Karte geht mit einer Meldung zurück nach `review`, dort gelten
+  `factory-codex-retry` und `factory-change`. Ein Nachzug im Stapel wartet, solange die Rückfrage offen ist.
+- **PR gemergt:** Die Karte wird fertig wie aus `review`, auch wenn das Issue dabei geschlossen wurde.
+- **Gewöhnliche Rückfragen** aus Prüfung, Bau und Abnahme beantwortet weiter normaler Text. Unterschieden wird am Zustand des Runners, nicht am
+  Kommentartext. Ist der Zustand nicht lesbar und die letzte Statusmeldung die Abnahme, ruht die Karte mit einem Hinweis.
+- **Status von Hand geändert:** Die Rückfrage gilt als überholt.
+- **Station aus:** Die Karte ruht, kein Kommentar startet etwas.
+- Wie bei jeder Rückfrage gibt es währenddessen keine Vorschau.
 
 **Zustand:** `state/<owner>__<repo>__<n>.codex.json` im Datenordner, 0600, atomar geschrieben. Nur daraus kommt ein PASS, nie aus einem Kommentar.
 Ist die Datei kaputt, gibt es kein PASS und keine Prüfung (`codex:state-error` im Log), bis sie von Hand geklärt ist. **Nicht einfach löschen:**

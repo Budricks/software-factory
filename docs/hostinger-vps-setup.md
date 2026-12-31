@@ -223,7 +223,7 @@ Innerhalb einer Minute übernimmt die Factory. Den Fortschritt siehst du auf dem
 | **Fertig** | Gemergt | – |
 | **Fehlgeschlagen** | Technisch hängen geblieben | Im Issue kommentieren, mit der eigenen Zeile `factory-retry`, dann versucht die Factory es erneut |
 
-Bei Rückfrage oder Ablehnung genügt ein Kommentar; nach Fehlschlag braucht es `factory-retry`, im Review für Änderungswünsche `factory-change`. Die Befehlszeile steht als eigene Zeile im Kommentar, Text davor oder danach ist erlaubt. Eine Befehlszeile zählt auch im Codeblock (```), wie bei `factory-resume`; die Meldungen der Factory zeigen sie dort zum Kopieren. Ein Kommentar ohne die Zeile startet nichts; die Factory antwortet darauf einmal mit einem kurzen Hinweis, welche Zeile fehlt. Die Factory sieht den Kommentar beim nächsten Durchlauf und macht weiter.
+Bei Rückfrage oder Ablehnung genügt ein Kommentar (bei einer Rückfrage der Codex-Prüfung nur mit einer der dort genannten Zeilen); nach Fehlschlag braucht es `factory-retry`, im Review für Änderungswünsche `factory-change`. Die Befehlszeile steht als eigene Zeile im Kommentar, Text davor oder danach ist erlaubt. Eine Befehlszeile zählt auch im Codeblock (```), wie bei `factory-resume`; die Meldungen der Factory zeigen sie dort zum Kopieren. Ein Kommentar ohne die Zeile startet nichts; die Factory antwortet darauf einmal mit einem kurzen Hinweis, welche Zeile fehlt. Die Factory sieht den Kommentar beim nächsten Durchlauf und macht weiter.
 
 **Bugs** brauchen keine Spec: Leg ein Issue mit dem Label `factory` an und beschreib, was falsch ist und was du stattdessen erwartest.
 

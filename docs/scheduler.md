@@ -39,7 +39,7 @@ oder neues Issue anlegen“, auch auf eine Zeile `factory-change` (Ereignis `bef
 Der Runner liest alle Kommentare eines Issues, auch über 100 hinaus (Folgeseiten per GraphQL nur bei Bedarf); fehlt eine Folgeseite,
 bleibt das Repo in diesem Durchlauf wie bei einer fehlenden Issue-Seite ohne Vergabe.
 Eine Befehlszeile zählt auch im Codeblock (```), wie bei `factory-resume`; die Meldungen der Factory zeigen sie dort zum Kopieren.
-Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne Befehlszeile. Die interne Fortsetzung über die Zugangs-Kaskade braucht keinen Kommentar, außer der Auftrag steht inzwischen auf `factory:failed` (z. B. Dockerfile nach `factory-resume` abgelehnt): dann setzt erst `factory-retry` fort.
+Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne Befehlszeile. Ausnahme ist die [Rückfrage der Codex-Prüfstation](codex-pruefstation.md#rückfrage-nachbessern-oder-akzeptieren): Dort gelten nur `factory-codex-fix` und `factory-codex-accept`. Die interne Fortsetzung über die Zugangs-Kaskade braucht keinen Kommentar, außer der Auftrag steht inzwischen auf `factory:failed` (z. B. Dockerfile nach `factory-resume` abgelehnt): dann setzt erst `factory-retry` fort.
 
 ### Begründung
 
