@@ -121,7 +121,7 @@ Bekommt ein Auftrag in einem Durchlauf keinen Platz, nennt der Runner genau **ei
 | `global-limit`   | Wartet: globales Limit         | Alle globalen Plätze (`maxParallel`) waren bereits belegt oder wurden nach dem fehlgeschlagenen Startversuch anderweitig belegt. | Abwarten, bis ein Job endet. |
 | `repo-limit`     | Wartet: Projektlimit           | Das Repo hat bereits `maxParallelPerRepo` laufende Jobs. Hat Vorrang vor den anderen Gründen.               | Abwarten, bis ein Job dieses Repos endet. |
 | `next-round`     | Wartet: nächste Runde          | Andere Aufträge kamen bei der fairen Vergabe zuerst, oder trotz freiem Platz kam kein Start zustande und der Runner versucht es erst in der nächsten Runde erneut. | Abwarten; bei wiederholten Ausfällen `job:start-failed` bzw. `net:down` prüfen. |
-| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Offene GitHub-Abhängigkeit, Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Blocker schließen, auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
+| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Offene GitHub-Abhängigkeit, Stapel zu tief oder Vorgänger ohne nötiges Codex-PASS ([Stapelzweige](stapelzweige.md#tiefe-und-pass-pflicht)), Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Blocker schließen, auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
 
 Regeln:
 

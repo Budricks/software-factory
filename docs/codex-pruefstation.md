@@ -88,6 +88,9 @@ es nur mit einer dieser eigenen Zeilen in einem Kommentar einer berechtigten Per
 Ist die Datei kaputt, gibt es kein PASS und keine Prüfung (`codex:state-error` im Log), bis sie von Hand geklärt ist. **Nicht einfach löschen:**
 Dann bleiben für die Rundenzählung nur die Berichte.
 
+**Stapel:** Mit eingeschalteter Station sind vier statt drei Karten erlaubt, und jeder offene Vorgänger braucht ein PASS für seinen aktuellen Kopf.
+Regeln, Abschalten und Merge-Reihenfolge: [Stapelzweige](stapelzweige.md#tiefe-und-pass-pflicht).
+
 **Ende des Runners:** Bei SIGTERM, SIGINT und SIGHUP sowie am Ende von `--once` bricht er eine laufende Prüfung samt Kindprozessen ab. Nach einem
 harten Abbruch beendet der nächste Runner den verwaisten Codex. Er erkennt ihn am zufälligen Lauf-Ordner in dessen Aufrufargumenten, nicht am Namen
 oder an der Prozessnummer. In beiden Fällen gilt die Prüfung als „nicht ausgeführt“. Grenze: War Codex schon beendet und nur ein von ihm
