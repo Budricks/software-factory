@@ -5,7 +5,7 @@
 import { limitsEnv, validateOpenaiLimits } from "./limits.ts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { EXTRA_MODEL, isExtra } from "./extra.ts";
+import { isModelName, isExtra } from "./extra.ts";
 import type { AccessEntry } from "./access.ts";
 import { readJobFile, scanJobFileLines } from "./jobfile.ts";
 import type { Config } from "./main.ts";
@@ -25,8 +25,9 @@ export type { Usage };
  * `budget` = Guthaben/Kontingent erschöpft → der Runner pausiert den Auftrag (runner/pause.ts) statt ihn als fehlgeschlagen zu markieren.
  * `request` = ungültige Anfrage (nicht wiederholbar). Klassen des OpenAI-Arbeiters: image/openai-worker/errors.ts.
  */
-export type ErrorKind = "access" | "budget" | "limit" | "model" | "request" | "rate_limit" | "api" | "timeout" | "other";
-const ERROR_KINDS: string[] = ["access", "budget", "model", "request", "rate_limit", "api", "timeout", "other"] satisfies ErrorKind[];
+const ERROR_KINDS = ["access", "budget", "model", "request", "rate_limit", "api", "timeout", "other",
+  "storage", "network", "process", "output", "isolation", "worker", "runner"] as const;
+export type ErrorKind = typeof ERROR_KINDS[number] | "limit";
 
 /** Einheitliches Ergebnis eines beendeten Laufs, unabhängig vom Anbieter. Unbekannt = null. */
 export type RunResult = {
@@ -433,10 +434,16 @@ const openai: Provider = {
     return "error" in r ? r.error : null;
   },
   containerEnv(cfg, sel, _env, entry): ContainerEnv {
-    if (isExtra(entry)) return {
-      model: EXTRA_MODEL, env: [], processEnv: {},
-      args: ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-e", "FACTORY_EXTRA=1"],
-    };
+    if (isExtra(entry)) {
+      const allowed = cfg.openai?.models;
+      if (!isModelName(sel.model) || !Array.isArray(allowed) || !allowed.includes(sel.model)) {
+        throw new Error("Kein freigegebenes Modell für die Zusatzstufe.");
+      }
+      return {
+        model: sel.model, env: [], processEnv: {},
+        args: ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-e", "FACTORY_EXTRA=1"],
+      };
+    }
     const r = entry ? { key: accessValue(entry) } : readOpenaiKey(cfg);
     if ("error" in r) throw new Error(r.error);
     const limitsError = validateOpenaiLimits(cfg.openai?.limits, cfg.jobTimeoutMinutes);

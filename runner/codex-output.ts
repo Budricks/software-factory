@@ -36,8 +36,17 @@ export function codexOutputReader(): { line: (line: string | null) => void; resu
           finalText = typeof e.item.text === "string" && (e.item.phase == null || e.item.phase === "final_answer") ? e.item.text : null;
           break;
         case "turn.completed": completed = true; usages.push(fromCodexUsage(e.usage)); break;
-        case "turn.failed": completed = false; finalText = null; addError(e.error?.message); break;
-        case "error": addError(e.message); break;
+        case "turn.failed":
+        case "error": {
+          if (e.type === "turn.failed") { completed = false; finalText = null; }
+          const failure = e.error ?? e;
+          addError(typeof failure === "string" ? failure : failure.message ?? e.message);
+          addError(failure.code);
+          addError(failure.codex_error_info);
+          if (failure !== e) addError(failure.type);
+          if (failure.param === "model" && failure.code === "invalid_value") addError("invalid_model");
+          break;
+        }
       }
     },
     result: () => ({ finalText, completed, errorText, usage: usages.every((u) => u !== null) ? sumUsage(usages).usage : null }),
@@ -64,4 +73,20 @@ export function classifyCodexFailure(code: number | null, text: string): CodexFa
   if (/usage limit|quota/i.test(text)) return "kontingent";
   if (/stream disconnected|error sending request|connection (?:failed|refused|reset)|dns error|timed out|50[234] /i.test(text)) return "nicht-erreichbar";
   return "exit-code";
+}
+
+/** Nur feste Klassen verlassen den Runner. Eine Modellablehnung löst keinen Zugangswechsel aus. */
+export function extraFailure(code: number | null, text: string) {
+  if (/\b(?:usage limit|usage_limit_reached|insufficient_quota|exceeded your current quota)\b/i.test(text)) return "limit";
+  if (/\b(?:model_not_found|unsupported_model|invalid_model|model_not_supported|model_unavailable)\b/i.test(text)
+    || /(?:unsupported|unknown|invalid) model\b|\bmodel\b[^\n]{0,160}\b(?:not (?:supported|available|found|allowed|enabled)|does not exist|unavailable|unsupported)\b/i.test(text)) return "model";
+  const kind = classifyCodexFailure(code, text);
+  if (kind === "anmeldung") return "access";
+  if (/disk quota exceeded|no space left on device/i.test(text)) return "storage";
+  if (/timed? out|timeout/i.test(text)) return "timeout";
+  if (/rate[ _-]limit|\b429\b/i.test(text)) return "rate_limit";
+  if (/\b(?:400|422)\b|invalid_request_error|bad request/i.test(text)) return "request";
+  if (/\b50[0-4]\b|server_error/i.test(text)) return "api";
+  if (kind === "nicht-erreichbar") return "network";
+  return code === 0 ? "output" : "process";
 }

@@ -14,7 +14,7 @@ if (process.getuid?.() === 0) {
   process.setuid!(65534);
   assert.notEqual(process.getuid(), 0);
 }
-for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "accept", "moved", "dirty"]) {
+for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "model", "accept", "moved", "dirty"]) {
   test(`Job mit Attrappen: ${mode}`, t => {
     const dir = mkdtempSync(join(tmpdir(), "job-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -43,13 +43,14 @@ ${script}
     esac`);
     cmd("factory-verify", mode === "failed" ? "exit 1" : 'test -z "$GH_TOKEN" && test "$1" = "$PWD" && touch verified');
     cmd("factory-report", "exit 0");
-    const response = mode === "limit" ? { errorKind: "limit", resetAt: 123 } : {
+    const response = mode === "model" ? { errorKind: "model", errorStage: "exec", raw: "synthetisch" }
+      : mode === "limit" ? { errorKind: "limit", resetAt: 123 } : {
       headSha: mode === "wrong-head" ? "a".repeat(40) : head, patch: "test", summary: "ok", body: "ok",
       stage: accept || mode === "wrong-stage" ? "accepted" : "built",
     };
     writeFileSync(at(`reply-${id}`), JSON.stringify(response));
     const r = spawnSync(process.execPath, [at("worker/extra.mjs")], { cwd: dir, encoding: "utf8", env: {
-      PATH: at("bin") + ":" + process.env.PATH, FACTORY_TICKET: id, FACTORY_WORK: dir, FACTORY_BASE_SHA: head,
+      PATH: at("bin") + ":" + process.env.PATH, MODEL: "test-selected", FACTORY_TICKET: id, FACTORY_WORK: dir, FACTORY_BASE_SHA: head,
       FACTORY_DEADLINE: new Date(Date.now() + 10000).toISOString(), FACTORY_BASE_BRANCH: "main",
       ISSUE: "7", BRANCH: "factory/7", REPO: "a/b", PHASE: accept ? "accept" : "build", GH_TOKEN: "synthetisch",
     } });
@@ -63,5 +64,8 @@ ${script}
     if (mode === "accept") assert.match(calls, /factory-verify[\s\S]+factory-report accepted/);
     if (mode === "dirty" || mode === "moved") assert.doesNotMatch(calls, /factory-report/);
     if (mode === "limit") assert.deepEqual(JSON.parse(readFileSync(at("openai-result.json"), "utf8")), { isError: true, ...response });
+    if (mode === "model" || mode === "failed") assert.deepEqual(JSON.parse(readFileSync(at("openai-result.json"), "utf8")),
+      mode === "model" ? { isError: true, errorKind: "model", errorStage: "exec" }
+        : { isError: true, errorKind: "worker", errorStage: "verify" });
   });
 }

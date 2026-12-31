@@ -11,7 +11,7 @@ import { isAbsolute, join, sep } from "node:path";
 import { CODEX_VERSION, isAccountName, isLocked, jobArgs, LOGIN_STORE, SAFE_LANG, SAFE_PATH, sandboxArgs } from "./codex-lock.ts";
 import { otherProcessAlive, ownProcess, runProcess, stopProcessesWith, type ProcessId } from "./codex-process.ts";
 import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type CodexReviewResult, type LaunchedCommand } from "./codex-review.ts";
-import { classifyCodexFailure, codexOutputReader } from "./codex-output.ts";
+import { extraFailure, codexOutputReader } from "./codex-output.ts";
 import { extraParallelism, extraReset } from "./extra.ts";
 import { readJobFile } from "./jobfile.ts";
 
@@ -473,18 +473,20 @@ async function readPatch(cmd: string[], cwd: string, parent: AbortSignal): Promi
 export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSignal, maxParallel?: number) {
   const { sys, account, run, release } = await reserve(cfg, signal, "extra", extraParallelism(maxParallel));
   let used = false;
-  return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha">,
+  return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha"> & { model: string },
     phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {
     if (used || !active.has(run.dir)) throw refuse("Keine Reservierung.");
     used = true;
     const build = phase === "build";
-    if (!await allowed()) return { errorKind: "access" } as const;
-    await createCheckout(source, cfg, sys, account, run, signal);
-    await probeLock(source, cfg, sys, account, run, signal, undefined, build);
+    if (!await allowed()) return { errorKind: "access", errorStage: "eligibility" } as const;
+    try { await createCheckout(source, cfg, sys, account, run, signal); }
+    catch { return { errorKind: "isolation", errorStage: "checkout" } as const; }
+    try { await probeLock(source, cfg, sys, account, run, signal, undefined, build); }
+    catch { return { errorKind: "isolation", errorStage: "probe" } as const; }
     const command = (args: string[]) => asAccount(sys, account, codexEnv(account), [cfg.codexBin, ...args]);
-    const cmd = command(["exec", "-C", run.checkout, ...jobArgs(build).slice(1)]);
-    if (!isLocked(cmd, sys.runnerUid, build)) throw refuse("Ungültiges Profil.");
-    if (!await allowed() || signal.aborted) return { errorKind: "access" } as const;
+    const cmd = command(["exec", "-C", run.checkout, ...jobArgs(build, source.model).slice(1)]);
+    if (!isLocked(cmd, sys.runnerUid, { build, model: source.model })) throw refuse("Ungültiges Profil.");
+    if (!await allowed() || signal.aborted) return { errorKind: "access", errorStage: "eligibility" } as const;
     const reader = codexOutputReader();
     const end = await runProcess({ cmd, cwd: run.checkout, env: BASE_ENV },
       { input: prompt, signal, graceMs: 2000, onLine: reader.line });
@@ -492,16 +494,17 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
     if (!end.stopped || signal.aborted) throw refuse("Abgebrochen.");
     if (end.code !== 0 || !out.completed || !out.finalText) {
       const error = out.errorText + "\n" + end.stderrTail;
-      const kind = classifyCodexFailure(end.code, error);
-      // Die allgemeine Diagnose erfasst auch lokale Speicherquoten. Nur Modelllimits sperren den Zugang.
-      if (/\b(?:usage limit|usage_limit_reached|insufficient_quota|exceeded your current quota)\b/i.test(error)) {
-        return { errorKind: "limit", resetAt: extraReset(error, Date.now()) } as const;
+      const kind = extraFailure(end.code, error);
+      if (kind === "limit") {
+        return { errorKind: "limit", errorStage: "exec", resetAt: extraReset(error, Date.now()) } as const;
       }
-      return { errorKind: kind === "anmeldung" ? "access" : "other" } as const;
+      return { errorKind: kind, errorStage: "exec" } as const;
     }
     let patch = "";
     if (build) {
-      patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), run.checkout, signal);
+      try {
+        patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), run.checkout, signal);
+      } catch { return { errorKind: "output", errorStage: "patch" } as const; }
     }
     return { text: out.finalText, patch, usage: out.usage };
   } };

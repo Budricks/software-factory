@@ -6,6 +6,31 @@ import { join } from "node:path";
 import { accessCascade, accessMarks, chooseAccess, markAccess } from "./access.ts";
 import { dockerRunArgs, type Config } from "./main.ts";
 import { getProvider } from "./provider.ts";
+import { codexOutputReader, extraFailure } from "./codex-output.ts";
+import { isLocked, jobArgs } from "./codex-lock.ts";
+
+test("Zusatzstufe lehnt abweichende oder doppelte Modellargumente ab", () => {
+  const job = { build: true, model: "selected" };
+  const cmd = ["codex", ...jobArgs(job.build, job.model)];
+  assert.ok(isLocked(cmd, 1001, job));
+  assert.ok(!isLocked(cmd, 1001, { ...job, model: "different" }));
+  assert.ok(!isLocked([...cmd.slice(0, 2), "--model=other", ...cmd.slice(2)], 1001, job));
+  assert.throws(() => jobArgs(false, "--config"));
+});
+
+test("Zusatzstufe unterscheidet Fehler beim Aufruf von fehlenden Ergebnissen", () => {
+  for (const [msg, kind] of [
+    ["400 Bad Request: model test does not exist", "model"], ["model_not_found", "model"],
+    ["429 Too Many Requests", "rate_limit"], ["invalid_request_error", "request"],
+    ["503 Service Unavailable", "api"], ["connection refused", "network"],
+    ["timed out", "timeout"], ["", "process"], ["401 Unauthorized", "access"],
+    ["usage_limit_reached", "limit"], ["disk quota exceeded", "storage"],
+  ]) assert.equal(extraFailure(1, msg), kind, msg);
+  assert.equal(extraFailure(0, ""), "output");
+  const reader = codexOutputReader();
+  reader.line(JSON.stringify({ type: "turn.failed", error: { code: "usage_limit_reached", param: "model" } }));
+  assert.equal(extraFailure(1, reader.result().errorText), "limit");
+});
 
 const now = Date.parse("2026-12-07T19:00:00Z");
 const day = 24 * 60 * 60 * 1000;
@@ -159,14 +184,18 @@ test("Zeitmarke aus Fehlermeldung, andernfalls exakt ein Tag", () => {
     assert.equal(extraReset(msg, start), start + day);
 });
 
-test("Zusatzstufe gibt dem Job ausschließlich das feste Modell und keine Modellzugänge", t => {
-  const cfg = { ...config(t), model: "test", jobTimeoutMinutes: 10 } as Config;
+test("Zusatzstufe übernimmt nur das bestätigte freigegebene Modell und keine Modellzugänge", t => {
+  const cfg = { ...config(t), model: "test", jobTimeoutMinutes: 10,
+    openai: { models: ["test-default", "test-selected"], defaultModel: "test-default" } } as Config;
   cfg.access!.extra = { enabled: true, repos: ["a/b"] };
   const entry = accessCascade(cfg)![1];
   const job = { name: "test", repo: "a/b", issue: 1, phase: "build" as const, mode: "new" as const, dir: "d", scen: "s", image: "x" };
-  const { args, processEnv } = dockerRunArgs(cfg, job, { provider: "openai", model: "override" }, {}, entry);
+  const run = (model: string) => dockerRunArgs(cfg, job, { provider: "openai", model }, {}, entry);
+  const { args, processEnv } = run("test-selected");
   assert.deepEqual(processEnv, {});
-  assert.ok(args.includes("MODEL=gpt-5.5") && args.includes("FACTORY_EXTRA=1"));
+  assert.ok(args.includes("MODEL=test-selected") && args.includes("FACTORY_EXTRA=1"));
+  assert.throws(() => run("override"));
+  assert.throws(() => run("--config"));
   assert.ok(args.includes("--user") && Number(args[args.indexOf("--user") + 1]) > 0);
   assert.doesNotMatch(args.join(" "), /API_KEY|OAUTH|override|--cap-add/);
 });

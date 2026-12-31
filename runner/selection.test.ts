@@ -7,7 +7,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  confirmationBody, decideSelection, parseConfirmation, parseSelectionLines, validateRequests,
+  checkSelection, confirmationBody, decideSelection, extraSelection, parseConfirmation, parseSelectionLines, validateRequests,
   PROVIDER_ERROR_MARK, type SelectionContext,
 } from "./selection.ts";
 import { HINT_MARK } from "./command.ts";
@@ -18,6 +18,29 @@ const cfg = (extra: Record<string, unknown> = {}) => ({
   model: "opus", openai: { models: ["gpt-6.2-astra", "gpt-6.2-sol"], defaultModel: "gpt-6.2-astra" }, openaiKeyFile: keyFile(), ...extra,
 }) as any;
 const claudeEnv = { CLAUDE_CODE_OAUTH_TOKEN: "x" };
+
+test("Zusatzstufe hält die Bestätigung fest und nutzt den Standard nur beim Anbieterwechsel", () => {
+  const c = cfg({ openai: { models: ["selected", "standard"], defaultModel: "standard" } });
+  const selected = { provider: "openai" as const, model: "selected" };
+  assert.deepEqual(extraSelection(c, selected), { ok: true, sel: selected });
+  assert.deepEqual(extraSelection(c, { provider: "claude", model: "other" }),
+    { ok: true, sel: { provider: "openai", model: "standard" } });
+  assert.equal(extraSelection(c, { provider: "openai" }).ok, false);
+  assert.equal(extraSelection(c, undefined).ok, false);
+  for (const invalid of JSON.parse('[{}, {"provider":"unknown"}]')) {
+    assert.equal(extraSelection(c, invalid).ok, false);
+    assert.equal(decideSelection(ctx({ cascade: true, state: { selection: invalid } }), iss("x")).kind, "error");
+  }
+  c.openai.models = ["standard"];
+  assert.equal(extraSelection(c, selected).ok, false);
+});
+
+test("Modellfreigabe erfordert eine Liste und einen gültigen Standard ohne Optionssyntax", () => {
+  for (const openai of [{ models: "test-selected", defaultModel: "test" },
+    { models: ["--config"], defaultModel: "--config" }, { models: [23], defaultModel: 23 }]) {
+    assert.equal(checkSelection(cfg({ openai }), { provider: "openai" }, "pinned").ok, false);
+  }
+});
 
 // ---------- Format ----------
 
@@ -98,6 +121,13 @@ const cm = (login: string, body: string) => ({ author: { login }, body, createdA
 const iss = (body: string, comments: any[] = [], author = "chefin") => ({ body, author: { login: author }, comments });
 const confirmed = (sel: string) => cm(FACTORY, `<!-- software-factory:provider -->\n### Anbieter festgelegt\n\n${sel}`);
 const claimed = cm(FACTORY, "<!-- software-factory:claimed -->\nübernommen");
+
+test("Unvollständige OpenAI-Bestätigung wird in der Kaskade nicht durch den Standard ersetzt", () => {
+  const saved = ctx({ cascade: true, state: { selection: { provider: "openai" } } });
+  assert.equal(decideSelection(saved, iss("x", [claimed])).kind, "error");
+  assert.equal(decideSelection(ctx({ cascade: true }), iss("x", [confirmed("provider=openai"), claimed])).kind, "error");
+  assert.equal(decideSelection(ctx({ cascade: true }), iss("factory-provider: openai")).kind, "run");
+});
 
 test("Neuer Auftrag ohne Angabe: Claude mit dem Modell aus der Config festgehalten, keine Bestätigung (wie bisher)", () => {
   assert.deepEqual(decideSelection(ctx(), iss("Bitte bauen")), { kind: "run", sel: { provider: "claude", model: "opus" }, confirm: false });

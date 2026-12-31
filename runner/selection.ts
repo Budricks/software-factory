@@ -9,6 +9,7 @@
 import { getProvider, isProviderId, type Env, type ProviderSelection } from "./provider.ts";
 import type { Config } from "./main.ts";
 import { ACCESS_MARK } from "./access.ts";
+import { isModelName } from "./extra.ts";
 import { CODEX_MARK, HINT_MARK, STACK_QUESTION_MARK } from "./command.ts";
 
 type Comment = { author: { login: string } | null; body: string; createdAt?: string };
@@ -20,7 +21,6 @@ export const PROVIDER_ERROR_MARK = "<!-- software-factory:provider:error -->";
 const CLAIMED_MARK = "<!-- software-factory:claimed -->";
 const ANY_MARK = "<!-- software-factory:";
 
-const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const LINE_RE = /^\s*factory-(provider|model)\s*:(.*)$/i;
 
 /** Angaben aus einem Text: nur eigene Zeilen, nicht in Code-Blöcken. Werte unverändert (Anbieter kleingeschrieben). */
@@ -63,7 +63,8 @@ export function validateRequests(cfg: Config, sources: { providers: string[]; mo
  * fehlt es (Altauftrag vor dem Festhalten des Modells), gilt weiter das Config-Modell wie bisher.
  */
 export function checkSelection(cfg: Config, sel: ProviderSelection, origin: "request" | "pinned"): Validation {
-  if (sel.model !== undefined && !MODEL_RE.test(sel.model)) return { ok: false, error: `Modellangabe \`${sel.model || "(leer)"}\` ist ungültig.` };
+  if (!isProviderId(sel.provider)) return { ok: false, error: "Ungültige Anbieterwahl." };
+  if (sel.model !== undefined && !isModelName(sel.model)) return { ok: false, error: `Modellangabe \`${sel.model || "(leer)"}\` ist ungültig.` };
   if (sel.provider === "claude") {
     if (origin === "pinned") return { ok: true, sel: sel.model !== undefined ? { provider: "claude", model: sel.model } : { provider: "claude" } };
     // Claude-Modelle bleiben Sache der Config (bisherige Regeln); eine Modellwahl im Issue gibt es nur für openai
@@ -71,9 +72,10 @@ export function checkSelection(cfg: Config, sel: ProviderSelection, origin: "req
     return { ok: true, sel: claudeFromConfig(cfg) };
   }
   const allowed = cfg.openai?.models ?? [];
-  if (allowed.length === 0) return { ok: false, error: "In der Config sind keine OpenAI-Modelle freigegeben (`openai.models`)." };
+  if (!Array.isArray(allowed) || allowed.length === 0) return { ok: false, error: "In der Config sind keine OpenAI-Modelle freigegeben (`openai.models`)." };
   const model = sel.model ?? cfg.openai?.defaultModel;
   if (!model) return { ok: false, error: "In der Config ist kein OpenAI-Standardmodell gesetzt (`openai.defaultModel`)." };
+  if (!isModelName(model)) return { ok: false, error: "Das konfigurierte OpenAI-Modell ist ungültig." };
   if (!allowed.includes(model)) {
     return { ok: false, error: sel.model === undefined
       ? `Das OpenAI-Standardmodell \`${model}\` steht nicht in \`openai.models\`.`
@@ -82,9 +84,17 @@ export function checkSelection(cfg: Config, sel: ProviderSelection, origin: "req
   return { ok: true, sel: { provider: "openai", model } };
 }
 
+/** Auch beim Wiederanlauf zählt die ursprüngliche Bestätigung, nicht ein früherer Ausführungswert. */
+export function extraSelection(cfg: Config, original?: ProviderSelection): Validation {
+  if (!original || !isProviderId(original.provider) || (original.provider === "openai" && !original.model)) {
+    return { ok: false, error: "Für die Zusatzstufe fehlt die bestätigte Anbieter- oder Modellwahl." };
+  }
+  return checkSelection(cfg, original.provider === "openai" ? original : { provider: "openai" }, "pinned");
+}
+
 /** Claude mit dem Modell, das die Config jetzt vorgibt. Ohne gültiges Config-Modell bleibt es offen (Config-Regel wie bisher). */
 function claudeFromConfig(cfg: Config): ProviderSelection {
-  return typeof cfg.model === "string" && MODEL_RE.test(cfg.model) ? { provider: "claude", model: cfg.model } : { provider: "claude" };
+  return isModelName(cfg.model) ? { provider: "claude", model: cfg.model } : { provider: "claude" };
 }
 
 /** Text des Bestätigungskommentars (ohne Marker). Die letzte Zeile ist maschinenlesbar. */
@@ -176,6 +186,9 @@ export function decideSelection(ctx: SelectionContext, issue: IssueLike): Decisi
       // Neuer Auftrag ohne Angabe: Claude wie bisher, aber das Modell wird ab dem ersten Lauf festgehalten (US-4)
       else sel = claudeFromConfig(ctx.cfg);
     }
+  }
+  if (ctx.cascade && sel.provider === "openai" && !sel.model) {
+    return { kind: "error", message: "Die gespeicherte OpenAI-Bestätigung enthält kein Modell." };
   }
   const v = checkSelection(ctx.cfg, sel, "pinned");
   if (!v.ok) return { kind: "error", message: v.error };

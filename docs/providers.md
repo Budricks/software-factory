@@ -597,8 +597,17 @@ Vor dem Modellstart wird der Nachweis erneut verlangt. Eine Freigabe setzt vorau
 die Verarbeitung und mögliche Speicherung der Inhalte beim Anbieter zulässig ist.
 
 Die Zusatzstufe folgt auf `anthropic-key-1`. Fehlt dieser Eintrag, bleibt die Reihenfolge unverändert.
-Eine Anbieterwahl zieht ausschließlich reguläre Einträge vor. Die Zusatzstufe nutzt das feste Modell
-`gpt-5.5`. Mit `access.extra.maxParallel` lässt sich die Zahl gleichzeitiger Läufe für alle
+Eine Anbieterwahl zieht ausschließlich reguläre Einträge vor. Die Zusatzstufe übernimmt
+das ursprünglich bestätigte OpenAI-Modell, auch bei einer Wiederaufnahme. Beim Wechsel
+von einem anderen Anbieter gilt `openai.defaultModel`. Das Modell muss in `openai.models`
+freigegeben sein. Die Zusatzstufe bricht bei fehlender oder ungültiger Wahl und bei
+Modellablehnung ab. Sie probiert kein Ersatzmodell.
+
+Der Laufbericht enthält bei einem Fehler die Klasse (`errorKind`) und, soweit bekannt,
+den Schritt (`errorStage`). Beispielsweise bedeutet `model` bei `exec`, dass der
+Modellaufruf die Auswahl abgelehnt hat. Freie Fehlertexte bleiben ausgeblendet.
+
+Mit `access.extra.maxParallel` lässt sich die Zahl gleichzeitiger Läufe für alle
 Projekte zusammen einstellen. Ohne Angabe ist ein Lauf erlaubt. Gültig sind ganze Zahlen
 von 1 bis 6. Andere Werte führen zu einem Konfigurationsfehler.
 

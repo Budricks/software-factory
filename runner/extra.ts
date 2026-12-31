@@ -2,7 +2,8 @@ import type { AccessEntry } from "./access.ts";
 import type { ProviderId } from "./provider.ts";
 
 export const EXTRA_ID = "openai-abo";
-export const EXTRA_MODEL = "gpt-5.5";
+export const isModelName = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(value);
 export type ExtraConfig = { enabled?: boolean; repos?: string[]; maxParallel?: number };
 export function extraParallelism(value = 1): number {
   if (!Number.isInteger(value) || value < 1 || value > 6) {
