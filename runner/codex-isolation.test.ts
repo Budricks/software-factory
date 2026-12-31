@@ -3,11 +3,11 @@
 
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupCodexRuns, startIsolatedCodexReview, type CodexIsolationConfig, type IsolatedReviewInput } from "./codex-isolation.ts";
+import { cleanupCodexRuns, startIsolatedCodexReview, stopOrphanedCodexRuns, type CodexIsolationConfig, type IsolatedReviewInput } from "./codex-isolation.ts";
 import { assertLocked, assertProfile } from "./fixtures/codex-lock-check.ts";
 
 const AUTH = "SYNTHETISCHER-CODEX-ZUGANG", TOKEN = "SYNTHETISCHER-RUNNER-ZUGANG";
@@ -288,4 +288,59 @@ test("Reste nach einem Runner-Abbruch räumt der nächste Start auf, Fremdes und
   writeFileSync(s.at("weiter"), "");
   assert.equal((await review.done).outcome, "PASS");
   assert.deepEqual(readdirSync(s.at("arbeit")).sort(), ["eigenes", link].sort());
+});
+
+// ---------- Verwaister Codex nach hartem Abbruch des Runners (#172) ----------
+
+const HANG = `fs.writeFileSync(process.env.HOME + "/../codex.pid", String(process.pid)); setInterval(() => {}, 1000);`;
+const processAlive = (pid: number) => { try { process.kill(pid, 0); return !/^Z/.test(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim()); } catch { return false; } };
+
+/** Ein zweiter Runner-Prozess startet eine Prüfung, Codex hängt. */
+async function otherRunner(t: TestContext, s: ReturnType<typeof setup>) {
+  const { log: _log, ...input } = s.input;
+  const script = s.at("runner.mjs");
+  writeFileSync(script, `import { startIsolatedCodexReview } from ${JSON.stringify(join(import.meta.dirname, "codex-isolation.ts"))};
+startIsolatedCodexReview(${JSON.stringify(input)}, ${JSON.stringify(s.config)}); setInterval(() => {}, 1000);`);
+  const runner = spawn(process.execPath, ["--experimental-strip-types", script], { stdio: "ignore" });
+  t.after(() => { runner.kill("SIGKILL"); });
+  await until(() => existsSync(s.at("codex.pid")) && readFileSync(s.at("codex.pid"), "utf8") !== "");
+  const pid = Number(readFileSync(s.at("codex.pid"), "utf8"));
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch {} });
+  return { runner, pid };
+}
+
+test("Hart beendeter Runner: Sein Codex wird am eigenen Lauf-Ordner erkannt und beendet, Unbeteiligte bleiben", { skip }, async (t) => {
+  const s = setup(t, HANG);
+  const { runner, pid } = await otherRunner(t, s);
+  // Unbeteiligter, der ebenfalls „codex“ heißt und einen ähnlichen Ordner nennt
+  const other = spawn(s.at("codex"), ["exec", "-C", s.at("arbeit/codex-lauf-0000000000000000/checkout"), "-"], { stdio: ["pipe", "ignore", "ignore"], env: { ...process.env, HOME: s.at("home") } });
+  t.after(() => { other.kill("SIGKILL"); });
+  runner.kill("SIGKILL");
+  await until(() => !processAlive(runner.pid!));
+  assert.equal(processAlive(pid), true, "Codex überlebt den Runner");
+  assert.equal(await stopOrphanedCodexRuns(s.config, 300), true);
+  assert.equal(processAlive(pid), false);
+  assert.equal(processAlive(other.pid!), true);
+  assert.deepEqual(await cleanupCodexRuns(s.config), []);
+  s.assertClean();
+});
+
+test("Läuft der andere Runner noch, bleibt seine Prüfung unberührt und gilt als nicht frei", { skip }, async (t) => {
+  const s = setup(t, HANG);
+  const { pid } = await otherRunner(t, s);
+  assert.equal(await stopOrphanedCodexRuns(s.config, 300), false);
+  assert.deepEqual(await cleanupCodexRuns(s.config), []);
+  assert.equal(processAlive(pid), true);
+  assert.equal(readdirSync(s.at("arbeit")).length, 1);
+});
+
+test("Wiederverwendete Prozessnummer: Ein fremder Prozess mit der Nummer des alten Runners schützt dessen Reste nicht", { skip }, async (t) => {
+  const s = setup(t, print("URTEIL: PASS"));
+  const name = "codex-lauf-0123456789abcdef";
+  mkdirSync(s.at("arbeit", name), { recursive: true });
+  chmodSync(s.at("arbeit"), 0o711);
+  writeFileSync(s.at("arbeit", name, ".factory-codex-lauf"), `${name}\n${JSON.stringify({ pid: process.ppid, start: "Thu Jan  1 00:00:00 2015" })}`);
+  assert.equal(await stopOrphanedCodexRuns(s.config, 300), true);
+  assert.deepEqual(await cleanupCodexRuns(s.config), []);
+  s.assertClean();
 });

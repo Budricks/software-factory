@@ -9,7 +9,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { CODEX_VERSION, isAccountName, LOGIN_STORE, SAFE_LANG, SAFE_PATH, sandboxArgs } from "./codex-lock.ts";
-import { runProcess } from "./codex-process.ts";
+import { otherProcessAlive, ownProcess, runProcess, stopProcessesWith, type ProcessId } from "./codex-process.ts";
 import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type CodexReviewResult, type LaunchedCommand } from "./codex-review.ts";
 import { readJobFile } from "./jobfile.ts";
 
@@ -145,20 +145,46 @@ async function removeRun(sys: System, a: Account, run: Run) {
   } finally { active.delete(run.dir); }
 }
 
-/** Entfernt Reste früherer Runner: nur echte Ordner des Runners mit passendem Namen und eigenem Kennzeichen. */
-async function removeLeftovers(sys: System, a: Account, root: string, signal: AbortSignal, failed: (name: string) => void) {
-  for (const name of readdirSync(root)) {
+/** Lauf-Ordner im Arbeitsordner, die keine laufende Prüfung dieses Prozesses sind: nur echte Ordner des Runners mit eigenem Kennzeichen. */
+function leftovers(root: string): { run: Run; foreign: boolean }[] {
+  return readdirSync(root).flatMap((name) => {
     const id = RUN_NAME.exec(name)?.[1];
-    if (!id || signal.aborted) continue;
+    if (!id) return [];
     const run = runAt(root, id), st = lstatSync(run.dir, { throwIfNoEntry: false });
-    if (active.has(run.dir) || !st?.isDirectory() || st.uid !== process.getuid?.() || readJobFile(join(run.dir, MARKER), 100) !== name) continue;
-    try { await removeRun(sys, a, run); } catch { failed(name); }
+    if (active.has(run.dir) || !st?.isDirectory() || st.uid !== process.getuid?.()) return [];
+    const [marked, owner] = readJobFile(join(run.dir, MARKER), 300)?.split("\n") ?? [];
+    return marked === name ? [{ run, foreign: ownerAlive(owner) }] : [];
+  });
+}
+/** Zweite Zeile des Kennzeichens: der Runner, der den Lauf angelegt hat. Fehlt sie oder läuft er nicht mehr, ist der Ordner ein Rest. */
+function ownerAlive(line: string | undefined): boolean {
+  let owner: ProcessId | null = null;
+  try { owner = JSON.parse(line ?? "null"); } catch {}
+  return Number.isSafeInteger(owner?.pid) && typeof owner?.start === "string" && otherProcessAlive(owner);
+}
+
+/** Entfernt Reste früherer Runner. Prüfungen eines anderen, noch laufenden Runners bleiben unberührt. */
+async function removeLeftovers(sys: System, a: Account, root: string, signal: AbortSignal, failed: (name: string) => void) {
+  for (const { run, foreign } of leftovers(root)) {
+    if (foreign || signal.aborted) continue;
+    try { await removeRun(sys, a, run); } catch { failed(run.name); }
   }
 }
 
 /**
+ * Beendet Codex samt Kindprozessen, wenn ein hart beendeter Runner ihn zurückgelassen hat. Erkannt wird er am zufälligen Ordner seines
+ * Laufs in den eigenen Aufrufargumenten (`-C <ordner>/checkout`), nie am Programmnamen und nie an einer gespeicherten Prozessnummer.
+ * Liefert false, wenn noch etwas läuft oder ein anderer Runner gerade prüft: Dann darf keine neue Prüfung starten.
+ */
+export async function stopOrphanedCodexRuns(cfg: CodexIsolationConfig, graceMs = 5_000): Promise<boolean> {
+  const found = leftovers(checkWorkRoot(cfg, system(cfg)));
+  const stopped = await stopProcessesWith(found.filter((f) => !f.foreign).map((f) => `-C ${f.run.checkout}`), graceMs);
+  return stopped && !found.some((f) => f.foreign);
+}
+
+/**
  * Räumt Reste nach einem Runner-Abbruch auf (beim Runner-Start aufrufen; jede Prüfung tut es zusätzlich selbst). Vorher muss ein noch
- * laufender Codex des alten Runners beendet sein. Liefert die Namen, die sich nicht entfernen ließen; wirft bei ungültigen Angaben.
+ * laufender Codex des alten Runners beendet sein (`stopOrphanedCodexRuns`). Liefert die Namen, die sich nicht entfernen ließen; wirft bei ungültigen Angaben.
  */
 export async function cleanupCodexRuns(cfg: CodexIsolationConfig): Promise<string[]> {
   const sys = system(cfg), failed: string[] = [];
@@ -279,7 +305,7 @@ export function startIsolatedCodexReview(o: IsolatedReviewInput, cfg: CodexIsola
     active.add(run.dir);
     cleanup = () => removeRun(sys, account, run);
     mkdirSync(run.dir, { mode: 0o700 });
-    writeFileSync(join(run.dir, MARKER), run.name, { mode: 0o600, flag: "wx" });
+    writeFileSync(join(run.dir, MARKER), `${run.name}\n${JSON.stringify(ownProcess())}`, { mode: 0o600, flag: "wx" });
     await createCheckout(o, cfg, sys, account, run, signal);
     await probeLock(o, cfg, sys, account, run, signal);
     return {
