@@ -3,8 +3,9 @@
 // GitHub, Metrik und Codex selbst kommen über `StationIo` herein; Label setzt die Station nie.
 // Ablauf je Durchlauf: settleReviews → (Repo-Pflege) prepareCard → startDueReview, sobald der Planer einen Platz vergibt.
 
-import { chownSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { chownSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { acceptedText, askDecision, askText, bothText, isAskCommand, voidText, type AskReply, type CodexAsk } from "./codex-ask.ts";
 import { fixPrompt, quoteFindings, readFindings, type CodexFix } from "./codex-fix.ts";
 import { cleanupCodexRuns, startIsolatedCodexReview, stopOrphanedCodexRuns, type CodexIsolationConfig, type IsolatedReviewInput } from "./codex-isolation.ts";
 import { isAccountName } from "./codex-lock.ts";
@@ -71,6 +72,8 @@ export type CodexState = {
   running?: { runId: string; trigger: CodexTrigger; pr: number; head: string; round: number; startedAt: string; owner: ProcessId | null };
   /** Änderungswunsch mit den Befunden einer Prüfung: vorgemerkt oder gestartet (runner/codex-fix.ts) */
   fix?: CodexFix;
+  /** Offene Rückfrage zu `verdict` (runner/codex-ask.ts). Bleibt neben einem vorgemerkten `fix` stehen, bis dessen Lauf gestartet ist. */
+  ask?: CodexAsk;
   /** Verbrauchte Befehle (Schlüssel login@zeit) */
   handled: string[];
   /** Noch nicht abgesetzte Meldungen */
@@ -90,12 +93,13 @@ function isState(s: unknown): s is CodexState {
   if (!Array.isArray(s.handled) || !s.handled.every(isText)) return false;
   if (!Array.isArray(s.notices) || !s.notices.every((n) => isObject(n) && isText(n.id) && isText(n.text))) return false;
   const bound = (v: any) => isObject(v) && isCount(v.pr) && isSha(v.head) && isCount(v.round) && isText(v.runId);
-  const { verdict: v, acceptance: a, due: d, running: r, fix: f } = s;
+  const { verdict: v, acceptance: a, due: d, running: r, fix: f, ask: q } = s;
   return (v === undefined || bound(v) && ["PASS", "FAIL", "unklar"].includes(v.outcome) && s.rounds[v.pr] >= v.round) &&
     (a === undefined || isObject(a) && isText(a.runId) && (a.head === null || isSha(a.head))) &&
     (d === undefined || isObject(d) && isTrigger(d.trigger) && (isSha(d.head) || d.head === null && d.trigger === "befehl")) &&
     (r === undefined || bound(r) && isTrigger(r.trigger) && isText(r.startedAt)) &&
-    (f === undefined || bound(f) && (f.note === undefined || isText(f.note)) && (f.startedAt === undefined || isText(f.startedAt)));
+    (f === undefined || bound(f) && (f.note === undefined || isText(f.note)) && (f.by === undefined || isText(f.by)) && (f.startedAt === undefined || isText(f.startedAt))) &&
+    (q === undefined || isObject(q) && isText(q.runId) && q.runId === v?.runId && (q.askedAt === undefined || isText(q.askedAt)) && (q.done === undefined || q.done === true));
 }
 
 /** undefined: keine Datei. Unlesbar oder ungültig ist ein Fehler, nie ein leerer Zustand: Sonst begänne die Zählung von vorn. */
@@ -248,7 +252,7 @@ function verdictText(v: CodexVerdict, r: CodexReviewResult): string {
     `Tokens: Eingabe ${count(r.usage?.inputTokens)}, Ausgabe ${count(r.usage?.outputTokens)} · Kosten: unbekannt\n\n${meaning}`;
 }
 
-const noticeMark = (id: string) => `<!-- codex-meldung: ${id} -->`;
+export const noticeMark = (id: string) => `<!-- codex-meldung: ${id} -->`;
 /** Setzt ausstehende Meldungen ab. `posted`: Steht sie schon im Issue (Abbruch zwischen Absetzen und Merken)? */
 async function flushNotices(io: StationIo, c: Card, posted: (mark: string) => boolean) {
   const file = codexStateFile(io.dataDir, c.repo, c.issue);
@@ -257,6 +261,7 @@ async function flushNotices(io: StationIo, c: Card, posted: (mark: string) => bo
     const { id, text } = s.notices[0];
     if (!posted(noticeMark(id))) await io.comment(c.repo, c.issue, `${noticeMark(id)}\n${text}`);
     s.notices.shift();
+    if (s.ask?.runId === id) s.ask.askedAt = new Date().toISOString();
     writeCodexState(file, s);
   }
 }
@@ -351,7 +356,7 @@ async function settle(io: StationIo, l: Live, r: CodexReviewResult): Promise<boo
     writeCodexState(file, s);
     return end("codex-nicht-ausgefuehrt", `${r.reason}: ${r.detail}`);
   }
-  // Runde, Urteil, Meldung und Nachtrag in einem Schreibvorgang. Der Folgeschritt nach FAIL ab Runde 2 und unklar (#174) gehört ebenfalls hierher.
+  // Runde, Urteil, Meldung und Folgeschritt (Nachtrag oder Rückfrage) in einem Schreibvorgang
   s.rounds[run.pr] = Math.max(s.rounds[run.pr] ?? 0, run.round);
   s.verdict = { pr: run.pr, head: run.head, round: run.round, outcome: r.outcome, report: reportName(run.pr, run.round), runId: run.runId, at: new Date().toISOString() };
   let text = verdictText(s.verdict, r);
@@ -363,6 +368,10 @@ async function settle(io: StationIo, l: Live, r: CodexReviewResult): Promise<boo
       text += `\n\n### 🔁 Automatischer Nachtrag\n\nDie Karte geht einmal als Änderungswunsch zurück in den Bau, mit diesen Fällen und der Vorgabe „roter Test zuerst“. ` +
         `Danach folgen Abnahme und nächste Prüfrunde.\n\n${quoteFindings(findings)}`;
     }
+  } else if (r.outcome !== "PASS") {
+    const findings = readFindings(reportFolders(io, repo), run, l.secrets);
+    s.ask = { runId: run.runId };
+    text += `\n\n${findings === null ? "Der Bericht ist nicht lesbar, Nachbessern ist damit nicht möglich." : quoteFindings(findings)}\n\n${askText}`;
   }
   s.notices.push({ id: run.runId, text });
   writeCodexState(file, s);
@@ -373,12 +382,12 @@ async function settle(io: StationIo, l: Live, r: CodexReviewResult): Promise<boo
 
 /**
  * Merkt den Änderungswunsch zum letzten Urteil vor; gespeichert wird er mit dem Schreibvorgang des Aufrufers. `note`: Begleittext einer
- * berechtigten Person (`factory-codex-fix`, #174).
+ * berechtigten Person `by` (`factory-codex-fix`, #174).
  */
-export function planFix(s: CodexState, note?: string) {
+export function planFix(s: CodexState, note?: string, by?: string) {
   if (!s.verdict) throw new CodexStateError("Änderungswunsch ohne Urteil");
   const { runId, pr, head, round } = s.verdict;
-  s.fix = { runId, pr, head, round, ...(note ? { note } : {}) };
+  s.fix = { runId, pr, head, round, ...(note ? { note } : {}), ...(by ? { by } : {}) };
 }
 
 /** Der Bau-Lauf ist nachweislich gestartet: Vormerkung verbraucht. Mehrfach harmlos. */
@@ -386,6 +395,7 @@ export function markFixStarted(dataDir: string, c: Card, runId: string) {
   const file = codexStateFile(dataDir, c.repo, c.issue), s = readCodexState(file);
   if (s?.fix?.runId !== runId || s.fix.startedAt) return;
   s.fix.startedAt = new Date().toISOString();
+  s.ask = undefined;
   writeCodexState(file, s);
 }
 
@@ -417,17 +427,88 @@ export async function checkFix(io: StationIo, c: Card): Promise<FixCheck> {
 export async function dropFix(io: StationIo, c: Card, why: string | null) {
   const file = codexStateFile(io.dataDir, c.repo, c.issue), s = readCodexState(file);
   if (!s?.fix) return;
-  if (why) s.notices.push({ id: `nachtrag-${s.fix.runId}`, text: noFixText(why) });
+  if (why) s.notices.push({ id: `nachtrag-${s.fix.runId}`, text: s.fix.by ? voidText("Nachbesserung entfällt", harmless(why)) : noFixText(why) });
   io.log("codex:fix-dropped", { ...c, round: s.fix.round, reason: why });
   s.fix = undefined;
+  s.ask = undefined;
   writeCodexState(file, s);
   try { await flushNotices(io, c, () => false); }
   catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
 }
 
-/** Änderungswunsch einer Karte bei ausgeschalteter Station; ein kaputter Zustand gilt dann als keiner. */
-export function storedFix(dataDir: string, c: Card): CodexFix | undefined {
-  try { return readCodexState(codexStateFile(dataDir, c.repo, c.issue))?.fix; } catch { return undefined; }
+/** Gemerkter Stand einer Karte bei ausgeschalteter Station; ein kaputter Zustand gilt dann als keiner. */
+export function storedCard(dataDir: string, c: Card): Pick<CodexState, "fix" | "ask"> {
+  try { return readCodexState(codexStateFile(dataDir, c.repo, c.issue)) ?? {}; } catch { return {}; }
+}
+
+// ---------- Rückfrage ab Runde 2 und bei „unklar“ (#174) ----------
+
+/** Karten eines Repos mit offener Rückfrage, auch geschlossene. Unlesbare Zustände fehlen. */
+export function cardsWithAsk(dataDir: string, repo: string): number[] {
+  const prefix = `${repo.replace("/", "__")}__`;
+  let files: string[] = [];
+  try { files = readdirSync(join(dataDir, "state")); } catch {}
+  return files.filter((f) => f.startsWith(prefix)).map((f) => Number(/^(\d+)\.codex\.json$/.exec(f.slice(prefix.length))?.[1]))
+    .filter((n) => n > 0 && !!storedCard(dataDir, { repo, issue: n }).ask);
+}
+
+/** Rückfrage erledigt oder durch einen anderen Status überholt: vergessen. Mehrfach harmlos. */
+export function clearAsk(dataDir: string, c: Card) {
+  const file = codexStateFile(dataDir, c.repo, c.issue), s = readCodexState(file);
+  if (!s?.ask) return;
+  s.ask = undefined;
+  writeCodexState(file, s);
+}
+
+/**
+ * Antworten auf eine offene Rückfrage auswerten. `open`: Die Karte ruht weiter. `fix`: Nachbessern ist vorgemerkt. `closed`: Die Karte
+ * gehört nach `review`; erst danach `clearAsk` aufrufen. Jede Entscheidung ist samt Meldung gespeichert, bevor etwas sichtbar wird.
+ * Wirft bei Lesefehlern; dann ist nichts verbraucht.
+ */
+export async function answerAsk(io: StationIo, c: Card, replies: AskReply[]): Promise<"open" | "fix" | "closed"> {
+  const file = codexStateFile(io.dataDir, c.repo, c.issue), s = readCodexState(file), v = s?.verdict;
+  if (!s?.ask || !v || s.ask.done) return "closed";
+  const save = async (r: "open" | "fix" | "closed") => {
+    writeCodexState(file, s);
+    try { await flushNotices(io, c, () => false); }
+    catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
+    return r;
+  };
+  const notice = (text: string) => s.notices.push({ id: `antwort-${crypto.randomUUID()}`, text });
+  const planned = !!s.fix && !s.fix.startedAt;
+  const fresh = replies.filter((r) => !s.handled.includes(r.key));
+  /** Zurück ins Review. Was bis hier geschrieben wurde, ist verbraucht und lebt dort nicht wieder auf. */
+  const close = (text: string) => {
+    s.handled.push(...fresh.map((r) => r.key));
+    s.ask!.done = true;
+    s.fix = undefined;
+    notice(text);
+    return save("closed");
+  };
+
+  const pull = await io.pull(c.repo, c.issue);
+  if (pull?.state === "merged") return "open"; // Den Abschluss übernimmt die Pflege des Repos
+  const why = pull?.state !== "open" || pull.number !== v.pr ? `PR #${v.pr} ist nicht mehr offen. Er muss für beide Zeilen unten erst wieder geöffnet werden.`
+    : pull.sha !== v.head || await io.ref(c.repo, factoryBranch(c.issue)) !== v.head ? `Der PR steht nicht mehr auf dem geprüften Kopf ${v.head}.` : null;
+  if (why) {
+    io.log("codex:ask-void", { ...c, round: v.round, reason: why });
+    return close(voidText("Rückfrage zur Codex-Prüfung hinfällig", why));
+  }
+  const answers = fresh.filter((r) => r.after), decision = askDecision(answers);
+  if (!decision) return planned ? "fix" : "open";
+  if (decision.kind === "accept" && !planned) {
+    io.log("codex:accepted", { ...c, by: decision.by, pr: v.pr, round: v.round, head: v.head });
+    return close(acceptedText(v, decision.by));
+  }
+  s.handled.push(...answers.filter((r) => isAskCommand(r.body)).map((r) => r.key));
+  if (decision.kind === "fix") {
+    planFix(s, [planned ? s.fix?.note : "", decision.note].filter(Boolean).join("\n\n"), decision.by);
+    io.log("codex:fix-requested", { ...c, by: decision.by, pr: v.pr, round: v.round, head: v.head });
+    return save("fix");
+  }
+  s.fix = undefined;
+  notice(bothText(v));
+  return save("open");
 }
 
 /**
@@ -441,8 +522,10 @@ export function noteRunEnd(o: { dataDir: string; repo: string; issue: number; ru
   if (!s || s.acceptance?.runId === o.runId) return;
   const fixed = o.reviewed && !!s.fix?.startedAt;
   if (fixed) s.fix = undefined;
+  const asked = !!s.ask; // Ein neuer Lauf überholt eine Rückfrage (z. B. Status von Hand geändert)
+  s.ask = undefined;
   if (!o.accepted) {
-    if (!s.due && !fixed) return;
+    if (!s.due && !fixed && !asked) return;
     s.due = undefined;
   } else {
     s.acceptance = { runId: o.runId, head: o.head };
@@ -458,6 +541,9 @@ export type CardStatus = {
   /** Eine Prüfung wartet auf einen Platz. Ein vorgemerkter Nachtrag geht vor: Er bringt ohnehin eine neue Prüfung. */
   due: boolean;
   fix?: CodexFix;
+  ask?: CodexAsk;
+  /** Schlüssel verbrauchter Befehle */
+  handled: string[];
 };
 /**
  * Pflege einer Karte ohne laufenden Container: abgebrochene Prüfung eines früheren Runners melden, Neustart-Befehle übernehmen,
@@ -468,7 +554,7 @@ export async function prepareCard(io: StationIo, c: Card, o: { retries: string[]
   const known = live.has(liveKey(io.dataDir, c));
   let s = readCodexState(file);
   if (s?.running && !known) {
-    if (s.running.owner && otherProcessAlive(s.running.owner)) return { locked: true, due: false };
+    if (s.running.owner && otherProcessAlive(s.running.owner)) return { locked: true, due: false, handled: s.handled };
     const run = s.running;
     s.running = undefined;
     s.notices.push({ id: run.runId, text: notRunText("Der Runner wurde während der Prüfung beendet.") });
@@ -477,7 +563,7 @@ export async function prepareCard(io: StationIo, c: Card, o: { retries: string[]
     io.record({ ...c, pr: run.pr, headSha: run.head, round: run.round, trigger: run.trigger, runId: run.runId, status: "codex-nicht-ausgefuehrt",
       reason: "abgebrochen: Runner während der Prüfung beendet", durationMs: null, usage: null });
   }
-  const fresh = known ? [] : o.retries.filter((k) => !s?.handled.includes(k));
+  const fresh = known || s?.ask ? [] : o.retries.filter((k) => !s?.handled.includes(k));
   if (fresh.length) {
     s ??= emptyState();
     s.handled.push(...fresh);
@@ -489,7 +575,8 @@ export async function prepareCard(io: StationIo, c: Card, o: { retries: string[]
     try { await flushNotices(io, c, o.posted); }
     catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
   }
-  return { locked: known, due: !known && !!s?.due && !(s.fix && !s.fix.startedAt), fix: s?.fix };
+  s = readCodexState(file); // flushNotices merkt sich das Absetzen selbst
+  return { locked: known, due: !known && !!s?.due && !(s.fix && !s.fix.startedAt), fix: s?.fix, ask: s?.ask, handled: s?.handled ?? [] };
 }
 
 /** Startet die vorgemerkte Prüfung, wenn der PR noch auf dem richtigen Kopf steht, und kehrt sofort zurück. true: Sie läuft. */
@@ -520,7 +607,7 @@ export async function startDueReview(io: StationIo, c: Card & { title: string; b
     const secrets = await io.secrets();
     const run = { runId: `codex-${crypto.randomUUID()}`, trigger, pr: pull.number, head: pull.sha, round, startedAt: new Date().toISOString(), owner: ownProcess() };
     // Erst merken, dann starten: Nach einem Abbruch dazwischen gilt die Prüfung als nicht ausgeführt und läuft nie doppelt
-    writeCodexState(file, { ...s, due: undefined, verdict: undefined, running: run });
+    writeCodexState(file, { ...s, due: undefined, verdict: undefined, ask: undefined, running: run });
     if (stopping) return false; // Der nächste Runner meldet sie als abgebrochen
     const review = codexRunner.start({
       pr: run.pr, headSha: run.head, baseSha, round, reportDir, secrets, remote: `https://github.com/${repo}.git`,

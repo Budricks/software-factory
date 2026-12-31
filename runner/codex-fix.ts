@@ -20,6 +20,8 @@ export type CodexFix = {
   pr: number; head: string; round: number;
   /** Begleittext einer berechtigten Person (#174). Gilt als Anweisung, die Befunde nicht. */
   note?: string;
+  /** Wer ihn mit `factory-codex-fix` ausgelöst hat; fehlt beim automatischen Nachtrag */
+  by?: string;
   startedAt?: string;
 };
 

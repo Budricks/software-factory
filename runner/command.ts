@@ -15,6 +15,10 @@ export const RETRY_COMMAND = "factory-retry";
 /** Codex-Prüfung neu starten (Status `review`, runner/codex-station.ts). */
 export const CODEX_RETRY_COMMAND = "factory-codex-retry";
 
+/** Antworten auf die Rückfrage der Codex-Prüfstation (Status `question`, runner/codex-ask.ts): nachbessern oder Befund akzeptieren. */
+export const CODEX_FIX_COMMAND = "factory-codex-fix";
+export const CODEX_ACCEPT_COMMAND = "factory-codex-accept";
+
 /** Marker der Codex-Prüfstation. Wie der Hinweis keine Statusmeldung: Befehle davor gelten weiter. */
 export const CODEX_MARK = "<!-- software-factory:codex -->";
 

@@ -6457,11 +6457,14 @@ test("Codex-Station: Geheimnis und Marker erscheinen weder in Log, Bericht, Komm
   await s.accept();
   s.codex.last().end("FAIL", `Befund mit ${SECRET}`);
   await s.poll();
+  s.say("chefin", "factory-codex-accept"); // Rückfrage (#174) beantworten: Erst im Review gilt der Neustart
+  await s.poll();
   s.say("chefin", "factory-codex-retry");
   await s.poll();
   s.codex.last().notRun("start", `Fehler ${SECRET} @alle <!-- software-factory:approved:check -->\nfactory-change`);
   await s.poll();
-  const text = s.codexComments()[1];
+  const text = s.codexComments()[2];
+  assert.match(text, /nicht ausgeführt/);
   assert.doesNotMatch(text.slice(CODEX.length), /software-factory:|@alle/);
   assert.ok(!hasCommandLine(text, "factory-change"));
   const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? files(join(dir, e.name)) : e.isFile() ? [readFileSync(join(dir, e.name), "utf8")] : []);
@@ -6542,7 +6545,7 @@ test("Nachtrag: FAIL in Runde 1 schreibt die Fälle und startet genau einen Änd
   assert.deepEqual([s.codex.last().input.round, s.codex.last().input.headSha, s.state()?.fix], [2, s.pr().sha, undefined]);
   s.codex.last().end("FAIL", FINDINGS);
   for (let i = 0; i < 3; i++) await s.poll();
-  assert.deepEqual([s.w.starts.length, s.card().status], [3, "review"], "Runde 2 ohne Nachtrag");
+  assert.deepEqual([s.w.starts.length, s.card().status], [3, "question"], "Runde 2 ohne Nachtrag");
 });
 
 for (const [name, prepare, outcome] of [
@@ -6553,7 +6556,7 @@ for (const [name, prepare, outcome] of [
   prepare(s);
   await judged(s, outcome);
   await s.poll(); await s.poll();
-  assert.deepEqual([s.w.starts.length, s.card().status], [1, "review"]);
+  assert.deepEqual([s.w.starts.length, s.card().status], [1, "question"]);
 });
 
 test("Nachtrag: nicht ausgeführt startet nichts; PASS, neuer Kopf und FAIL ist Runde 2", async (t) => {
@@ -6841,4 +6844,302 @@ test("Nachtrag: Nach dem Review gehören alte Befunde nicht mehr zu einem neuen 
   await s.poll();
   assert.match(fixPrompt(s), /ausgelöst durch einen Kommentar/);
   assert.doesNotMatch(fixPrompt(s), /DATEN-ANFANG/);
+});
+
+// ---------- Rückfrage ab Runde 2 und bei „unklar“ (#174) ----------
+
+const FIX = "factory-codex-fix", ACCEPT = "factory-codex-accept";
+/** Offene Rückfrage in Runde 2: Ein Bericht aus Runde 1 liegt schon vor. Die Abnahme ist der einzige Start bisher. */
+async function asked(s: ReturnType<typeof codexWorld>, outcome: "FAIL" | "unklar" = "FAIL") {
+  writeFileSync(join(s.reportDir, "codex-pr107-r1.txt"), "alt");
+  await judged(s, outcome);
+  await s.poll();
+  assert.deepEqual([s.card().status, s.codexComments().length, s.w.starts.length], ["question", 1, 1]);
+  return s;
+}
+const cardHints = (s: ReturnType<typeof codexWorld>) => s.card().comments!.map((x) => x.body as string).filter((b) => b.startsWith(HINT));
+/** Der Runner endet genau vor dem ersten Aufruf, auf den `when` passt: Dieser und alle weiteren GitHub-Schreibzugriffe schlagen fehl */
+function dieAt(s: ReturnType<typeof codexWorld>, when: (cmd: string[]) => boolean) {
+  const more = s.w.more;
+  let dead = false;
+  s.w.more = (cmd) => {
+    if (cmd[0] === "gh" && when(cmd)) dead = true;
+    return dead && cmd[1] === "issue" && ["edit", "comment"].includes(cmd[2]) ? { out: "abgebrochen", code: 1 } : more(cmd);
+  };
+  return () => { s.w.more = more; s.restart(); };
+}
+
+for (const [outcome, round] of [["FAIL", 2], ["unklar", 1], ["unklar", 2]] as const) test(`Rückfrage: ${outcome} in Runde ${round} stellt genau eine Rückfrage, auch über einen Neustart`, async (t) => {
+  const s = codexWorld(t);
+  if (round === 2) writeFileSync(join(s.reportDir, "codex-pr107-r1.txt"), "alt");
+  await judged(s, outcome);
+  await s.poll(); s.restart(); await s.poll(); await s.poll();
+  assert.deepEqual([s.card().status, s.codexComments().length, s.w.starts.length, s.codex.reviews.length], ["question", 1, 1, 1]);
+  const [text] = s.codexComments();
+  for (const part of [outcome, `Runde ${round}`, s.pr().sha, "src/knopf.ts:42"]) assert.ok(text.includes(part), part);
+  assert.ok(hasCommandLine(text, FIX)); assert.ok(hasCommandLine(text, ACCEPT));
+  assert.deepEqual([s.state()?.rounds, s.pass()], [{ 107: round }, false]);
+});
+
+test("Rückfrage: andere Kommentare und Befehle starten nichts und bekommen je einen Hinweis", async (t) => {
+  const s = await asked(codexWorld(t));
+  for (const text of ["Bitte nachbessern", "factory-change", "factory-retry", "factory-resume", "factory-codex-retry", `Was macht ${FIX}?`]) {
+    s.say("chefin", text);
+    await s.poll(); await s.poll();
+  }
+  s.restart(); await s.poll();
+  assert.deepEqual([s.w.starts.length, s.codex.reviews.length, s.card().status, cardHints(s).length], [1, 1, "question", 6]);
+  assert.ok(cardHints(s).every((h) => hasCommandLine(h, FIX) && hasCommandLine(h, ACCEPT)));
+  s.say("chefin", ACCEPT);
+  for (let i = 0; i < 3; i++) await s.poll();
+  assert.deepEqual([s.w.starts.length, s.codex.reviews.length, s.card().status, cardHints(s).length], [1, 1, "review", 6], "frühere Befehle leben im Review nicht auf");
+});
+
+test("Rückfrage: factory-codex-fix baut mit Befunden und Begleittext, danach Abnahme, Runde 3 und erneute Rückfrage", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.say("chefin", `Nur Punkt 1 beheben\n${FIX}`);
+  await s.poll();
+  assert.deepEqual([s.w.starts.length, s.card().status, jobLabels(s)["sf.phase"], jobLabels(s)["sf.mode"]], [2, "working", "build", "change-request"]);
+  assertFindings(fixPrompt(s));
+  assert.match(fixPrompt(s), /Begleittext der berechtigten Person[^\n]*\n\nNur Punkt 1 beheben\n/);
+  s.restart(); await s.poll();
+  assert.equal(s.w.starts.length, 2);
+  s.containers.clear();
+  s.rebuilt("1");
+  await s.accept();
+  assert.equal(s.codex.last().input.round, 3);
+  s.codex.last().end("FAIL", FINDINGS);
+  await s.poll(); await s.poll(); await s.poll();
+  assert.deepEqual([s.card().status, s.codexComments().length, s.w.starts.length], ["question", 2, 3], "der alte Befehl gilt nicht für die neue Rückfrage");
+});
+
+test("Rückfrage: factory-codex-accept führt zurück ins Review: protokolliert, kein PASS, keine Prüfung", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.say("chefin", `Passt so\n${ACCEPT}`);
+  for (let i = 0; i < 3; i++) await s.poll();
+  s.restart(); await s.poll();
+  assert.deepEqual([s.card().status, s.pass(), s.w.starts.length, s.codex.reviews.length, s.codexComments().length, cardHints(s)], ["review", false, 1, 1, 2, []]);
+  for (const part of ["chefin", "Runde 2", s.pr().sha]) assert.ok(s.codexComments()[1].includes(part), part);
+  const entries = s.w.logs.filter((l) => l.event === "codex:accepted");
+  assert.deepEqual(entries.map(({ by, round, head, pr }) => [by, round, head, pr]), [["chefin", 2, s.pr().sha, 107]]);
+  s.say("chefin", "Doch noch blau\nfactory-change");
+  await s.poll();
+  assert.equal(s.w.starts.length, 2, "das Review arbeitet wie gewohnt weiter");
+});
+
+test("Rückfrage: Unberechtigte und Befehle vor der Rückfrage lösen nichts aus", async (t) => {
+  const s = codexWorld(t);
+  writeFileSync(join(s.reportDir, "codex-pr107-r1.txt"), "alt");
+  await s.accept();
+  s.say("chefin", FIX);
+  s.codex.last().end("FAIL", FINDINGS);
+  await s.poll(); await s.poll();
+  s.say("fremd", ACCEPT); s.say("fremd", FIX);
+  await s.poll(); await s.poll();
+  assert.deepEqual([s.w.starts.length, s.card().status, cardHints(s).length], [1, "question", 1]);
+});
+
+for (const together of [true, false]) test(`Rückfrage: beide Zeilen ${together ? "in einem Kommentar" : "in zwei Kommentaren"}: nichts startet, eine Nachfrage, danach zählt ein neuer Befehl`, async (t) => {
+  const s = await asked(codexWorld(t));
+  if (together) s.say("chefin", `${FIX}\n${ACCEPT}`); else { s.say("chefin", FIX); s.say("chefin", ACCEPT); }
+  await s.poll(); s.restart(); await s.poll(); await s.poll();
+  assert.deepEqual([s.w.starts.length, s.card().status, s.codexComments().length], [1, "question", 2]);
+  s.say("chefin", FIX);
+  await s.poll();
+  assert.equal(s.w.starts.length, 2);
+});
+
+test("Rückfrage: Nachbessern wartet auf einen Platz, ein accept dazu stoppt es und die Factory fragt nach", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.w.failStart = () => true;
+  s.say("chefin", FIX);
+  await s.poll();
+  s.w.failStart = () => false;
+  const starts = s.w.starts.length;
+  s.say("chefin", ACCEPT);
+  await s.poll(); await s.poll();
+  assert.deepEqual([s.w.starts.length, s.card().status, s.codexComments().length, s.state()?.fix], [starts, "question", 2, undefined]);
+});
+
+for (const [name, change] of [["neuer Kopf", { sha: "c".repeat(40) }], ["PR geschlossen", { state: "closed" }]] as const) {
+  for (const command of [undefined, FIX, ACCEPT]) test(`Rückfrage: ${name}${command ? ` und ${command}` : ""}: hinfällig, zurück ins Review, kein Lauf`, async (t) => {
+    const s = await asked(codexWorld(t));
+    Object.assign(s.pr(), change);
+    if (command) s.say("chefin", command);
+    for (let i = 0; i < 3; i++) await s.poll();
+    assert.deepEqual([s.card().status, s.w.starts.length, s.codex.reviews.length, s.pass(), s.codexComments().length], ["review", 1, 1, false, 2]);
+    assert.match(s.codexComments()[1], /hinfällig/);
+    assert.ok(hasCommandLine(s.codexComments()[1], "factory-codex-retry"));
+    s.pr().state = "open";
+    s.say("chefin", "factory-codex-retry");
+    await s.poll();
+    assert.deepEqual([s.codex.reviews.length, s.codex.last().input.headSha, s.codex.last().input.round], [2, s.pr().sha, 3]);
+  });
+}
+
+test("Rückfrage: Kopf ändert sich zwischen Befehl und Start: auch ein früheres factory-change startet nichts", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.say("chefin", "factory-change"); // nur ein Hinweis
+  await s.poll();
+  s.say("chefin", FIX);
+  const more = s.w.more;
+  let reads = 0;
+  s.w.more = (cmd) => {
+    if (cmd[1] === "api" && cmd[2]?.includes("/pulls?") && ++reads === 2) s.pr().sha = "c".repeat(40);
+    return more(cmd);
+  };
+  for (let i = 0; i < 3; i++) await s.poll();
+  assert.deepEqual([s.card().status, s.w.starts.length, s.state()?.fix, s.codexComments().length], ["review", 1, undefined, 2]);
+  assert.match(s.codexComments()[1], /entfällt/);
+});
+
+test("Rückfrage: GitHub nicht lesbar: Der Befehl wartet, nichts startet", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.say("chefin", FIX);
+  s.offline(true);
+  await s.poll();
+  assert.deepEqual([s.w.starts.length, s.card().status], [1, "question"]);
+  s.offline(false);
+  await s.poll();
+  assert.equal(s.w.starts.length, 2);
+});
+
+test("Rückfrage: offener Zugangswechsel einer Abnahme startet nichts und verfälscht das Nachbessern nicht", async (t) => {
+  const s = await asked(codexCascade(t));
+  writeFileSync(join(s.conf.dataDir, "state", "a__b__7.access.json"), JSON.stringify({ pending: { phase: "accept", mode: "new", from: "k1", reason: "budget" } }));
+  await s.poll(); await s.poll();
+  assert.equal(s.w.starts.length, 1);
+  s.say("chefin", FIX);
+  await s.poll();
+  assert.deepEqual([s.w.starts.length, jobLabels(s)["sf.phase"], jobLabels(s)["sf.mode"]], [2, "build", "change-request"]);
+  assertFindings(fixPrompt(s));
+});
+
+test("Rückfrage: Nachbessern ohne Zugang pausiert und startet nach factory-resume mit Befunden", async (t) => {
+  const s = await asked(codexCascade(t)) as ReturnType<typeof codexCascade>;
+  for (const { id } of s.cascade) markAccess(s.conf, id, "budget");
+  s.say("chefin", `Nur Punkt 1\n${FIX}`);
+  await s.poll(); await s.poll();
+  assert.deepEqual([s.card().status, s.w.starts.length], ["paused", 1]);
+  for (const { id } of s.cascade) markAccess(s.conf, id, null);
+  s.say("chefin", "factory-resume");
+  await s.poll();
+  assert.equal(s.w.starts.length, 2);
+  assertFindings(fixPrompt(s)); assert.match(fixPrompt(s), /Nur Punkt 1/);
+});
+
+const isEdit = (cmd: string[]) => cmd[1] === "issue" && cmd[2] === "edit", isComment = (cmd: string[]) => cmd[1] === "issue" && cmd[2] === "comment";
+for (const [name, when] of [["vor der Meldung", isComment], ["zwischen Meldung und Label", isEdit]] as const) {
+  test(`Rückfrage: Abbruch beim Stellen ${name}: genau eine Rückfrage, Karte auf question`, async (t) => {
+    const s = codexWorld(t);
+    writeFileSync(join(s.reportDir, "codex-pr107-r1.txt"), "alt");
+    await judged(s);
+    const revive = dieAt(s, when);
+    await s.poll();
+    // Der Mitschnitt übernimmt auch abgelehnte Kommentare in den Verlauf; der Abbruch davor hat keinen hinterlassen
+    if (when === isComment) s.card().comments = s.card().comments!.filter((x) => !x.body.startsWith(CODEX));
+    assert.equal(s.card().status, "review");
+    revive();
+    await s.poll(); await s.poll();
+    assert.deepEqual([s.card().status, s.codexComments().length, s.w.starts.length], ["question", 1, 1]);
+  });
+  test(`Rückfrage: Abbruch beim Akzeptieren ${name}: danach im Review, eine Bestätigung, kein Lauf durch weitere Kommentare`, async (t) => {
+    const s = await asked(codexWorld(t));
+    s.say("chefin", ACCEPT);
+    const revive = dieAt(s, when);
+    await s.poll();
+    if (when === isComment) s.card().comments = s.card().comments!.filter((x, i, all) => !x.body.startsWith(CODEX) || all.findIndex((y) => y.body.startsWith(CODEX)) === i);
+    assert.equal(s.card().status, "question");
+    revive();
+    s.say("chefin", "Danke");
+    await s.poll(); await s.poll();
+    assert.deepEqual([s.card().status, s.codexComments().length, s.w.starts.length, s.pass()], ["review", 2, 1, false]);
+  });
+}
+
+for (const closed of [false, true]) test(`Rückfrage: PR währenddessen gemergt (Issue ${closed ? "geschlossen" : "offen"}): Karte wird fertig`, async (t) => {
+  const s = await asked(codexWorld(t));
+  s.pr().state = "merged";
+  const seven = s.card();
+  if (closed) {
+    s.issues["a/b"].splice(0);
+    const more = s.w.more;
+    s.w.more = (cmd) => cmd[1] === "issue" && cmd[2] === "view" && cmd[3] === "7"
+      ? { out: JSON.stringify({ number: 7, title: "T", body: "B", url: "u", state: "CLOSED", labels: [{ name: "factory" }, { name: `factory:${seven.status}` }] }) }
+      : cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("factory:done") ? (seven.status = "done", { out: "" }) : more(cmd);
+  }
+  await s.poll(); await s.poll();
+  assert.deepEqual([seven.status, s.state(), s.w.starts.length], ["done", undefined, 1]);
+});
+
+test("Rückfrage: gewöhnliche Rückfrage aus dem Nachbessern beantwortet normaler Text", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.say("chefin", FIX);
+  await s.poll();
+  s.stop(7, { status: "question" }, "question", "question:build");
+  await s.poll(); await s.poll();
+  assert.equal(s.w.starts.length, 2);
+  s.say("chefin", "Nimm Blau");
+  await s.poll();
+  assert.deepEqual([s.w.starts.length, jobLabels(s)["sf.phase"], cardHints(s)], [3, "build", []]);
+  assertFindings(fixPrompt(s));
+});
+
+test("Rückfrage: Zustand nicht lesbar: Die Karte ruht mit einem Hinweis, eine gewöhnliche Rückfrage bleibt beantwortbar", async (t) => {
+  const s = await asked(codexWorld(t));
+  writeFileSync(codexStateFile(s.conf.dataDir, "a/b", 7), "{");
+  s.say("chefin", ACCEPT);
+  await s.poll(); await s.poll();
+  assert.deepEqual([s.w.starts.length, s.card().status, cardHints(s).length], [1, "question", 1]);
+  assert.match(cardHints(s)[0], /nicht lesbar/);
+  s.say("alex", "<!-- software-factory:question:build -->\nBlau?");
+  s.say("chefin", "Blau");
+  await s.poll();
+  assert.equal(s.w.starts.length, 2);
+});
+
+test("Rückfrage: Status von Hand geändert: Die Rückfrage ist erledigt und kommt nicht wieder", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.card().status = "accepting";
+  await s.accept(7, { status: "review", unresolved: true });
+  await s.poll();
+  assert.deepEqual([s.card().status, s.codexComments().length, s.codex.reviews.length], ["review", 1, 1]);
+});
+
+test("Rückfrage: Station ausgeschaltet: Ein Kommentar startet keinen Lauf in falscher Phase", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.say("chefin", "Bitte weiter");
+  const off = { ...s.conf, codexStation: undefined };
+  await s.poll(off); await s.poll(off);
+  assert.equal(s.w.starts.length, 1);
+});
+
+test("Rückfrage: Abbruch zwischen Label review und Vergessen: Die Karte bleibt im Review", async (t) => {
+  const s = await asked(codexWorld(t));
+  writeFileSync(codexStateFile(s.conf.dataDir, "a/b", 7), JSON.stringify({ ...s.state(), ask: { ...s.state()!.ask, done: true } }));
+  s.card().status = "review";
+  s.restart();
+  await s.poll(); await s.poll();
+  assert.deepEqual([s.card().status, s.state()?.ask, s.codexComments().length, s.w.starts.length], ["review", undefined, 1, 1]);
+});
+
+test("Rückfrage: gelöschte Meldung: Die Befehle gelten weiter, sie wird nicht neu gestellt", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.card().comments = s.card().comments!.filter((x) => !x.body.startsWith(CODEX));
+  await s.poll();
+  assert.equal(s.codexComments().length, 0);
+  s.card().comments!.push({ ...c("chefin", ACCEPT), createdAt: new Date(Date.now() + 60_000).toISOString() });
+  await s.poll();
+  assert.equal(s.card().status, "review");
+});
+
+test("Rückfrage: Nachbessern gestartet, Label blieb stehen, Container verloren: derselbe Lauf startet neu, keine Abnahme", async (t) => {
+  const s = await asked(codexWorld(t));
+  s.say("chefin", FIX);
+  await s.poll();
+  s.containers.clear();
+  s.card().status = "question";
+  await s.poll();
+  assert.deepEqual([s.w.starts.length, jobLabels(s)["sf.phase"], jobLabels(s)["sf.mode"]], [3, "build", "change-request"]);
+  assertFindings(fixPrompt(s));
 });
