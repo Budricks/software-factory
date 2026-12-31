@@ -12,7 +12,7 @@ import { CODEX_VERSION, isAccountName, isLocked, jobArgs, LOGIN_STORE, SAFE_LANG
 import { otherProcessAlive, ownProcess, runProcess, stopProcessesWith, type ProcessId } from "./codex-process.ts";
 import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type CodexReviewResult, type LaunchedCommand } from "./codex-review.ts";
 import { classifyCodexFailure, codexOutputReader } from "./codex-output.ts";
-import { extraReset } from "./extra.ts";
+import { extraParallelism, extraReset } from "./extra.ts";
 import { readJobFile } from "./jobfile.ts";
 
 export type CodexIsolationConfig = {
@@ -330,18 +330,26 @@ async function probeLock(o: Pick<IsolatedReviewInput, "headSha">, cfg: CodexIsol
  * bestandenen Schritt. Wirft beim ersten nicht bestandenen und räumt in jedem Fall auf.
  */
 export async function probeCodexIsolation(cfg: CodexIsolationConfig, passed: (what: string) => void, signal: AbortSignal = NEVER): Promise<void> {
+  if (reviewBusy() || held.extra.size) throw refuse("Belegt.");
+  probing = true;
+  try { await probeExclusive(cfg, passed, signal); }
+  finally { probing = false; }
+}
+
+async function probeExclusive(cfg: CodexIsolationConfig, passed: (what: string) => void, signal: AbortSignal) {
   const sys = system(cfg);
   if (typeof cfg.codexBin !== "string" || !isAbsolute(cfg.codexBin)) throw refuse("Der Pfad zu Codex muss absolut sein.");
   const account = await resolveAccount(cfg, sys, signal);
   passed(`Kontowechsel: Befehle laufen als ${account.name} (UID ${account.uid}), nicht als root`);
   const root = checkWorkRoot(cfg, sys);
-  if (codexBusy() || leftovers(root).length) throw refuse("Belegt.");
+  if (leftovers(root).length) throw refuse("Belegt.");
   passed("Arbeitsordner: Besitzer, Rechte und Ort sind geeignet");
   await checkVersion(cfg, sys, account, signal);
   passed(`Codex-Version ${CODEX_VERSION}`);
   const run = newRun(root);
   try {
     markRun(run);
+    if (leftovers(root).length) throw refuse("Belegt.");
     const remote = join(run.dir, "quelle-probe.git"); // `createCheckout` entfernt alles, was mit „quelle“ beginnt
     const env = { ...BASE_ENV, HOME: "/var/empty", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
       GIT_AUTHOR_NAME: "Probe", GIT_AUTHOR_EMAIL: "probe@example.invalid", GIT_COMMITTER_NAME: "Probe", GIT_COMMITTER_EMAIL: "probe@example.invalid" };
@@ -376,7 +384,7 @@ export function startIsolatedCodexReview(o: IsolatedReviewInput, cfg: CodexIsola
   let prepared: Promise<unknown> = Promise.resolve();
 
   async function prepare(args: string[], signal: AbortSignal): Promise<LaunchedCommand> {
-    const slot = await reserve(cfg, signal);
+    const slot = await reserve(cfg, signal, "review", 1);
     const { account, run } = slot;
     cleanup = slot.release;
     await createCheckout(o, cfg, sys, account, run, signal);
@@ -405,12 +413,15 @@ export function startIsolatedCodexReview(o: IsolatedReviewInput, cfg: CodexIsola
   return { done, result: () => finished, abort: review.abort };
 }
 
-// Reservieren vor dem ersten await. Die Laufmarke schließt weitere Runner aus.
-let busy = false;
-export const codexBusy = () => busy || active.size > 0;
-async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal) {
-  if (codexBusy()) throw refuse("Belegt.");
-  busy = true;
+// Schon die Vorbereitung belegt einen Platz. Laufmarken schützen weiterhin vor fremden Runnern.
+const held = { review: new Set<symbol>(), extra: new Set<symbol>() };
+let probing = false;
+export const reviewBusy = () => probing || held.review.size > 0;
+async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal, kind: keyof typeof held, limit: number) {
+  const slots = held[kind];
+  if (probing || slots.size >= limit) throw refuse("Belegt.");
+  const ticket = Symbol();
+  slots.add(ticket);
   try {
     if (!isAbsolute(cfg.codexBin)) throw refuse("Programm fehlt.");
     const sys = system(cfg);
@@ -419,12 +430,8 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal) {
     if (!await stopOrphanedCodexRuns(cfg)) throw refuse("Belegt.");
     await removeLeftovers(sys, account, root, signal, () => { throw refuse("Rest nicht entfernt."); });
     const run = newRun(root);
-    let released = false;
-    const release = async () => {
-      if (released) return;
-      released = true;
-      await removeRun(sys, account, run);
-    };
+    let cleanup: Promise<void> | undefined;
+    const release = () => cleanup ??= removeRun(sys, account, run).finally(() => { slots.delete(ticket); });
     try {
       if (!ownProcess()) throw refuse("Lauf nicht zuordenbar.");
       markRun(run);
@@ -433,7 +440,10 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal) {
       await checkLogin(cfg, sys, account, signal);
       return { sys, account, run, release };
     } catch (e) { await release(); throw e; }
-  } finally { busy = false; }
+  } catch (e) {
+    slots.delete(ticket);
+    throw e;
+  }
 }
 
 const diffScript = `set -eo pipefail
@@ -460,8 +470,8 @@ async function readPatch(cmd: string[], cwd: string, parent: AbortSignal): Promi
   } catch { throw refuse("Patch enthält ungültiges UTF-8."); }
 }
 
-export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSignal) {
-  const { sys, account, run, release } = await reserve(cfg, signal);
+export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSignal, maxParallel?: number) {
+  const { sys, account, run, release } = await reserve(cfg, signal, "extra", extraParallelism(maxParallel));
   let used = false;
   return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha">,
     phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {

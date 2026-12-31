@@ -418,8 +418,56 @@ test("Baupatch erhält gültiges UTF-8, echtes Ersatzzeichen, CRLF und Binärdat
   s.assertClean();
 });
 
-test("Gemeinsame Sperre und Rechteprüfung, nur der Bau darf Änderungen liefern", { skip }, async t => {
-  const s = setup(t, 'fs.writeFileSync("new.txt", "ok\\n");' + print('{"stage":"built","summary":"ok"}'));
+test("Parallelplätze zählen bereits die Vorbereitung, geben nur den eigenen Platz frei und schließen die Probe aus", { skip }, async t => {
+  const s = setup(t, print("URTEIL: PASS"));
+  const signal = AbortSignal.timeout(60_000);
+  const take = () => reserveExtra(s.config, signal, 2);
+  const results = await Promise.allSettled([take(), take(), take()]);
+  const slots = results.flatMap(r => r.status === "fulfilled" ? [r.value] : []);
+  try {
+    assert.deepEqual(results.map(r => r.status), ["fulfilled", "fulfilled", "rejected"]);
+    await assert.rejects(probeCodexIsolation(s.config, () => {}), /Belegt/);
+    await Promise.all([slots[0].release(), slots[0].release()]);
+    slots.push(await take());
+    await assert.rejects(take(), /Belegt/);
+    assert.equal(readdirSync(s.at("arbeit")).length, 2);
+    const runs = await Promise.all(slots.slice(1).map(slot => slot.execute(s.input, "check", "test", signal, async () => true)));
+    assert.deepEqual(runs.map(r => r.text), ["URTEIL: PASS", "URTEIL: PASS"]);
+    const calls = s.calls().filter(c => c.args.includes("exec"));
+    assert.equal(new Set(calls.map(c => c.args[c.args.indexOf("-C") + 1])).size, 2);
+  } finally { await Promise.all(slots.map(slot => slot.release())); }
+  s.assertClean();
+});
+
+test("Parallelplätze bleiben bei laufender Prüfung frei, zweite Prüfung bleibt gesperrt", { skip }, async t => {
+  const s = setup(t, HANG);
+  const review = s.run();
+  try {
+    await until(s.ran);
+    assert.equal((await s.run().done).outcome, "nicht ausgeführt");
+    const slot = await reserveExtra(s.config, AbortSignal.timeout(30_000));
+    try { assert.equal(readdirSync(s.at("arbeit")).length, 2); }
+    finally { await slot.release(); }
+    assert.equal(review.result(), null);
+  } finally { review.abort(); await review.done; }
+  s.assertClean();
+});
+
+test("Parallelplätze lassen sechs gleichzeitige Reservierungen und keine siebte zu", { skip }, async t => {
+  const s = setup(t, print("URTEIL: PASS"));
+  const signal = AbortSignal.timeout(30_000);
+  const results = await Promise.allSettled(Array.from({ length: 7 }, () => reserveExtra(s.config, signal, 6)));
+  const slots = results.flatMap(r => r.status === "fulfilled" ? [r.value] : []);
+  try {
+    assert.equal(slots.length, 6);
+    assert.equal(results[6].status, "rejected");
+    assert.equal(readdirSync(s.at("arbeit")).length, 6);
+  } finally { await Promise.all(slots.map(slot => slot.release())); }
+  s.assertClean();
+});
+
+test("Parallelplätze trennen die Prüfung vom einzelnen Standardplatz und prüfen je Lauf die Rechte", { skip }, async t => {
+  const s = setup(t, 'if (args.includes(\'default_permissions="factory-build"\')) fs.writeFileSync("new.txt", "ok\\n");' + print("URTEIL: PASS"));
   const signal = AbortSignal.timeout(30_000);
   chmodSync(s.at("home/.codex/auth.json"), 0o644);
   await assert.rejects(reserveExtra(s.config, signal));
@@ -428,7 +476,7 @@ test("Gemeinsame Sperre und Rechteprüfung, nur der Bau darf Änderungen liefern
   const slot = await reserveExtra(s.config, signal);
   try {
     await assert.rejects(reserveExtra(s.config, signal));
-    assert.equal((await s.run().done).outcome, "nicht ausgeführt");
+    assert.equal((await s.run().done).outcome, "PASS");
     const result = await slot.execute(s.input, "build", "auftrag", signal, async () => true);
     assert.ok(result.patch?.includes("+ok"));
     assert.equal(s.seen().args.includes("gpt-5.5"), true);

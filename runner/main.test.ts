@@ -2715,7 +2715,12 @@ for (const scenario of ["A dann B nach main", "Prüfstation an", "B ins Zwischen
     }
     // Prüfstation an: B hat sein PASS für den Kopf vor dem Nachzug, C möchte weiterlaufen
     const checked = scenario === "Prüfstation an";
-    if (checked) { fakeCodex(t); mkdirSync(join(dir, "berichte")); seedVerdict(dataDir, 2, b); issues[2].status = "approved"; }
+    if (checked) {
+      fakeCodex(t);
+      mkdirSync(join(dir, "berichte", "a__b"), { recursive: true });
+      seedVerdict(dataDir, 2, b);
+      issues[2].status = "approved";
+    }
     const codexStation = checked ? { enabled: true, reportDir: join(dir, "berichte"), account: "pruefer", codexBin: "/opt/codex", workRoot: join(dir, "arbeit") } : undefined;
     let pushes = 0, edits = 0, pushAttempts = 0, delayed = 0;
     let prOverride: number | undefined;
@@ -7817,6 +7822,69 @@ test("Nachzug: Runner endet nach dem Labelwechsel, bevor der Nachtrag verworfen 
 });
 
 import { EXTRA_ID } from "./extra.ts";
+import { serveExtra } from "./main.ts";
+
+for (const config of [{ maxParallel: 1 }, { maxParallel: 3, maxParallelPerRepo: 1 }, { maxParallel: 2 }]) {
+  test(`Parallelplätze zählen das Aufräumen auch nach Containerende ${JSON.stringify(config)}`, async t => {
+    const s = codexWorld(t, { config });
+    await s.poll();
+    s.stop(7, { status: "review", unresolved: false }, "review", "review:accept");
+    let finishCleanup!: () => void;
+    const waiting = new Promise<void>(resolve => { finishCleanup = resolve; });
+    let started!: () => void;
+    const cleaning = new Promise<void>(resolve => { started = resolve; });
+    const job = serveExtra(s.conf, "a/b", 8, "check", {
+      started: true, async execute() { throw Error("Container ist beendet"); },
+      async release() { started(); await waiting; },
+    }, "cleanup", "", { defaultSha: headSha, defaultBranch: "main", issueBodyHash: "" });
+    try {
+      await cleaning;
+      await s.poll();
+      assert.equal(s.codex.reviews.length, config.maxParallel === 2 ? 1 : 0);
+    } finally { finishCleanup(); await job; }
+    await s.poll();
+    assert.equal(s.codex.reviews.length, 1);
+  });
+}
+
+test("Parallelplätze beachten Limits vor Freigabe und vor Modellstart, fertige Ergebnisse bleiben gültig", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"], maxParallel: 2 };
+  t.after(() => { respond = null; rmSync(conf.dataDir, { recursive: true, force: true }); });
+  const dir = join(conf.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  const reset = Date.now() + 60_000;
+  const guard = { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" };
+  for (const ticket of ["limit", "waiting", "finished"]) {
+    respond = cmd => cmd[0] === "docker" ? { out: "true " + ticket }
+      : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
+    writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha }));
+    let mayStart: boolean | undefined, atRelease: number | undefined;
+    if (ticket === "finished") markAccess(conf, EXTRA_ID, null);
+    await serveExtra(conf, "a/b", 7, "check", {
+      started: true,
+      async execute(_source, _phase, _prompt, _signal, allowed) {
+        mayStart = await allowed();
+        if (!mayStart) return { errorKind: "access" } as const;
+        if (ticket === "limit") return { errorKind: "limit", resetAt: reset } as const;
+        markAccess(conf, EXTRA_ID, "limit", Date.now(), reset);
+        return { text: '{"stage":"approved","summary":"ok"}', patch: "", usage: null };
+      },
+      async release() { atRelease = accessMarks(conf).get(EXTRA_ID)?.resetAt; },
+    }, ticket, "", guard);
+    assert.equal(mayStart, ticket !== "waiting", ticket);
+    assert.equal(atRelease, reset, ticket);
+    const reply = JSON.parse(readFileSync(join(dir, "reply-" + ticket), "utf8"));
+    assert.equal(reply.errorKind ?? reply.stage, ticket === "finished" ? "approved" : ticket === "waiting" ? "access" : "limit");
+    if (ticket === "waiting") {
+      markAccess(conf, EXTRA_ID, null);
+      await finishRun("check", {
+        "openai-result.json": oaiResult({ isError: true, errorKind: "limit", resetAt: reset }),
+      }, 1, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID, ticket: "limit" } });
+      assert.equal(accessMarks(conf).has(EXTRA_ID), false, "Die Auswertung desselben Laufs darf eine Freigabe nicht zurücknehmen");
+    }
+  }
+});
 
 test("Zusatzstufe setzt bei Limit eine ablaufende Marke und wechselt bei ungültiger Anmeldung ohne Marke", async () => {
   for (const errorKind of ["limit", "access", "other"]) {

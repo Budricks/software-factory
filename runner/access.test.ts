@@ -102,6 +102,27 @@ test("Docker bekommt genau den konfigurierten Zugang und keinen Wert im Argument
 
 import { eligibleAccess, isExtra, EXTRA_ID, extraReset, preferredAccess } from "./extra.ts";
 
+test("Parallelplätze akzeptieren nur ganze Zahlen von eins bis sechs", t => {
+  const cfg = config(t);
+  const read = (maxParallel: unknown) => {
+    Object.assign(cfg.access, { extra: { enabled: true, maxParallel } });
+    return accessCascade(cfg);
+  };
+  for (const n of [undefined, 1, 2, 6]) assert.equal(read(n)?.[1].id, EXTRA_ID);
+  for (const n of [null, 0, -1, 7, 1.5, "2", true, NaN, Infinity]) assert.throws(() => read(n), /access\.extra\.maxParallel/);
+});
+
+test("Parallele Limitmeldungen verkürzen die Sperre nicht, manuelles Freigeben bleibt möglich", t => {
+  const cfg = config(t);
+  Object.assign(cfg.access, { extra: { enabled: true, maxParallel: 2 } });
+  markAccess(cfg, EXTRA_ID, "limit", now, now + 90);
+  markAccess(cfg, EXTRA_ID, "limit", now + 1, now + 30);
+  assert.equal(accessMarks(cfg, now + 40).get(EXTRA_ID)?.resetAt, now + 90);
+  assert.ok(!accessMarks(cfg, now + 90).has(EXTRA_ID));
+  markAccess(cfg, EXTRA_ID, null, now + 50);
+  assert.ok(!accessMarks(cfg, now + 51).has(EXTRA_ID));
+});
+
 test("Zusatzstufe erfordert Freigabe und eindeutige private Antwort für genau das Ziel", async t => {
   const cfg = config(t);
   const repo = "team/project";
