@@ -3,7 +3,13 @@ import type { ProviderId } from "./provider.ts";
 
 export const EXTRA_ID = "openai-abo";
 export const EXTRA_MODEL = "gpt-5.5";
-export type ExtraConfig = { enabled?: boolean; repos?: string[] };
+export type ExtraConfig = { enabled?: boolean; repos?: string[]; maxParallel?: number };
+export function extraParallelism(value = 1): number {
+  if (!Number.isInteger(value) || value < 1 || value > 6) {
+    throw new Error("access.extra.maxParallel muss eine ganze Zahl von 1 bis 6 sein.");
+  }
+  return value;
+}
 export type ExtraEntry = { id: typeof EXTRA_ID; provider: "openai"; extra: true; keyFile?: never; oauthTokenFile?: never };
 export const isExtra = (entry?: AccessEntry): entry is ExtraEntry => entry?.id === EXTRA_ID && entry.extra === true;
 export const preferredAccess = (entries: AccessEntry[], provider: ProviderId) =>

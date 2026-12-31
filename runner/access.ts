@@ -3,7 +3,7 @@ import { appendFileSync, constants, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { ProviderId } from "./provider.ts";
 
-import { EXTRA_ID, type ExtraConfig, type ExtraEntry } from "./extra.ts";
+import { EXTRA_ID, extraParallelism, type ExtraConfig, type ExtraEntry } from "./extra.ts";
 
 export type AccessEntry = ExtraEntry | { extra?: never; id: string; provider: ProviderId } & (
   { keyFile: string; oauthTokenFile?: never } | { provider: "claude"; oauthTokenFile: string; keyFile?: never }
@@ -18,6 +18,7 @@ const validPath = (v: unknown): v is string => typeof v === "string" && !!v.trim
 const defaultMarksPath = (dataDir: string) => join(dataDir, "state", "access.jsonl");
 
 export function accessCascade(cfg: { dataDir?: string; access?: { extra?: ExtraConfig; cascade?: unknown; stateFile?: unknown } }): AccessEntry[] | undefined {
+  extraParallelism(cfg.access?.extra?.maxParallel);
   const entries = cfg.access?.cascade;
   if (entries === undefined) return undefined;
   if (!Array.isArray(entries) || !entries.length) throw new Error("access.cascade muss eine nicht leere Liste sein.");
@@ -51,34 +52,50 @@ const marksPath = (cfg: Options) => cfg.access?.stateFile ?? defaultMarksPath(cf
 
 /** Nur aktive Marken. Ein Budget bleibt auch bei einem späteren Limit (z. B. aus einem parallelen Lauf) bestehen. */
 export function accessMarks(cfg: Options, now = Date.now()): Map<string, AccessMark> {
+  return readMarks(cfg, now).marks;
+}
+
+function readMarks(cfg: Options, now: number, ticket?: string) {
   const marks = new Map<string, AccessMark>();
+  let recorded = false;
   let text: string;
   try { text = readFileSync(marksPath(cfg), { encoding: "utf8", flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK }); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return marks; throw e; }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return { marks, recorded }; throw e; }
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let event: unknown;
     try { event = JSON.parse(line); } catch { /* Keine Dateiinhalte in Fehlermeldungen ausgeben. */ }
     if (!event || typeof event !== "object") throw new Error("Ungültige Zeile in der Zustandsdatei der Zugangs-Kaskade.");
-    const { id, reason, markedAt, resetAt } = event as { id: string; reason: Exhaustion | null; markedAt: number; resetAt?: number };
+    const { id, reason, markedAt, resetAt, ticket: run } = event as {
+      id: string; reason: Exhaustion | null; markedAt: number; resetAt?: number; ticket?: string;
+    };
     if (typeof id !== "string" || !Number.isFinite(markedAt)
       || (reason !== null && reason !== "budget" && (reason !== "limit" || !Number.isFinite(resetAt)))) {
       throw new Error("Ungültige Zeile in der Zustandsdatei der Zugangs-Kaskade.");
     }
+    if (ticket && run === ticket && id === EXTRA_ID && reason === "limit") recorded = true;
     if (reason === null) marks.delete(id);
     else if (reason === "budget") marks.set(id, { reason, markedAt });
-    else if (marks.get(id)?.reason !== "budget") marks.set(id, { reason, markedAt, resetAt });
+    else {
+      const previous = marks.get(id);
+      if (previous?.reason === "budget") continue;
+      // Parallele Antworten können in anderer Reihenfolge eintreffen als die zugehörigen Limits.
+      if (id === EXTRA_ID && previous?.resetAt !== undefined && previous.resetAt >= resetAt!) continue;
+      marks.set(id, { reason, markedAt, resetAt });
+    }
   }
   for (const [id, mark] of marks) if (mark.resetAt !== undefined && mark.resetAt <= now) marks.delete(id);
-  return marks;
+  return { marks, recorded };
 }
 
 /** Append statt Read/Modify/Write: manuelle und automatische Änderungen überschreiben einander nicht. */
-export function markAccess(cfg: Options, id: string, reason: Exhaustion | null, markedAt = Date.now(), resetAt?: number) {
+export function markAccess(cfg: Options, id: string, reason: Exhaustion | null, markedAt = Date.now(), resetAt?: number, ticket?: string) {
   if (!accessCascade(cfg)?.some((e) => e.id === id)) throw new Error("Unbekannter Zugang in access.cascade.");
+  // Sofortmeldung und spätere Auswertung desselben Laufs dürfen eine manuelle Freigabe nicht überholen.
+  if (ticket && id === EXTRA_ID && reason === "limit" && readMarks(cfg, markedAt, ticket).recorded) return;
   const file = marksPath(cfg);
   mkdirSync(dirname(file), { recursive: true });
-  appendFileSync(file, JSON.stringify({ id, reason, markedAt,
+  appendFileSync(file, JSON.stringify({ id, reason, markedAt, ticket,
     ...(reason === "limit" ? { resetAt: resetAt ?? markedAt + 86_400_000 } : {}),
   }) + "\n", { flag: constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, mode: 0o600 });
 }

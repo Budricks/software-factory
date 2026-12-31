@@ -598,9 +598,20 @@ die Verarbeitung und mögliche Speicherung der Inhalte beim Anbieter zulässig i
 
 Die Zusatzstufe folgt auf `anthropic-key-1`. Fehlt dieser Eintrag, bleibt die Reihenfolge unverändert.
 Eine Anbieterwahl zieht ausschließlich reguläre Einträge vor. Die Zusatzstufe nutzt das feste Modell
-`gpt-5.5` und teilt die Startprüfung und einen einzigen freien Platz mit der Prüfstation.
-Bei Belegung oder fehlender Anmeldung wird sie mit einer Meldung übersprungen.
-Ein Nutzungslimit sperrt die Stufe bis zur gemeldeten Ortszeit, bei unklarem Zeitpunkt für 24 Stunden.
+`gpt-5.5`. Mit `access.extra.maxParallel` lässt sich die Zahl gleichzeitiger Läufe für alle
+Projekte zusammen einstellen. Ohne Angabe ist ein Lauf erlaubt. Gültig sind ganze Zahlen
+von 1 bis 6. Andere Werte führen zu einem Konfigurationsfehler.
+
+Die Prüfstation hat unabhängig davon einen eigenen Platz. Die Gesamtgrenze `maxParallel`
+und die Projektgrenze `maxParallelPerRepo` gelten weiterhin für beide. Zwei Läufe der
+Zusatzstufe und eine Prüfung gleichzeitig benötigen also mindestens drei freie Gesamtplätze.
+Jeder Lauf belegt seinen Platz von der Vorbereitung bis zum Aufräumen. Bei voller Belegung
+oder fehlender Anmeldung überspringt die Kaskade die Zusatzstufe mit einer Meldung.
+
+Jeder Lauf durchläuft die Sperrprüfungen in seiner eigenen Arbeitskopie. Ein Nutzungslimit
+sperrt neue Starts der Zusatzstufe bis zur gemeldeten Ortszeit, bei unklarem Zeitpunkt für 24 Stunden.
+Bei mehreren Meldungen gilt die späteste Rücksetzzeit. Laufende Prüfungen und bereits
+gestartete Modellaufrufe dürfen ihre Ergebnisse weiter abliefern.
 Andere Ausführungsfehler lösen keinen automatischen Wechsel aus.
 
 Nur der Bau darf in einer frischen Arbeitskopie schreiben. Die übrigen Phasen lesen ausschließlich.

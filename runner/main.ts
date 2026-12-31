@@ -30,7 +30,7 @@ import { CHANGE_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, hasCommandLine, HINT_M
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { EXTRA_ID, EXTRA_MODEL, eligibleAccess, isExtra, preferredAccess } from "./extra.ts";
-import { codexBusy, reserveExtra } from "./codex-isolation.ts";
+import { reviewBusy, reserveExtra } from "./codex-isolation.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
@@ -124,6 +124,7 @@ type Issue = {
   parent?: { number: number } | null; author?: { login: string } | null;
 };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; stack?: boolean; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string;
+  ticket?: string;
   /** Kopf von `factory/<n>` unmittelbar vor dem Start der Abnahme (nur mit Codex-Prüfstation) */ acceptHead?: string;
   /** Kennung des Änderungswunsches mit Codex-Befunden, den dieser Lauf umsetzt */ codexFix?: string };
 type Phase = "check" | "build" | "accept";
@@ -910,6 +911,7 @@ async function listContainers(): Promise<Container[]> {
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
       provider: providerOf(info.Config.Labels), stack: info.Config.Labels["sf.stack"] === "1", accessId: info.Config.Labels["sf.access"],
+      ticket: info.Config.Labels["sf.ticket"],
       acceptHead: info.Config.Labels["sf.accept-head"], codexFix: info.Config.Labels["sf.codex-fix"],
       model: modelOf(info.Config.Env),
       finishedAt: info.State.FinishedAt,
@@ -1004,6 +1006,12 @@ async function unavailable(repo: string, issue: number) {
     .catch(() => log("access:unavailable", { repo, issue }));
 }
 
+// Der Container kann vor der Arbeit auf dem Host enden. Bis zum Aufräumen zählt die Karte weiter.
+const serving = new Set<RunningIssue>();
+function countExtraJobs(running: RunningIssue[]) {
+  for (const job of serving) if (!running.some(r => jobKey(r) === jobKey(job))) running.push(job);
+}
+
 // Der Job meldet seinen Stand. Nur der Runner bestimmt Quelle, Kopf, Phase und Rechte.
 async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase, slot: Slot, ticket: string,
   prompt: string, guard: GuardStart, acceptHead?: string) {
@@ -1027,6 +1035,8 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     writeJobFile(reply + ".tmp", JSON.stringify(value));
     renameSync(reply + ".tmp", reply);
   };
+  const job = { repo, issue };
+  serving.add(job);
   try {
     const signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(cfg.jobTimeoutMinutes * 60_000)]);
     let message;
@@ -1054,7 +1064,10 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
         "Nur lesen. stage: accepted, rework oder in der letzten Runde unresolved. Befunde in body.",
       "Antworte ausschließlich als JSON mit Zeichenketten stage, summary, body, question, scenarios. Keine Betriebsdetails.",
     ].join("\n\n");
-    const result = await slot.execute({ headSha, baseSha, remote: `https://github.com/${repo}.git` }, phase, clean(task), signal, allowed);
+    // Ein paralleles Limit sperrt neue Starts, entwertet aber kein fertiges Ergebnis.
+    const mayStart = async () => await allowed() && !accessMarks(cfg).has(EXTRA_ID);
+    const result = await slot.execute({ headSha, baseSha, remote: `https://github.com/${repo}.git` }, phase, clean(task), signal, mayStart);
+    if (result.errorKind === "limit") markAccess(cfg, EXTRA_ID, "limit", Date.now(), result.resetAt, ticket);
     if (signal.aborted) return;
     if (result.errorKind) return respond(result);
     if (!await allowed()) return respond({ errorKind: "access" });
@@ -1067,7 +1080,8 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
   finally {
     stopped.abort();
     clearTimeout(timer);
-    await slot.release();
+    try { await slot.release(); }
+    finally { serving.delete(job); }
   }
 }
 
@@ -1429,7 +1443,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (entry && (exhaustion || unavailableNow) && cascade) {
     if (unavailableNow) await unavailable(c.repo, c.issue);
     const finishedAt = Date.parse(c.finishedAt);
-    if (exhaustion) markAccess(cfg, entry.id, exhaustion, Number.isFinite(finishedAt) ? finishedAt : Date.now(), result.resetAt);
+    if (exhaustion) markAccess(cfg, entry.id, exhaustion, Number.isFinite(finishedAt) ? finishedAt : Date.now(),
+      result.resetAt, isExtra(entry) ? c.ticket : undefined);
     setAccessProgress(cfg, c.repo, c.issue, {
       active: { id: entry.id, provider: entry.provider, model: c.model },
       pending: { phase: c.phase, mode: c.mode, from: entry.id, reason: exhaustion },
@@ -2859,7 +2874,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
               const { account, codexBin, workRoot } = cfg.codexStation ?? {};
               try {
                 if (!account || !codexBin || !workRoot) throw Error();
-                slot = { ...await reserveExtra({ account, codexBin, workRoot, gitAuth: checkoutAuth() }, AbortSignal.timeout(90_000)), started: false };
+                const reserved = await reserveExtra({ account, codexBin, workRoot, gitAuth: checkoutAuth() },
+                  AbortSignal.timeout(90_000), cfg.access?.extra?.maxParallel);
+                slot = { ...reserved, started: false };
               } catch {
                 await unavailable(repo, issue.number);
                 ({ entry, skipped } = chooseAccess(eligible.filter(e => !isExtra(e)), marks, preferred));
@@ -2966,7 +2983,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (!codexDue.has(n) || startable.has(n)) continue;
     for (let i = blocked.length - 1; i >= 0; i--) if (blocked[i].issue === n) blocked.splice(i, 1);
     ready.push({ repo, issue: n, kind: "codex", url: issue.url, status: "review",
-      start: async () => !codexBusy() && await startDueReview(codex, { repo, issue: n, title: issue.title, body: issue.body ?? "" }) });
+      start: async () => !reviewBusy() && await startDueReview(codex, { repo, issue: n, title: issue.title, body: issue.body ?? "" }) });
   }
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
   return { candidates: ready, blocked };
@@ -3033,11 +3050,12 @@ async function tickOnce(cfg: Config) {
   }
 
   // 3. Erst jetzt die Plätze fair über alle Repos verteilen (siehe scheduler.ts) und die Gewinner starten.
-  // Belegt ist ein Platz nur durch einen tatsächlich laufenden Container (aus `docker ps`, nie hochgezählt).
+  // Container und zugehörige Arbeit auf dem Host belegen zusammen genau einen Platz.
   // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
   // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
   // Eine Codex-Prüfung läuft auf dem Host und belegt ebenfalls einen Platz.
   const running: RunningIssue[] = (await listContainers()).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
+  countExtraJobs(running);
   running.push(...runningReviews(cfg.dataDir));
   const lastStarted = readStateJson<Record<string, string>>(cfg, LAST_STARTED_FILE);
   // Wartebeginn je Auftrag aus dem Datenordner fortschreiben (Priorität und Alterung, siehe docs/scheduler.md)
@@ -3095,6 +3113,7 @@ async function tickOnce(cfg: Config) {
         for (const live of (await listContainers()).filter((j) => j.running)) {
           if (!running.some((j) => jobKey(j) === jobKey(live))) running.push(live);
         }
+        countExtraJobs(running);
       }
     }
   }
@@ -3203,6 +3222,6 @@ async function main() {
   }
 }
 
-export { finish, initBoard, resetBoardCache, tick }; // für Tests
+export { finish, initBoard, resetBoardCache, serveExtra, tick }; // für Tests
 
 if ((import.meta as any).main) main();
