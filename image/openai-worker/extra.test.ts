@@ -6,9 +6,16 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 
-const skip = process.getuid?.() === 0;
+// Der Testläufer isoliert jede Datei in einem eigenen Prozess. Vor dem ersten Test
+// alle Gruppen und Rechte abgeben, damit auch die Attrappen unprivilegiert laufen.
+if (process.getuid?.() === 0) {
+  process.setgroups!([]);
+  process.setgid!(65534);
+  process.setuid!(65534);
+  assert.notEqual(process.getuid(), 0);
+}
 for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "accept", "moved", "dirty"]) {
-  test(`Job mit Attrappen: ${mode}`, { skip }, t => {
+  test(`Job mit Attrappen: ${mode}`, t => {
     const dir = mkdtempSync(join(tmpdir(), "job-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const at = (...p: string[]) => join(dir, ...p);

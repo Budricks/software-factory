@@ -437,8 +437,9 @@ test("Gemeinsame Sperre und Rechteprüfung, nur der Bau darf Änderungen liefern
   s.assertClean();
 });
 
-test("Limit oder abgelaufene Anmeldung liefern ausschließlich die Fehlerklasse und ggf. Reset", { skip }, async t => {
-  for (const [msg, kind] of [["Usage limit reached. Try again at 2039-03-04T10:00:00Z", "limit"], ["401 Unauthorized", "access"]]) {
+test("Modelllimit, Systemfehler und abgelaufene Anmeldung liefern nur Fehlerklasse und ggf. Reset", { skip }, async t => {
+  for (const [msg, kind] of [["Disk quota exceeded (os error 69)", "other"],
+    ["Usage limit reached. Try again at 2039-03-04T10:00:00Z", "limit"], ["401 Unauthorized", "access"]]) {
     const s = setup(t, `console.error(${JSON.stringify(AUTH + " " + msg)}); process.exit(1)`);
     const signal = AbortSignal.timeout(30_000);
     const slot = await reserveExtra(s.config, signal);

@@ -40,13 +40,17 @@ export function extraReset(message: string, now: number): number {
     return d.getTime();
   }
   const dated = raw.replace(/\s+at\s+/i, " ").replace(/(\d)(?:st|nd|rd|th)\b/i, "$1").replace(/[.!]$/, "");
-  const iso = /^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)/.exec(dated);
+  const iso = /^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?$/i.exec(dated);
   if (iso) {
     const [, year, month, day, hour, minute] = iso.map(Number);
     const date = new Date(Date.UTC(year, month - 1, day));
     if (date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day || hour > 23 || minute > 59) return fallback;
+  } else {
+    const named = /^([a-z]+) (\d{1,2}),? (\d{4}) (\d{1,2}):(\d\d)(?:\s*[ap]m)?$/i.exec(dated);
+    if (!named) return fallback;
+    const reset = new Date(dated);
+    if (reset.getDate() !== Number(named[2]) || reset.getFullYear() !== Number(named[3])) return fallback;
   }
-  if (!/\d{4}/.test(dated) || !/\d:\d\d/.test(dated)) return fallback;
   const reset = Date.parse(dated);
   return reset > now ? reset : fallback;
 }

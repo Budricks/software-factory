@@ -133,7 +133,8 @@ test("Zeitmarke aus Fehlermeldung, andernfalls exakt ein Tag", () => {
   assert.equal(extraReset("resets at 2027-01-03T03:04:00Z", start), Date.parse("2027-01-03T03:04:00Z"));
   assert.equal(extraReset("try again at 2030-01-03T03:04:00Z, request id: test", start), Date.parse("2030-01-03T03:04:00Z"));
   assert.equal(extraReset("try again on January 3rd, 2027 at 4:06 PM.", start), new Date(2027, 0, 3, 16, 6).getTime());
-  for (const msg of ["", "resets at 2030-02-31T01:02:00Z", "resets at 92:00", "401 at 10:00", "resets at 2001-02-01T04:05:00Z"])
+  for (const msg of ["", "resets at 2030-02-31T01:02:00Z", "try again on February 31st, 2027 at 4:06 PM.",
+    "resets at 92:00", "401 at 10:00", "resets at 2001-02-01T04:05:00Z"])
     assert.equal(extraReset(msg, start), start + day);
 });
 

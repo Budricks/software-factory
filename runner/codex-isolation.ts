@@ -483,7 +483,10 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
     if (end.code !== 0 || !out.completed || !out.finalText) {
       const error = out.errorText + "\n" + end.stderrTail;
       const kind = classifyCodexFailure(end.code, error);
-      if (kind === "kontingent" || /usage_limit_reached/i.test(error)) return { errorKind: "limit", resetAt: extraReset(error, Date.now()) } as const;
+      // Die allgemeine Diagnose erfasst auch lokale Speicherquoten. Nur Modelllimits sperren den Zugang.
+      if (/\b(?:usage limit|usage_limit_reached|insufficient_quota|exceeded your current quota)\b/i.test(error)) {
+        return { errorKind: "limit", resetAt: extraReset(error, Date.now()) } as const;
+      }
       return { errorKind: kind === "anmeldung" ? "access" : "other" } as const;
     }
     let patch = "";
