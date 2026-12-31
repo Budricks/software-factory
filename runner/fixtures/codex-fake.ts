@@ -24,13 +24,17 @@ export function fakeCodex(t: TestContext) {
     calls: [] as string[],
     /** false: Ein verwaister Codex ließ sich nicht beenden */
     orphansGone: true,
+    /** true: Ein Abbruch wirkt erst, wenn der Test die Prüfung mit `notRun` beendet */
+    slowAbort: false,
+    /** Angaben aller Aufrufe zum Aufräumen */
+    isolations: [] as Isolation[],
     last: () => fake.reviews[fake.reviews.length - 1],
     /** Harter Abbruch des Runners: Das Wissen über laufende Prüfungen geht verloren, Dateien bleiben */
     crash: () => forgetCodexReviews(),
   };
   const runner: CodexRunner = {
-    stopOrphans: async () => { fake.calls.push("stop"); return fake.orphansGone; },
-    cleanup: async () => { fake.calls.push("cleanup"); return []; },
+    stopOrphans: async (cfg) => { fake.isolations.push(cfg); fake.calls.push("stop"); return fake.orphansGone; },
+    cleanup: async (cfg) => { fake.isolations.push(cfg); fake.calls.push("cleanup"); return []; },
     start(input, isolation) {
       fake.calls.push("start");
       let result: CodexReviewResult | null = null;
@@ -48,7 +52,7 @@ export function fakeCodex(t: TestContext) {
         notRun: (reason, detail) => finish({ ...common, outcome: "nicht ausgeführt", reason, detail, reportPath: null, usage: null }),
       };
       fake.reviews.push(review);
-      return { done, result: () => result, abort: () => { review.aborted = true; review.notRun("abgebrochen", "Die Prüfung wurde abgebrochen."); } };
+      return { done, result: () => result, abort: () => { review.aborted = true; if (!fake.slowAbort) review.notRun("abgebrochen", "Die Prüfung wurde abgebrochen."); } };
     },
   };
   setCodexRunner(runner);

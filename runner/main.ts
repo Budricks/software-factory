@@ -19,12 +19,13 @@ import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import {
-  answerAsk, cardsWithAsk, checkFix, clearAsk, CodexStateError, dropAllReviews, dropFix, dropReview, forgetCard, hasCodexPass, markFixStarted, noteRunEnd, noticeMark, prepareCard, runningReviews, settleReviews, startDueReview,
-  stationConfig, stopCodexReviews, storedCard,
-  type CodexRunRecord, type CodexStationSettings, type StationIo,
+  answerAsk, cardsWithAsk, cardsWithState, checkFix, clearAsk, CodexStateError, dropFix, dropReview, forgetCard, hasCodexPass, lastStation, markFixStarted, noteRunEnd, noticeMark, prepareCard, retireCard, runningReviews, settleReviews, startDueReview,
+  shutDownStation, stationConfig, stopCodexReviews, storedCard,
+  type CodexRunRecord, type CodexStationSettings, type StationConfig, type StationIo,
 } from "./codex-station.ts";
 import { askHint, isAskCommand, type AskReply, type CodexAsk } from "./codex-ask.ts";
 import type { CodexFix } from "./codex-fix.ts";
+import { offUnreadableText } from "./codex-off.ts";
 import { CHANGE_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter, STACK_QUESTION_MARK } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
@@ -1899,7 +1900,11 @@ function codexStation(cfg: Config): StationIo | null {
   const { station, warning } = stationConfig(cfg.codexStation);
   if (warning && warning !== codexWarning) log("config:warning", { message: warning });
   codexWarning = warning;
-  if (!station) return null;
+  return station && stationIo(cfg, station);
+}
+/** Verbindung zum Aufräumen, wenn die Station aus ist */
+const codexOff = (cfg: Config): StationIo => stationIo(cfg, lastStation(cfg.dataDir, cfg.codexStation));
+function stationIo(cfg: Config, station: StationConfig): StationIo {
   const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
   for (const k of ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"]) if (process.env[k]) env[k] = process.env[k]!;
   return {
@@ -1910,6 +1915,66 @@ function codexStation(cfg: Config): StationIo | null {
     gitAuth: { args: ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"], env },
     record: (r) => recordCodexRun(cfg, r),
   };
+}
+
+const OFF_UNREADABLE = noticeMark("aus-unlesbar");
+/**
+ * Station aus (#176): Karten mit gemerktem Codex-Zustand in den Ablauf ohne Station überführen. Erst das Label, dann der Zustand: Nach
+ * einem Abbruch dazwischen wiederholt der nächste Durchlauf den Rest. Scheitert ein Schritt, ruht die Karte. Ohne Zustandsdateien kein Aufruf.
+ */
+async function retireCards(cfg: Config, repo: string, issues: Issue[], containers: Container[], mergeOpen: Set<number>,
+  out: { locked: Set<number>; fixes: Map<number, CodexFix | null>; handled: Map<number, string[]> }) {
+  const known = cardsWithState(cfg.dataDir, repo);
+  if (!known.length) return;
+  const io = codexOff(cfg);
+  for (const n of known) {
+    if (containers.some((c) => c.repo === repo && c.issue === n)) continue;
+    const card = { repo, issue: n }, issue = issues.find((i) => i.number === n);
+    const { fix, ask } = storedCard(cfg.dataDir, card);
+    try {
+      if (!issue) {
+        // Geschlossen oder ohne Label: Eine Rückfrage braucht den Verlauf und wartet, bis die Karte wieder offen ist
+        if (!ask) await retireCard(io, card, { back: false, replies: [] });
+        continue;
+      }
+      // PR gemergt, aber nicht nachweislich im Standardzweig: Der Abschluss der Karte geht vor
+      if (ask && mergeOpen.has(n)) { out.locked.add(n); continue; }
+      const stage = stageOf(issue) ?? "", planned = !!fix && !fix.startedAt;
+      // Pausiert oder fehlgeschlagen, bevor der Nachtrag lief: Ohne eigenen Wunsch eines Menschen gibt es nichts zu bauen
+      const move = !!ask && stage === "question" || planned && ["paused", "failed"].includes(stage) && (!!fix.by || !changeSinceReview(cfg, issue));
+      const replies = ask ? humanCommentsSinceFactory(cfg, issue).map(commentKey) : [];
+      if (move) {
+        if (planned) {
+          const { pending, ...progress } = getAccessProgress(cfg, repo, n);
+          if (pending) setAccessProgress(cfg, repo, n, progress);
+        }
+        await setStage(repo, issue, "review");
+        await syncBoard(cfg, issue.url, "review");
+      }
+      const r = await retireCard(io, card, { back: move || stage === "review", replies, posted: (mark) => issue.comments.some((c) => isFactoryComment(c) && c.body.includes(mark)) });
+      if (r.locked) out.locked.add(n);
+      if (r.fix) out.fixes.set(n, r.fix);
+      out.handled.set(n, r.handled);
+    } catch (e) {
+      if (!(e instanceof CodexStateError)) { out.locked.add(n); log("codex:off-retry", { ...card, error: redact(String(e)) }); continue; }
+      log("codex:state-error", { ...card, error: e.message });
+      if (!issue) continue;
+      try {
+        const accepted = issue.comments.findLastIndex((c) => isFactoryComment(c) && c.body.includes(`${MARK}review`));
+        /** Meldung seit der letzten Abnahme; eine ältere gehört zu einer früheren Rückfrage */
+        const noted = () => issue.comments.findLastIndex((c, i) => i > accepted && isFactoryComment(c) && c.body.startsWith(`${CODEX_MARK}\n${OFF_UNREADABLE}`));
+        // Wie bei eingeschalteter Station: Letzte Statusmeldung ist die Abnahme, also kann es nur die Rückfrage der Prüfstation sein
+        if (stageOf(issue) === "question" && lastFactoryMarker(issue)?.status === "review" && !mergeOpen.has(n)) {
+          const text = `${OFF_UNREADABLE}\n${offUnreadableText()}`;
+          // Erst die Meldung: An ihr ist erkennbar, welche Kommentare verbraucht sind
+          if (noted() < 0) { await comment(repo, n, "codex", text); out.locked.add(n); }
+          await setStage(repo, issue, "review");
+          await syncBoard(cfg, issue.url, "review");
+        }
+        out.handled.set(n, issue.comments.slice(0, Math.max(0, noted())).map(commentKey));
+      } catch (e) { out.locked.add(n); log("codex:off-retry", { ...card, error: redact(String(e)) }); }
+    }
+  }
 }
 
 /** Laufbericht und Metrik einer Codex-Prüfung. Eigener Anbieter und eigene Statuswerte, damit sie nicht als Agent-Lauf zählt. */
@@ -2351,11 +2416,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const codexAsks = new Map<number, "open" | "fix">();
   /** Verbrauchte Befehle an die Prüfstation; im Review kein Anlass für einen Hinweis */
   const codexHandled = new Map<number, string[]>();
-  for (const issue of codex ? [] : issues) {
-    const { fix, ask } = storedCard(cfg.dataDir, { repo, issue: issue.number });
-    if (fix) codexFixes.set(issue.number, fix);
-    if (ask && stageOf(issue) === "question") codexAsks.set(issue.number, "open");
-  }
+  if (!codex) await retireCards(cfg, repo, issues, containers, reviewBlocked, { locked: codexLocked, fixes: codexFixes, handled: codexHandled });
   /** Zustandsgetriebener Schritt einer Karte mit Rückfrage; nach einem Abbruch an jeder Stelle wiederholbar. */
   const stepAsk = async (issue: Issue, ask: CodexAsk, fixPlanned: boolean, handled: string[]) => {
     const card = { repo, issue: issue.number }, stage = stageOf(issue);
@@ -2492,7 +2553,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
     // Ein Neustart der Codex-Prüfung ist oben schon verarbeitet und kein Kommentar, der einen Hinweis auf `factory-change` braucht
-    const humanSince = humanCommentsSinceFactory(cfg, issue).filter((c) => !(codex && current === "review" && (isCodexRetry(c) || codexHandled.get(issue.number)?.includes(commentKey(c)))));
+    const humanSince = humanCommentsSinceFactory(cfg, issue).filter((c) => !(current === "review" && (codex && isCodexRetry(c) || codexHandled.get(issue.number)?.includes(commentKey(c)))));
     const answered = humanSince.length > 0;
     const askFix = codexAsks.get(issue.number) === "fix";
     if (askFix) { phase = "build"; mode = "change-request"; }
@@ -2777,7 +2838,7 @@ async function tick(cfg: Config) {
 
 async function tickOnce(cfg: Config) {
   const codex = codexStation(cfg);
-  if (codex) await settleReviews(codex); else dropAllReviews(cfg.dataDir);
+  if (codex) await settleReviews(codex); else await shutDownStation(codexOff(cfg));
   let containers = await listContainers();
 
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen

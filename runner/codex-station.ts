@@ -7,8 +7,9 @@ import { chownSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdi
 import { isAbsolute, join } from "node:path";
 import { acceptedText, askDecision, askText, bothText, isAskCommand, voidText, type AskReply, type CodexAsk } from "./codex-ask.ts";
 import { fixPrompt, quoteFindings, readFindings, type CodexFix } from "./codex-fix.ts";
-import { cleanupCodexRuns, startIsolatedCodexReview, stopOrphanedCodexRuns, type CodexIsolationConfig, type IsolatedReviewInput } from "./codex-isolation.ts";
+import { cleanupCodexRuns, hasRunFolders, startIsolatedCodexReview, stopOrphanedCodexRuns, type CodexIsolationConfig, type IsolatedReviewInput } from "./codex-isolation.ts";
 import { isAccountName } from "./codex-lock.ts";
+import { OFF_REASON, offReviewText, retireState } from "./codex-off.ts";
 import { otherProcessAlive, ownProcess, type ProcessId } from "./codex-process.ts";
 import { lastReportRound, reportName, type CodexReview, type CodexReviewResult } from "./codex-review.ts";
 import { CHANGE_COMMAND, CODEX_RETRY_COMMAND, commandFooter } from "./command.ts";
@@ -52,6 +53,21 @@ export function stationConfig(raw: unknown): { station: StationConfig | null; wa
   try { found = lstatSync(reportDir).isDirectory(); } catch {}
   if (!found) return off("Der Berichtsordner aus `codexStation.reportDir` ist kein vorhandener Ordner.");
   return { station: { reportDir, account, codexBin, workRoot }, warning: null };
+}
+
+const stationFile = (dataDir: string) => join(dataDir, "state", "codex-station.json");
+/** Angaben der zuletzt gestarteten Prüfung: So findet auch ein Runner mit geleerter Config, was aufzuräumen ist (#176). */
+function rememberStation(dataDir: string, { reportDir, account, codexBin, workRoot }: StationConfig) {
+  writeAtomic(stationFile(dataDir), JSON.stringify({ reportDir, account, codexBin, workRoot }));
+}
+/** Angaben fürs Abschalten: die gemerkten, sonst die der Config. Was fehlt, ist leer; die Isolation prüft sie vor Gebrauch erneut. */
+export function lastStation(dataDir: string, raw: unknown): StationConfig {
+  let saved: unknown;
+  try { saved = JSON.parse(readFileSync(stationFile(dataDir), "utf8")); } catch {}
+  const from = (isObject(saved) ? saved : isObject(raw) ? raw : {}) as Record<string, unknown>;
+  const text = (k: string) => (typeof from[k] === "string" && !/[\n\0]/.test(from[k] as string) ? from[k] as string : "");
+  const path = (k: string) => (isAbsolute(text(k)) ? text(k) : "");
+  return { reportDir: path("reportDir"), account: text("account"), codexBin: path("codexBin"), workRoot: path("workRoot") };
 }
 
 // ---------- Zustand je Karte ----------
@@ -118,9 +134,12 @@ export function readCodexState(file: string): CodexState | undefined {
 
 export function writeCodexState(file: string, s: CodexState) {
   if (!isState(s)) throw new CodexStateError("Ungültiger Codex-Zustand wird nicht geschrieben");
+  writeAtomic(file, JSON.stringify(s));
+}
+function writeAtomic(file: string, text: string) {
   mkdirSync(join(file, ".."), { recursive: true });
   const fd = openSync(`${file}.tmp`, "w", 0o600);
-  try { writeSync(fd, JSON.stringify(s)); fsyncSync(fd); } finally { closeSync(fd); }
+  try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(`${file}.tmp`, file);
 }
 const emptyState = (): CodexState => ({ version: 1, rounds: {}, handled: [], notices: [] });
@@ -193,11 +212,6 @@ export function dropReview(dataDir: string, c: Card, why: string) {
   l.dropped = why;
   l.review.abort();
 }
-/** Station aus: laufende Prüfungen abbrechen und beendete vergessen. Die Zustandsdatei bleibt unverändert. */
-export function dropAllReviews(dataDir: string) {
-  for (const [key, l] of live) if (l.dataDir === dataDir) { dropReview(dataDir, l, "Station abgeschaltet"); if (!isRunning(l)) forget(key); }
-}
-
 const EXIT_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
 /** Nur solange eine Prüfung läuft: erst Codex beenden, dann mit demselben Signal enden. Ein zweites Signal wirkt sofort. */
 const onExitSignal = (sig: NodeJS.Signals) => {
@@ -227,6 +241,8 @@ export async function stopCodexReviews(timeoutMs = 30_000) {
 export function forgetCodexReviews() {
   for (const key of [...live.keys()]) forget(key);
   recovered.clear();
+  offCleared.clear();
+  offProblem.clear();
   stopping = false;
 }
 
@@ -289,6 +305,7 @@ function ensureReportFolder(io: StationIo, repo: string): string {
 }
 /** Bericht einer verworfenen Prüfung aus der Rundenzählung nehmen. Gelingt das nicht, zählt er mit: Das ist die sichere Seite. */
 function setReportAside(io: StationIo, repo: string, run: Live["run"]) {
+  if (!io.config.reportDir) return; // Station aus und Ordner nicht mehr bekannt
   const path = join(reportFolder(io, repo), reportName(run.pr, run.round));
   if (!readJobFile(path, 5_000_000)?.includes(`Kopf: ${run.head}`)) return;
   try { renameSync(path, path.replace(/\.txt$/, `.verworfen-${run.runId.slice(-8)}.txt`)); }
@@ -342,6 +359,7 @@ async function settle(io: StationIo, l: Live, r: CodexReviewResult): Promise<boo
   catch (e) { io.log("codex:state-error", { repo, issue, error: (e as Error).message }); return end("codex-verworfen", "Codex-Zustand nicht lesbar"); }
   if (s?.running?.runId !== run.runId) return discard(l.dropped ?? "Codex-Zustand passt nicht zur Prüfung");
   s.running = undefined;
+  if (l.dropped === OFF_REASON && run.trigger === "befehl") s.notices.push({ id: run.runId, text: offReviewText() });
   if (l.dropped) { writeCodexState(file, s); return discard(l.dropped); }
 
   const pull = await io.pull(repo, issue);
@@ -444,12 +462,16 @@ export function storedCard(dataDir: string, c: Card): Pick<CodexState, "fix" | "
 // ---------- Rückfrage ab Runde 2 und bei „unklar“ (#174) ----------
 
 /** Karten eines Repos mit offener Rückfrage, auch geschlossene. Unlesbare Zustände fehlen. */
-export function cardsWithAsk(dataDir: string, repo: string): number[] {
+export const cardsWithAsk = (dataDir: string, repo: string): number[] =>
+  cardsWithState(dataDir, repo).filter((n) => !!storedCard(dataDir, { repo, issue: n }).ask);
+
+/** Alle Karten eines Repos mit Zustandsdatei, auch geschlossene. */
+export function cardsWithState(dataDir: string, repo: string): number[] {
   const prefix = `${repo.replace("/", "__")}__`;
   let files: string[] = [];
   try { files = readdirSync(join(dataDir, "state")); } catch {}
   return files.filter((f) => f.startsWith(prefix)).map((f) => Number(/^(\d+)\.codex\.json$/.exec(f.slice(prefix.length))?.[1]))
-    .filter((n) => n > 0 && !!storedCard(dataDir, { repo, issue: n }).ask);
+    .filter((n) => n > 0);
 }
 
 /** Rückfrage erledigt oder durch einen anderen Status überholt: vergessen. Mehrfach harmlos. */
@@ -545,6 +567,14 @@ export type CardStatus = {
   /** Schlüssel verbrauchter Befehle */
   handled: string[];
 };
+/** Prüfung eines früheren Runners abschließen, die niemand mehr auswertet: kein Urteil, keine Runde. `text`: Meldung im Issue */
+function endLostRun(io: StationIo, c: Card, s: CodexState, run: Live["run"], text: string | null, status: CodexRunRecord["status"], reason: string) {
+  s.running = undefined;
+  if (text) s.notices.push({ id: run.runId, text });
+  setReportAside(io, c.repo, run);
+  writeCodexState(codexStateFile(io.dataDir, c.repo, c.issue), s);
+  io.record({ ...c, pr: run.pr, headSha: run.head, round: run.round, trigger: run.trigger, runId: run.runId, status, reason, durationMs: null, usage: null });
+}
 /**
  * Pflege einer Karte ohne laufenden Container: abgebrochene Prüfung eines früheren Runners melden, Neustart-Befehle übernehmen,
  * Meldungen nachholen. `retries`: Schlüssel gültiger Neustart-Befehle. Wirft `CodexStateError` bei kaputtem Zustand.
@@ -555,13 +585,7 @@ export async function prepareCard(io: StationIo, c: Card, o: { retries: string[]
   let s = readCodexState(file);
   if (s?.running && !known) {
     if (s.running.owner && otherProcessAlive(s.running.owner)) return { locked: true, due: false, handled: s.handled };
-    const run = s.running;
-    s.running = undefined;
-    s.notices.push({ id: run.runId, text: notRunText("Der Runner wurde während der Prüfung beendet.") });
-    setReportAside(io, c.repo, run);
-    writeCodexState(file, s);
-    io.record({ ...c, pr: run.pr, headSha: run.head, round: run.round, trigger: run.trigger, runId: run.runId, status: "codex-nicht-ausgefuehrt",
-      reason: "abgebrochen: Runner während der Prüfung beendet", durationMs: null, usage: null });
+    endLostRun(io, c, s, s.running, notRunText("Der Runner wurde während der Prüfung beendet."), "codex-nicht-ausgefuehrt", "abgebrochen: Runner während der Prüfung beendet");
   }
   const fresh = known || s?.ask ? [] : o.retries.filter((k) => !s?.handled.includes(k));
   if (fresh.length) {
@@ -606,6 +630,8 @@ export async function startDueReview(io: StationIo, c: Card & { title: string; b
     catch { return await giveUp("Berichtsordner", "Der Berichtsordner ist nicht lesbar oder nicht beschreibbar."); }
     const secrets = await io.secrets();
     const run = { runId: `codex-${crypto.randomUUID()}`, trigger, pr: pull.number, head: pull.sha, round, startedAt: new Date().toISOString(), owner: ownProcess() };
+    rememberStation(io.dataDir, io.config);
+    offCleared.delete(io.dataDir);
     // Erst merken, dann starten: Nach einem Abbruch dazwischen gilt die Prüfung als nicht ausgeführt und läuft nie doppelt
     writeCodexState(file, { ...s, due: undefined, verdict: undefined, ask: undefined, running: run });
     if (stopping) return false; // Der nächste Runner meldet sie als abgebrochen
@@ -626,4 +652,63 @@ export async function startDueReview(io: StationIo, c: Card & { title: string; b
 export function forgetCard(dataDir: string, c: Card) {
   dropReview(dataDir, c, "PR gemergt");
   rmSync(codexStateFile(dataDir, c.repo, c.issue), { force: true });
+}
+
+// ---------- Station aus (#176) ----------
+
+const offCleared = new Set<string>(); // Datenordner ohne Reste seit der letzten Prüfung
+const offProblem = new Map<string, string>(); // zuletzt gemeldet, damit nicht jeder Durchlauf dasselbe ins Log schreibt
+
+/**
+ * Beginn jedes Durchlaufs bei ausgeschalteter Station: laufende Prüfungen abbrechen und ohne Urteil abschließen, dann Reste eines hart
+ * beendeten Runners beseitigen. Hat es nie eine Prüfung gegeben, liest das nur zwei fehlende Pfade. Kein GitHub-Aufruf. Wirft nie.
+ */
+export async function shutDownStation(io: StationIo) {
+  for (const [key, l] of live) {
+    if (l.dataDir !== io.dataDir) continue;
+    dropReview(io.dataDir, l, OFF_REASON);
+    if (isRunning(l)) continue;
+    try { if (await settle(io, l, l.review.result()!)) forget(key); }
+    catch (e) { io.log("codex:settle-retry", { repo: l.repo, issue: l.issue, error: redactProtocol(String(e), l.secrets) }); }
+  }
+  recovered.delete(io.dataDir); // Nach dem Einschalten sucht der Runner wieder selbst
+  if (offCleared.has(io.dataDir) || [...live.values()].some(isRunning)) return;
+  if (!hasRunFolders(io.config.workRoot)) { offCleared.add(io.dataDir); return; }
+  const problem = (event: string, data: Record<string, unknown>) => {
+    const text = JSON.stringify([event, data]);
+    if (offProblem.get(io.dataDir) !== text) io.log(event, { ...data, workRoot: io.config.workRoot });
+    offProblem.set(io.dataDir, text);
+  };
+  try {
+    if (!await codexRunner.stopOrphans(isolation(io))) return problem("codex:orphan", { warning: "Station aus, aber ein früherer Codex-Lauf ist noch aktiv. Der Runner versucht weiter, ihn zu beenden." });
+    const failed = await codexRunner.cleanup(isolation(io));
+    if (failed.length) return problem("codex:cleanup-error", { runs: failed });
+    offCleared.add(io.dataDir);
+    offProblem.delete(io.dataDir);
+  } catch (e) { problem("codex:cleanup-error", { error: redactProtocol(String(e), []) }); }
+}
+
+/**
+ * Station aus: Ausstehendes einer Karte verwerfen; Runden und Urteil bleiben. Setzt vorher die Karte nach `review`, wer `back` angibt.
+ * Ohne `posted` (Karte gerade nicht offen) wird nichts gemeldet, die Meldung bleibt vorgemerkt. `locked`: Der Abbruch der Prüfung läuft
+ * noch oder ein anderer Runner prüft. Wirft `CodexStateError` bei kaputtem Zustand.
+ */
+export async function retireCard(io: StationIo, c: Card, o: { back: boolean; replies: string[]; posted?: (mark: string) => boolean }): Promise<Pick<CardStatus, "locked" | "fix" | "handled">> {
+  const s = readCodexState(codexStateFile(io.dataDir, c.repo, c.issue));
+  if (!s) return { locked: false, handled: [] };
+  const run = s.running;
+  if (live.has(liveKey(io.dataDir, c)) || run?.owner && otherProcessAlive(run.owner)) return { locked: true, handled: s.handled };
+  if (run) {
+    if (!io.config.workRoot) io.log("codex:cleanup-unknown", { ...c, warning: "Der Arbeitsordner der abgebrochenen Codex-Prüfung ist nicht mehr bekannt. Bitte von Hand aufräumen (docs/codex-pruefstation.md)." });
+    endLostRun(io, c, s, run, run.trigger === "befehl" ? offReviewText() : null, "codex-verworfen", OFF_REASON);
+  }
+  if (retireState(s, o)) {
+    writeCodexState(codexStateFile(io.dataDir, c.repo, c.issue), s);
+    io.log("codex:retired", { ...c, back: o.back });
+  }
+  if (s.notices.length && o.posted) {
+    try { await flushNotices(io, c, o.posted); }
+    catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
+  }
+  return { locked: false, fix: s.fix, handled: s.handled };
 }
