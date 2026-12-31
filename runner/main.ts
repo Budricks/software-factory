@@ -1042,6 +1042,8 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   }
 }
 
+class MissingPass extends Error {}
+
 /** Frist eines Agent-Laufs (#108): Startzeitpunkt plus `minutes`, als ISO-Zeit in UTC. */
 export function jobDeadline(start: Date, minutes: number): string {
   return new Date(start.getTime() + minutes * 60_000).toISOString();
@@ -1060,6 +1062,11 @@ export function dockerRunArgs(
   entry?: AccessEntry,
 ): { args: string[]; processEnv: Record<string, string> } {
   const { name, repo, issue, phase, mode, dir, scen } = job;
+  // Die Vorbereitung des Images kann lange dauern. Bis zum Docker-Start folgt kein await mehr.
+  if (job.basis?.predecessor) {
+    const blocked = stackRules(cfg, repo).passBlocker?.();
+    if (blocked) throw new MissingPass(`Codex-PASS fehlt. ${blocked}`);
+  }
   const p = getProvider(sel.provider).containerEnv(cfg, sel, env, entry);
   const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   // Nur abweichende Anbieter bekommen ein Label; fehlt es, wertet finish() den Lauf als Claude-Lauf aus
@@ -2065,7 +2072,7 @@ function stackRules(cfg: Config, repo: string): StackRules {
   // Sollzustand und Verfügbarkeit trennen. Auch unmittelbar vor dem Start erneut prüfen.
   return {
     maxCards: 4,
-    passBlocker: () => stationConfig(cfg.codexStation).warning,
+    passBlocker: () => stationConfig(cfg.codexStation, repo).warning,
     hasPass: (n, pr, sha) => hasCodexPass(cfg.dataDir, repo, n, pr, sha),
   };
 }
@@ -2946,6 +2953,11 @@ async function tickOnce(cfg: Config) {
       lastStarted[c.repo] = new Date().toISOString();
       writeStateJson(cfg, LAST_STARTED_FILE, lastStarted);
     } catch (e) {
+      if (e instanceof MissingPass) {
+        log("stack:start-wait", { repo: c.repo, issue: c.issue, reason: e.message });
+        resolved.add(c);
+        continue;
+      }
       // Platz zurückgeben: nicht als gestartet zählen, halb angelegten Container entfernen; das Issue kommt später wieder dran
       log("job:start-failed", { repo: c.repo, issue: c.issue, error: redact(String(e)) });
       startFailed = true;

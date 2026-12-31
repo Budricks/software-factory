@@ -45,7 +45,7 @@ function readableFolder(dir: string): boolean {
 }
 
 /** Geprüfte Angaben. Wirft nie: Ein Fehler lässt nur die Station aus, nicht die Factory. */
-export function stationConfig(raw: unknown): { station: StationConfig | null; warning: string | null } {
+export function stationConfig(raw: unknown, requiredRepo?: string): { station: StationConfig | null; warning: string | null } {
   if (raw === undefined || raw === null) return { station: null, warning: null };
   const off = (why: string) => ({ station: null, warning: `Codex-Prüfstation bleibt aus: ${why}` });
   if (typeof raw !== "object" || Array.isArray(raw)) return off("`codexStation` ist kein Objekt.");
@@ -59,6 +59,9 @@ export function stationConfig(raw: unknown): { station: StationConfig | null; wa
   if (!path(codexBin)) return off("`codexStation.codexBin` fehlt oder ist kein absoluter Pfad.");
   if (!path(workRoot)) return off("`codexStation.workRoot` fehlt oder ist kein absoluter Pfad.");
   if (!readableFolder(reportDir)) return off("Der Berichtsordner fehlt oder ist nicht lesbar.");
+  if (requiredRepo && !readableFolder(reportFolder(reportDir, requiredRepo))) {
+    return off("Der Berichtsordner des Projekts fehlt oder ist nicht lesbar.");
+  }
   return { station: { reportDir, account, codexBin, workRoot }, warning: null };
 }
 
@@ -308,15 +311,15 @@ async function readPull(io: StationIo, repo: string, issue: number): Promise<{ p
 // ---------- Berichte ----------
 
 /** Auch bei nur einem Projekt bleibt der Schlüssel aus Projekt und PR eindeutig. */
-const reportFolder = (io: StationIo, repo: string) => join(io.config.reportDir, repo.replace("/", "__"));
+const reportFolder = (root: string, repo: string) => join(root, repo.replace("/", "__"));
 
 function reportFolders(io: StationIo, repo: string): string[] {
-  const dir = reportFolder(io, repo);
+  const dir = reportFolder(io.config.reportDir, repo);
   return readableFolder(io.config.reportDir) && readableFolder(dir) ? [dir] : [];
 }
 
 function ensureReportFolder(io: StationIo, repo: string): string {
-  const dir = reportFolder(io, repo);
+  const dir = reportFolder(io.config.reportDir, repo);
   if (!readableFolder(io.config.reportDir)) throw Error("Berichtsordner fehlt oder ist nicht lesbar.");
   if (!lstatSync(dir, { throwIfNoEntry: false })) {
     const parent = lstatSync(io.config.reportDir);

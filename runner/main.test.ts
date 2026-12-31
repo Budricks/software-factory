@@ -7573,22 +7573,39 @@ for (const [name, spoil] of [
   });
 }
 
-for (const failure of ["fehlt", "unlesbar", "vor Start"]) {
+for (const failure of ["fehlt", "unlesbar", "vor Start", "Projekt fehlt", "Projekt unlesbar"]) {
   test(`Berichtsverlust: ${failure} sperrt die Folgekarte trotz gespeichertem PASS`, async t => {
     const s = stackWorld(t, 2);
-    const dir = s.conf.codexStation!.reportDir!;
+    const dir = failure.startsWith("Projekt") ? s.reportDir : s.conf.codexStation!.reportDir!;
     const lose = () => renameSync(dir, dir + ".weg");
-    if (failure === "fehlt") lose();
-    if (failure === "unlesbar") chmodSync(dir, 0o000);
+    if (failure.endsWith("fehlt")) lose();
+    if (failure.endsWith("unlesbar")) chmodSync(dir, 0o000);
     if (failure === "vor Start") s.hooks.onRead = (n, count) => { if (n === 1 && count === 2) lose(); };
     try {
       await s.poll();
       const reason = s.waits(2) ?? s.w.logs.find(l => l.event === "stack:start-wait")?.reason;
       assert.match(reason ?? "", /Berichtsordner/);
       assert.deepEqual(s.w.starts, []);
-    } finally { if (failure === "unlesbar") chmodSync(dir, 0o700); }
+    } finally { if (failure.endsWith("unlesbar")) chmodSync(dir, 0o700); }
   });
 }
+
+test("Später Ordnerverlust nach der Basiswahl verhindert den Containerstart", async t => {
+  const s = stackWorld(t, 2);
+  const base = s.w.more;
+  let lost = false;
+  s.w.more = cmd => {
+    if (!lost && cmd[2]?.endsWith("/git/ref/heads/main")) {
+      lost = true;
+      renameSync(s.reportDir, s.reportDir + ".weg");
+    }
+    return base(cmd);
+  };
+  await s.poll();
+  assert.ok(lost);
+  assert.deepEqual(s.w.starts, []);
+  assert.match(s.w.logs.find(l => l.event === "stack:start-wait")?.reason ?? "", /Berichtsordner/);
+});
 
 test("PASS-Pflicht: geht das PASS zwischen Planung und Start verloren, startet nichts", async (t) => {
   for (const lose of ["Neustart der Prüfung", "neuer Kopf"]) {
