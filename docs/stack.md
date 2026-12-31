@@ -12,11 +12,13 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
   - `runner/guard.ts`: Prüftore für OpenAI-Läufe; `runner/limits.ts`: Grenzen eines OpenAI-Laufs aus der Config
   - `runner/image.ts`: Job-Image je Repo: liest `.factory/Dockerfile`, prüft/ersetzt das `FROM` und baut das Projekt-Image
     auf dem Basis-Image (Build-Argument `BASE`, siehe [projekt-image.md](projekt-image.md)); Docker/GitHub kommen als `ImageIo` von außen
-  - `runner/codex-review.ts`: eine Codex-Prüfung für einen PR-Kopf (noch ohne Anschluss an die Hauptschleife): `startCodexReview` kehrt sofort
+  - `runner/codex-review.ts`: eine Codex-Prüfung für einen PR-Kopf: `startCodexReview` kehrt sofort
     zurück und liefert `done`, `result()` für den Poll und `abort()`. Prompt: `codex-prompt.md`/`codex-prompt.ts`; Ausgabe und Urteil:
     `codex-output.ts`; Start und Abbruch samt Kindprozessen: `codex-process.ts` (braucht `ps`). Tests nur mit Attrappe
   - `runner/codex-isolation.ts`: einziger Weg, auf dem der Runner Codex startet (`startIsolatedCodexReview`, `cleanupCodexRuns`): Zielkonto statt
     root, Wegwerf-Checkout, Sperrprobe; Version, Profil und Argumente: `codex-lock.ts`. Siehe [codex-pruefstation.md](codex-pruefstation.md)
+  - `runner/codex-station.ts`: Prüfstation im Ablauf (Config, Zustand je Karte, Runden, Meldungen, laufende Prüfung); GitHub und Metrik kommen
+    als `StationIo` von außen. Tests nutzen die Attrappe `runner/fixtures/codex-fake.ts`
   - `runner/jobfile.ts`: sicheres Lesen aus Job-Ordnern (keine Symlinks, keine Pipes)
 - **Job-Image** (`image/`): Docker-Image auf Basis von `mcr.microsoft.com/playwright` mit Claude Code, GitHub CLI, git, jq, Node und Chromium.
   Einstieg und Hilfsbefehle sind **Bash** (`image/entrypoint.sh`, `image/improve.sh`, `image/preview.sh`, `image/bin/factory-*`).

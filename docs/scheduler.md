@@ -20,6 +20,7 @@ Die kleinste Wartemarke startet zuerst; bei Gleichstand die kleinere Issue-Numme
 |-----------------|----------------------------------------------------------------------|-----------|
 | `accept`        | unabhängige Abnahme (`factory:accepting`)                            | 240 min   |
 | `rework`        | Rückläufer aus der Abnahme, Änderungswunsch am PR (`change-request`) | 240 min   |
+| `codex`         | Codex-Prüfung nach bestandener Abnahme, höchstens eine zugleich ([Prüfstation](codex-pruefstation.md)) | 240 min |
 | `resume`        | Wiederaufnahme: Antwort auf Frage/Ablehnung, Retry nach Fehler oder verlorenem Lauf | 120 min |
 | `build`         | Bau nach Freigabe (`factory:approved`)                               | 60 min    |
 | `check`         | neue Prüfung (`factory:new`)                                         | 0 min     |

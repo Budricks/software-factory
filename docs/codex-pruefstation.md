@@ -1,7 +1,67 @@
-# Codex-Prüfstation: Isolation
+# Codex-Prüfstation
+
+Nach bestandener Abnahme prüft Codex den abgenommenen PR-Kopf unabhängig und meldet das Ergebnis im Issue. Die Karte bleibt dabei in
+`factory:review`, gemergt wird weiter nur von Hand. **Standard: aus.**
+
+## Einschalten
+
+Config-Feld `codexStation`; wirkt ohne Neustart ab dem nächsten Durchlauf.
+
+| Feld | Bedeutung |
+|---|---|
+| `enabled` | Schalter. Nur `true` schaltet ein. |
+| `reportDir` | Berichtsordner, absoluter Pfad, muss vorhanden sein. **Pflicht.** |
+| `account` | Konto, in dem Codex läuft und angemeldet ist, nie root |
+| `codexBin` | absoluter Pfad zum eigenständigen Codex-Programm |
+| `workRoot` | eigener Ordner für Wegwerf-Checkouts (siehe [Voraussetzungen](#voraussetzungen)). Nicht ändern, während eine Prüfung läuft: Der Runner sucht Reste nur im aktuellen Ordner. |
+
+Fehlt ein Feld oder ist es ungültig, bleibt die Station aus. Der Runner meldet das einmal als `config:warning` (erneut nach einem Neustart
+oder einer anderen Angabe), der übrige Betrieb läuft weiter. **Vor dem Einschalten** gelten die Punkte unter
+[Nur am Studio nachweisbar](#nur-am-studio-nachweisbar--ungeprüft).
+
+## Ablauf im Runner
+
+Code: `runner/codex-station.ts`, verdrahtet in `runner/main.ts`.
+
+- **Start:** nur nach einer Abnahme mit `accepted`, nicht nach `unresolved`. Der Runner liest den Kopf von `factory/<n>` direkt vor dem Start
+  der Abnahme und gibt ihn dem Container als Label `sf.accept-head` mit. Steht der PR beim Start der Prüfung auf einem anderen Kopf, startet nichts.
+- **Karten, die beim Einschalten schon in `review` liegen**, und Abnahmen, die ohne Station gestartet wurden, prüft die Station nur auf Befehl.
+- **Befehl:** Ein Kommentar einer berechtigten Person mit der eigenen Zeile `factory-codex-retry` startet die Prüfung für den aktuellen Kopf,
+  nur in `factory:review` und je Kommentar einmal.
+- **Plätze:** Eine Prüfung zählt in `maxParallel` und `maxParallelPerRepo`. Es läuft höchstens eine zugleich, weil sich alle eine Anmeldung teilen.
+- **Während der Prüfung ruht die Karte:** kein Job, kein Nachzug. Ein `factory-change` wartet und startet danach. Liegt er schon vor dem Start
+  der Prüfung vor, geht er vor.
+- **Neuer Kopf:** Er macht jedes frühere Urteil ungültig. Ändert sich der Kopf während der Prüfung, wird das Ergebnis verworfen und gemeldet.
+  Ist der PR nicht mehr offen, die Karte geschlossen oder das Label entfernt, wird es ohne Meldung verworfen.
+
+| Ergebnis | Zählt als Runde | Bedeutung |
+|---|---|---|
+| PASS | ja | gilt nur für genau diesen PR und Kopf |
+| FAIL, unklar | ja | wird gemeldet; die Befunde stehen im Bericht |
+| nicht ausgeführt | nein | Grund steht im Issue, neu nur mit `factory-codex-retry` |
+| verworfen | nein | Bericht heißt danach `….verworfen-<kennung>.txt` |
+
+**Runde:** höchste bekannte Runde des PRs plus eins, aus Zustandsdatei und vorhandenen Berichten `codex-pr<nr>-r<runde>.txt`.
+
+**Mehrere Repos in der Config:** PR-Nummern überschneiden sich dann. Jedes Repo bekommt deshalb den Unterordner `<owner>__<repo>`, sonst
+gelangten Berichte eines Repos in die Prüfung eines anderen. Berichte direkt im Berichtsordner zählen als Runde mit, werden aber nicht vorgelegt.
+
+**Zustand:** `state/<owner>__<repo>__<n>.codex.json` im Datenordner, 0600, atomar geschrieben. Nur daraus kommt ein PASS, nie aus einem Kommentar.
+Ist die Datei kaputt, gibt es kein PASS und keine Prüfung (`codex:state-error` im Log), bis sie von Hand geklärt ist. **Nicht einfach löschen:**
+Dann bleiben für die Rundenzählung nur die Berichte.
+
+**Ende des Runners:** Bei SIGTERM, SIGINT und SIGHUP sowie am Ende von `--once` bricht er eine laufende Prüfung samt Kindprozessen ab. Nach einem
+harten Abbruch beendet der nächste Runner den verwaisten Codex. Er erkennt ihn am zufälligen Lauf-Ordner in dessen Aufrufargumenten, nicht am Namen
+oder an der Prozessnummer. In beiden Fällen gilt die Prüfung als „nicht ausgeführt“. Grenze: War Codex schon beendet und nur ein von ihm
+gestarteter Befehl läuft noch, findet der Runner diesen nicht. Er bleibt unter der Sperre.
+
+**Auswertung:** `runs/…__codex.json` und `metrics.jsonl` mit `phase` und `provider` `codex`, Dauer, Runde, Kopf und Tokens; Kosten bleiben
+unbekannt. `factory-stats` zeigt sie in einem eigenen Block.
+
+# Isolation
 
 So startet der Runner eine Codex-Prüfung, ohne dass PR-Code an Dateien, Zugänge oder das Netz kommt. Code: `runner/codex-isolation.ts`
-(Konto, Checkout, Sperrprobe) und `runner/codex-lock.ts` (Version, Profil, Argumente). Der Anschluss an den Runner folgt mit #172.
+(Konto, Checkout, Sperrprobe) und `runner/codex-lock.ts` (Version, Profil, Argumente).
 
 **Grundsatz:** Lässt sich ein Schritt nicht belegen, lautet das Ergebnis „nicht ausgeführt“. Einen ungeschützten Lauf gibt es nicht.
 

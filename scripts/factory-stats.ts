@@ -13,7 +13,7 @@ import { sumKnown, sumUsage, type Usage } from "../runner/usage.ts";
 
 // Felder ab #10 (provider, usage, costEstimateUsd …) fehlen in Altzeilen: ohne provider = Claude, ohne usage = unbekannt
 type Run = {
-  t: string; repo: string; issue: number; phase: "check" | "build" | "accept"; mode?: string;
+  t: string; repo: string; issue: number; phase: "check" | "build" | "accept" | "codex"; mode?: string;
   status: string; seconds: number | null; turns: number | null; costUsd: number | null; model?: string;
   provider?: string; requestedModel?: string | null; reportedModel?: string | null; usage?: Usage | null; costEstimateUsd?: number | null;
   /** false: usage des Laufs ist nur eine Untergrenze (ein Aufruf ohne Verbrauchsangabe) */
@@ -45,8 +45,10 @@ const byPhase = (p: Run["phase"]) => runs.filter((r) => r.phase === p);
 const checks = byPhase("check"), builds = byPhase("build"), accepts = byPhase("accept");
 
 // Pro Aufgabe (Repo + Issue): reine Laufzeit aller Läufe, bis Review erreicht wurde (mit oder ohne bestandene Abnahme)
+// Codex-Prüfungen (#172) laufen danach auf dem Host und zählen nicht als Agent-Lauf; Tokens und Kosten stehen je Anbieter und Auftrag
+const codex = byPhase("codex"), agentRuns = runs.filter((r) => r.phase !== "codex");
 const tasks = new Map<string, Run[]>();
-for (const r of runs) tasks.set(`${r.repo}#${r.issue}`, [...(tasks.get(`${r.repo}#${r.issue}`) ?? []), r]);
+for (const r of agentRuns) tasks.set(`${r.repo}#${r.issue}`, [...(tasks.get(`${r.repo}#${r.issue}`) ?? []), r]);
 const finished = [...tasks.values()].filter((rs) => rs.some((r) => r.status === "review" || r.status === "unresolved"));
 const taskSeconds = finished.map((rs) => sum(rs.map((r) => r.seconds ?? 0)));
 
@@ -55,7 +57,7 @@ const firstAccept = [...tasks.values()].map((rs) => rs.find((r) => r.phase === "
 const firstPass = firstAccept.filter((r) => r.status === "review").length;
 
 const summary = {
-  laeufe: runs.length,
+  laeufe: agentRuns.length,
   aufgabenBisReview: finished.length,
   laufzeitProAufgabeMedianSek: median(taskSeconds),
   laufzeitProAufgabeSchnittSek: avg(taskSeconds),
@@ -63,6 +65,11 @@ const summary = {
   entwicklung: { laeufe: builds.length, schnittSek: avg(builds.map((r) => r.seconds ?? 0)), schnittSchritte: avg(builds.map((r) => r.turns ?? 0)), aenderungswuensche: builds.filter((r) => r.mode === "change-request").length, rueckgabenAusAbnahme: builds.filter((r) => r.mode === "rework").length },
   abnahme: { laeufe: accepts.length, bestanden: accepts.filter((r) => r.status === "review").length, zurueckgegeben: accepts.filter((r) => r.status === "working").length, nichtBestandenMensch: accepts.filter((r) => r.status === "unresolved").length, beimErstenMalBestanden: firstPass, mitAbnahme: firstAccept.length },
   fehlgeschlagen: runs.filter((r) => r.status === "failed").length,
+  ...(codex.length ? { codex: {
+    laeufe: codex.length, ...Object.fromEntries(Object.entries({ pass: "codex-pass", fail: "codex-fail", unklar: "codex-unklar", nichtAusgefuehrt: "codex-nicht-ausgefuehrt", verworfen: "codex-verworfen" })
+      .map(([k, status]) => [k, codex.filter((r) => r.status === status).length])),
+    schnittSek: avg(codex.flatMap((r) => r.seconds ?? [])),
+  } as Record<string, number> } : {}),
   // Summe der gemeldeten Beträge; null, wenn kein Lauf einen gemeldet hat (unbekannt, nicht 0)
   kostenGegenwertUsd: sumKnown(runs.map((r) => r.costUsd)).value,
   anbieter: byProvider(),
@@ -123,6 +130,12 @@ console.log(`\nAbnahme                      ${accepts.length} Läufe`);
 console.log(`  beim ersten Mal bestanden  ${firstPass} von ${firstAccept.length} (${pct(firstPass, firstAccept.length)})`);
 console.log(`  zurückgegeben              ${summary.abnahme.zurueckgegeben}`);
 console.log(`  nicht bestanden (du entsch.) ${summary.abnahme.nichtBestandenMensch}`);
+if (summary.codex) {
+  const x = summary.codex;
+  console.log(`\nCodex-Prüfung                ${x.laeufe} Läufe · Schnitt ${min(x.schnittSek)}`);
+  console.log(`  PASS / FAIL / unklar       ${x.pass} / ${x.fail} / ${x.unklar}`);
+  console.log(`  nicht ausgeführt           ${x.nichtAusgefuehrt} · verworfen ${x.verworfen}`);
+}
 console.log(`\nFehlgeschlagen               ${summary.fehlgeschlagen}`);
 
 // Je Anbieter: unbekannte Werte heißen „unbekannt“, Teilsummen „mind.“ (einige Läufe ohne Angabe)
@@ -130,7 +143,7 @@ const UNKNOWN = "unbekannt";
 const tok = (x: number | null) => (x === null ? UNKNOWN : x.toLocaleString("de-DE"));
 const amount = (k: { value: number | null; complete: boolean }) =>
   k.value === null ? UNKNOWN : `${k.complete ? "" : "mind. "}${usd(k.value)}`;
-const LABELS: Record<string, string> = { claude: "Claude", openai: "OpenAI" };
+const LABELS: Record<string, string> = { claude: "Claude", openai: "OpenAI", codex: "Codex" };
 for (const [p, a] of Object.entries(summary.anbieter)) {
   console.log(`\nAnbieter ${(LABELS[p] ?? p).padEnd(19)} ${a.laeufe} Läufe · Modelle: ${Object.entries(a.modelle).map(([m, n]) => `${m} (${n})`).join(", ")}`);
   const u = a.tokens.usage;

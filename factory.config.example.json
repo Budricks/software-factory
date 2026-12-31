@@ -30,6 +30,14 @@
     "maxCount": 200,
     "maxAgeDays": 30
   },
+  "_codexStation": "Optional: unabhängige Codex-Prüfung nach bestandener Abnahme. Vor dem Einschalten docs/codex-pruefstation.md lesen",
+  "codexStation": {
+    "enabled": false,
+    "reportDir": "",
+    "account": "",
+    "codexBin": "",
+    "workRoot": ""
+  },
   "openaiKeyFile": "/etc/software-factory/openai.key",
   "openai": {
     "_quelle": "Modell-IDs laut offizieller Modellübersicht https://developers.openai.com/api/docs/models, abgerufen am 06.12.2026 (gpt-6.2-astra: empfohlenes Flaggschiff für komplexes Reasoning und Coding; gpt-6.2-sol: Alltagsmodell für Coding und Agenten). Siehe docs/providers.md",

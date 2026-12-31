@@ -6323,6 +6323,7 @@ test("Codex-Station: Prüfung belegt einen Platz und wartet ohne freien Platz", 
   s.say("chefin", "factory-codex-retry");
   await s.poll();
   assert.equal(s.codex.reviews.length, 1, "wartet auf den Bau");
+  assert.equal(s.pass(), false, "solange eine neue Prüfung aussteht, gilt das alte PASS nicht");
 });
 
 test("Codex-Station: Grenze je Repo gilt auch für Prüfungen", async (t) => {
@@ -6337,6 +6338,7 @@ test("Codex-Station: höchstens eine Prüfung zugleich, die nächste folgt danac
   for (const n of [7, 8]) s.stop(n, { status: "review", unresolved: false }, "review", "review:accept");
   await s.poll(); await s.poll();
   assert.equal(s.codex.reviews.length, 1);
+  assert.deepEqual(s.w.logs.findLast((l) => l.event === "plan:result").waiting.map((x: { job: string }) => x.job), ["a/b#8"], "wartet sichtbar");
   s.codex.last().end("PASS");
   await s.poll();
   assert.deepEqual(s.codex.reviews.map((r) => r.input.pr), [107, 108]);
@@ -6346,13 +6348,18 @@ test("Codex-Station: factory-change während der Prüfung wartet und startet dan
   const s = codexWorld(t);
   await s.accept();
   s.say("chefin", "Knopf bitte blau\nfactory-change");
+  const from = s.w.logs.length;
   await s.poll();
   assert.equal(s.w.starts.length, 1, "kein Job neben der Prüfung");
+  assert.ok(!s.w.logs.slice(from).some((l) => l.event === "plan"), "die Karte ruht und ist kein Kandidat");
   s.codex.last().end("FAIL");
+  s.w.failStart = () => true; // Start erst im nächsten Durchlauf: Dann steht die Codex-Meldung schon nach dem Befehl
   await s.poll();
-  assert.equal(s.codexComments().length, 1);
-  if (s.w.starts.length === 1) await s.poll();
-  assert.equal(s.w.starts.length, 2);
+  s.w.failStart = () => false;
+  assert.deepEqual([s.codexComments().length, s.running()], [1, []]);
+  assert.equal(lastFactoryMarker(issue(s.card().comments!) as any)?.status, "review", "Codex-Meldung ist kein Status");
+  await s.poll();
+  assert.deepEqual(s.running(), ["a/b#7"]);
   const prompt = readFileSync(join(s.conf.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
   assert.match(prompt, /Änderungswunsch zum offenen PR/); assert.match(prompt, /Knopf bitte blau/);
   assert.doesNotMatch(prompt, /Codex-Prüfung/);
@@ -6394,6 +6401,19 @@ test("Codex-Station: wartende Abhängigkeit der Karte hält weder Prüfung noch 
   s.codex.last().end("PASS");
   await s.poll();
   assert.deepEqual([s.codexComments().length, s.pass()], [1, true]);
+});
+
+test("Codex-Station: Abbruch zwischen Absetzen und Merken der Meldung: kein zweiter Kommentar", async (t) => {
+  const s = codexWorld(t);
+  await s.accept();
+  s.codex.last().end("PASS");
+  await s.poll();
+  const id = /codex-meldung: (\S+) -->/.exec(s.codexComments()[0])![1];
+  const file = codexStateFile(s.conf.dataDir, "a/b", 7);
+  writeFileSync(file, JSON.stringify({ ...s.state(), notices: [{ id, text: "noch nicht als abgesetzt gemerkt" }] }));
+  s.restart();
+  await s.poll();
+  assert.deepEqual([s.codexComments().length, s.state()?.notices, s.pass()], [1, [], true]);
 });
 
 test("Codex-Station: Ausfall des Container-Netzes hält die Prüfung nicht auf", async (t) => {

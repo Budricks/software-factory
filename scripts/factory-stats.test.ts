@@ -83,3 +83,22 @@ test("Je Auftrag: Summe über Wiederaufnahmen, unvollständige Läufe gekennzeic
   const out = stats([openaiRun(3, usageOf(100, 10), 0.01), partial], []);
   assert.match(out, /a\/b#3\s+2 Läufe · OpenAI · mind\. 165 Tokens \(unvollständig\)/);
 });
+
+test("Codex-Prüfungen stehen in einem eigenen Block und verändern Laufzeit und Phasen der Agent-Läufe nicht (#172)", () => {
+  const codex = (status: string, seconds: number | null, usage: object | null = usageOf(1000, 50)) => ({
+    t, repo: "a/b", issue: 1, pr: 11, headSha: "a".repeat(40), round: 1, trigger: "abnahme", runId: "codex-1", status, reason: null, phase: "codex", mode: "abnahme",
+    exitCode: null, seconds, turns: null, provider: "codex", model: null, requestedModel: null, reportedModel: null, job: "a/b#1", usage, usageComplete: usage !== null,
+    costUsd: null, costComplete: false, costEstimateUsd: null,
+  });
+  const accept = { ...legacy, phase: "accept", status: "review" };
+  const lines = [legacy, accept, codex("codex-pass", 600), codex("codex-fail", 300), codex("codex-nicht-ausgefuehrt", null, null)];
+  const without = JSON.parse(stats([legacy, accept])), r = JSON.parse(stats(lines));
+  for (const k of ["laeufe", "aufgabenBisReview", "laufzeitProAufgabeMedianSek", "pruefung", "entwicklung", "abnahme", "fehlgeschlagen", "kostenGegenwertUsd"]) assert.deepEqual(r[k], without[k], k);
+  assert.equal(without.codex, undefined);
+  assert.deepEqual(r.codex, { laeufe: 3, pass: 1, fail: 1, unklar: 0, nichtAusgefuehrt: 1, verworfen: 0, schnittSek: 450 });
+  assert.equal(r.anbieter.codex.laeufe, 3);
+  assert.equal(r.anbieter.codex.kostenGemeldetUsd.value, null);
+  const text = stats(lines, []);
+  assert.match(text, /Codex-Prüfung\s+3 Läufe/);
+  assert.match(text, /Anbieter Codex/);
+});
