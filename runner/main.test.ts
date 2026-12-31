@@ -7823,6 +7823,20 @@ test("Nachzug: Runner endet nach dem Labelwechsel, bevor der Nachtrag verworfen 
 
 import { EXTRA_ID } from "./extra.ts";
 import { serveExtra } from "./main.ts";
+import { codexOutputReader, extraFailure } from "./codex-output.ts";
+
+test("Zusatzstufe: Modellablehnung mit Limithinweis beendet den Lauf ohne Zugangswechsel", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  t.after(() => rmSync(conf.dataDir, { recursive: true, force: true }));
+  const reader = codexOutputReader();
+  reader.line(JSON.stringify({ type: "turn.failed", error: { code: "model_not_found", message: "usage limit" } }));
+  const errorKind = extraFailure(1, reader.result().errorText);
+  const { metric } = await finishRun("build", {
+    "openai-result.json": oaiResult({ isError: true, errorKind, errorStage: "exec" }),
+  }, 1, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID, finishedAt: new Date().toISOString() } });
+  assert.deepEqual([metric.errorKind, metric.status, accessMarks(conf).has(EXTRA_ID)], ["model", "failed", false]);
+});
 
 test("Zusatzstufe unterscheidet den fehlenden Prüfnachweis vom Fehler im Worker", async t => {
   const { conf } = cascadeWorld();

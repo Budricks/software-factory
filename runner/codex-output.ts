@@ -77,9 +77,9 @@ export function classifyCodexFailure(code: number | null, text: string): CodexFa
 
 /** Nur feste Klassen verlassen den Runner. Eine Modellablehnung löst keinen Zugangswechsel aus. */
 export function extraFailure(code: number | null, text: string) {
-  if (/\b(?:usage limit|usage_limit_reached|insufficient_quota|exceeded your current quota)\b/i.test(text)) return "limit";
   if (/\b(?:model_not_found|unsupported_model|invalid_model|model_not_supported|model_unavailable)\b/i.test(text)
     || /(?:unsupported|unknown|invalid) model\b|\bmodel\b[^\n]{0,160}\b(?:not (?:supported|available|found|allowed|enabled)|does not exist|unavailable|unsupported)\b/i.test(text)) return "model";
+  if (/\b(?:usage limit|usage_limit_reached|insufficient_quota|exceeded your current quota)\b/i.test(text)) return "limit";
   const kind = classifyCodexFailure(code, text);
   if (kind === "anmeldung") return "access";
   if (/disk quota exceeded|no space left on device/i.test(text)) return "storage";
