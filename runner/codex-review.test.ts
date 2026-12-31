@@ -279,7 +279,7 @@ test("Abbruch während der Startvorbereitung startet Codex nicht mehr", async (t
   const s = setup(t, print(answer("URTEIL: PASS")));
   let release = () => {};
   const gate = new Promise<void>((r) => { release = r; });
-  const review = startCodexReview({ ...s.input, launch: async (args) => { await gate; return s.input.launch(args); } });
+  const review = startCodexReview({ ...s.input, launch: async (args, signal) => { await gate; return s.input.launch(args, signal); } });
   review.abort();
   const r = await review.done;
   assert.equal(r.reason, "abgebrochen");
