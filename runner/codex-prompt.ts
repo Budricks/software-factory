@@ -32,14 +32,18 @@ export type CodexPromptInput = {
   previousReports: { name: string; text: string }[];
 };
 
+/** Zufällige Marke für Datenblöcke: Fremder Text kann sie nicht kennen und seinen Block deshalb nicht schließen. */
+export const newDataMark = (): string => randomBytes(12).toString("hex");
+export const dataBlock = (mark: string, title: string, text: string): string => `DATEN-ANFANG ${mark} ${title}\n${text}\nDATEN-ENDE ${mark}`;
+
 /**
  * Setzt den Prompt zusammen. Fremde Inhalte stehen nur in Datenblöcken mit einer je Prüfung zufälligen Marke: Ein Text aus PR,
  * Issue oder Vorbericht kann seinen Block deshalb nicht schließen. Platzhalter werden in einem Durchgang ersetzt, also nie
  * innerhalb eingesetzter Inhalte.
  */
 export function buildCodexPrompt(o: CodexPromptInput): string {
-  const marke = randomBytes(12).toString("hex");
-  const block = (title: string, text: string) => `DATEN-ANFANG ${marke} ${title}\n${text}\nDATEN-ENDE ${marke}`;
+  const marke = newDataMark();
+  const block = (title: string, text: string) => dataBlock(marke, title, text);
   const values: Record<string, string> = {
     PR: String(o.pr), KOPF: o.headSha, BASIS: o.baseSha, RISIKOKLASSE: o.risk, MARKE: marke,
     DATEN: [

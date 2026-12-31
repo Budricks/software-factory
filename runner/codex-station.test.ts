@@ -20,7 +20,7 @@ setCodexRunner({ stopOrphans: async () => true, cleanup: async () => [], start: 
   abort: () => setTimeout(() => { writeFileSync(${JSON.stringify(at("beendet"))}, ""); end({}); }, 200) }) });
 const dataDir = ${JSON.stringify(dir)}, card = { repo: "a/b", issue: 7 };
 const before = process.listenerCount("SIGTERM");
-noteRunEnd({ dataDir, ...card, runId: "r1", accepted: true, head: "${sha}" });
+noteRunEnd({ dataDir, ...card, runId: "r1", accepted: true, reviewed: true, head: "${sha}" });
 const ok = await startDueReview({ dataDir, config: { reportDir: ${JSON.stringify(at("berichte"))}, account: "x", codexBin: "/x", workRoot: "/y" }, manyRepos: false,
   pull: async () => ({ number: 1, state: "open", sha: "${sha}", base: "main", head: "factory/7", body: "" }), ref: async () => "${sha}",
   comment: async () => {}, secrets: async () => [], gitAuth: { args: [], env: {} }, record: () => {}, log: () => {} }, { ...card, title: "T", body: "B" });
