@@ -1,4 +1,4 @@
-import { factoryBranch, isSha, type StackPr } from "./stack.ts";
+import { factoryBranch, isSha, PrNotUnique, type StackPr } from "./stack.ts";
 export type Gh = (args: string[]) => Promise<string>;
 
 export async function stackRef(gh: Gh, repo: string, branch: string): Promise<string | undefined> {
@@ -12,7 +12,8 @@ export async function stackRef(gh: Gh, repo: string, branch: string): Promise<st
 async function factoryPrs(gh: Gh, repo: string, n: number): Promise<StackPr[]> {
   const head = factoryBranch(n);
   const prs = JSON.parse(await gh(["api", `repos/${repo}/pulls?state=all&per_page=100&head=${encodeURIComponent(`${repo.split("/")[0]}:${head}`)}`]));
-  if (!Array.isArray(prs) || prs.length >= 100) throw Error("PR-Liste nicht eindeutig");
+  if (!Array.isArray(prs)) throw Error("PR-Liste nicht eindeutig");
+  if (prs.length >= 100) throw new PrNotUnique("PR-Liste nicht eindeutig");
   return prs.map((p) => {
     if (p.head?.ref !== head) throw Error("PR-Kopf passt nicht zum Factory-Zweig");
     return parsePr(p, repo);
@@ -33,7 +34,7 @@ function uniquePr(prs: StackPr[]): StackPr | undefined {
   // Geschlossene Alt-PRs haben keinen Vorrang vor einem offenen oder gemergten PR.
   const relevant = prs.filter((p) => p.state !== "closed");
   const candidates = relevant.length ? relevant : prs;
-  if (candidates.length > 1) throw Error("Mehrere zugeordnete PRs");
+  if (candidates.length > 1) throw new PrNotUnique("Mehrere zugeordnete PRs");
   return candidates[0];
 }
 

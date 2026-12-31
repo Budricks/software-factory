@@ -4,6 +4,8 @@ export type StackPr = { number: number; head: string; sha: string; base: string;
 export type Card = { deps: number[]; pr?: StackPr; sha?: string; stopped?: boolean; running?: boolean };
 /** Ein fehlgeschlagener Leseabruf ist kein fachlich uneindeutiger Stapel. */
 export class StackReadError extends Error {}
+/** GitHub nennt mehrere PRs zum selben Zweig. Anders als ein Lesefehler vergeht das nicht von selbst. */
+export class PrNotUnique extends Error {}
 /** Der Push steht am Remote, GitHubs PR-Kopf läuft aber noch nach. */
 class PrHeadPending extends StackReadError {}
 export type Basis = { branch: string; predecessor?: number; sha?: string; reason?: string; question?: boolean };

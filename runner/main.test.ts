@@ -6465,6 +6465,58 @@ test("Codex-Station: GitHub-Ausfall: weder Start noch Urteil gehen verloren, Kom
   assert.equal(s.codexComments().length, 1);
 });
 
+/** Vom selben Zweig gibt es einen zweiten offenen PR; liefert den Rückweg */
+function secondPr(s: ReturnType<typeof codexWorld>) {
+  const more = s.w.more;
+  s.w.more = (cmd) => cmd[1] === "api" && cmd[2]?.includes("/pulls?")
+    ? stackReply([107, 207].map((number) => ({ ...stackPull(7, "main", s.pr().sha), number }))) : more(cmd);
+  return () => { s.w.more = more; };
+}
+test("Codex-Station: zweiter offener PR vom selben Zweig während der Prüfung: kein Urteil, eine Meldung, Karte wieder frei", async (t) => {
+  const s = codexWorld(t);
+  await s.accept();
+  const single = secondPr(s);
+  s.codex.last().end("PASS");
+  for (let i = 0; i < 3; i++) await s.poll();
+  assert.deepEqual([s.pass(), s.state()?.verdict, s.state()?.running, s.state()?.rounds, s.codexComments().length], [false, undefined, undefined, {}, 1]);
+  assert.match(s.codexComments()[0], /nicht ausgeführt[\s\S]*mehrere Pull Requests/);
+  assert.deepEqual(s.codexMetrics().map((m) => m.status), ["codex-verworfen"]);
+  assert.ok(!existsSync(join(s.reportDir, "codex-pr107-r1.txt")), "zählt nicht als Runde");
+  single();
+  s.say("chefin", "factory-codex-retry");
+  await s.poll();
+  assert.deepEqual([s.codex.reviews.length, s.codex.last().input.round], [2, 1], "Karte ist frei");
+});
+
+test("Codex-Station: mehrere offene PRs beim Start der Prüfung oder des Nachtrags: eine Meldung statt stiller Wiederholung", async (t) => {
+  const s = codexWorld(t);
+  await s.accept();
+  s.codex.last().notRun("anmeldung", "Codex ist nicht angemeldet.");
+  await s.poll();
+  const single = secondPr(s);
+  s.say("chefin", "factory-codex-retry");
+  for (let i = 0; i < 3; i++) await s.poll();
+  assert.deepEqual([s.codex.reviews.length, s.state()?.due, s.codexComments().length], [1, undefined, 2]);
+  assert.match(s.codexComments()[1], /mehrere Pull Requests/);
+  single();
+  const f = await judged(codexWorld(t));
+  f.w.failStart = () => true;
+  await f.poll();
+  f.w.failStart = () => false;
+  secondPr(f);
+  for (let i = 0; i < 3; i++) await f.poll();
+  assert.deepEqual([f.running(), f.state()?.fix, f.codexComments().length, f.card().status], [[], undefined, 2, "review"]);
+  assert.match(f.codexComments()[1], /mehrere Pull Requests/);
+});
+
+test("Rückfrage: zweiter offener PR vom selben Zweig: hinfällig mit einer Meldung, zurück ins Review", async (t) => {
+  const s = await asked(codexWorld(t));
+  secondPr(s);
+  for (let i = 0; i < 3; i++) await s.poll();
+  assert.deepEqual([s.card().status, s.state()?.ask, s.codexComments().length, s.w.starts.length], ["review", undefined, 2, 1]);
+  assert.match(s.codexComments()[1], /mehrere Pull Requests/);
+});
+
 test("Codex-Station: Geheimnis und Marker erscheinen weder in Log, Bericht, Kommentar noch Metrik", async (t) => {
   const s = codexWorld(t);
   writeFileSync(join(s.reportDir, "codex-pr107-r1.txt"), "alt"); // Runde 2: ohne automatischen Nachtrag

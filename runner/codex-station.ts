@@ -15,7 +15,7 @@ import { lastReportRound, reportName, type CodexReview, type CodexReviewResult }
 import { CHANGE_COMMAND, CODEX_RETRY_COMMAND, commandFooter } from "./command.ts";
 import { readJobFile } from "./jobfile.ts";
 import { redactProtocol } from "./protocol.ts";
-import { factoryBranch, isSha, type StackPr } from "./stack.ts";
+import { factoryBranch, isSha, PrNotUnique, type StackPr } from "./stack.ts";
 import type { Usage } from "./usage.ts";
 
 // ---------- Config ----------
@@ -179,7 +179,7 @@ export type StationIo = {
   dataDir: string; config: StationConfig;
   /** Mehrere Repos teilen den Berichtsordner: Dann bekommt jedes einen Unterordner, sonst läsen Prüfungen fremde Berichte. */
   manyRepos: boolean;
-  /** Eindeutiger PR der Karte, frisch gelesen; wirft bei Mehrdeutigkeit und Lesefehlern */
+  /** Eindeutiger PR der Karte, frisch gelesen; wirft `PrNotUnique` bei mehreren und sonst bei Lesefehlern */
   pull: (repo: string, n: number) => Promise<StackPr | undefined>;
   ref: (repo: string, branch: string) => Promise<string | undefined>;
   comment: (repo: string, n: number, text: string) => Promise<void>;
@@ -291,6 +291,15 @@ async function tryFlushNotices(io: StationIo, c: Card, posted: (mark: string) =>
   catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
 }
 
+/** PR der Karte. `many`: Meldung, wenn es mehrere gibt; dann hilft kein Abwarten. Lesefehler wirft sie weiter, der nächste Durchlauf versucht es erneut. */
+async function readPull(io: StationIo, repo: string, issue: number): Promise<{ pull?: StackPr; many?: string }> {
+  try { return { pull: await io.pull(repo, issue) }; }
+  catch (e) {
+    if (!(e instanceof PrNotUnique)) throw e;
+    return { many: `Zum Zweig ${factoryBranch(issue)} gehören mehrere Pull Requests. Bitte alle bis auf den richtigen schließen.` };
+  }
+}
+
 // ---------- Berichte ----------
 
 /** Eigener Ordner eines Repos im Berichtsordner */
@@ -373,7 +382,12 @@ async function settle(io: StationIo, l: Live, r: CodexReviewResult): Promise<boo
   if (l.dropped === OFF_REASON && run.trigger === "befehl") s.notices.push({ id: run.runId, text: offReviewText() });
   if (l.dropped) { writeCodexState(file, s); return discard(l.dropped); }
 
-  const pull = await io.pull(repo, issue);
+  const { pull, many } = await readPull(io, repo, issue);
+  if (many) {
+    s.notices.push({ id: run.runId, text: notRunText(`${many} Das Ergebnis für ${run.head} wurde verworfen.`) });
+    writeCodexState(file, s);
+    return discard("Mehrere PRs zum selben Zweig");
+  }
   if (pull?.state !== "open" || pull.number !== run.pr) { writeCodexState(file, s); return discard("PR ist nicht mehr offen"); }
   if (pull.sha !== run.head || await io.ref(repo, factoryBranch(issue)) !== run.head) {
     s.notices.push({ id: run.runId, text: notRunText(`Der PR hat seit dem Start der Prüfung einen neuen Kopf. Das Ergebnis für ${run.head} wurde verworfen.`) });
@@ -441,7 +455,8 @@ export async function checkFix(io: StationIo, c: Card): Promise<FixCheck> {
   if (!s || !fix) return { kind: "void", why: null };
   if (!fix.startedAt) {
     writeCodexState(file, s); // Ließe sich der Start nachher nicht merken, liefe der Nachtrag mehrfach
-    const pull = await io.pull(c.repo, c.issue);
+    const { pull, many } = await readPull(io, c.repo, c.issue);
+    if (many) return { kind: "void", why: many };
     if (pull?.state !== "open" || pull.number !== fix.pr) return { kind: "void", why: pull?.state === "merged" ? null : `PR #${fix.pr} ist nicht mehr offen.` };
     if (pull.sha !== fix.head || await io.ref(c.repo, factoryBranch(c.issue)) !== fix.head) {
       return { kind: "void", why: `Der PR steht nicht mehr auf dem geprüften Kopf ${fix.head}.` };
@@ -517,9 +532,9 @@ export async function answerAsk(io: StationIo, c: Card, replies: AskReply[]): Pr
     return save("closed");
   };
 
-  const pull = await io.pull(c.repo, c.issue);
+  const { pull, many } = await readPull(io, c.repo, c.issue);
   if (pull?.state === "merged") return "open"; // Den Abschluss übernimmt die Pflege des Repos
-  const why = pull?.state !== "open" || pull.number !== v.pr ? `PR #${v.pr} ist nicht mehr offen. Er muss für beide Zeilen unten erst wieder geöffnet werden.`
+  const why = many ? many : pull?.state !== "open" || pull.number !== v.pr ? `PR #${v.pr} ist nicht mehr offen. Er muss für beide Zeilen unten erst wieder geöffnet werden.`
     : pull.sha !== v.head || await io.ref(c.repo, factoryBranch(c.issue)) !== v.head ? `Der PR steht nicht mehr auf dem geprüften Kopf ${v.head}.` : null;
   if (why) {
     io.log("codex:ask-void", { ...c, round: v.round, reason: why });
@@ -625,7 +640,8 @@ export async function startDueReview(io: StationIo, c: Card & { title: string; b
       await flushNotices(io, card, () => false);
       return false;
     };
-    const pull = await io.pull(repo, issue);
+    const { pull, many } = await readPull(io, repo, issue);
+    if (many) return await giveUp("mehrere PRs", many);
     if (pull?.state !== "open") return await giveUp("kein offener PR", trigger === "befehl" ? "Es gibt keinen offenen Pull Request." : null);
     const [branch, baseSha] = [await io.ref(repo, factoryBranch(issue)), await io.ref(repo, pull.base)];
     if (head && (pull.sha !== head || branch !== head)) return await giveUp("neuer Kopf", `Der PR steht nicht mehr auf dem abgenommenen Kopf ${head}.`);
