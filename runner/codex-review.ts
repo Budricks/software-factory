@@ -81,15 +81,20 @@ export class NotRun extends Error {
   constructor(reason: NotRunReason, detail: string) { super(detail); this.reason = reason; }
 }
 
-const reportName = (pr: number, round: number) => `codex-pr${pr}-r${round}.txt`;
+export const reportName = (pr: number, round: number) => `codex-pr${pr}-r${round}.txt`;
 const isPositiveInt = (v: number) => Number.isSafeInteger(v) && v > 0;
 
-/** Berichte dieses PRs im Ordner, nach Runde sortiert. Links und andere Sonderdateien werden genannt, aber nicht gelesen. */
+/** Namen der Berichte dieses PRs im Ordner, nach Runde sortiert */
+const reportsOf = (dir: string, pr: number) => readdirSync(dir)
+  .map((name) => ({ name, round: Number(/^codex-pr(\d+)-r([1-9]\d*)\.txt$/.exec(name)?.[2]) }))
+  .filter((r) => r.round > 0 && r.name === reportName(pr, r.round))
+  .sort((a, b) => a.round - b.round);
+/** Höchste Runde, für die im Ordner ein Bericht dieses PRs liegt; 0 ohne Bericht. Wirft, wenn der Ordner nicht lesbar ist. */
+export const lastReportRound = (dir: string, pr: number): number => reportsOf(dir, pr).at(-1)?.round ?? 0;
+
+/** Berichte dieses PRs samt Text. Links und andere Sonderdateien werden genannt, aber nicht gelesen. */
 function previousReports(dir: string, pr: number): { name: string; text: string }[] {
-  return readdirSync(dir)
-    .map((name) => ({ name, round: Number(/^codex-pr(\d+)-r([1-9]\d*)\.txt$/.exec(name)?.[2]) }))
-    .filter((r) => r.round > 0 && r.name === reportName(pr, r.round))
-    .sort((a, b) => a.round - b.round)
+  return reportsOf(dir, pr)
     .map(({ name }) => ({ name, text: readJobFile(join(dir, name), PREVIOUS_REPORT_MAX) ?? "(nicht lesbar)" }));
 }
 
