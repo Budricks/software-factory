@@ -3,10 +3,12 @@ import { appendFileSync, constants, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { ProviderId } from "./provider.ts";
 
-export type AccessEntry = { id: string; provider: ProviderId } & (
+import { EXTRA_ID, type ExtraConfig, type ExtraEntry } from "./extra.ts";
+
+export type AccessEntry = ExtraEntry | { extra?: never; id: string; provider: ProviderId } & (
   { keyFile: string; oauthTokenFile?: never } | { provider: "claude"; oauthTokenFile: string; keyFile?: never }
 );
-export type AccessConfig = { cascade?: AccessEntry[]; stateFile?: string };
+export type AccessConfig = { extra?: ExtraConfig; cascade?: AccessEntry[]; stateFile?: string };
 type Options = { dataDir: string; access?: AccessConfig };
 export type Exhaustion = "budget" | "limit";
 export type AccessMark = { reason: Exhaustion; markedAt: number; resetAt?: number };
@@ -15,7 +17,7 @@ const validPath = (v: unknown): v is string => typeof v === "string" && !!v.trim
 
 const defaultMarksPath = (dataDir: string) => join(dataDir, "state", "access.jsonl");
 
-export function accessCascade(cfg: { dataDir?: string; access?: { cascade?: unknown; stateFile?: unknown } }): AccessEntry[] | undefined {
+export function accessCascade(cfg: { dataDir?: string; access?: { extra?: ExtraConfig; cascade?: unknown; stateFile?: unknown } }): AccessEntry[] | undefined {
   const entries = cfg.access?.cascade;
   if (entries === undefined) return undefined;
   if (!Array.isArray(entries) || !entries.length) throw new Error("access.cascade muss eine nicht leere Liste sein.");
@@ -26,7 +28,7 @@ export function accessCascade(cfg: { dataDir?: string; access?: { cascade?: unkn
   for (const [i, e] of entries.entries()) {
     const key = e?.keyFile;
     const oauth = e?.oauthTokenFile;
-    if (!e || typeof e.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(e.id) || ids.has(e.id)
+    if (!e || e.id === EXTRA_ID || e.extra !== undefined || typeof e.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(e.id) || ids.has(e.id)
       || (e.provider !== "claude" && e.provider !== "openai")
       || !(validPath(key) && oauth === undefined || validPath(oauth) && key === undefined && e.provider === "claude")) {
       throw new Error(`access.cascade[${i}]: erwartet eindeutige id, provider (claude/openai) und genau einen Dateipfad (OAuth nur für Claude).`);
@@ -39,7 +41,10 @@ export function accessCascade(cfg: { dataDir?: string; access?: { cascade?: unkn
     ids.add(e.id);
     paths.add(path);
   }
-  return entries;
+  if (cfg.access?.extra?.enabled !== true) return entries;
+  const after = entries.findIndex(e => e.id === "anthropic-key-1" && e.provider === "claude");
+  if (after < 0) return entries;
+  return [...entries.slice(0, after + 1), { id: EXTRA_ID, provider: "openai", extra: true }, ...entries.slice(after + 1)];
 }
 
 const marksPath = (cfg: Options) => cfg.access?.stateFile ?? defaultMarksPath(cfg.dataDir);
@@ -79,7 +84,7 @@ export function markAccess(cfg: Options, id: string, reason: Exhaustion | null, 
 }
 
 export function chooseAccess(cascade: AccessEntry[], marks: Map<string, AccessMark>, preferred?: AccessEntry) {
-  const ordered = preferred ? [preferred, ...cascade.filter((e) => e.id !== preferred.id)] : cascade;
+  const ordered = preferred && cascade.includes(preferred) ? [preferred, ...cascade.filter((e) => e.id !== preferred.id)] : cascade;
   const skipped: { id: string; reason: Exhaustion }[] = [];
   for (const entry of ordered) {
     const mark = marks.get(entry.id);

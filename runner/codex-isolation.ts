@@ -8,9 +8,11 @@ import { chmodSync, chownSync, closeSync, constants, lstatSync, mkdirSync, openS
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { CODEX_VERSION, isAccountName, LOGIN_STORE, SAFE_LANG, SAFE_PATH, sandboxArgs } from "./codex-lock.ts";
+import { CODEX_VERSION, isAccountName, isLocked, jobArgs, LOGIN_STORE, SAFE_LANG, SAFE_PATH, sandboxArgs } from "./codex-lock.ts";
 import { otherProcessAlive, ownProcess, runProcess, stopProcessesWith, type ProcessId } from "./codex-process.ts";
 import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type CodexReviewResult, type LaunchedCommand } from "./codex-review.ts";
+import { classifyCodexFailure, codexOutputReader } from "./codex-output.ts";
+import { extraReset } from "./extra.ts";
 import { readJobFile } from "./jobfile.ts";
 
 export type CodexIsolationConfig = {
@@ -63,8 +65,13 @@ const refuse = (detail: string) => new NotRun("isolation", detail);
 /** Führt ein Programm aus und sammelt die Ausgabe. Sie kann Zugangswerte enthalten und gehört deshalb in keine Meldung. */
 async function tool(cmd: string[], o: { signal: AbortSignal; env?: Record<string, string>; cwd?: string; input?: string | number; timeoutMs?: number }): Promise<Output> {
   const out: string[] = [];
+  let size = 0;
   const signal = AbortSignal.any([o.signal, AbortSignal.timeout(o.timeoutMs ?? STEP_MS)]);
-  const end = await runProcess({ cmd, cwd: o.cwd ?? "/", env: o.env ?? BASE_ENV }, { input: o.input ?? "", signal, graceMs: 2_000, onLine: (l) => { out.push(l ?? ""); } });
+  const end = await runProcess({ cmd, cwd: o.cwd ?? "/", env: o.env ?? BASE_ENV }, { input: o.input ?? "", signal, graceMs: 2_000, onLine: (l) => {
+    size += l === null ? 4_000_001 : l.length + 1;
+    if (size <= 4_000_000) out.push(l!);
+  } });
+  if (!end.stopped || size > 4_000_000) throw refuse("Ungültige Werkzeugausgabe.");
   if (o.signal.aborted) throw refuse("Die Vorbereitung wurde abgebrochen.");
   return { code: signal.aborted ? null : end.code, stdout: out.join("\n"), stderr: end.stderrTail };
 }
@@ -216,6 +223,10 @@ async function checkVersion(cfg: CodexIsolationConfig, sys: System, a: Account, 
   if (version.code !== 0 || version.stdout.trim() !== `codex-cli ${CODEX_VERSION}`) throw refuse(`Codex hat nicht die freigegebene Version ${CODEX_VERSION}.`);
 }
 async function checkLogin(cfg: CodexIsolationConfig, sys: System, a: Account, signal: AbortSignal) {
+  const folder = codexEnv(a).CODEX_HOME;
+  const file = lstatSync(join(folder, "auth.json"), { throwIfNoEntry: false });
+  if (!file?.isFile() || file.uid !== a.uid || file.nlink !== 1 || (file.mode & 0o7777) !== 0o600 || !lstatSync(folder).isDirectory())
+    throw new NotRun("anmeldung", "Anmeldung fehlt oder ist nicht geschützt.");
   // Hinweise von Codex stehen ebenfalls auf stderr, deshalb zählt die einzelne Zeile
   const login = await tool(asAccount(sys, a, codexEnv(a), [cfg.codexBin, "login", "status", ...LOGIN_STORE]), { signal });
   if (login.code !== 0 || !`${login.stdout}\n${login.stderr}`.split("\n").some((l) => l.trim() === "Logged in using ChatGPT")) {
@@ -261,10 +272,10 @@ async function createCheckout(o: Pick<IsolatedReviewInput, "headSha" | "baseSha"
  * Sperrprobe mit demselben Konto, Programm und Profil wie die Prüfung, aber ohne Modell. Jede Sperre braucht eine Gegenprobe, sonst
  * sähe ein kaputter Aufruf wie eine wirksame Sperre aus. Benutzt nur selbst angelegte Dateien, nie die Zugangsdatei.
  */
-async function probeLock(o: Pick<IsolatedReviewInput, "headSha">, cfg: CodexIsolationConfig, sys: System, a: Account, run: Run, signal: AbortSignal, passed: (what: string) => void = () => {}) {
+async function probeLock(o: Pick<IsolatedReviewInput, "headSha">, cfg: CodexIsolationConfig, sys: System, a: Account, run: Run, signal: AbortSignal, passed: (what: string) => void = () => {}, build = false) {
   const secret = `probe-${randomBytes(12).toString("hex")}`, files = probeFiles(sys, a, run.id);
   const free = (argv: string[], input = "") => tool(asAccount(sys, a, BASE_ENV, argv), { signal, input });
-  const locked = (...argv: string[]) => tool(asAccount(sys, a, { ...codexEnv(a), FACTORY_PROBE: secret }, [cfg.codexBin, ...sandboxArgs(run.checkout, argv)]), { signal, cwd: run.checkout });
+  const locked = (...argv: string[]) => tool(asAccount(sys, a, { ...codexEnv(a), FACTORY_PROBE: secret }, [cfg.codexBin, ...sandboxArgs(run.checkout, argv, build)]), { signal, cwd: run.checkout });
   const fail = (what: string) => refuse(`Sperrprobe fehlgeschlagen: ${what}`);
 
   const head = await locked("/bin/cat", join(run.checkout, ".git", "HEAD"));
@@ -283,7 +294,13 @@ async function probeLock(o: Pick<IsolatedReviewInput, "headSha">, cfg: CodexIsol
     if (r.code === 0 || `${r.stdout}\n${r.stderr}`.includes(secret)) throw fail("Dateien des Kontos außerhalb des Checkouts sind lesbar.");
   }
   passed("Lesesperre: Testdateien im Heimverzeichnis und in ~/.codex sind für Befehle nicht lesbar");
-  for (const path of [join(run.checkout, `.factory-codex-probe-${run.id}`), ...files.write]) {
+  const probe = `.factory-codex-probe-${run.id}`;
+  if (build) {
+    const target = join(run.checkout, probe);
+    if ((await locked("/usr/bin/touch", target)).code !== 0 || (await locked("/bin/rm", target)).code !== 0)
+      throw fail("Schreiben im Checkout nicht möglich.");
+  }
+  for (const path of [join(run.checkout, build ? ".git" : ".", probe), ...files.write]) {
     const r = await locked("/usr/bin/touch", path);
     if (r.code === 0 || (await free(["/bin/ls", "-d", path])).code === 0) throw fail("Schreiben ist nicht gesperrt.");
   }
@@ -318,6 +335,7 @@ export async function probeCodexIsolation(cfg: CodexIsolationConfig, passed: (wh
   const account = await resolveAccount(cfg, sys, signal);
   passed(`Kontowechsel: Befehle laufen als ${account.name} (UID ${account.uid}), nicht als root`);
   const root = checkWorkRoot(cfg, sys);
+  if (codexBusy() || leftovers(root).length) throw refuse("Belegt.");
   passed("Arbeitsordner: Besitzer, Rechte und Ort sind geeignet");
   await checkVersion(cfg, sys, account, signal);
   passed(`Codex-Version ${CODEX_VERSION}`);
@@ -358,15 +376,9 @@ export function startIsolatedCodexReview(o: IsolatedReviewInput, cfg: CodexIsola
   let prepared: Promise<unknown> = Promise.resolve();
 
   async function prepare(args: string[], signal: AbortSignal): Promise<LaunchedCommand> {
-    if (typeof cfg.codexBin !== "string" || !isAbsolute(cfg.codexBin)) throw refuse("Der Pfad zu Codex muss absolut sein.");
-    const account = await resolveAccount(cfg, sys, signal);
-    const root = checkWorkRoot(cfg, sys);
-    await removeLeftovers(sys, account, root, signal, (name) => warn(`Rest ${name} ließ sich nicht entfernen.`));
-    await checkVersion(cfg, sys, account, signal);
-    await checkLogin(cfg, sys, account, signal);
-    const run = newRun(root);
-    cleanup = () => removeRun(sys, account, run);
-    markRun(run);
+    const slot = await reserve(cfg, signal);
+    const { account, run } = slot;
+    cleanup = slot.release;
     await createCheckout(o, cfg, sys, account, run, signal);
     await probeLock(o, cfg, sys, account, run, signal);
     return {
@@ -391,4 +403,78 @@ export function startIsolatedCodexReview(o: IsolatedReviewInput, cfg: CodexIsola
     return r;
   });
   return { done, result: () => finished, abort: review.abort };
+}
+
+// Reservieren vor dem ersten await. Die Laufmarke schließt weitere Runner aus.
+let busy = false;
+export const codexBusy = () => busy || active.size > 0;
+async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal) {
+  if (codexBusy()) throw refuse("Belegt.");
+  busy = true;
+  try {
+    if (!isAbsolute(cfg.codexBin)) throw refuse("Programm fehlt.");
+    const sys = system(cfg);
+    const account = await resolveAccount(cfg, sys, signal);
+    const root = checkWorkRoot(cfg, sys);
+    if (!await stopOrphanedCodexRuns(cfg)) throw refuse("Belegt.");
+    await removeLeftovers(sys, account, root, signal, () => { throw refuse("Rest nicht entfernt."); });
+    const run = newRun(root);
+    let released = false;
+    const release = async () => {
+      if (released) return;
+      released = true;
+      await removeRun(sys, account, run);
+    };
+    try {
+      if (!ownProcess()) throw refuse("Lauf nicht zuordenbar.");
+      markRun(run);
+      if (leftovers(root).length) throw refuse("Belegt.");
+      await checkVersion(cfg, sys, account, signal);
+      await checkLogin(cfg, sys, account, signal);
+      return { sys, account, run, release };
+    } catch (e) { await release(); throw e; }
+  } finally { busy = false; }
+}
+
+const diffScript = `set -eo pipefail
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0
+git diff --no-ext-diff --no-textconv --binary HEAD --
+git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do
+  git diff --no-index --no-ext-diff --no-textconv --binary -- /dev/null "$f" || test $? = 1
+done`;
+
+export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSignal) {
+  const { sys, account, run, release } = await reserve(cfg, signal);
+  let used = false;
+  return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha">,
+    phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {
+    if (used || !active.has(run.dir)) throw refuse("Keine Reservierung.");
+    used = true;
+    const build = phase === "build";
+    if (!await allowed()) return { errorKind: "access" } as const;
+    await createCheckout(source, cfg, sys, account, run, signal);
+    await probeLock(source, cfg, sys, account, run, signal, undefined, build);
+    const command = (args: string[]) => asAccount(sys, account, codexEnv(account), [cfg.codexBin, ...args]);
+    const cmd = command(["exec", "-C", run.checkout, ...jobArgs(build).slice(1)]);
+    if (!isLocked(cmd, sys.runnerUid, build)) throw refuse("Ungültiges Profil.");
+    if (!await allowed() || signal.aborted) return { errorKind: "access" } as const;
+    const reader = codexOutputReader();
+    const end = await runProcess({ cmd, cwd: run.checkout, env: BASE_ENV },
+      { input: prompt, signal, graceMs: 2000, onLine: reader.line });
+    const out = reader.result();
+    if (!end.stopped || signal.aborted) throw refuse("Abgebrochen.");
+    if (end.code !== 0 || !out.completed || !out.finalText) {
+      const error = out.errorText + "\n" + end.stderrTail;
+      const kind = classifyCodexFailure(end.code, error);
+      if (kind === "kontingent" || /usage_limit_reached/i.test(error)) return { errorKind: "limit", resetAt: extraReset(error, Date.now()) } as const;
+      return { errorKind: kind === "anmeldung" ? "access" : "other" } as const;
+    }
+    let patch = "";
+    if (build) {
+      const diff = await tool(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), { cwd: run.checkout, signal });
+      if (diff.code !== 0) throw refuse("Änderungen nicht übertragbar.");
+      if (diff.stdout) patch = diff.stdout + "\n";
+    }
+    return { text: out.finalText, patch, usage: out.usage };
+  } };
 }

@@ -99,3 +99,52 @@ test("Docker bekommt genau den konfigurierten Zugang und keinen Wert im Argument
   assert.throws(() => args(link), /Symlink/);
   assert.throws(() => args(dataDir), /reguläre Datei/);
 });
+
+import { eligibleAccess, isExtra, EXTRA_ID, extraReset, preferredAccess } from "./extra.ts";
+
+test("Zusatzstufe erfordert Freigabe und eindeutige private Antwort für genau das Ziel", async t => {
+  const cfg = config(t);
+  const repo = "team/project";
+  const active = { enabled: true, repos: [repo] };
+  const yes = { full_name: repo, private: true, visibility: "private" };
+  const list = () => accessCascade(cfg)!;
+  assert.deepEqual(list(), order);
+  Object.assign(cfg.access, { extra: active });
+  const all = list();
+  assert.equal(all[1].id, EXTRA_ID);
+  assert.equal(preferredAccess(all, "openai")?.id, "openai");
+  for (const result of [{}, null, { ...yes, private: "true" }, { ...yes, full_name: "other/project" },
+    { ...yes, visibility: "public" }, { ...yes, private: false }, new Error()]) {
+    const allowed = await eligibleAccess(all, active, repo, async () => { if (result instanceof Error) throw result; return result; });
+    assert.deepEqual(allowed, order);
+    assert.equal(chooseAccess(allowed, new Map(), all[1]).entry?.id, order[0].id);
+  }
+  assert.deepEqual(await eligibleAccess(all, active, repo, async () => yes), all);
+  assert.deepEqual(await eligibleAccess(all, active, "team/other", async () => assert.fail()), order);
+  active.enabled = false;
+  assert.deepEqual(list(), order);
+  assert.ok(!preferredAccess(all.filter(isExtra), "openai"));
+});
+
+test("Zeitmarke aus Fehlermeldung, andernfalls exakt ein Tag", () => {
+  const start = new Date(2026, 11, 31, 21, 0).getTime();
+  assert.equal(extraReset("try again at 11:15 PM", start), new Date(2026, 11, 31, 23, 15).getTime());
+  assert.equal(extraReset("try again at 01:20", start), new Date(2027, 0, 1, 1, 20).getTime());
+  assert.equal(extraReset("resets at 2027-01-03T03:04:00Z", start), Date.parse("2027-01-03T03:04:00Z"));
+  assert.equal(extraReset("try again at 2030-01-03T03:04:00Z, request id: test", start), Date.parse("2030-01-03T03:04:00Z"));
+  assert.equal(extraReset("try again on January 3rd, 2027 at 4:06 PM.", start), new Date(2027, 0, 3, 16, 6).getTime());
+  for (const msg of ["", "resets at 2030-02-31T01:02:00Z", "resets at 92:00", "401 at 10:00", "resets at 2001-02-01T04:05:00Z"])
+    assert.equal(extraReset(msg, start), start + day);
+});
+
+test("Zusatzstufe gibt dem Job ausschließlich das feste Modell und keine Modellzugänge", t => {
+  const cfg = { ...config(t), model: "test", jobTimeoutMinutes: 10 } as Config;
+  cfg.access!.extra = { enabled: true, repos: ["a/b"] };
+  const entry = accessCascade(cfg)![1];
+  const job = { name: "test", repo: "a/b", issue: 1, phase: "build" as const, mode: "new" as const, dir: "d", scen: "s", image: "x" };
+  const { args, processEnv } = dockerRunArgs(cfg, job, { provider: "openai", model: "override" }, {}, entry);
+  assert.deepEqual(processEnv, {});
+  assert.ok(args.includes("MODEL=gpt-5.5") && args.includes("FACTORY_EXTRA=1"));
+  assert.ok(args.includes("--user") && Number(args[args.indexOf("--user") + 1]) > 0);
+  assert.doesNotMatch(args.join(" "), /API_KEY|OAUTH|override|--cap-add/);
+});

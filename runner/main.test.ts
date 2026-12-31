@@ -7780,3 +7780,20 @@ test("Nachzug: Runner endet nach dem Labelwechsel, bevor der Nachtrag verworfen 
   await s.poll();
   await s.assertBuilds();
 });
+
+import { EXTRA_ID } from "./extra.ts";
+
+test("Zusatzstufe setzt bei Limit eine ablaufende Marke und wechselt bei ungültiger Anmeldung ohne Marke", async () => {
+  for (const errorKind of ["limit", "access", "other"]) {
+    const { conf } = cascadeWorld();
+    conf.access!.extra = { enabled: true, repos: ["a/b"] };
+    const resetAt = Date.now() + 90_000;
+    const { metric, failedComment } = await finishRun("build", {
+      "openai-result.json": oaiResult({ isError: true, errorKind, resetAt, errTail: reflectedAccess }),
+    }, 1, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
+    assert.equal(metric.status, errorKind === "other" ? "failed" : "access-retry");
+    assert.equal(accessMarks(conf).get(EXTRA_ID)?.resetAt, errorKind === "limit" ? resetAt : undefined);
+    assert.ok(!failedComment.includes(reflectedAccess));
+    if (errorKind === "access") assert.match(failedComment, /übersprungen/);
+  }
+});

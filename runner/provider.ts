@@ -5,6 +5,7 @@
 import { limitsEnv, validateOpenaiLimits } from "./limits.ts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { EXTRA_MODEL, isExtra } from "./extra.ts";
 import type { AccessEntry } from "./access.ts";
 import { readJobFile, scanJobFileLines } from "./jobfile.ts";
 import type { Config } from "./main.ts";
@@ -274,6 +275,7 @@ function claudeError(r: any, tail: string, errTail: string, exitCode: number): P
 
 /** Kaskadenzugänge sind strikt 0600; bestehende openaiKeyFile-Regeln bleiben separat. */
 function accessValue(entry: AccessEntry): string {
+  if (isExtra(entry)) throw new Error("Unzulässige Auswahl.");
   const file = entry.keyFile ?? entry.oauthTokenFile;
   const prefix = `Zugangsdatei für ${entry.id}`;
   let fd: number;
@@ -430,7 +432,11 @@ const openai: Provider = {
     const r = readOpenaiKey(cfg);
     return "error" in r ? r.error : null;
   },
-  containerEnv(cfg, sel, _env, entry) {
+  containerEnv(cfg, sel, _env, entry): ContainerEnv {
+    if (isExtra(entry)) return {
+      model: EXTRA_MODEL, env: [], processEnv: {},
+      args: ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "-e", "FACTORY_EXTRA=1"],
+    };
     const r = entry ? { key: accessValue(entry) } : readOpenaiKey(cfg);
     if ("error" in r) throw new Error(r.error);
     const limitsError = validateOpenaiLimits(cfg.openai?.limits, cfg.jobTimeoutMinutes);
