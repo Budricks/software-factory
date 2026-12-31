@@ -140,12 +140,11 @@ test("Nicht ausgeführt: Exit-Code, Anmeldung, Verbindung und unvollständige Au
   }
 });
 
-test("Nicht ausgeführt: Codex fehlt, Zugangsdatei fehlt, Arbeitsordner fehlt, Startvorbereitung scheitert, ungültige Angaben", async (t) => {
+test("Nicht ausgeführt: Codex fehlt, Arbeitsordner fehlt, Startvorbereitung scheitert, ungültige Angaben", async (t) => {
   const s = setup(t, print(answer("URTEIL: PASS")));
   const env = { PATH: "" };
   const cases: [string, Partial<CodexReviewInput>, string][] = [
     ["Programm fehlt", { launch: (args) => ({ cmd: [join(s.dir, "gibtsnicht"), ...args], cwd: s.cwd, env }) }, "nicht-installiert"],
-    ["Zugangsdatei fehlt", { authFile: join(s.dir, "auth.json") }, "zugangsdatei"],
     ["Arbeitsordner fehlt", { launch: (args) => ({ cmd: [process.execPath, ...args], cwd: join(s.dir, "weg"), env }) }, "start"],
     ["Vorbereitung wirft", { launch: async () => { throw new Error("Sandbox fehlt"); } }, "start"],
     ["leerer Befehl", { launch: () => ({ cmd: [], cwd: s.cwd, env }) }, "start"],
@@ -160,13 +159,6 @@ test("Nicht ausgeführt: Codex fehlt, Zugangsdatei fehlt, Arbeitsordner fehlt, S
   }
   assert.deepEqual(s.reports(), []);
   assert.equal(existsSync(join(s.dir, "seen.json")), false, "Attrappe lief nie");
-});
-
-test("Die Zugangsdatei wird nur auf Existenz geprüft, nie gelesen", async (t) => {
-  const s = setup(t, print(answer("URTEIL: PASS")));
-  const authFile = join(s.dir, "auth.json");
-  writeFileSync(authFile, "x", { mode: 0o000 }); // unlesbar: Ein Leseversuch schlüge (ohne root) fehl
-  assert.equal((await startCodexReview({ ...s.input, authFile }).done).outcome, "PASS");
 });
 
 test("Vorhandene Berichte und Links bleiben unangetastet, Codex startet dann gar nicht", async (t) => {

@@ -186,7 +186,7 @@ test("Version, Anmeldung, Programm und Arbeitsordner: jede Abweichung heißt nic
   const cases: [string, Mode, Partial<CodexIsolationConfig>, string][] = [
     ["neuere Version", { version: "codex-cli 0.181.0" }, {}, "isolation"],
     ["Vorabversion", { version: "codex-cli 0.180.0-alpha.1" }, {}, "isolation"],
-    ["nicht angemeldet", { login: "Not logged in", loginCode: 1 }, {}, "anmeldung"],
+    ["Zugangsdatei fehlt, also nicht angemeldet", { login: "Not logged in", loginCode: 1 }, {}, "anmeldung"],
     ["API-Schlüssel", { login: "Logged in using an API key - sk-SYNTH***" }, {}, "anmeldung"],
     ["Codex fehlt", {}, { codexBin: "/gibt/es/nicht/codex" }, "nicht-installiert"],
     ["Pfad relativ", {}, { codexBin: "codex" }, "isolation"],

@@ -2,7 +2,7 @@
 // Grundsatz: PASS gibt es nur bei Exit-Code 0, abgeschlossenem Durchgang, eindeutiger Urteilszeile und abgelegtem Bericht.
 // Konto und Wegwerf-Checkout kommen über `launch` herein: Der Runner startet Prüfungen nur über `codex-isolation.ts` (#171).
 
-import { accessSync, constants, existsSync, lstatSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { classifyCodexFailure, codexOutputReader, parseVerdict, type CodexFailure, type CodexOutput } from "./codex-output.ts";
 import { runProcess, type ProcessCommand } from "./codex-process.ts";
@@ -40,8 +40,6 @@ export type CodexReviewInput = {
   launch: (args: string[], signal: AbortSignal) => LaunchedCommand | Promise<LaunchedCommand>;
   /** UID des Runners (Vorgabe: die eigene). Als root startet Codex nur mit Wechsel in ein anderes Konto. */
   runnerUid?: number;
-  /** Zugangsdatei von Codex: Geprüft wird nur, ob es sie gibt. Gelesen wird sie nie. */
-  authFile?: string;
   /** Bekannte Zugangswerte, die zusätzlich zu den gemeinsamen Mustern geschwärzt werden */
   secrets?: string[];
   timeoutMs?: number;
@@ -50,7 +48,7 @@ export type CodexReviewInput = {
   log?: (event: string, data: Record<string, unknown>) => void;
 };
 
-export type NotRunReason = CodexFailure | "isolation" | "eingabe" | "bericht" | "zugangsdatei" | "start" | "zeitgrenze" | "abgebrochen" | "ausgabe";
+export type NotRunReason = CodexFailure | "isolation" | "eingabe" | "bericht" | "start" | "zeitgrenze" | "abgebrochen" | "ausgabe";
 
 type Common = { pr: number; headSha: string; round: number; risk: RiskClass; usage: Usage | null; costUsd: number | null; durationMs: number };
 export type CodexReviewResult =
@@ -176,7 +174,6 @@ export function startCodexReview(o: CodexReviewInput): CodexReview {
     }
     const reportPath = join(o.reportDir, reportName(o.pr, o.round));
     checkReportTarget(o.reportDir, reportPath);
-    if (o.authFile !== undefined && !existsSync(o.authFile)) throw new NotRun("zugangsdatei", "Die Zugangsdatei von Codex fehlt.");
     const prompt = buildCodexPrompt({
       pr: o.pr, headSha: o.headSha, baseSha: o.baseSha, risk, prText: redact(o.prText), issueText: redact(o.issueText),
       previousReports: previousReports(o.reportDir, o.pr).map((r) => ({ name: r.name, text: redact(r.text) })),
