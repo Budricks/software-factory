@@ -152,9 +152,12 @@ Code: `runner/codex-station.ts`, verdrahtet in `runner/main.ts`.
   nur in `factory:review` und je Kommentar einmal.
 - **Plätze:** Eine Prüfung zählt in `maxParallel` und `maxParallelPerRepo`. Es läuft höchstens eine zugleich, weil sich alle eine Anmeldung teilen.
 - **Während der Prüfung ruht die Karte:** kein Job, kein Nachzug. Ein `factory-change` wartet und startet danach. Liegt er schon vor dem Start
-  der Prüfung vor, geht er vor.
+  der Prüfung vor, geht er vor. **Endet die Prüfung in einer Rückfrage, startet ein währenddessen geschriebenes `factory-change` nicht:** Es ruht mit der Karte und
+  verfällt mit `factory-codex-accept`. Den Wunsch dann im Review neu stellen oder gleich als Text zu `factory-codex-fix` schreiben.
 - **Neuer Kopf:** Er macht jedes frühere Urteil ungültig. Ändert sich der Kopf während der Prüfung, wird das Ergebnis verworfen und gemeldet.
   Ist der PR nicht mehr offen, die Karte geschlossen oder das Label entfernt, wird es ohne Meldung verworfen.
+- **Mehrere PRs vom selben Zweig:** Es gibt kein Urteil, sondern eine Meldung, und die Karte ist wieder frei. Ebenso entfallen eine wartende Prüfung, ein vorgemerkter
+  Nachtrag und eine offene Rückfrage. Den falschen PR schließen, dann `factory-codex-retry`. Ist GitHub nur vorübergehend nicht erreichbar, wartet die Auswertung.
 
 | Ergebnis | Zählt als Runde | Bedeutung |
 |---|---|---|
@@ -182,6 +185,8 @@ Ein FAIL in **Runde 1** schickt die Karte genau einmal als Änderungswunsch zur�
   begrenzter Auszug.
 - **Er entfällt** mit einer Meldung, wenn vor dem Start der Kopf neu, der PR geschlossen oder der Bericht nicht lesbar ist (auch über 500 KB).
   Fehlt der Bericht erst beim Fortsetzen, endet die Karte in `failed`; `factory-retry` baut dann ohne die Befunde weiter.
+- **Nachzug im Stapel:** Wird der Vorgänger vorher gemergt, bekommt die Karte einen neuen Kopf. Dann entfällt nur der Nachtrag, mit einer Meldung; Bau und
+  Abnahme aus dem Nachzug laufen ohne die Befunde. Das gilt auch für ein noch nicht gestartetes `factory-codex-fix`.
 - **Ein gleichzeitiges `factory-change`** startet mit dem Nachtrag in einem Lauf. Ein vorgemerkter Nachtrag geht `factory-codex-retry` vor.
 
 ### Rückfrage: nachbessern oder akzeptieren
@@ -195,10 +200,11 @@ es nur mit einer dieser eigenen Zeilen in einem Kommentar einer berechtigten Per
 | `factory-codex-accept` | Zurück nach `review`. Person, Runde und Kopf stehen im Issue und als `codex:accepted` im Log. **Kein PASS**, keine Prüfung, kein Lauf. |
 
 - **Alles andere startet nichts**, auch `factory-change`, `factory-retry`, `factory-resume`, `factory-codex-retry` und ein offener Zugangswechsel. Je
-  Kommentar kommt ein Hinweis. Was während der Rückfrage geschrieben wurde, wirkt auch später im Review nicht.
+  Kommentar kommt ein Hinweis. Was während der Rückfrage geschrieben wurde, wirkt auch später im Review nicht. Das gilt auch für ein `factory-change`, das
+  schon während der Prüfung geschrieben wurde und noch wartete: Nach `factory-codex-accept` ist es verbraucht.
 - **Beide Zeilen** (auch in zwei Kommentaren, solange das Nachbessern nicht läuft): Nichts startet, beide sind verbraucht, die Factory fragt nach.
 - **Neuer Kopf oder geschlossener PR:** Die Rückfrage ist hinfällig. Die Karte geht mit einer Meldung zurück nach `review`, dort gelten
-  `factory-codex-retry` und `factory-change`. Ein Nachzug im Stapel wartet, solange die Rückfrage offen ist.
+  `factory-codex-retry` und `factory-change`. Ein Nachzug im Stapel wartet, solange die Rückfrage offen ist, und läuft nach der Antwort mit Bau und Abnahme.
 - **PR gemergt:** Die Karte wird fertig wie aus `review`, auch wenn das Issue dabei geschlossen wurde.
 - **Gewöhnliche Rückfragen** aus Prüfung, Bau und Abnahme beantwortet weiter normaler Text. Unterschieden wird am Zustand des Runners, nicht am
   Kommentartext. Ist der Zustand nicht lesbar und die letzte Statusmeldung die Abnahme, ruht die Karte mit einem Hinweis.
@@ -249,8 +255,10 @@ Bekannte Grenzen:
 - Unter der Sperre bleiben Systempfade lesbar, unter anderem `/Applications`, `/Library/Preferences`, `/etc` und `/opt/homebrew/lib`.
 - Codex selbst läuft außerhalb der Sperre, denn es braucht Anmeldung und Netz. Gesperrt sind die Befehle, die es ausführt.
 - `/etc/codex/config.toml`, verwaltete Vorgaben und vermutlich `~/.codex/AGENTS.md` gelten weiter. Sie gehören dem Betreiber, nicht dem PR.
-- Startet ein Befehl einen Prozess in eigener Sitzung und endet Codex danach regulär, sucht der Runner nicht nach diesem Prozess. Er bliebe
-  unter der Sperre. Bei Abbruch und Zeitgrenze werden auch solche Prozesse beendet.
+- **Übrig gebliebene Prozesse:** Der Runner liest während der Prüfung jede Sekunde die Prozessliste und merkt sich alle Nachfahren von Codex mit Nummer und Startzeit.
+  Bei Abbruch, Zeitgrenze, Abschalten und regulärem Ende beendet er sie, auch in eigener Sitzung und wenn ihr Elternprozess schon fort ist. Nie nach
+  Namen, und eine neu vergebene Nummer trifft keinen fremden Prozess. **Nicht gefunden** wird ein Prozess in eigener Sitzung, dessen Elternprozess zwischen zwei Lesungen, also in
+  unter etwa einer Sekunde, kam und wieder endete. Er läuft dann weiter, aber unter der Sperre. Fehlt `ps` oder ist die Liste nicht lesbar, beendet der Runner nur die Prozessgruppe von Codex.
 
 ## Voraussetzungen
 
