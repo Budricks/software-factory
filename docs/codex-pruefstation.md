@@ -37,7 +37,8 @@ Code: `runner/codex-station.ts`, verdrahtet in `runner/main.ts`.
 | Ergebnis | Zählt als Runde | Bedeutung |
 |---|---|---|
 | PASS | ja | gilt nur für genau diesen PR und Kopf |
-| FAIL, unklar | ja | wird gemeldet; die Befunde stehen im Bericht |
+| FAIL | ja | wird gemeldet; in Runde 1 folgt der [automatische Nachtrag](#automatischer-nachtrag) |
+| unklar | ja | wird gemeldet, kein Nachtrag |
 | nicht ausgeführt | nein | Grund steht im Issue, neu nur mit `factory-codex-retry` |
 | verworfen | nein | Bericht heißt danach `….verworfen-<kennung>.txt` |
 
@@ -45,6 +46,21 @@ Code: `runner/codex-station.ts`, verdrahtet in `runner/main.ts`.
 
 **Mehrere Repos in der Config:** PR-Nummern überschneiden sich dann. Jedes Repo bekommt deshalb den Unterordner `<owner>__<repo>`, sonst
 gelangten Berichte eines Repos in die Prüfung eines anderen. Berichte direkt im Berichtsordner zählen als Runde mit, werden aber nicht vorgelegt.
+
+### Automatischer Nachtrag
+
+Ein FAIL in **Runde 1** schickt die Karte genau einmal als Änderungswunsch zurück in den Bau, danach folgen Abnahme und Runde 2. „Unklar“,
+„nicht ausgeführt“ und FAIL ab Runde 2 lösen keinen aus. Code: `runner/codex-fix.ts` und `runner/codex-station.ts`.
+
+- **Auslöser** ist der Zustand des Runners, nicht der Kommentar. Urteil, Runde und Vormerkung stehen in einem Schreibvorgang.
+- **Verbraucht** ist die Vormerkung erst, wenn der Container läuft. Er trägt das Label `sf.codex-fix`; endet der Runner direkt nach dem Start,
+  erkennt der nächste Durchlauf den Nachtrag daran. Fehlgeschlagene Starts und eine Pause ohne Zugang lassen ihn vorgemerkt.
+- **Befunde** kommen vollständig aus dem Bericht in den Auftrag, geschwärzt und als Daten gekennzeichnet, für Claude und OpenAI gleich. Auch
+  Zugangswechsel, `factory-retry` und Rückgaben aus der Abnahme bekommen sie, bis die Karte wieder in `review` ist. Im Issue steht ein
+  begrenzter Auszug.
+- **Er entfällt** mit einer Meldung, wenn vor dem Start der Kopf neu, der PR geschlossen oder der Bericht nicht lesbar ist (auch über 500 KB).
+  Fehlt der Bericht erst beim Fortsetzen, endet die Karte in `failed`; `factory-retry` baut dann ohne die Befunde weiter.
+- **Ein gleichzeitiges `factory-change`** startet mit dem Nachtrag in einem Lauf. Ein vorgemerkter Nachtrag geht `factory-codex-retry` vor.
 
 **Zustand:** `state/<owner>__<repo>__<n>.codex.json` im Datenordner, 0600, atomar geschrieben. Nur daraus kommt ein PASS, nie aus einem Kommentar.
 Ist die Datei kaputt, gibt es kein PASS und keine Prüfung (`codex:state-error` im Log), bis sie von Hand geklärt ist. **Nicht einfach löschen:**
