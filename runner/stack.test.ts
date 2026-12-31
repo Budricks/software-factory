@@ -50,6 +50,45 @@ test("verschiedene Stapel, Tiefe > 3, Zyklen und geschlossene/abgelehnte Vorgän
   }
 });
 
+const stackOf = (n: number): Record<number, Card> => Object.fromEntries(Array.from({ length: n }, (_, i) => [i + 1, card(i + 1, i ? [i] : [], i)]));
+/** Prüfstation an: vier Karten; `passed` nennt die Vorgänger mit PASS genau für PR 100+n und Kopf sha(n) */
+const checked = (deps: number[], cards: Record<number, Card>, passed: number[]) => selectBase(99, deps, "main", async (n) => cards[n],
+  async (commit, branch) => Object.values(cards).some(({ pr }) => pr?.base === branch && pr.mergeSha === commit),
+  { maxCards: 4, hasPass: (n, pr, head) => passed.includes(n) && pr === 100 + n && head === sha(n) });
+
+test("Prüfstation an: vier Karten erlaubt, die fünfte wartet ohne Rückfrage", async () => {
+  assert.deepEqual(await checked([3], stackOf(3), [1, 2, 3]), { branch: base(3), predecessor: 3, sha: sha(3), openPredecessors: [1, 2, 3] });
+  const fifth = await checked([4], stackOf(4), [1, 2, 3, 4]);
+  assert.match(fifth.reason!, /tiefer als vier Karten/);
+  assert.equal(fifth.question, false);
+});
+
+test("Prüfstation an: jeder offene Vorgänger der Kette braucht ein PASS für den Kopf, auf dem gebaut wird", async () => {
+  for (const missing of [1, 2, 3]) {
+    const r = await checked([3], stackOf(3), [1, 2, 3].filter((n) => n !== missing));
+    assert.match(r.reason!, new RegExp(`PASS fehlt.*#${missing} \\(`));
+    assert.deepEqual([r.question, r.awaitsPass, r.branch, r.predecessor], [false, true, base(3), 3]);
+  }
+  const moved = stackOf(2);
+  moved[1] = { ...moved[1], sha: sha(50), pr: { ...pr(1), sha: sha(50) } };
+  assert.match((await checked([2], moved, [1, 2])).reason!, /PASS fehlt.*#1 \(/, "neuer Kopf nach PASS");
+});
+
+test("Prüfstation an: gemergte Vorgänger brauchen kein PASS und zählen nicht zur Tiefe", async () => {
+  const cards = { ...stackOf(5), 1: { ...card(1), pr: pr(1, 0, true), stopped: true }, 2: card(2, [1]) };
+  assert.match((await checked([5], cards, [2, 3, 4, 5])).reason!, /tiefer als vier Karten/);
+  assert.deepEqual(await checked([4], cards, [2, 3, 4]), { branch: base(4), predecessor: 4, sha: sha(4), openPredecessors: [2, 3, 4] });
+});
+
+test("Prüfstation an: Zyklen werden abgelehnt, auch über die neue Karte und ohne PASS", async () => {
+  for (const cards of [{ 1: card(1, [1]) }, { 1: card(1, [99]) }, { 1: card(1, [2], 2), 2: card(2, [3], 3), 3: card(3, [1], 1) }] as Record<number, Card>[]) {
+    for (const r of [await checked([1], cards, []), await checked([1], cards, [1, 2, 3]), await choose([1], cards)]) {
+      assert.match(r.reason!, /Zyklus/);
+      assert.equal(r.question, true);
+    }
+  }
+});
+
 for (const history of ["A zuerst in main", "B zuerst in A, dann A in main", "B nur in A", "B-SHA unbekannt"] as const) {
   test(`Codex Historie: ${history}, auch mit mehreren Vorgängern und drei Ebenen`, async () => {
     const a = { ...card(1), pr: history === "B nur in A" ? pr(1) : pr(1, 0, true) };

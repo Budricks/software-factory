@@ -12,6 +12,16 @@ export const CHANGE_COMMAND = "factory-change";
 /** Erneuter Versuch im Status `failed`. */
 export const RETRY_COMMAND = "factory-retry";
 
+/** Codex-Prüfung neu starten (Status `review`, runner/codex-station.ts). */
+export const CODEX_RETRY_COMMAND = "factory-codex-retry";
+
+/** Antworten auf die Rückfrage der Codex-Prüfstation (Status `question`, runner/codex-ask.ts): nachbessern oder Befund akzeptieren. */
+export const CODEX_FIX_COMMAND = "factory-codex-fix";
+export const CODEX_ACCEPT_COMMAND = "factory-codex-accept";
+
+/** Marker der Codex-Prüfstation. Wie der Hinweis keine Statusmeldung: Befehle davor gelten weiter. */
+export const CODEX_MARK = "<!-- software-factory:codex -->";
+
 /**
  * Marker des Hinweises auf eine fehlende Befehlszeile. Der Hinweis ist keine Statusmeldung: Er setzt den Stand
  * „Kommentare seit der letzten Factory-Meldung“ nicht zurück und zählt nicht als Lauf.

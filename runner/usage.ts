@@ -40,6 +40,21 @@ export function fromResponsesUsage(raw: unknown): Usage | null {
   };
 }
 
+/**
+ * `usage` aus `turn.completed` von `codex exec --json` (OpenAI-Zählweise). Codex beginnt mit Nullen und schreibt sie auch dann, wenn
+ * der Dienst keinen Verbrauch gemeldet hat: Eine Null bei Eingabe oder Ausgabe heißt deshalb „unbekannt“.
+ */
+export function fromCodexUsage(raw: unknown): Usage | null {
+  const u = obj(raw);
+  if (!u) return null;
+  const input = num(u.input_tokens) || null, output = num(u.output_tokens) || null;
+  if (input === null && output === null) return null;
+  return {
+    inputTokens: input, cachedInputTokens: num(u.cached_input_tokens), cacheWriteTokens: num(u.cache_write_input_tokens),
+    outputTokens: output, reasoningTokens: num(u.reasoning_output_tokens), totalTokens: add(input, output),
+  };
+}
+
 /** `usage` aus dem Ergebnis von Claude Code (stream-json). Claude zählt Cache-Lesen/-Schreiben NICHT in `input_tokens` mit. */
 export function fromClaudeUsage(raw: unknown): Usage | null {
   const u = obj(raw);

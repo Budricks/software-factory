@@ -2,7 +2,7 @@
 // data/runs wird in den Verbesserungs-Lauf lesend eingebunden: Die Kopie ist deshalb geschwärzt, hat die Rechte 0600
 // und ist begrenzt (Anzahl und Alter). Entfernt werden nur ältere Protokollkopien, nie Laufberichte oder andere Dateien.
 
-import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fchownSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { readJobFile } from "./jobfile.ts";
 
@@ -146,8 +146,12 @@ export function redactProtocol(text: string, secrets: string[]): string {
     .replace(/\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi, `$1 ${MASK}`);
 }
 
-/** Neue Datei mit Rechten 0600 anlegen; vorhandene Dateien (auch Links) werden nie überschrieben. Liefert false bei Namensgleichheit. */
-function createPrivate(path: string, content: string): boolean {
+/**
+ * Neue Datei mit Rechten 0600 anlegen; vorhandene Dateien (auch Links) werden nie überschrieben. Liefert false bei Namensgleichheit.
+ * Scheitert das Schreiben, wird die angefangene Datei wieder entfernt. `owner` übergibt die Datei einem anderen Konto, über den
+ * offenen Dateigriff und damit ohne Links zu folgen.
+ */
+export function createPrivate(path: string, content: string, owner?: { uid: number; gid: number }): boolean {
   let fd: number;
   try { fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
   catch (e) { if ((e as NodeJS.ErrnoException).code === "EEXIST") return false; throw e; }
@@ -156,7 +160,8 @@ function createPrivate(path: string, content: string): boolean {
     const buf = Buffer.from(content, "utf8");
     let off = 0;
     while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
-  } finally { closeSync(fd); }
+    if (owner && owner.uid !== process.getuid?.()) fchownSync(fd, owner.uid, owner.gid);
+  } catch (e) { rmSync(path, { force: true }); throw e; } finally { closeSync(fd); }
   return true;
 }
 

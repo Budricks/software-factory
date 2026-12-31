@@ -1,6 +1,40 @@
 # Stapelzweige
 
-Eine Folgekarte kann auf dem Kopf eines offenen Vorgänger-PRs bauen, wenn für den Vorgänger kein Job läuft. Die Factory protokolliert Basiszweig und Basis-SHA; der Folge-PR zielt auf den Vorgängerzweig und nennt die Vorgängerkarte. Mehrere offene Vorgänger müssen auf derselben Kette liegen. Der Stapel ist auf drei Karten begrenzt.
+Eine Folgekarte kann auf dem Kopf eines offenen Vorgänger-PRs bauen, wenn für den Vorgänger kein Job läuft. Die Factory protokolliert Basiszweig und Basis-SHA; der Folge-PR zielt auf den Vorgängerzweig und nennt die Vorgängerkarte. Mehrere offene Vorgänger müssen auf derselben Kette liegen. Zyklen lehnt die Factory immer ab. Wie hoch ein Stapel werden darf, hängt an der [Codex-Prüfstation](codex-pruefstation.md).
+
+## Tiefe und PASS-Pflicht
+
+Gezählt werden die offenen Karten der Kette einschließlich der neuen Folgekarte. In den Standardzweig gemergte Vorgänger zählen nicht mit und brauchen kein PASS.
+
+| | Prüfstation aus | Prüfstation an |
+|---|---|---|
+| Höchstens | drei Karten | vier Karten |
+| Codex-PASS | nicht nötig | für **jeden** offenen Vorgänger der Kette, je für seinen aktuellen Kopf |
+| Karte darüber hinaus | wartet | wartet |
+
+**Station an:**
+
+- **Was als PASS zählt:** nur das Urteil im Zustand des Runners für genau diesen PR und Kopf. Ein Kommentar mit PASS-Text zählt nicht. Kein PASS sind: noch nie geprüft, neuer Kopf nach dem PASS, wartende oder laufende Prüfung, FAIL, „unklar“, „nicht ausgeführt“, `factory-codex-accept` und ein nicht lesbarer Zustand.
+- **Wann es geprüft wird:** bei der Planung und unmittelbar vor dem Start erneut, für den Kopf, auf dem wirklich gebaut wird.
+- **Für welche Läufe:** für jeden Lauf der Folgekarte, auch Abnahme, Rückgabe, `factory-change` und Nachtrag einer schon begonnenen Karte. Ihre eigene Codex-Prüfung und der Nachzug warten nicht darauf.
+- **Ohne PASS wartet die Karte** ohne Rückfrage und ohne Kommentar. Auf dem Board steht „Wartet: Abhängigkeit/Antwort“, im Log nennt `plan:result` die betroffenen Vorgänger. Geht das PASS erst zwischen Planung und Start verloren, steht dort `stack:start-wait`.
+- **Vorgänger, die beim Einschalten schon im Review liegen**, haben kein PASS. Ein Kommentar mit der eigenen Zeile `factory-codex-retry` auf der Vorgängerkarte startet die Prüfung.
+- **Vorgänger mit abweichendem PR-Kopf** (nicht `factory/<nr>`) prüft die Station nicht. Die Folgekarte wartet dann bis zu deren Merge.
+
+**Station aus, obwohl schon eine vierte Karte existiert:** Zweig, PR und Status bleiben unverändert, und die Karte bekommt keinen neuen Lauf, auch nicht über `factory-change` oder eine Rückgabe. Ein vorgemerkter Nachtrag entfällt ([Abschalten](codex-pruefstation.md#abschalten)). Ein bereits laufender Job endet noch regulär. Sie läuft weiter, sobald die Station wieder an ist oder ein Vorgänger gemergt wurde und die Kette damit wieder aus höchstens drei Karten besteht.
+
+**Gewöhnliche Karten** ohne Stapel brauchen kein PASS ihrer nativen Abhängigkeiten.
+
+### Merge-Reihenfolge
+
+Thomas mergt von Hand, von unten nach oben:
+
+1. Den untersten PR der Kette (Ziel: Standardzweig) mergen.
+2. Warten, bis die direkte Folgekarte nachgezogen ist. Ihr PR zielt dann auf den Standardzweig.
+3. Der Nachzug gibt ihr einen neuen Kopf. Es folgen Bau, Abnahme und bei eingeschalteter Station eine neue Prüfung. Erst mit dem neuen PASS laufen die Karten darüber weiter.
+4. Dann diesen PR mergen, und so weiter.
+
+Das PASS ist Bedingung für Läufe der Factory, keine Merge-Sperre auf GitHub. Eine andere Reihenfolge führt zu Zwischenmerges, siehe unten.
 
 ## Eine Karte auf einen Vorgänger setzen
 

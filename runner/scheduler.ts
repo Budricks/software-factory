@@ -5,12 +5,13 @@
 /**
  * Art eines Auftrags für die Prioritätsregel (siehe docs/scheduler.md, „Priorität und Alterung“).
  * accept: unabhängige Abnahme · rework: Rückläufer aus der Abnahme oder Änderungswunsch am PR ·
+ * codex: Codex-Prüfung nach bestandener Abnahme (läuft auf dem Host, runner/codex-station.ts) ·
  * resume: Wiederaufnahme nach Antwort oder Fehler/verlorenem Lauf · build: Bau nach Freigabe · check: neue Prüfung.
  */
-export type JobKind = "accept" | "rework" | "resume" | "build" | "check";
+export type JobKind = "accept" | "rework" | "codex" | "resume" | "build" | "check";
 
 /** Vorsprung je Art in Minuten: ein Auftrag zählt, als warte er so viel länger. Neue Prüfungen haben keinen Vorsprung. */
-export const HEAD_START_MINUTES: Record<JobKind, number> = { accept: 240, rework: 240, resume: 120, build: 60, check: 0 };
+export const HEAD_START_MINUTES: Record<JobKind, number> = { accept: 240, rework: 240, codex: 240, resume: 120, build: 60, check: 0 };
 
 /** Ordnet Phase und Modus des Runners einer Art zu. */
 export function jobKind(phase: string, mode: string): JobKind {
@@ -30,7 +31,7 @@ export const repoOfKey = (key: string) => key.slice(0, key.lastIndexOf("#"));
  * Ohne `kind`/`waitingSince` gilt der Auftrag als neue Prüfung, die gerade erst wartet.
  */
 export type Candidate = { repo: string; issue: number; kind?: JobKind; waitingSince?: string };
-/** Ein laufender Job (Container), zählt gegen globales und Projektlimit. */
+/** Ein laufender Job (Container oder Codex-Prüfung), zählt gegen globales und Projektlimit. */
 export type RunningJob = { repo: string; issue: number };
 /**
  * Warum ein Auftrag in diesem Durchlauf nicht startet (genau ein Grund je Auftrag, Bedeutung: docs/scheduler.md, „Wartegründe“).

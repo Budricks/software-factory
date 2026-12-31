@@ -18,12 +18,20 @@ import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
 import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
-import { CHANGE_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter, STACK_QUESTION_MARK } from "./command.ts";
+import {
+  answerAsk, cardsWithAsk, cardsWithState, checkFix, clearAsk, CodexStateError, dropFix, dropReview, forgetCard, hasCodexPass, lastStation, markFixStarted, noteRunEnd, noticeMark, prepareCard, retireCard, runningReviews, settleReviews, startDueReview,
+  shutDownStation, stationConfig, stopCodexReviews, storedCard,
+  type CodexRunRecord, type CodexStationSettings, type StationConfig, type StationIo,
+} from "./codex-station.ts";
+import { askHint, isAskCommand, type AskReply, type CodexAsk } from "./codex-ask.ts";
+import { isPlanned, type CodexFix } from "./codex-fix.ts";
+import { offUnreadableText } from "./codex-off.ts";
+import { CHANGE_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter, STACK_QUESTION_MARK } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
-import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis } from "./stack.ts";
+import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
@@ -99,6 +107,8 @@ export type Config = {
    * `maxAgeDays` Tage. Fehlt ein Wert oder ist er keine positive Zahl: 200 Kopien bzw. 30 Tage.
    */
   protocolRetention?: { maxCount?: number; maxAgeDays?: number };
+  /** Codex-Prüfstation nach bestandener Abnahme (runner/codex-station.ts). Standard: aus. Beschreibung: docs/codex-pruefstation.md */
+  codexStation?: CodexStationSettings;
 };
 
 /** Stellung des Board-Abgleichs (siehe Config.project.archive) */
@@ -111,7 +121,9 @@ type Issue = {
   state?: string; updatedAt?: string;
   parent?: { number: number } | null; author?: { login: string } | null;
 };
-type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; stack?: boolean; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string };
+type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; stack?: boolean; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string;
+  /** Kopf von `factory/<n>` unmittelbar vor dem Start der Abnahme (nur mit Codex-Prüfstation) */ acceptHead?: string;
+  /** Kennung des Änderungswunsches mit Codex-Befunden, den dieser Lauf umsetzt */ codexFix?: string };
 type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework";
 
@@ -359,7 +371,7 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
     if (!isFactoryComment(issue.comments[i])) continue;
     if (issue.comments[i].body.startsWith(STACK_QUESTION_MARK)) continue;
     const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
-    if (m?.[1] === "provider" || m?.[1] === "access" || m?.[1] === "hinweis") continue; // Anbieterwahl/Zugangswechsel/Hinweis (HINT_MARK) sind kein Status
+    if (m?.[1] === "provider" || m?.[1] === "access" || m?.[1] === "hinweis" || m?.[1] === "codex") continue; // Anbieterwahl/Zugangswechsel/Hinweis (HINT_MARK)/Codex-Prüfung (CODEX_MARK) sind kein Status
     if (m) return { status: m[1], phase: m[2] as Phase | undefined };
   }
   return null;
@@ -379,7 +391,7 @@ export function reworksSinceApproval(issue: Issue): number {
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
   let last = -1;
   issue.comments.forEach((c, i) => {
-    if (isFactoryComment(c) && ![ACCESS_MARK, HINT_MARK, STACK_QUESTION_MARK].some((mark) => c.body.startsWith(mark))) last = i;
+    if (isFactoryComment(c) && ![ACCESS_MARK, HINT_MARK, STACK_QUESTION_MARK, CODEX_MARK].some((mark) => c.body.startsWith(mark))) last = i;
   });
   return issue.comments.slice(last + 1).filter((c) => {
     if (c.body.includes(MARK) || !isTrusted(cfg, loginOf(c))) return false;
@@ -896,6 +908,7 @@ async function listContainers(): Promise<Container[]> {
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
       provider: providerOf(info.Config.Labels), stack: info.Config.Labels["sf.stack"] === "1", accessId: info.Config.Labels["sf.access"],
+      acceptHead: info.Config.Labels["sf.accept-head"], codexFix: info.Config.Labels["sf.codex-fix"],
       model: modelOf(info.Config.Env),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
@@ -904,19 +917,22 @@ async function listContainers(): Promise<Container[]> {
   return result;
 }
 
-export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string): string {
+export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, codexFindings?: string): string {
   const modeText: Record<Mode, string> = {
     new: "Neuer Lauf",
     answer: "Fortsetzung nach einer Antwort des Menschen (siehe letzte Kommentare)",
-    "change-request": `Änderungswunsch zum offenen PR ${prUrl ?? ""}, ausgelöst durch einen Kommentar mit der eigenen Zeile \`${CHANGE_COMMAND}\`. ` +
+    "change-request": codexFindings ? `Änderungswunsch zum offenen PR ${prUrl ?? ""}, ausgelöst durch die Codex-Prüfung. ` +
+      `Arbeitsliste ist der Abschnitt „Befunde der Codex-Prüfung“ am Ende dieses Auftrags. Stehen in den Kommentaren seit der letzten Factory-Meldung ` +
+      `zusätzlich Wünsche einer berechtigten Person, setze sie im selben Lauf um. Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`
+      : `Änderungswunsch zum offenen PR ${prUrl ?? ""}, ausgelöst durch einen Kommentar mit der eigenen Zeile \`${CHANGE_COMMAND}\`. ` +
       `Der Wunsch steht in den Kommentaren seit der letzten Factory-Meldung. Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`,
     retry: `Erneuter Versuch nach einem Fehler (nach einem Fehlschlag ausgelöst durch einen Kommentar mit der eigenen Zeile \`${RETRY_COMMAND}\`; ` +
       `siehe letzte Kommentare für Hinweise)`,
     rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
   };
   // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen, Hinweise auf eine fehlende Befehlszeile
-  // auch nicht (keine Factory-Meldung: der Wunsch davor gilt weiter)
-  const comments = issue.comments.filter((c) => !(isFactoryComment(c) && c.body.startsWith(HINT_MARK))).map((c) => {
+  // und Meldungen der Codex-Prüfstation auch nicht (keine Factory-Meldung: der Wunsch davor gilt weiter)
+  const comments = issue.comments.filter((c) => !(isFactoryComment(c) && [HINT_MARK, CODEX_MARK].some((mark) => c.body.startsWith(mark)))).map((c) => {
     const who = loginOf(c) || "unbekannt";
     if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
     if (!isTrusted(cfg, who)) return `### ${who} · ${c.createdAt}\n_(Kommentar ausgeblendet: ${who} ist für die Factory nicht berechtigt. Nicht beachten.)_`;
@@ -938,6 +954,7 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     ...(extra ? [`- ${extra}`] : []),
     ``, `## Issue: ${issue.title}`, ``, issue.body || "_(kein Text)_",
     ``, `## Verlauf`, ``, comments || "_(keine Kommentare)_",
+    ...(codexFindings ? [``, codexFindings] : []),
     ``, `Folge dem Factory-Playbook aus deinem System-Prompt. ${start}`,
   ].join("\n");
 }
@@ -974,7 +991,7 @@ export function recordGuard(cfg: Config, repo: string, n: number, guard?: GuardS
 }
 
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
-  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis) {
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis, acceptHead?: string, codexFix?: { runId: string; prompt: string }) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -984,7 +1001,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   }
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra,
     basis?.predecessor ? `Stapelbasis: \`${basis.branch}\` (\`${basis.sha}\`). PR-Ziel ist die Stapelbasis; im PR-Text muss \`${predecessorLine(basis.predecessor)}\` auf eigener Zeile stehen.` : undefined,
-  ].filter(Boolean).join("\n- ") || undefined));
+  ].filter(Boolean).join("\n- ") || undefined, codexFix?.prompt));
 
   // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
   const scen = scenarioDir(cfg, repo, issue.number);
@@ -994,11 +1011,16 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
-  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis }, sel, process.env, entry);
+  const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis, acceptHead, codexFix: codexFix?.runId }, sel, process.env, entry);
   try { await docker(args, { ...processEnv, GH_TOKEN: ghToken }); }
   catch (e) {
     if (entry) throw new Error(`Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
     throw e;
+  }
+  // Erst der laufende Container verbraucht den Nachtrag. Scheitert das Merken, holt es der nächste Durchlauf am Label nach.
+  if (codexFix) {
+    try { markFixStarted(cfg.dataDir, { repo, issue: issue.number }, codexFix.runId); }
+    catch (e) { log("codex:state-error", { repo, issue: issue.number, error: redact(String(e)) }); }
   }
   // Merkmal einer laufenden Abnahme: `accepting` ist auch der normale Startzustand, verloren ist nur eine gestartete Abnahme
   if (phase === "accept") setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), acceptRunning: true });
@@ -1020,6 +1042,8 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   }
 }
 
+class MissingPass extends Error {}
+
 /** Frist eines Agent-Laufs (#108): Startzeitpunkt plus `minutes`, als ISO-Zeit in UTC. */
 export function jobDeadline(start: Date, minutes: number): string {
   return new Date(start.getTime() + minutes * 60_000).toISOString();
@@ -1032,12 +1056,17 @@ export function jobDeadline(start: Date, minutes: number): string {
  */
 export function dockerRunArgs(
   cfg: Config,
-  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string; startedAt?: Date; basis?: Basis },
+  job: { name: string; repo: string; issue: number; phase: Phase; mode: Mode; dir: string; scen: string; image: string; startedAt?: Date; basis?: Basis; acceptHead?: string; codexFix?: string },
   sel: ProviderSelection = DEFAULT_SELECTION,
   env: Env = process.env,
   entry?: AccessEntry,
 ): { args: string[]; processEnv: Record<string, string> } {
   const { name, repo, issue, phase, mode, dir, scen } = job;
+  // Die Vorbereitung des Images kann lange dauern. Bis zum Docker-Start folgt kein await mehr.
+  if (job.basis?.predecessor) {
+    const blocked = stackRules(cfg, repo).passBlocker?.();
+    if (blocked) throw new MissingPass(`Codex-PASS fehlt. ${blocked}`);
+  }
   const p = getProvider(sel.provider).containerEnv(cfg, sel, env, entry);
   const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   // Nur abweichende Anbieter bekommen ein Label; fehlt es, wertet finish() den Lauf als Claude-Lauf aus
@@ -1056,6 +1085,8 @@ export function dockerRunArgs(
       "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
       ...providerLabel,
       ...(job.basis ? ["--label", "sf.stack=1"] : []),
+      ...(job.acceptHead ? ["--label", `sf.accept-head=${job.acceptHead}`] : []),
+      ...(job.codexFix ? ["--label", `sf.codex-fix=${job.codexFix}`] : []),
       ...(entry ? ["--label", `sf.access=${entry.id}`, "-e", "FACTORY_ACCESS_CASCADE=1"] : []),
       ...agentLimits(cfg),
       ...p.args,
@@ -1379,6 +1410,13 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     // model: das Modell, mit dem der Lauf gestartet wurde (bei Claude festgehalten bzw. bei Altaufträgen das Config-Modell)
     turns: result.turns, cliComplete, costUsd: result.costUsd, model: requestedModel, ...usageReport, ...wallSplit,
   }) + "\n");
+
+  // Einzige Quelle für „Abnahme bestanden“: Label und Marker sehen nach `unresolved` genauso aus. Wiederholbar über die Kennung des Laufs.
+  try {
+    noteRunEnd({ dataDir: cfg.dataDir, repo: c.repo, issue: c.issue, runId: usageReport.runId, head: isSha(c.acceptHead) ? c.acceptHead : null,
+      reviewed: ended && c.phase === "accept" && status.status === "review",
+      accepted: !!codexStation(cfg) && ended && c.phase === "accept" && status.status === "review" && status.unresolved === false });
+  } catch (e) { log("codex:state-error", { repo: c.repo, issue: c.issue, error: redact(String(e)) }); }
 
   // Jedes Ende eines Laufs (auch Fehler, Pause, Zugangswechsel) löscht das Merkmal einer laufenden Abnahme
   const { acceptRunning, ...rest } = getState(cfg, c.repo, c.issue);
@@ -1833,6 +1871,136 @@ async function commandGiven(cfg: Config, repo: string, issue: Issue, status: "re
 const unansweredChange = (cfg: Config, repo: string, issue: Issue, humanSince: Comment[]): boolean =>
   unanswered(cfg, repo, issue, humanSince.filter((c) => hasCommandLine(c.body, CHANGE_COMMAND))).length > 0;
 
+// ---------- Codex-Prüfstation (runner/codex-station.ts) ----------
+
+/** Nur die Zeile für den Neustart der Codex-Prüfung; steht `factory-change` dabei, gilt der Kommentar als Änderungswunsch. */
+const isCodexRetry = (c: Comment) => hasCommandLine(c.body, CODEX_RETRY_COMMAND) && !hasCommandLine(c.body, CHANGE_COMMAND);
+
+/** Hat eine berechtigte Person seit der letzten bestandenen Abnahme selbst einen Änderungswunsch geschrieben? */
+function changeSinceReview(cfg: Config, issue: Issue): boolean {
+  const last = issue.comments.findLastIndex((c) => isFactoryComment(c) && c.body.includes(`${MARK}review`));
+  return issue.comments.slice(last + 1).some((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)) && hasCommandLine(c.body, CHANGE_COMMAND));
+}
+
+/** Kommentare berechtigter Personen seit der letzten Statusmeldung; `after`: nach der offenen Rückfrage der Codex-Prüfung */
+function askReplies(cfg: Config, issue: Issue, ask: CodexAsk): (AskReply & { comment: Comment })[] {
+  const asked = issue.comments.findIndex((c) => isFactoryComment(c) && c.body.startsWith(`${CODEX_MARK}\n${noticeMark(ask.runId)}`));
+  return humanCommentsSinceFactory(cfg, issue).map((c) => ({ comment: c, key: commentKey(c), by: loginOf(c), body: c.body,
+    after: asked >= 0 ? issue.comments.indexOf(c) > asked : !!ask.askedAt && Date.parse(c.createdAt) > Date.parse(ask.askedAt) }));
+}
+
+/** Geschlossene Karten auf `question` mit offener Codex-Rückfrage: Die Liste der geschlossenen Reviews enthält sie nicht. */
+async function closedAsks(repo: string, numbers: number[]): Promise<Issue[]> {
+  const found: Issue[] = [];
+  for (const n of numbers) {
+    try {
+      const issue = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "number,title,body,url,state,labels"]));
+      if (issue.state === "CLOSED" && stageOf(issue) === "question") found.push({ ...issue, comments: [] });
+    } catch (e) { log("codex:ask-retry", { repo, issue: n, error: redact(String(e)) }); }
+  }
+  return found;
+}
+
+let codexWarning: string | null = null; // zuletzt gemeldet: Die Config wird bei jedem Durchlauf neu gelesen
+/** Verbindung der Station zu GitHub und Datenordner; null, solange sie aus ist. Macht selbst keinen Aufruf. */
+function codexStation(cfg: Config): StationIo | null {
+  const { station, warning } = stationConfig(cfg.codexStation);
+  if (warning && warning !== codexWarning) log("config:warning", { message: warning });
+  codexWarning = warning;
+  return station && stationIo(cfg, station);
+}
+/** Verbindung zum Aufräumen, wenn die Station aus ist */
+const codexOff = (cfg: Config): StationIo => stationIo(cfg, lastStation(cfg.dataDir, cfg.codexStation));
+function stationIo(cfg: Config, station: StationConfig): StationIo {
+  const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
+  for (const k of ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"]) if (process.env[k]) env[k] = process.env[k]!;
+  return {
+    dataDir: cfg.dataDir, config: station, log,
+    pull: (repo, n) => stackPr(gh, repo, n), ref: (repo, branch) => stackRef(gh, repo, branch),
+    comment: (repo, n, text) => comment(repo, n, "codex", text),
+    secrets: async () => [...await knownSecrets(cfg), cfg.preview?.password ?? ""].filter((v) => v.trim()),
+    gitAuth: { args: ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"], env },
+    record: (r) => recordCodexRun(cfg, r),
+  };
+}
+
+const OFF_UNREADABLE = noticeMark("aus-unlesbar");
+/**
+ * Station aus (#176): Karten mit gemerktem Codex-Zustand in den Ablauf ohne Station überführen. Erst das Label, dann der Zustand: Nach
+ * einem Abbruch dazwischen wiederholt der nächste Durchlauf den Rest. Scheitert ein Schritt, ruht die Karte. Ohne Zustandsdateien kein Aufruf.
+ */
+async function retireCards(cfg: Config, repo: string, issues: Issue[], containers: Container[], mergeOpen: Set<number>,
+  out: { locked: Set<number>; fixes: Map<number, CodexFix | null>; handled: Map<number, string[]> }) {
+  const known = cardsWithState(cfg.dataDir, repo);
+  if (!known.length) return;
+  const io = codexOff(cfg);
+  for (const n of known) {
+    if (containers.some((c) => c.repo === repo && c.issue === n)) continue;
+    const card = { repo, issue: n }, issue = issues.find((i) => i.number === n);
+    const { fix, ask } = storedCard(cfg.dataDir, card);
+    try {
+      if (!issue) {
+        // Geschlossen oder ohne Label: Eine Rückfrage braucht den Verlauf und wartet, bis die Karte wieder offen ist
+        if (!ask) await retireCard(io, card, { back: false, replies: [] });
+        continue;
+      }
+      // PR gemergt, aber nicht nachweislich im Standardzweig: Der Abschluss der Karte geht vor
+      if (ask && mergeOpen.has(n)) { out.locked.add(n); continue; }
+      const stage = stageOf(issue) ?? "", planned = isPlanned(fix);
+      // Pausiert oder fehlgeschlagen, bevor der Nachtrag lief: Ohne eigenen Wunsch eines Menschen gibt es nichts zu bauen
+      const move = !!ask && stage === "question" || planned && ["paused", "failed"].includes(stage) && (!!fix.by || !changeSinceReview(cfg, issue));
+      const replies = ask ? humanCommentsSinceFactory(cfg, issue).map(commentKey) : [];
+      if (move) {
+        if (planned) {
+          const { pending, ...progress } = getAccessProgress(cfg, repo, n);
+          if (pending) setAccessProgress(cfg, repo, n, progress);
+        }
+        await setStage(repo, issue, "review");
+        await syncBoard(cfg, issue.url, "review");
+      }
+      const r = await retireCard(io, card, { back: move || stage === "review", replies, posted: (mark) => issue.comments.some((c) => isFactoryComment(c) && c.body.includes(mark)) });
+      if (r.locked) out.locked.add(n);
+      if (r.fix) out.fixes.set(n, r.fix);
+      out.handled.set(n, r.handled);
+    } catch (e) {
+      if (!(e instanceof CodexStateError)) { out.locked.add(n); log("codex:off-retry", { ...card, error: redact(String(e)) }); continue; }
+      log("codex:state-error", { ...card, error: e.message });
+      if (!issue) continue;
+      try {
+        const accepted = issue.comments.findLastIndex((c) => isFactoryComment(c) && c.body.includes(`${MARK}review`));
+        /** Meldung seit der letzten Abnahme; eine ältere gehört zu einer früheren Rückfrage */
+        const noted = () => issue.comments.findLastIndex((c, i) => i > accepted && isFactoryComment(c) && c.body.startsWith(`${CODEX_MARK}\n${OFF_UNREADABLE}`));
+        // Wie bei eingeschalteter Station: Letzte Statusmeldung ist die Abnahme, also kann es nur die Rückfrage der Prüfstation sein
+        if (stageOf(issue) === "question" && lastFactoryMarker(issue)?.status === "review" && !mergeOpen.has(n)) {
+          const text = `${OFF_UNREADABLE}\n${offUnreadableText()}`;
+          // Erst die Meldung: An ihr ist erkennbar, welche Kommentare verbraucht sind
+          if (noted() < 0) { await comment(repo, n, "codex", text); out.locked.add(n); }
+          await setStage(repo, issue, "review");
+          await syncBoard(cfg, issue.url, "review");
+        }
+        out.handled.set(n, issue.comments.slice(0, Math.max(0, noted())).map(commentKey));
+      } catch (e) { out.locked.add(n); log("codex:off-retry", { ...card, error: redact(String(e)) }); }
+    }
+  }
+}
+
+/** Laufbericht und Metrik einer Codex-Prüfung. Eigener Anbieter und eigene Statuswerte, damit sie nicht als Agent-Lauf zählt. */
+function recordCodexRun(cfg: Config, { durationMs, usage, ...r }: CodexRunRecord) {
+  const t = new Date().toISOString();
+  const entry = {
+    t, ...r, phase: "codex", mode: r.trigger, exitCode: null, seconds: durationMs === null ? null : Math.round(durationMs / 1000), turns: null,
+    provider: "codex", model: null, requestedModel: null, reportedModel: null, job: `${r.repo}#${r.issue}`,
+    usage, usageComplete: usage !== null, costUsd: null, costComplete: false, costEstimateUsd: null, // Codex meldet keinen Betrag
+  };
+  try {
+    const runsDir = join(cfg.dataDir, "runs");
+    mkdirSync(runsDir, { recursive: true });
+    writeFileSync(join(runsDir, `${t.replace(/[:.]/g, "-")}__${r.repo.replace("/", "__")}__${r.issue}__codex.json`), JSON.stringify(entry, null, 2));
+    appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify(entry) + "\n");
+  } catch (e) { log("runs:error", { error: String(e) }); }
+  log("codex:recorded", { repo: r.repo, issue: r.issue, status: r.status, round: r.round, head: r.headSha });
+}
+
 /** Ein Lauf ging verloren (z. B. Server-Neustart): einmal automatisch neu starten, danach entscheidet der Mensch. */
 export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Phase): Promise<boolean> {
   const s = getState(cfg, repo, issue.number);
@@ -1847,7 +2015,7 @@ export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Ph
 }
 
 /** Startfähiger Auftrag eines Repos. `start` startet ihn (false: verlorener Lauf wird nicht noch einmal gestartet). */
-type RunningIssue = Pick<Container, "repo" | "issue">;
+type RunningIssue = Pick<Container, "repo" | "issue"> & { /** Codex-Prüfung auf dem Host statt Container */ codex?: true };
 type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; detail?: string;
   openPredecessors?: number[]; start: (running: RunningIssue[]) => Promise<boolean> };
 
@@ -1896,6 +2064,17 @@ function stackContext(cfg: Config, repo: string, issue: Issue, prTarget?: string
     ? stackDeps(issue, repo, explicit ?? explicitDependencies(body, repo, true) ?? [])
     : undefined;
   return { stack, deps };
+}
+
+/** Regeln der Basiswahl: Mit eingeschalteter Prüfstation vier Karten und ein PASS je offenem Vorgänger, sonst drei ohne PASS (#175). */
+function stackRules(cfg: Config, repo: string): StackRules {
+  if (cfg.codexStation?.enabled !== true) return { maxCards: 3 };
+  // Sollzustand und Verfügbarkeit trennen. Auch unmittelbar vor dem Start erneut prüfen.
+  return {
+    maxCards: 4,
+    passBlocker: () => stationConfig(cfg.codexStation, repo).warning,
+    hasPass: (n, pr, sha) => hasCodexPass(cfg.dataDir, repo, n, pr, sha),
+  };
 }
 
 function stackIo(cfg: Config, repo: string, issues: Issue[], running: Set<number>) {
@@ -1988,10 +2167,20 @@ async function stackQuestion(cfg: Config, repo: string, issue: Issue, reason: st
   await comment(repo, issue.number, "stack-question", message);
 }
 
-async function restartAfterStackChange(repo: string, issue: Issue) {
-  // Fachliche und menschliche Haltepunkte sind unabhängig von der Stapelbasis.
+async function restartAfterStackChange(cfg: Config, repo: string, issue: Issue, head: () => Promise<string | undefined>) {
+  const codex = codexStation(cfg), card = { repo, issue: issue.number };
+  const { fix } = codex ? storedCard(cfg.dataDir, card) : {};
+  // Fachliche und menschliche Haltepunkte sind unabhängig von der Stapelbasis. Mit beauftragtem Nachbessern ist die Codex-Rückfrage keiner mehr.
   const stage = stageOf(issue);
-  if (stage === "review" || stage === "accepting" || stage === "working" || stage === "approved") await setStage(repo, issue, "approved");
+  if (stage === "review" || stage === "accepting" || stage === "working" || stage === "approved" || (stage === "question" && isPlanned(fix))) await setStage(repo, issue, "approved");
+  // Ein neuer Kopf erledigt den Codex-Nachtrag, nicht den Bau. Scheitert das Verwerfen, holt es der Start aus `approved` nach.
+  if (!codex || !isPlanned(fix)) return;
+  try {
+    if (await head() === fix.head) return;
+    const { pending, ...progress } = getAccessProgress(cfg, repo, issue.number);
+    if (pending?.mode === "change-request" && (fix.by || !changeSinceReview(cfg, issue))) setAccessProgress(cfg, repo, issue.number, { ...progress, pending: { ...pending, mode: "retry" } });
+    await dropFix(codex, card, `Der PR steht nach dem Nachzug im Stapel nicht mehr auf dem geprüften Kopf ${fix.head}.`, true);
+  } catch (e) { log("codex:fix-drop-retry", { ...card, error: redact(String(e)) }); }
 }
 
 type ReconcileResult = { reason?: string; moved?: boolean; waiting?: boolean };
@@ -1999,7 +2188,9 @@ type ReconcileResult = { reason?: string; moved?: boolean; waiting?: boolean };
 /** Bestätigte Neuregistrierung ist rein lokal und verwirft niemals einen begonnenen Nachzug. */
 async function registerCurrentStack(cfg: Config, repo: string, issue: Issue, numbers: number[], io: ReturnType<typeof stackIo>, pending?: Move): Promise<ReconcileResult> {
   const standard = await io.defaultBranch();
-  const basis = await selectBase(issue.number, numbers, standard, io.load, io.branchContains);
+  // Nur die Tiefe: Hier startet kein Lauf. Das PASS der Vorgänger verlangt erst der nächste Lauf der Karte.
+  const { maxCards } = stackRules(cfg, repo);
+  const basis = await selectBase(issue.number, numbers, standard, io.load, io.branchContains, { maxCards });
   if (basis.reason) return { reason: basis.reason, waiting: !basis.question };
   const head = await io.ref(factoryBranch(issue.number));
   const pull = await io.pr(issue.number);
@@ -2011,7 +2202,7 @@ async function registerCurrentStack(cfg: Config, repo: string, issue: Issue, num
       (head && (!sha || !await io.contains(sha, head)))) {
     return { reason: `Neuregistrierung erfordert den Zielstand ${basis.branch} (${sha ?? "unbekannt"}) im Folge-Zweig und, falls vorhanden, einen passenden offenen PR.` };
   }
-  await restartAfterStackChange(repo, issue);
+  await restartAfterStackChange(cfg, repo, issue, async () => head);
   writeStack(cfg, repo, issue.number, basis.predecessor && sha ? { predecessor: basis.predecessor, branch: basis.branch, sha, deps: numbers } : undefined);
   log("stack:registered", { repo, issue: issue.number, baseBranch: basis.branch, baseSha: sha });
   return { moved: true };
@@ -2136,7 +2327,7 @@ async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: Sta
   }, mayResume, recheckTarget);
   if (reason) return { reason: `${reason} Beobachteter Zweig-SHA: ${(await io.ref(factoryBranch(n)).catch(() => undefined)) ?? "unbekannt"}.` };
   io.invalidate(n);
-  await restartAfterStackChange(repo, issue);
+  await restartAfterStackChange(cfg, repo, issue, () => io.ref(factoryBranch(n)));
   writeStack(cfg, repo, n, move.predecessor ? { predecessor: move.predecessor, branch: move.to, sha: move.targetSha, deps: numbers } : undefined);
   log("stack:moved", { repo, issue: n, pr: move.pr, baseBranch: move.to, baseSha: move.targetSha });
   return { moved: true };
@@ -2158,6 +2349,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const issues = listed.filter((i) => !i.parent).sort((a, b) => a.number - b.number);
   const io = stackIo(cfg, repo, listed, new Set(containers.filter((c) => c.repo === repo && c.running).map((c) => c.issue)));
 
+  const codex = codexStation(cfg);
+  const rules = stackRules(cfg, repo);
+  if (codex) for (const r of runningReviews(cfg.dataDir)) {
+    if (r.repo !== repo || openNumbers.has(r.issue)) continue;
+    const reason = await confirmedStopReason(cfg, repo, r.issue);
+    if (reason) dropReview(cfg.dataDir, r, reason);
+  }
+
   // Ein fehlender Listeneintrag allein rechtfertigt keinen Stopp (z. B. bei Änderungen während der Paginierung).
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
     const reason = await confirmedStopReason(cfg, repo, c.issue);
@@ -2177,13 +2376,16 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const closed: Omit<Issue, "comments">[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels", "--limit", "20"]));
   const closedReviews: Issue[] = closed.map((issue) => ({ ...issue, state: "CLOSED", comments: [] }));
+  // Merge während einer offenen Codex-Rückfrage: gleicher Abschluss, auch wenn das Issue dabei geschlossen wurde
+  const withAsk = new Set(cardsWithAsk(cfg.dataDir, repo));
+  closedReviews.push(...await closedAsks(repo, [...withAsk].filter((n) => !openNumbers.has(n) && !closedReviews.some((i) => i.number === n))));
   const [owner, name] = repo.split("/");
   const reviewBlocked = new Set<number>();
   const noMerge = new Set<number>();
   const idle = new Set<number>();
   const reviewKey = (n: number) => `${cfg.dataDir}:${repo}#${n}`;
   for (const [key, saved] of quietReviews) if (saved.until <= Date.now()) quietReviews.delete(key);
-  for (const issue of [...closedReviews, ...issues.filter((i) => stageOf(i) === "review")]) {
+  for (const issue of [...closedReviews, ...issues.filter((i) => stageOf(i) === "review" || stageOf(i) === "question" && withAsk.has(i.number))]) {
     const revision = reviewRevision(issue);
     const key = reviewKey(issue.number);
     if (revision && quietReviews.get(key)?.revision === revision) { idle.add(issue.number); continue; }
@@ -2226,7 +2428,76 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     rmSync(selectionFile(cfg, repo, issue.number), { force: true });
     rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
     rmSync(previewStateFile(cfg, repo, issue.number), { force: true });
+    forgetCard(cfg.dataDir, { repo, issue: issue.number });
     log("job:done", { repo, issue: issue.number });
+  }
+
+  // Codex-Prüfstation: unabhängig von Ruhe- und Stapelprüfungen unten, denn sie hängt nur am eigenen Zustand
+  const codexLocked = new Set<number>(), codexDue = new Set<number>();
+  /** Änderungswunsch mit Codex-Befunden je Karte; null: Der Zustand ist nicht lesbar */
+  const codexFixes = new Map<number, CodexFix | null>();
+  /** Offene Codex-Rückfrage je Karte. `open`: Die Karte ruht, kein Kommentar startet etwas. `fix`: Nachbessern ist beauftragt. */
+  const codexAsks = new Map<number, "open" | "fix">();
+  /** Verbrauchte Befehle an die Prüfstation; im Review kein Anlass für einen Hinweis */
+  const codexHandled = new Map<number, string[]>();
+  if (!codex) await retireCards(cfg, repo, issues, containers, reviewBlocked, { locked: codexLocked, fixes: codexFixes, handled: codexHandled });
+  /** Zustandsgetriebener Schritt einer Karte mit Rückfrage; nach einem Abbruch an jeder Stelle wiederholbar. */
+  const stepAsk = async (issue: Issue, ask: CodexAsk, fixPlanned: boolean, handled: string[]) => {
+    const card = { repo, issue: issue.number }, stage = stageOf(issue);
+    if (stage !== "review" && stage !== "question") {
+      // Status von Hand geändert: überholt. Bei vorgemerktem Nachbessern (Pause, Fehlschlag) bleibt sie bis zu dessen Start.
+      if (!fixPlanned) clearAsk(cfg.dataDir, card);
+      return;
+    }
+    codexAsks.set(issue.number, "open"); // Zuerst: Scheitert ein Schritt unten, ruht die Karte
+    try {
+      if (!ask.done && stage !== "question") await setStage(repo, issue, "question");
+      const replies = askReplies(cfg, issue, ask);
+      const step = await answerAsk(codex!, card, replies);
+      if (step === "closed") {
+        if (stageOf(issue) !== "review") await setStage(repo, issue, "review");
+        await syncBoard(cfg, issue.url, "review");
+        clearAsk(cfg.dataDir, card);
+        codexAsks.delete(issue.number); codexFixes.delete(issue.number);
+        codexHandled.set(issue.number, [...handled, ...replies.map((r) => r.key)]);
+        return;
+      }
+      codexAsks.set(issue.number, step);
+      const { fix } = storedCard(cfg.dataDir, card);
+      if (fix) codexFixes.set(issue.number, fix); else codexFixes.delete(issue.number);
+      // Erst wenn die Rückfrage im Issue steht; ein gemergter PR (reviewBlocked) hat seine eigene Rückfrage
+      if (ask.askedAt && !reviewBlocked.has(issue.number)) {
+        await hintOnce(cfg, repo, issue, replies.filter((r) => !handled.includes(r.key) && !(r.after && isAskCommand(r.body))).map((r) => r.comment), askHint,
+          () => ({ event: "kommentar-ohne-befehl", fields: { status: "question" } }));
+      }
+    } catch (e) { log("codex:ask-retry", { ...card, error: redact(String(e)) }); }
+  };
+  if (codex) for (const issue of issues) {
+    if (containers.some((c) => c.repo === repo && c.issue === issue.number)) continue;
+    const inReview = stageOf(issue) === "review";
+    const retries = inReview ? unanswered(cfg, repo, issue, humanCommentsSinceFactory(cfg, issue).filter(isCodexRetry)) : [];
+    try {
+      const r = await prepareCard(codex, { repo, issue: issue.number }, {
+        retries: retries.map(commentKey), posted: (mark) => issue.comments.some((c) => isFactoryComment(c) && c.body.includes(mark)),
+      });
+      if (r.fix) codexFixes.set(issue.number, r.fix);
+      if (r.locked) codexLocked.add(issue.number);
+      if (r.due && inReview) codexDue.add(issue.number);
+      codexHandled.set(issue.number, r.handled);
+      if (r.ask) await stepAsk(issue, r.ask, isPlanned(r.fix), r.handled);
+    } catch (e) {
+      codexFixes.set(issue.number, null);
+      log("codex:state-error", { repo, issue: issue.number, error: redact(String(e)) });
+      // Auf `question`, aber die letzte Statusmeldung ist keine gewöhnliche Rückfrage, sondern die Abnahme davor: Es kann nur die der
+      // Prüfstation sein. Eine Antwort würde sonst eine falsche Phase starten.
+      if (stageOf(issue) === "question" && lastFactoryMarker(issue)?.status === "review") {
+        codexAsks.set(issue.number, "open");
+        await hintOnce(cfg, repo, issue, humanCommentsSinceFactory(cfg, issue), "ℹ️ Dieser Kommentar startet nichts: Der gespeicherte Zustand der Codex-Prüfung ist nicht lesbar. " +
+          "Ohne ihn ist unklar, wozu die Rückfrage gehört, bitte im Datenordner des Runners prüfen.", () => ({ event: "befehl-ohne-zustand", fields: {} }));
+      }
+      await hintOnce(cfg, repo, issue, retries, "ℹ️ Die Codex-Prüfung startet nicht: Der gespeicherte Zustand dieser Karte ist nicht lesbar. " +
+        "Ohne ihn wären Runde und Urteil unsicher, bitte im Datenordner des Runners prüfen.", () => ({ event: "befehl-ohne-zustand", fields: {} }));
+    }
   }
 
   for (const issue of issues) {
@@ -2238,10 +2509,20 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       if (status) await syncBoard(cfg, issue.url, status, step);
       continue;
     }
+    // Während einer Codex-Prüfung ruht die Karte: Befehle warten, auch ein Nachzug
+    if (codexLocked.has(issue.number)) { if (status) await syncBoard(cfg, issue.url, status); continue; }
+    // Offene Codex-Rückfrage: Auch Zugangswechsel und Nachzug warten auf die Entscheidung
+    if (codexAsks.get(issue.number) === "open") {
+      blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: "question", start: async () => false });
+      continue;
+    }
     if (!status) { await setStage(repo, issue, "new"); }
     const current = stageOf(issue)!;
     if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
-    if (reviewBlocked.has(issue.number) || idle.has(issue.number)) continue;
+    const codexFix = codexFixes.get(issue.number);
+    // Vorgemerkt und noch nicht gestartet: Auslöser ist dieser Zustand, nie der eigene Kommentar
+    const fixPlanned = !!codex && isPlanned(codexFix);
+    if (reviewBlocked.has(issue.number) || (idle.has(issue.number) && !fixPlanned)) continue;
 
     const block = async (detail: string, question = false) => {
       blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, detail, start: async () => false });
@@ -2267,8 +2548,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           if (result.reason) { await block(result.reason, !result.waiting); continue; }
           if (result.moved) continue; // Höchstens eine Ebene pro Durchlauf.
         }
-        basis = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), io.load, io.branchContains);
-        if (basis.reason) { await block(basis.reason, basis.question); continue; }
+        basis = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), io.load, io.branchContains, rules);
+        // Ein fehlendes PASS hält nur einen Lauf auf, nicht eine Karte, die ruht (siehe unten)
+        if (basis.reason && !basis.awaitsPass) { await block(basis.reason, basis.question); continue; }
         if (stack && (basis.branch !== stack.branch || basis.predecessor !== stack.predecessor)) {
           await block("Ermittelte Basis passt nicht zur registrierten Stapelbasis", true); continue;
         }
@@ -2294,9 +2576,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     let lost = false;
     let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
-    const humanSince = humanCommentsSinceFactory(cfg, issue);
+    // Ein Neustart der Codex-Prüfung ist oben schon verarbeitet und kein Kommentar, der einen Hinweis auf `factory-change` braucht
+    const humanSince = humanCommentsSinceFactory(cfg, issue).filter((c) => !(current === "review" && (codex && isCodexRetry(c) || codexHandled.get(issue.number)?.includes(commentKey(c)))));
     const answered = humanSince.length > 0;
-    if (current === "new") phase = "check";
+    const askFix = codexAsks.get(issue.number) === "fix";
+    if (askFix) { phase = "build"; mode = "change-request"; }
+    // Nachbessern gestartet, aber das Label blieb stehen und der Container ist weg: verlorener Lauf, keine Antwort auf eine Rückfrage
+    else if (current === "question" && codexFix?.by && codexFix.startedAt && marker?.status === "review") { phase = "build"; mode = "retry"; lost = true; }
+    else if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
     else if (current === "working") {
@@ -2335,15 +2622,26 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         else if (await commandGiven(cfg, repo, issue, current, humanSince, change)) { phase = "build"; mode = "change-request"; }
       }
     }
+    // Nachbessern auf Befehl: Ein früheres `factory-change` hat während der Rückfrage nichts ausgelöst und zählt auch hier nicht
+    const humanChange = isPlanned(codexFix) && codexFix.by ? false : current === "review" ? !!phase : changeSinceReview(cfg, issue);
+    if (current === "review" && fixPlanned && !phase) { phase = "build"; mode = "change-request"; }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};
-    const pending = progress.pending;
+    const pending = askFix ? undefined : progress.pending; // Ein liegen gebliebener Wechsel gehört nicht zum Nachbessern
     // Ein anstehender Zugangswechsel setzt fort, aber nie von selbst aus `review` und aus `failed` nur nach `factory-retry`
     // (sonst startet z. B. ein nach factory-resume abgelehntes Dockerfile ohne Befehl in jedem Durchlauf neu).
-    if (pending && (current !== "paused" || resume) && current !== "review" && (current !== "failed" || phase)) {
+    // Ausnahme: Ein gestarteter Nachtrag, dessen Label sich nicht setzen ließ, steht noch auf `review`.
+    if (pending && (current !== "paused" || resume) && (current !== "review" || codexFix?.startedAt) && (current !== "failed" || phase)) {
       ({ phase, mode } = pending);
       lost = false;
       if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+    }
+    // Im Review gehört ein schon gestarteter Änderungswunsch nur zu einem anstehenden Zugangswechsel, nicht zu einem neuen Wunsch
+    const ownMode = mode;
+    const fixForRun = phase === "build" && codexFix && (current !== "review" || (codexFix.startedAt ? pending : codex)) ? codexFix : undefined;
+    if (fixForRun && (isPlanned(fixForRun) || mode === "retry")) {
+      mode = "change-request";
+      prUrl ??= (await findPr(repo, issue.number, "open"))?.url;
     }
     if (!phase) {
       const revision = reviewRevision(issue);
@@ -2353,9 +2651,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       // Board von Kandidaten und Wartenden schreibt tick() samt Wartegrund, nur bei Änderung
       if (current === "question" || current === "rejected") {
         blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, start: async () => false });
-      } else await syncBoard(cfg, issue.url, current);
+      } else if (!codexDue.has(issue.number)) await syncBoard(cfg, issue.url, current);
       continue;
     }
+    // Gilt für jeden Lauf der Karte, auch Abnahme, Rückgabe und Nachtrag. Ihre eigene Codex-Prüfung ist davon unabhängig (unten).
+    if (basis?.reason) { await block(basis.reason); continue; }
     // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
     // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
     const nextPhase = phase;
@@ -2364,8 +2664,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       const stacked = basis?.predecessor ? basis : undefined;
       if (basis && deps) {
         const fresh = await selectBase(issue.number, deps.numbers, await io.defaultBranch(), async (n) => ({
-          ...await io.readCard(n), running: runningNow.some((c) => c.repo === repo && c.issue === n),
-        }), io.branchContains);
+          // Eine laufende Codex-Prüfung ist kein Job. Mit eingeschalteter Station hält sie die Karte über das fehlende PASS auf.
+          ...await io.readCard(n), running: runningNow.some((c) => !c.codex && c.repo === repo && c.issue === n),
+        }), io.branchContains, rules);
+        if (rules.hasPass && fresh.reason) log("stack:start-wait", { repo, issue: issue.number, reason: fresh.reason });
         if (fresh.branch !== basis.branch || fresh.predecessor !== basis.predecessor || fresh.sha !== basis.sha || fresh.reason) return false;
         if (stacked && nextPhase !== "check") {
           const head = await io.ref(factoryBranch(issue.number));
@@ -2391,6 +2693,35 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         await comment(repo, issue.number, `failed:${nextPhase}`, `${heading} abgelehnt, kein Lauf gestartet\n\n` + details);
         return false;
       };
+      // Befunde der Codex-Prüfung: Fehlen sie, baut die Factory nie stillschweigend ohne sie.
+      let codexRun: { runId: string; prompt: string } | undefined;
+      let codexNote = codexFix === null && nextPhase === "build"
+        ? "Der Zustand der Codex-Prüfstation ist nicht lesbar. Gehört dieser Lauf zu einem Nachtrag aus der Codex-Prüfung, fehlen dir die Befunde: Dann melde question." : undefined;
+      if (fixForRun) {
+        const card = { repo, issue: issue.number };
+        const check = codex ? await checkFix(codex, card) : undefined;
+        if (check?.kind === "ready") codexRun = check;
+        else if (check?.kind === "lost") {
+          await rejectStart("### ⚠️ Fortsetzung des Codex-Nachtrags", `**Grund:** Der Bericht mit den Befunden der Codex-Prüfung (Runde ${fixForRun.round}) fehlt oder ist nicht lesbar.\n\n` +
+            retryFooter("Mit einem Kommentar mit dieser eigenen Zeile baut die Factory ohne diese Befunde weiter (schreib sie bei Bedarf dazu):"));
+          await dropFix(codex!, card, null);
+          return false;
+        } else if (fixForRun.startedAt) {
+          codexNote = "Dieser Lauf setzt einen Nachtrag aus der Codex-Prüfung fort. Die Prüfstation ist inzwischen ausgeschaltet, die Befunde liegen deshalb nicht bei: Schließe nur ab, was auf dem Branch begonnen ist.";
+        } else {
+          // Hinfällig oder Station aus: Auf `approved` (Nachzug im Stapel) steht ohnehin ein Bau an, nur der Nachtrag entfällt. Sonst gibt es
+          // ohne eigenen Wunsch eines Menschen nichts zu bauen. Erst das Label, dann das Verwerfen.
+          const buildAnyway = current === "approved";
+          if (buildAnyway) mode = ownMode;
+          else if (!humanChange && current !== "review") {
+            if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
+            await setStage(repo, issue, "review");
+            await syncBoard(cfg, issue.url, "review");
+          }
+          if (codex && check?.kind === "void") await dropFix(codex, card, check.why, buildAnyway);
+          if (!humanChange && !buildAnyway) return false;
+        }
+      }
       const pinOriginal = async () => {
         if (!useOriginal || decision.kind !== "run") return;
         if (decision.confirm) {
@@ -2458,10 +2789,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
           const reworks = reworksSinceApproval(issue);
           const last = reworks >= cfg.maxReworks;
+          // Vor dem Start gelesen: Ein Push danach ergibt einen anderen Kopf und gilt nie als abgenommen
+          const head = codexStation(cfg) ? await remoteBranchSha(repo, factoryBranch(issue.number)).catch(() => "") : "";
           await launch(cfg, repo, issue, "accept", mode, prUrl,
-            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry, stacked);
+            `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry, stacked, isSha(head) ? head : undefined);
         } else {
-          await launch(cfg, repo, issue, nextPhase, mode, prUrl, undefined, sel, guard, entry, stacked);
+          await launch(cfg, repo, issue, nextPhase, mode, prUrl, codexNote, sel, guard, entry, stacked, undefined, codexRun);
         }
       } catch (e) {
         // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
@@ -2503,6 +2836,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     blocked.push({ ...c, detail: `Vorgänger #${predecessor} ist in diesem Durchlauf startbereit` });
     return false;
   });
+  // Ein startfähiger Job derselben Karte (z. B. `factory-change`) geht der Codex-Prüfung vor; er bringt ohnehin eine neue Abnahme
+  if (codex) for (const issue of issues) {
+    const n = issue.number;
+    if (!codexDue.has(n) || startable.has(n)) continue;
+    for (let i = blocked.length - 1; i >= 0; i--) if (blocked[i].issue === n) blocked.splice(i, 1);
+    ready.push({ repo, issue: n, kind: "codex", url: issue.url, status: "review",
+      start: () => startDueReview(codex, { repo, issue: n, title: issue.title, body: issue.body ?? "" }) });
+  }
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
   return { candidates: ready, blocked };
 }
@@ -2524,11 +2865,19 @@ async function tick(cfg: Config) {
 }
 
 async function tickOnce(cfg: Config) {
+  const codex = codexStation(cfg);
+  if (codex) await settleReviews(codex); else await shutDownStation(codexOff(cfg));
   let containers = await listContainers();
 
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
   for (const c of containers) {
     try {
+      // Der Runner endete zwischen Docker-Start und Merken: Das Label belegt den Start. Vor finish(), das den Container entfernt.
+      // Ein kaputter Zustand hält die Auswertung nicht auf (daraus startet ohnehin kein Nachtrag), ein Schreibfehler schon.
+      if (c.codexFix && Date.parse(c.startedAt) > 0) {
+        try { markFixStarted(cfg.dataDir, c, c.codexFix); }
+        catch (e) { if (!(e instanceof CodexStateError)) throw e; log("codex:state-error", { repo: c.repo, issue: c.issue, error: e.message }); }
+      }
       if (!c.running) { await finish(cfg, c); continue; }
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
       if (minutes > cfg.jobTimeoutMinutes) {
@@ -2563,7 +2912,9 @@ async function tickOnce(cfg: Config) {
   // Belegt ist ein Platz nur durch einen tatsächlich laufenden Container (aus `docker ps`, nie hochgezählt).
   // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
   // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
-  const running = (await listContainers()).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
+  // Eine Codex-Prüfung läuft auf dem Host und belegt ebenfalls einen Platz.
+  const running: RunningIssue[] = (await listContainers()).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
+  running.push(...runningReviews(cfg.dataDir));
   const lastStarted = readStateJson<Record<string, string>>(cfg, LAST_STARTED_FILE);
   // Wartebeginn je Auftrag aus dem Datenordner fortschreiben (Priorität und Alterung, siehe docs/scheduler.md)
   const now = new Date().toISOString();
@@ -2573,10 +2924,12 @@ async function tickOnce(cfg: Config) {
   const otherBusy = improving ? 1 : 0;
   const tried = new Set<StartCandidate>();
   const resolved = new Set<StartCandidate>(); // Starttor hat den Status bereits geändert; nicht mehr wartend
-  let startFailed = false;
+  let startFailed = false, netDown = false;
+  // Prüfungen teilen sich eine Anmeldung: höchstens eine zugleich. Sie brauchen kein Netz im Container.
+  const mayStart = (c: StartCandidate) => !tried.has(c) && (c.kind === "codex" ? !running.some((r) => r.codex) : !netDown);
   const hadFree = running.length + otherBusy < cfg.maxParallel;
   for (let first = true; ; first = false) {
-    const planned = plan({ repos: cfg.repos, candidates: candidates.filter((c) => !tried.has(c)), running, otherBusy,
+    const planned = plan({ repos: cfg.repos, candidates: candidates.filter(mayStart), running, otherBusy,
       maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
     if (first && (candidates.length || blocked.length)) log("plan", { start: planned.start.map(jobKey) });
     const c = planned.start[0];
@@ -2591,15 +2944,20 @@ async function tickOnce(cfg: Config) {
       continue;
     }
     // Ohne Netz im Container startet kein Job; vor lostJob, damit ein Ausfall keinen Wiederholungsversuch verbraucht
-    if (!(await net.ok())) break;
+    if (c.kind !== "codex" && !(await net.ok())) { netDown = true; continue; }
     try {
       // Kein Start, aber Status schon selbst gesetzt (Anbieterwahl oder Projekt-Dockerfile abgelehnt, verlorener Lauf → failed):
       // nicht als gestartet zählen, das Board aber auch nicht auf die alte Spalte zurücksetzen
       if (!(await c.start(running))) { resolved.add(c); continue; }
-      running.push(c);
+      running.push(c.kind === "codex" ? { repo: c.repo, issue: c.issue, codex: true } : c);
       lastStarted[c.repo] = new Date().toISOString();
       writeStateJson(cfg, LAST_STARTED_FILE, lastStarted);
     } catch (e) {
+      if (e instanceof MissingPass) {
+        log("stack:start-wait", { repo: c.repo, issue: c.issue, reason: e.message });
+        resolved.add(c);
+        continue;
+      }
       // Platz zurückgeben: nicht als gestartet zählen, halb angelegten Container entfernen; das Issue kommt später wieder dran
       log("job:start-failed", { repo: c.repo, issue: c.issue, error: redact(String(e)) });
       startFailed = true;
@@ -2716,7 +3074,7 @@ async function main() {
     } catch (e) {
       log("tick:error", { error: String(e) });
     }
-    if (once) break;
+    if (once) { await stopCodexReviews(); break; }
     await Bun.sleep(cfg.pollSeconds * 1000);
   }
 }

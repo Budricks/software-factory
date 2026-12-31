@@ -20,6 +20,7 @@ Die kleinste Wartemarke startet zuerst; bei Gleichstand die kleinere Issue-Numme
 |-----------------|----------------------------------------------------------------------|-----------|
 | `accept`        | unabhängige Abnahme (`factory:accepting`)                            | 240 min   |
 | `rework`        | Rückläufer aus der Abnahme, Änderungswunsch am PR (`change-request`) | 240 min   |
+| `codex`         | Codex-Prüfung nach bestandener Abnahme, höchstens eine zugleich ([Prüfstation](codex-pruefstation.md)) | 240 min |
 | `resume`        | Wiederaufnahme: Antwort auf Frage/Ablehnung, Retry nach Fehler oder verlorenem Lauf | 120 min |
 | `build`         | Bau nach Freigabe (`factory:approved`)                               | 60 min    |
 | `check`         | neue Prüfung (`factory:new`)                                         | 0 min     |
@@ -38,7 +39,7 @@ oder neues Issue anlegen“, auch auf eine Zeile `factory-change` (Ereignis `bef
 Der Runner liest alle Kommentare eines Issues, auch über 100 hinaus (Folgeseiten per GraphQL nur bei Bedarf); fehlt eine Folgeseite,
 bleibt das Repo in diesem Durchlauf wie bei einer fehlenden Issue-Seite ohne Vergabe.
 Eine Befehlszeile zählt auch im Codeblock (```), wie bei `factory-resume`; die Meldungen der Factory zeigen sie dort zum Kopieren.
-Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne Befehlszeile. Die interne Fortsetzung über die Zugangs-Kaskade braucht keinen Kommentar, außer der Auftrag steht inzwischen auf `factory:failed` (z. B. Dockerfile nach `factory-resume` abgelehnt): dann setzt erst `factory-retry` fort.
+Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne Befehlszeile. Ausnahme ist die [Rückfrage der Codex-Prüfstation](codex-pruefstation.md#rückfrage-nachbessern-oder-akzeptieren): Dort gelten nur `factory-codex-fix` und `factory-codex-accept`. Die interne Fortsetzung über die Zugangs-Kaskade braucht keinen Kommentar, außer der Auftrag steht inzwischen auf `factory:failed` (z. B. Dockerfile nach `factory-resume` abgelehnt): dann setzt erst `factory-retry` fort.
 
 ### Begründung
 
@@ -120,7 +121,7 @@ Bekommt ein Auftrag in einem Durchlauf keinen Platz, nennt der Runner genau **ei
 | `global-limit`   | Wartet: globales Limit         | Alle globalen Plätze (`maxParallel`) waren bereits belegt oder wurden nach dem fehlgeschlagenen Startversuch anderweitig belegt. | Abwarten, bis ein Job endet. |
 | `repo-limit`     | Wartet: Projektlimit           | Das Repo hat bereits `maxParallelPerRepo` laufende Jobs. Hat Vorrang vor den anderen Gründen.               | Abwarten, bis ein Job dieses Repos endet. |
 | `next-round`     | Wartet: nächste Runde          | Andere Aufträge kamen bei der fairen Vergabe zuerst, oder trotz freiem Platz kam kein Start zustande und der Runner versucht es erst in der nächsten Runde erneut. | Abwarten; bei wiederholten Ausfällen `job:start-failed` bzw. `net:down` prüfen. |
-| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Offene GitHub-Abhängigkeit, Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Blocker schließen, auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
+| `dependency`     | Wartet: Abhängigkeit/Antwort   | Bekannt, aber nicht startfähig: Offene GitHub-Abhängigkeit, Stapel zu tief oder Vorgänger ohne nötiges Codex-PASS ([Stapelzweige](stapelzweige.md#tiefe-und-pass-pflicht)), Rückfrage (`factory:question`) oder Ablehnung (`factory:rejected`) ohne neue Antwort. | Blocker schließen, auf dem Issue antworten bzw. die Spec überarbeiten und kommentieren. |
 
 Regeln:
 

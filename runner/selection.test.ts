@@ -272,3 +272,8 @@ test("Opus2 G6: Stapel-Rückfrage zählt nicht als erster Lauf", () => {
   const i = iss("x", [q, confirmed("provider=openai model=gpt-6.2-sol")]);
   assert.deepEqual(decideSelection(ctx({ status: "approved" }), i), { kind: "run", sel: { provider: "openai", model: "gpt-6.2-sol" }, confirm: false });
 });
+
+test("Codex-Meldung zählt nicht als erster Lauf (#172)", () => {
+  const i = iss("x", [cm(FACTORY, "<!-- software-factory:codex -->\n### Codex-Prüfung nicht ausgeführt"), confirmed("provider=openai model=gpt-6.2-sol")]);
+  assert.deepEqual(decideSelection(ctx({ status: "approved" }), i), { kind: "run", sel: { provider: "openai", model: "gpt-6.2-sol" }, confirm: false });
+});
