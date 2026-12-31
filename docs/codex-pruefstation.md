@@ -3,6 +3,128 @@
 Nach bestandener Abnahme prüft Codex den abgenommenen PR-Kopf unabhängig und meldet das Ergebnis im Issue. Die Karte bleibt dabei in
 `factory:review`; braucht das Urteil eine Entscheidung, wechselt sie auf `factory:question`. Gemergt wird weiter nur von Hand. **Standard: aus.**
 
+## Betriebsanleitung
+
+Alle Handgriffe hier macht Thomas am Studio, die Factory macht keinen davon. Reihenfolge einhalten: Eingeschaltet wird erst nach bestandener Probe.
+
+### 1. Vor dem Merge: Prompt vergleichen
+
+`runner/codex-prompt.md` ist neu geschrieben, der bisherige Wortlaut lag der Factory nicht vor. Bitte beide nebeneinander lesen und Fehlendes ergänzen.
+Ausdrücklich bestätigen: **A = gering, B = mittel, C = hoch.** Ohne eindeutige Angabe im Issue gilt C. Die Zeile `URTEIL: PASS` bzw. `URTEIL: FAIL` am Ende muss bleiben.
+
+### 2. Anmelden und Ordner anlegen
+
+Im Terminal des Kontos, in dem Codex laufen soll (`thomasswiderski`), nicht als root. `CODEX` ist der Pfad zum **eigenständigen Programm in genau Version 0.180.0**, nicht
+zum npm-Starter. Automatische Updates dafür abschalten: Bei jeder anderen Version läuft keine Prüfung.
+
+```bash
+CODEX=/pfad/zu/codex                                   # anpassen, absolut
+"$CODEX" --version                                     # erwartet: codex-cli 0.180.0
+"$CODEX" login -c 'cli_auth_credentials_store="file"'  # Anmeldung mit ChatGPT, als Datei statt im Schlüsselbund
+chmod 600 ~/.codex/auth.json && ls -l ~/.codex/auth.json   # erwartet: -rw------- und dein Konto als Besitzer
+"$CODEX" login status -c 'cli_auth_credentials_store="file"'   # erwartet: Logged in using ChatGPT
+mkdir -p "$HOME/codex-berichte"                        # Berichtsordner, Ort frei wählbar
+```
+
+Den Inhalt von `auth.json` nie ausgeben oder kopieren. Der Arbeitsordner (`workRoot`) wird bei der Probe als root angelegt.
+
+### 3. Config eintragen, noch ausgeschaltet
+
+In der Config des Runners (`FACTORY_CONFIG`). Bedeutung der Felder: [Einschalten](#einschalten).
+
+```json
+"codexStation": {
+  "enabled": false,
+  "reportDir": "/Users/thomasswiderski/codex-berichte",
+  "account": "thomasswiderski",
+  "codexBin": "/pfad/zu/codex",
+  "workRoot": "/usr/local/var/software-factory-codex"
+}
+```
+
+Stehen **mehrere Repos** in der Config, liegen die Berichte je Repo in einem Unterordner `<owner>__<repo>` des Berichtsordners. Mit nur einem Repo liegen sie direkt darin.
+
+### 4. Probe am Studio (Voraussetzung für das Einschalten)
+
+Ob macOS die Sperren durchsetzt, konnte die Factory nicht testen. Die Probe geht den Weg des Runners: gleiche Kontowechsel, gleiche
+Übergabe des Checkouts, gleiches Sperrprofil und gleiche Sperrprobe wie vor jeder Prüfung. Sie arbeitet nur mit selbst angelegten Testdateien. Es gibt keinen Modellaufruf und keinen Zugriff
+auf GitHub, und sie öffnet die Zugangsdatei nicht. `enabled` bleibt `false`. Im Checkout der Factory, als root:
+
+```bash
+cd /pfad/zu/software-factory
+sudo FACTORY_CONFIG=/pfad/zur/config.json /Users/thomasswiderski/.bun/bin/bun run scripts/codex-probe.ts; echo "Exit $?"
+```
+
+Erwartet: `PROBE BESTANDEN` und `Exit 0`, davor je eine Zeile `OK` für:
+
+| Zeile | Belegt |
+|---|---|
+| Kontowechsel | Befehle laufen unter der UID des Kontos, nicht als root |
+| Arbeitsordner, Codex-Version | Ort, Besitzer, Rechte; genau 0.180.0 |
+| Checkout | root übergibt ein Test-Repo an das Konto |
+| Unter der Sperre | Checkout ist lesbar, git läuft, die Umgebung von Codex ist unsichtbar |
+| Lesesperre | Testdateien in `~` und `~/.codex` sind nicht lesbar, ohne Sperre schon |
+| Schreibsperre | kein Schreiben in Checkout, `~` und Temp-Ordner |
+| Netzsperre | ein lokaler Testport ist nur ohne Sperre erreichbar |
+| Aufgeräumt | keine Testdatei und kein Ordner bleibt liegen |
+
+**Bei `FEHLER` oder `PROBE NICHT BESTANDEN` die Station ausgeschaltet lassen.** Die Zeile nennt den ersten gescheiterten Schritt. Die Probe nach jedem macOS- und
+Codex-Wechsel wiederholen. Sie zeigt nicht, ob die Anmeldung noch gilt und ob ein Abbruch alle Prozesse beendet. Beides an der ersten echten Prüfung
+ansehen, siehe [Nur am Studio nachweisbar](#nur-am-studio-nachweisbar--ungeprüft).
+
+### 5. Runner neu starten und einschalten
+
+1. Runner neu starten, damit er den neuen Code lädt. Vorher warten, bis kein Job läuft.
+2. `enabled` auf `true` setzen. Das wirkt ab dem nächsten Durchlauf, ohne weiteren Neustart.
+3. Im Log darf kein `config:warning` zur Prüfstation stehen.
+4. An einer Karte in `review` die erste Prüfung mit `factory-codex-retry` auslösen und den Bericht ansehen. Karten, die schon in `review` liegen, prüft die Station sonst nicht.
+
+### Befehlszeilen
+
+Je als eigene Zeile in einem neuen Kommentar einer berechtigten Person (wie bei `factory-change`):
+
+| Zeile | Wann | Wirkung |
+|---|---|---|
+| `factory-codex-retry` | Karte in `review` | prüft den aktuellen Kopf (neu) |
+| `factory-codex-fix` | offene Codex-Rückfrage | nachbessern, der übrige Text geht als Vorgabe mit |
+| `factory-codex-accept` | offene Codex-Rückfrage | Befund akzeptieren, zurück nach `review`, **kein PASS** |
+
+Ergebnisse: PASS, FAIL, unklar, nicht ausgeführt, verworfen. Bedeutung und Rundenzählung: [Ablauf im Runner](#ablauf-im-runner).
+
+**Grenzen:** höchstens **30 Minuten** je Prüfung, danach „nicht ausgeführt“. Höchstens eine Prüfung zugleich. Tokens stehen im Protokoll, **Kosten sind unbekannt**: Codex
+meldet keinen Betrag, und es gibt keine Kosten- oder Token-Grenze.
+
+### Abschalten
+
+`"enabled": false` setzen und die übrigen Felder **stehen lassen**. Das wirkt ab dem nächsten Durchlauf, ebenso nach einem Runner-Neustart. Danach gilt der Ablauf ohne Station:
+
+| Stand beim Abschalten | Was passiert |
+|---|---|
+| Prüfung läuft | Codex samt Kindprozessen wird beendet, der Checkout entfernt, der Platz frei. Kein Urteil, keine Runde, kein Nachtrag. Protokolliert als `codex-verworfen`. |
+| Prüfung wartet auf einen Platz | entfällt |
+| Automatischer Nachtrag vorgemerkt | entfällt mit einer Meldung, die Karte ist in `review`. Ein schon geschriebenes `factory-change` startet ohne die Befunde. |
+| `factory-codex-fix` geschrieben, Lauf noch nicht gestartet | entfällt mit einer Meldung, die Karte geht nach `review` (auch aus `paused` und `failed`). Der Wunsch muss mit `factory-change` neu gestellt werden. |
+| Rückfrage offen | Die Karte geht mit einer Meldung nach `review`, ohne Lauf. Kommentare davor lösen nichts mehr aus. |
+| Nachtrag oder Nachbessern läuft schon | endet regulär |
+| Vierte Karte im Stapel | bleibt stehen, siehe [Stapelzweige](stapelzweige.md#tiefe-und-pass-pflicht) |
+
+War eine Prüfung mit `factory-codex-retry` verlangt, meldet die Factory einmal, dass sie entfällt; sonst bleibt der Abbruch ohne Kommentar.
+
+- **Wiedereinschalten** behält Rundenzähler und Urteile. Nichts Verworfenes startet nach, Karten in `review` prüft nur `factory-codex-retry`.
+- **Auch ungültige Angaben schalten ab**, zum Beispiel ein nicht eingehängter Berichtsordner (`config:warning`). Dann gilt dieselbe Tabelle: Vormerkungen und Rückfragen sind verworfen
+  und kommen nicht zurück.
+- **Runner hart beendet, Neustart mit ausgeschalteter Station:** Der Runner sucht verwaiste Codex-Prozesse und Checkouts trotzdem und räumt sie auf. Die Angaben dazu merkt er sich beim Start jeder Prüfung in
+  `state/codex-station.json` im Datenordner (Pfade und Kontoname, keine Zugänge). Das geht deshalb auch, wenn die Felder aus der Config entfernt sind. Gelingt es nicht, stehen `codex:orphan` oder
+  `codex:cleanup-error` im Log, und jeder Durchlauf versucht es erneut.
+- **`codex:cleanup-unknown` im Log:** Der Arbeitsordner ist nirgends mehr bekannt. Dann von Hand:
+
+```bash
+ps -axo pid,user,command | grep '[c]odex-lauf-'   # laufende Reste; nur diese Prozesse beenden
+sudo ls -la /pfad/zum/workRoot                    # nur Ordner codex-lauf-<kennung> sind Reste
+```
+
+Am einfachsten ist es, die Felder mit `"enabled": false` wieder einzutragen: Dann räumt der nächste Durchlauf nach einem Runner-Neustart selbst auf.
+
 ## Einschalten
 
 Config-Feld `codexStation`; wirkt ohne Neustart ab dem nächsten Durchlauf.
@@ -16,8 +138,8 @@ Config-Feld `codexStation`; wirkt ohne Neustart ab dem nächsten Durchlauf.
 | `workRoot` | eigener Ordner für Wegwerf-Checkouts (siehe [Voraussetzungen](#voraussetzungen)). Nicht ändern, während eine Prüfung läuft: Der Runner sucht Reste nur im aktuellen Ordner. |
 
 Fehlt ein Feld oder ist es ungültig, bleibt die Station aus. Der Runner meldet das einmal als `config:warning` (erneut nach einem Neustart
-oder einer anderen Angabe), der übrige Betrieb läuft weiter. **Vor dem Einschalten** gelten die Punkte unter
-[Nur am Studio nachweisbar](#nur-am-studio-nachweisbar--ungeprüft).
+oder einer anderen Angabe), der übrige Betrieb läuft weiter. **Vor dem Einschalten** muss die
+[Probe am Studio](#4-probe-am-studio-voraussetzung-für-das-einschalten) bestanden sein.
 
 ## Ablauf im Runner
 
@@ -81,7 +203,7 @@ es nur mit einer dieser eigenen Zeilen in einem Kommentar einer berechtigten Per
 - **Gewöhnliche Rückfragen** aus Prüfung, Bau und Abnahme beantwortet weiter normaler Text. Unterschieden wird am Zustand des Runners, nicht am
   Kommentartext. Ist der Zustand nicht lesbar und die letzte Statusmeldung die Abnahme, ruht die Karte mit einem Hinweis.
 - **Status von Hand geändert:** Die Rückfrage gilt als überholt.
-- **Station aus:** Die Karte ruht, kein Kommentar startet etwas.
+- **Station aus:** Die Karte geht mit einer Meldung zurück nach `review`, siehe [Abschalten](#abschalten).
 - Wie bei jeder Rückfrage gibt es währenddessen keine Vorschau.
 
 **Zustand:** `state/<owner>__<repo>__<n>.codex.json` im Datenordner, 0600, atomar geschrieben. Nur daraus kommt ein PASS, nie aus einem Kommentar.
@@ -109,7 +231,8 @@ So startet der Runner eine Codex-Prüfung, ohne dass PR-Code an Dateien, Zugäng
 ## Nur am Studio nachweisbar / ungeprüft
 
 Gebaut und getestet wurde unter Linux mit Attrappen für `sudo`, `codex` und `nc`. Die Tests belegen, welche Aufrufe der Runner absetzt
-und wie er auf Fehler reagiert. **Sie belegen nicht, dass macOS die Sperren durchsetzt.** Vor dem Einschalten am Studio prüfen:
+und wie er auf Fehler reagiert. **Sie belegen nicht, dass macOS die Sperren durchsetzt.** Die Punkte 1 bis 4 prüft vor dem Einschalten die
+[Probe](#4-probe-am-studio-voraussetzung-für-das-einschalten), den Rest zeigt erst der Betrieb:
 
 1. **Wirkt die Sperre?** Lesen im Heimverzeichnis und in `~/.codex`, Schreiben in Checkout, Heim- und Temp-Ordner, Netz. Die Sperrprobe
    prüft das vor jedem Lauf und verhindert ihn sonst. Besonders offen: ob die Sperre der beiden Temp-Ordner greift.

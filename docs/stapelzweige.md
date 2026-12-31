@@ -21,7 +21,7 @@ Gezählt werden die offenen Karten der Kette einschließlich der neuen Folgekart
 - **Vorgänger, die beim Einschalten schon im Review liegen**, haben kein PASS. Ein Kommentar mit der eigenen Zeile `factory-codex-retry` auf der Vorgängerkarte startet die Prüfung.
 - **Vorgänger mit abweichendem PR-Kopf** (nicht `factory/<nr>`) prüft die Station nicht. Die Folgekarte wartet dann bis zu deren Merge.
 
-**Station aus, obwohl schon eine vierte Karte existiert:** Zweig, PR und Status bleiben unverändert, und die Karte bekommt keinen neuen Lauf, auch nicht über `factory-change`, eine Rückgabe oder einen vorgemerkten Nachtrag. Ein bereits laufender Job endet noch regulär. Sie läuft weiter, sobald die Station wieder an ist oder ein Vorgänger gemergt wurde und die Kette damit wieder aus höchstens drei Karten besteht.
+**Station aus, obwohl schon eine vierte Karte existiert:** Zweig, PR und Status bleiben unverändert, und die Karte bekommt keinen neuen Lauf, auch nicht über `factory-change` oder eine Rückgabe. Ein vorgemerkter Nachtrag entfällt ([Abschalten](codex-pruefstation.md#abschalten)). Ein bereits laufender Job endet noch regulär. Sie läuft weiter, sobald die Station wieder an ist oder ein Vorgänger gemergt wurde und die Kette damit wieder aus höchstens drei Karten besteht.
 
 **Gewöhnliche Karten** ohne Stapel brauchen kein PASS ihrer nativen Abhängigkeiten.
 

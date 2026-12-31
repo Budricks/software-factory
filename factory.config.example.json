@@ -30,7 +30,7 @@
     "maxCount": 200,
     "maxAgeDays": 30
   },
-  "_codexStation": "Optional: unabhängige Codex-Prüfung nach bestandener Abnahme. Vor dem Einschalten docs/codex-pruefstation.md lesen",
+  "_codexStation": "Optional: unabhängige Codex-Prüfung nach bestandener Abnahme. Ab Werk aus. Vor dem Einschalten die Betriebsanleitung in docs/codex-pruefstation.md lesen und die Probe am Studio bestehen (scripts/codex-probe.ts)",
   "codexStation": {
     "enabled": false,
     "reportDir": "",

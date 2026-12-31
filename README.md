@@ -96,6 +96,11 @@ Einzelne Aufträge können ausdrücklich mit einem freigegebenen OpenAI-Modell l
 und wird erst nach geprüfter Freigabe aktiviert. Auswahl, Schlüsseldatei, Grenzen, Kosten, Abbruch, Pause, Pilot, Rollout und Rückweg:
 **[docs/openai-betrieb.md](docs/openai-betrieb.md)**, technische Einzelheiten: [docs/providers.md](docs/providers.md).
 
+## Optional: unabhängige Prüfung mit Codex
+
+Nach bestandener Abnahme kann Codex jeden Pull Request noch einmal unabhängig prüfen, nur lesend und ohne Netz für seine Befehle. Ab Werk ist das **aus**
+(`codexStation.enabled: false`). Einspielen, Probe der Sperren, Befehlszeilen, Grenzen und Abschalten: **[docs/codex-pruefstation.md](docs/codex-pruefstation.md)**.
+
 ## Messen und verbessern
 
 Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten. Auswertung auf dem Server:

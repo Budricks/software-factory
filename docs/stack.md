@@ -18,7 +18,8 @@ Die Software Factory selbst. Kein Web-Projekt: Es gibt keine App, keinen Dev-Ser
   - `runner/codex-isolation.ts`: einziger Weg, auf dem der Runner Codex startet (`startIsolatedCodexReview`, `cleanupCodexRuns`): Zielkonto statt
     root, Wegwerf-Checkout, Sperrprobe; Version, Profil und Argumente: `codex-lock.ts`. Siehe [codex-pruefstation.md](codex-pruefstation.md)
   - `runner/codex-station.ts`: Prüfstation im Ablauf (Config, Zustand je Karte, Runden, Meldungen, laufende Prüfung); GitHub und Metrik kommen
-    als `StationIo` von außen. Tests nutzen die Attrappe `runner/fixtures/codex-fake.ts`
+    als `StationIo` von außen. Tests nutzen die Attrappe `runner/fixtures/codex-fake.ts`. Rückweg beim Abschalten: `codex-off.ts`;
+    Probe der Sperren am Studio: `scripts/codex-probe.ts`
   - `runner/jobfile.ts`: sicheres Lesen aus Job-Ordnern (keine Symlinks, keine Pipes)
 - **Job-Image** (`image/`): Docker-Image auf Basis von `mcr.microsoft.com/playwright` mit Claude Code, GitHub CLI, git, jq, Node und Chromium.
   Einstieg und Hilfsbefehle sind **Bash** (`image/entrypoint.sh`, `image/improve.sh`, `image/preview.sh`, `image/bin/factory-*`).
