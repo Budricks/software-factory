@@ -7,7 +7,7 @@
  */
 export const CODEX_VERSION = "0.180.0";
 
-import { EXTRA_MODEL } from "./extra.ts";
+import { isModelName } from "./extra.ts";
 
 const PROFILE = "factory-review";
 /** Umgebung der Programme im Zielkonto; mehr als diese Werte plus HOME und Kontoname bekommt Codex nicht. */
@@ -43,7 +43,10 @@ const args = (build: boolean): readonly string[] => [
   "-",
 ];
 export const CODEX_ARGS = args(false);
-export const jobArgs = (build: boolean) => ["exec", "-m", EXTRA_MODEL, ...args(build).slice(1)];
+export function jobArgs(build: boolean, model: string) {
+  if (!isModelName(model)) throw new Error("Ungültiges Modell.");
+  return ["exec", "-m", model, ...args(build).slice(1)];
+}
 
 /** Führt `command` ohne Modell unter genau dem Profil aus, das auch die Prüfung nutzt (Sperrprobe). */
 export const sandboxArgs = (checkout: string, command: string[], build = false) => ["sandbox", "-P", profile(build), "-C", checkout, ...lock(build), "--", ...command];
@@ -54,9 +57,11 @@ const FORBIDDEN = /^(-s|--sandbox|--add-dir|--trust|--approve-for-me|--yolo|--da
  * Letzte Prüfung vor dem Start, unabhängig von der Startvorbereitung: Der Befehl endet unverändert mit CODEX_ARGS (zwischen `exec` und
  * dem Rest sind Zusätze wie `-C <ordner>` erlaubt), davor steht nichts Lockerndes, und als root geht es nur über sudo in ein anderes Konto.
  */
-export function isLocked(cmd: string[], runnerUid: number, build?: boolean): boolean {
-  const tail = (build === undefined ? CODEX_ARGS : jobArgs(build)).slice(1), at = cmd.length - tail.length;
+export function isLocked(cmd: string[], runnerUid: number, job?: { build: boolean; model: string }): boolean {
+  if (job && !isModelName(job.model)) return false;
+  const tail = (job ? jobArgs(job.build, job.model) : CODEX_ARGS).slice(1), at = cmd.length - tail.length;
   const head = cmd.slice(0, Math.max(at, 0));
+  if (head.some(a => /^(-m|--model(?:=|$))/.test(a))) return false;
   if (at < 2 || !tail.every((a, i) => cmd[at + i] === a) || !head.includes("exec") || head.some((a) => FORBIDDEN.test(a))) return false;
   if (runnerUid !== 0) return true;
   return cmd.slice(1, 4).join(" ") === "-n -H -u" && isAccountName(cmd[4]) && cmd[5] === "--";

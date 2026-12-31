@@ -7823,6 +7823,87 @@ test("Nachzug: Runner endet nach dem Labelwechsel, bevor der Nachtrag verworfen 
 
 import { EXTRA_ID } from "./extra.ts";
 import { serveExtra } from "./main.ts";
+import { codexOutputReader, extraFailure } from "./codex-output.ts";
+
+test("Zusatzstufe: Modellablehnung mit Limithinweis beendet den Lauf ohne Zugangswechsel", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  t.after(() => rmSync(conf.dataDir, { recursive: true, force: true }));
+  const reader = codexOutputReader();
+  reader.line(JSON.stringify({ type: "turn.failed", error: { code: "model_not_found", message: "usage limit" } }));
+  const errorKind = extraFailure(1, reader.result().errorText);
+  const { metric } = await finishRun("build", {
+    "openai-result.json": oaiResult({ isError: true, errorKind, errorStage: "exec" }),
+  }, 1, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID, finishedAt: new Date().toISOString() } });
+  assert.deepEqual([metric.errorKind, metric.status, accessMarks(conf).has(EXTRA_ID)], ["model", "failed", false]);
+});
+
+test("Zusatzstufe unterscheidet den fehlenden Prüfnachweis vom Fehler im Worker", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  t.after(() => rmSync(conf.dataDir, { recursive: true, force: true }));
+  const { metric } = await finishRun("build", { "status.json": builtStatus, "openai-result.json": oaiResult() },
+    0, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
+  assert.deepEqual([metric.errorKind, metric.errorStage], ["runner", "verify"]);
+});
+
+test("Zusatzstufe meldet fehlendes Ergebnis und schützt den Fehler am Prüftor", async t => {
+  for (const guardError of [false, true]) {
+    const { conf } = cascadeWorld();
+    conf.access!.extra = { enabled: true, repos: ["a/b"] };
+    t.after(() => rmSync(conf.dataDir, { recursive: true, force: true }));
+    const previous = respond;
+    try {
+      if (guardError) respond = cmd => {
+        if (cmd[1] === "api" && cmd[2] === "repos/a/b/git/ref/heads/main") throw Error(reflectedAccess);
+        return undefined;
+      };
+      const { metric, failedComment } = await finishRun("build", {}, 1, undefined,
+        { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
+      const dir = join(conf.dataDir, "runs");
+      const raw = readFileSync(join(dir, readdirSync(dir)[0]), "utf8");
+      assert.doesNotMatch(raw + failedComment, /synthetischer-Zugang/);
+      assert.equal(metric.errorKind, guardError ? "runner" : "worker");
+    } finally { respond = previous; }
+  }
+});
+
+test("Zusatzstufe schützt Fehlermeldungen auch ohne Fehlerflag und bei Zeitüberschreitung", async t => {
+  for (const reason of [undefined, reflectedAccess]) {
+    const { conf } = cascadeWorld();
+    conf.access!.extra = { enabled: true, repos: ["a/b"] };
+    t.after(() => rmSync(conf.dataDir, { recursive: true, force: true }));
+    const { metric, failedComment } = await finishRun("build", {
+      "status.json": JSON.stringify({ status: "failed", step: reflectedAccess }),
+      "openai-result.json": oaiResult({ reportedModel: reflectedAccess, errTail: reflectedAccess, resultText: reflectedAccess }),
+    }, 0, reason, { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
+    const dir = join(conf.dataDir, "runs");
+    const raw = readFileSync(join(dir, readdirSync(dir)[0]), "utf8");
+    assert.doesNotMatch(raw + failedComment + JSON.stringify(metric), /synthetischer-Zugang/);
+    assert.equal(metric.errorKind, reason ? "timeout" : "worker");
+  }
+});
+
+test("Zusatzstufe schreibt nur zugelassene Fehlerklassen und Schritte in den Laufbericht", async t => {
+  for (const [kind, stage] of [["model", "exec"], ["worker", "verify"], ["isolation", "probe"], ["network", "exec"], ["output", "decode"], [reflectedAccess, reflectedAccess]]) {
+    const { conf } = cascadeWorld();
+    conf.access!.extra = { enabled: true, repos: ["a/b"] };
+    t.after(() => rmSync(conf.dataDir, { recursive: true, force: true }));
+    const { failedComment } = await finishRun("build", {
+      "status.json": JSON.stringify({ status: "failed", step: reflectedAccess }),
+      "openai-result.json": oaiResult({ isError: true, errorKind: kind, errorStage: stage, errTail: reflectedAccess,
+        resultText: reflectedAccess, reportedModel: reflectedAccess }),
+    }, 1, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
+    const dir = join(conf.dataDir, "runs");
+    const raw = readFileSync(join(dir, readdirSync(dir)[0]), "utf8");
+    assert.doesNotMatch(raw + failedComment + readFileSync(join(conf.dataDir, "metrics.jsonl"), "utf8"), /synthetischer-Zugang/);
+    const report = JSON.parse(raw);
+    assert.equal(report.status, "failed");
+    assert.equal(report.errorKind, kind === reflectedAccess ? "other" : kind);
+    assert.equal(report.errorStage, stage === reflectedAccess ? undefined : stage);
+    assert.equal(report.errTail, "");
+  }
+});
 
 for (const config of [{ maxParallel: 1 }, { maxParallel: 3, maxParallelPerRepo: 1 }, { maxParallel: 2 }]) {
   test(`Parallelplätze zählen das Aufräumen auch nach Containerende ${JSON.stringify(config)}`, async t => {
@@ -7836,7 +7917,7 @@ for (const config of [{ maxParallel: 1 }, { maxParallel: 3, maxParallelPerRepo: 
     const job = serveExtra(s.conf, "a/b", 8, "check", {
       started: true, async execute() { throw Error("Container ist beendet"); },
       async release() { started(); await waiting; },
-    }, "cleanup", "", { defaultSha: headSha, defaultBranch: "main", issueBodyHash: "" });
+    }, "cleanup", "", { defaultSha: headSha, defaultBranch: "main", issueBodyHash: "" }, "test-selected");
     try {
       await cleaning;
       await s.poll();
@@ -7846,6 +7927,23 @@ for (const config of [{ maxParallel: 1 }, { maxParallel: 3, maxParallelPerRepo: 
     assert.equal(s.codex.reviews.length, 1);
   });
 }
+
+test("Zusatzstufe meldet eine unlesbare Antwort als output ohne Rohtext", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  t.after(() => { respond = null; rmSync(conf.dataDir, { recursive: true, force: true }); });
+  const dir = join(conf.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  respond = cmd => cmd[0] === "docker" ? { out: "true decode" }
+    : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
+  writeFileSync(join(dir, "request-decode"), JSON.stringify({ head: headSha, base: headSha }));
+  await serveExtra(conf, "a/b", 7, "check", {
+    started: true,
+    async execute() { return { text: reflectedAccess, patch: "", usage: null }; },
+    async release() {},
+  }, "decode", "", { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" }, "selected");
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "reply-decode"), "utf8")), { errorKind: "output", errorStage: "decode" });
+});
 
 test("Parallelplätze beachten Limits vor Freigabe und vor Modellstart, fertige Ergebnisse bleiben gültig", async t => {
   const { conf } = cascadeWorld();
@@ -7865,13 +7963,14 @@ test("Parallelplätze beachten Limits vor Freigabe und vor Modellstart, fertige 
       started: true,
       async execute(_source, _phase, _prompt, _signal, allowed) {
         mayStart = await allowed();
-        if (!mayStart) return { errorKind: "access" } as const;
-        if (ticket === "limit") return { errorKind: "limit", resetAt: reset } as const;
+        assert.equal(_source.model, "test-selected");
+        if (!mayStart) return { errorKind: "access", errorStage: "eligibility" } as const;
+        if (ticket === "limit") return { errorKind: "limit", errorStage: "exec", resetAt: reset } as const;
         markAccess(conf, EXTRA_ID, "limit", Date.now(), reset);
         return { text: '{"stage":"approved","summary":"ok"}', patch: "", usage: null };
       },
       async release() { atRelease = accessMarks(conf).get(EXTRA_ID)?.resetAt; },
-    }, ticket, "", guard);
+    }, ticket, "", guard, "test-selected");
     assert.equal(mayStart, ticket !== "waiting", ticket);
     assert.equal(atRelease, reset, ticket);
     const reply = JSON.parse(readFileSync(join(dir, "reply-" + ticket), "utf8"));

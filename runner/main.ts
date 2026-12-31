@@ -27,9 +27,9 @@ import { askHint, isAskCommand, type AskReply, type CodexAsk } from "./codex-ask
 import { isPlanned, type CodexFix } from "./codex-fix.ts";
 import { offUnreadableText } from "./codex-off.ts";
 import { CHANGE_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter, STACK_QUESTION_MARK } from "./command.ts";
-import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
+import { checkSelection, confirmationBody, decideSelection, extraSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
-import { EXTRA_ID, EXTRA_MODEL, eligibleAccess, isExtra, preferredAccess } from "./extra.ts";
+import { EXTRA_ID, eligibleAccess, isExtra, preferredAccess } from "./extra.ts";
 import { reviewBusy, reserveExtra } from "./codex-isolation.ts";
 import { estimateCost, type Pricing } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
@@ -1014,7 +1014,7 @@ function countExtraJobs(running: RunningIssue[]) {
 
 // Der Job meldet seinen Stand. Nur der Runner bestimmt Quelle, Kopf, Phase und Rechte.
 async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase, slot: Slot, ticket: string,
-  prompt: string, guard: GuardStart, acceptHead?: string) {
+  prompt: string, guard: GuardStart, model: string, acceptHead?: string) {
   const dir = jobDir(cfg, repo, issue);
   const request = join(dir, `request-${ticket}`), reply = join(dir, `reply-${ticket}`);
   const stopped = new AbortController();
@@ -1037,6 +1037,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
   };
   const job = { repo, issue };
   serving.add(job);
+  let errorStage = "request";
   try {
     const signal = AbortSignal.any([stopped.signal, AbortSignal.timeout(cfg.jobTimeoutMinutes * 60_000)]);
     let message;
@@ -1046,6 +1047,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     }
     await monitor();
     if (signal.aborted) return;
+    errorStage = "head";
     const baseSha = guard.baseSha ?? guard.defaultSha;
     const branch = await stackRef(gh, repo, factoryBranch(issue));
     const headSha = branch ?? baseSha;
@@ -1066,17 +1068,23 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     ].join("\n\n");
     // Ein paralleles Limit sperrt neue Starts, entwertet aber kein fertiges Ergebnis.
     const mayStart = async () => await allowed() && !accessMarks(cfg).has(EXTRA_ID);
-    const result = await slot.execute({ headSha, baseSha, remote: `https://github.com/${repo}.git` }, phase, clean(task), signal, mayStart);
+    errorStage = "exec";
+    const result = await slot.execute({ headSha, baseSha, model, remote: `https://github.com/${repo}.git` }, phase, clean(task), signal, mayStart);
     if (result.errorKind === "limit") markAccess(cfg, EXTRA_ID, "limit", Date.now(), result.resetAt, ticket);
     if (signal.aborted) return;
     if (result.errorKind) return respond(result);
-    if (!await allowed()) return respond({ errorKind: "access" });
+    if (!await allowed()) return respond({ errorKind: "access", errorStage: "eligibility" });
+    errorStage = "patch";
     if (clean(result.patch) !== result.patch) throw Error();
+    errorStage = "decode";
     const parsed = JSON.parse(result.text);
     const fields = Object.fromEntries(["stage", "summary", "body", "question", "scenarios"].map(k =>
       [k, typeof parsed[k] === "string" ? clean(parsed[k]).trim() : ""]));
     respond({ headSha, ...fields, patch: result.patch, usage: result.usage });
-  } catch { if (!stopped.signal.aborted) respond({ errorKind: "other" }); }
+  } catch {
+    const errorKind = errorStage === "decode" || errorStage === "patch" ? "output" : "runner";
+    if (!stopped.signal.aborted) respond({ errorKind, errorStage });
+  }
   finally {
     stopped.abort();
     clearTimeout(timer);
@@ -1122,7 +1130,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   }
   if (slot && guard) {
     slot.started = true;
-    void serveExtra(cfg, repo, issue.number, phase, slot, ticket, prompt, guard, acceptHead)
+    void serveExtra(cfg, repo, issue.number, phase, slot, ticket, prompt, guard, sel.model!, acceptHead)
       .catch(() => log("job:extra-error", { repo, issue: issue.number }));
   }
   // Erst der laufende Container verbraucht den Nachtrag. Scheitert das Merken, holt es der nächste Durchlauf am Label nach.
@@ -1392,6 +1400,10 @@ async function branchState(repo: string, issue: number): Promise<BranchState> {
   }
 }
 
+// Jobdateien sind fremde Eingaben. Nur bekannte Schritte dürfen dauerhaft in den Bericht.
+const EXTRA_STAGES = new Set(["start", "checkout", "request", "head", "probe", "eligibility", "exec",
+  "patch", "decode", "reply", "apply", "verify", "publish", "report"]);
+
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
@@ -1403,9 +1415,12 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   // Eine alte (nicht mit Zugangs-ID gestartete) Instanz darf keinem Dateizugang zugerechnet werden.
   const entry = cascade?.find((e) => e.id === c.accessId && e.provider === provider.id);
   const result = provider.readResult(dir, c.exitCode, !!entry);
-  if (isExtra(entry) && result.isError) {
+  const extraJob = c.accessId === EXTRA_ID;
+  let errorStage: string | undefined;
+  if (extraJob && result.isError) {
     const failure = readJobJson(join(dir, "openai-result.json"));
-    if (failure?.errorKind === "limit") {
+    if (EXTRA_STAGES.has(failure?.errorStage)) errorStage = failure.errorStage;
+    if (isExtra(entry) && failure?.errorKind === "limit") {
       result.errorKind = "limit";
       if (Number.isSafeInteger(failure.resetAt) && failure.resetAt > 0) result.resetAt = failure.resetAt;
     }
@@ -1416,10 +1431,14 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
-  let problem = reason ?? null;
+  let problem = reason && extraJob ? "Das Zeitlimit des Laufs wurde überschritten." : reason ?? null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
-  if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, status.pr);
+  const workerFinished = !problem;
+  if (!problem && c.phase === "build" && status.status === "accepting") {
+    problem = await checkBuild(c.repo, c.issue, dir, status.pr);
+    if (extraJob && problem) problem = "Die Prüfung des Bau-Ergebnisses ist fehlgeschlagen.";
+  }
   // Prüftore von OpenAI und Stapelläufen (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
   const violation = await checkGuardsAfterRun(cfg, c, c.provider !== "openai");
   if (!problem && !violation && (c.phase === "build" && status.status === "accepting" || c.phase === "accept" && status.status === "review")) {
@@ -1434,8 +1453,14 @@ async function finish(cfg: Config, c: Container, reason?: string) {
       } catch { problem = "Stapel-PR ist nicht eindeutig prüfbar."; }
     }
   }
-  if (violation) problem = violation;
+  if (violation) problem = extraJob ? "Prüftor verletzt oder nicht auswertbar. Bitte Issue, Zweige und Pull Request prüfen." : violation;
   const ended = !problem;
+  const extraFailed = extraJob && (!ended || status.status === "failed");
+  if (extraFailed && !result.errorKind) {
+    const verificationFailed = violation || (workerFinished && problem);
+    result.errorKind = reason ? "timeout" : verificationFailed ? "runner" : "worker";
+    if (verificationFailed) errorStage = "verify";
+  }
   const exhaustion = !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
     ? result.errorKind : undefined;
   let switching = false;
@@ -1463,7 +1488,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
   const estimate = c.accessId === EXTRA_ID ? null : estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
   const usageReport = {
-    provider: provider.id, requestedModel, reportedModel: result.reportedModel,
+    provider: provider.id, requestedModel, reportedModel: extraFailed ? null : result.reportedModel,
     job: `${c.repo}#${c.issue}`, runId: `${c.name}@${c.startedAt}`,
     usage: result.usage, usageComplete: result.usage !== null && result.usageComplete !== false,
     // false: costUsd ist nur eine Untergrenze (#89) bzw. unbekannt
@@ -1471,6 +1496,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     costEstimateUsd: estimate?.costEstimateUsd ?? null,
     ...(estimate ? { priceModel: estimate.priceModel, priceSource: estimate.priceSource, priceDate: estimate.priceDate } : {}),
     ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+    ...(errorStage ? { errorStage } : {}),
   };
 
   // Dauer klar getrennt: cliDurationMs = Summe der vom Anbieter gemeldeten duration_ms über alle Runden aller Schritte (#90; ohne
@@ -1497,7 +1523,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   });
   // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
   // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
-  const privateFailure = !!c.accessId && !ended;
+  const privateFailure = extraFailed || (!!c.accessId && !ended);
   const errTail = privateFailure ? "" : redact(result.errTail);
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   const runsDir = join(cfg.dataDir, "runs");
@@ -1506,7 +1532,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(join(runsDir, `${runBase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
-      status: metricStatus, problem, reported: status, ...runBasis,
+      status: metricStatus, problem, reported: extraFailed ? {} : status, ...runBasis,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail,
       cliDurationMs: result.durationMs, wallSeconds, cliComplete, ...usageReport,
@@ -2896,7 +2922,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
               return false;
             }
             const requested = useOriginal ? decision.sel : original;
-            const selected = isExtra(entry) ? { ok: true as const, sel: { provider: "openai" as const, model: EXTRA_MODEL } }
+            const selected = isExtra(entry) ? extraSelection(cfg, requested)
               : checkSelection(cfg, entry.id === active?.id && entry.provider === active.provider ? active
               : requested?.provider === entry.provider ? requested : { provider: entry.provider }, "pinned");
             if (!selected.ok) accessError = selected.error;

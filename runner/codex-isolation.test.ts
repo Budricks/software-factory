@@ -100,7 +100,7 @@ ${script}`);
     assert.deepEqual(readdirSync(at("home/.codex")), ["auth.json"], name);
     assert.deepEqual(readdirSync(at("tmp")), [], name);
   };
-  return { at, config, input, run, logs, calls, assertClean, ran: () => existsSync(at("seen.json")), seen: () => JSON.parse(readFileSync(at("seen.json"), "utf8")) };
+  return { at, config, input: { ...input, model: "test-model" }, run, logs, calls, assertClean, ran: () => existsSync(at("seen.json")), seen: () => JSON.parse(readFileSync(at("seen.json"), "utf8")) };
 }
 
 test("Als root-Runner: Codex läuft im Zielkonto, im frischen Checkout des geprüften Kopfs, mit allen Sperren", { skip }, async (t) => {
@@ -394,7 +394,8 @@ test("Baupatch mit ungültigem UTF-8 wird vor der Übergabe abgewiesen", { skip 
   const signal = AbortSignal.timeout(30_000);
   const slot = await reserveExtra(s.config, signal);
   try {
-    await assert.rejects(slot.execute(s.input, "build", "auftrag", signal, async () => true), /UTF-8/);
+    assert.deepEqual(await slot.execute(s.input, "build", "auftrag", signal, async () => true),
+      { errorKind: "output", errorStage: "patch" });
   } finally { await slot.release(); }
   s.assertClean();
 });
@@ -477,23 +478,41 @@ test("Parallelplätze trennen die Prüfung vom einzelnen Standardplatz und prüf
   try {
     await assert.rejects(reserveExtra(s.config, signal));
     assert.equal((await s.run().done).outcome, "PASS");
-    const result = await slot.execute(s.input, "build", "auftrag", signal, async () => true);
+    const result = await slot.execute({ ...s.input, model: "test-confirmed" }, "build", "auftrag", signal, async () => true);
     assert.ok(result.patch?.includes("+ok"));
-    assert.equal(s.seen().args.includes("gpt-5.5"), true);
+    const args = s.seen().args;
+    assert.equal(args[args.indexOf("-m") + 1], "test-confirmed");
     assert.doesNotMatch(JSON.stringify(result), new RegExp(AUTH + "|" + TOKEN));
   } finally { await slot.release(); }
   s.assertClean();
 });
 
+test("Modellablehnung liefert die Fehlerklasse ohne Rohtext und ohne zweiten Aufruf", { skip }, async t => {
+  const event = { type: "turn.failed", error: { code: "model_not_found", message: AUTH } };
+  const s = setup(t, `console.log(JSON.stringify(${JSON.stringify(event)})); process.exitCode = 1;`);
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const failure = await slot.execute({ ...s.input, model: "test-denied" }, "check", "test", signal, async () => true);
+    assert.deepEqual(failure, { errorKind: "model", errorStage: "exec" });
+    const args = s.seen().args;
+    assert.equal(args[args.indexOf("-m") + 1], "test-denied");
+    assert.equal(s.calls().filter(c => c.args.includes("exec")).length, 1);
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
 test("Modelllimit, Systemfehler und abgelaufene Anmeldung liefern nur Fehlerklasse und ggf. Reset", { skip }, async t => {
-  for (const [msg, kind] of [["Disk quota exceeded (os error 69)", "other"],
+  for (const [msg, kind] of [["Disk quota exceeded (os error 69)", "storage"],
+    ["The 'test-denied' model is not supported for this account.", "model"],
     ["Usage limit reached. Try again at 2039-03-04T10:00:00Z", "limit"], ["401 Unauthorized", "access"]]) {
     const s = setup(t, `console.error(${JSON.stringify(AUTH + " " + msg)}); process.exit(1)`);
     const signal = AbortSignal.timeout(30_000);
     const slot = await reserveExtra(s.config, signal);
     try {
       const result = await slot.execute(s.input, "check", "test", signal, async () => true);
-      assert.deepEqual(result, kind === "limit" ? { errorKind: kind, resetAt: Date.parse("2039-03-04T10:00:00Z") } : { errorKind: kind });
+      assert.deepEqual(result, { errorKind: kind, errorStage: "exec",
+        ...(kind === "limit" ? { resetAt: Date.parse("2039-03-04T10:00:00Z") } : {}) });
       assert.doesNotMatch(JSON.stringify(s.logs), new RegExp(AUTH));
     } finally { await slot.release(); }
     s.assertClean();
@@ -506,7 +525,8 @@ test("Widerruf vor dem Modellstart verhindert den Aufruf und gibt die Reservieru
   const slot = await reserveExtra(s.config, signal);
   let queries = 0;
   try {
-    assert.deepEqual(await slot.execute(s.input, "accept", "test", signal, async () => ++queries === 1), { errorKind: "access" });
+    assert.deepEqual(await slot.execute(s.input, "accept", "test", signal, async () => ++queries === 1),
+      { errorKind: "access", errorStage: "eligibility" });
     assert.equal(queries, 2);
     assert.equal(s.ran(), false);
   } finally { await slot.release(); }

@@ -140,7 +140,7 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
   exit $CODE
 fi
 
-MODEL="${MODEL:-opus}"
+if [ "${FACTORY_EXTRA:-}" != 1 ]; then MODEL="${MODEL:-opus}"; fi
 export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept = unabhängige Abnahme
 WORKFLOW="${WORKFLOW:-starter-kit}"
 

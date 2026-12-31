@@ -21,16 +21,20 @@ const checks = () => {
   call("factory-verify", [process.cwd()], undefined, env);
 };
 
+let stage = "start";
 async function run() {
-  requireOk(process.getuid() !== 0 && /^[a-f0-9-]{36}$/.test(id) && Date.now() < deadline);
+  requireOk(MODEL && process.getuid() !== 0 && /^[a-f0-9-]{36}$/.test(id) && Date.now() < deadline);
   requireOk(/^[1-9]\d*$/.test(ISSUE) && BRANCH === `factory/${ISSUE}` && target && target !== BRANCH);
+  stage = "checkout";
   const head = git("rev-parse", "HEAD");
   requireOk(!git("status", "--porcelain"));
+  stage = "request";
   const request = join(work, `request-${id}`), reply = join(work, `reply-${id}`);
   const book = new URL(`../workflows/${WORKFLOW}/playbook.md`, import.meta.url);
   const rules = readFileSync(existsSync(book) ? book : new URL("../playbook.md", import.meta.url), "utf8");
   writeFileSync(request + ".tmp", JSON.stringify({ head, base, rules }), { flag: "wx" });
   renameSync(request + ".tmp", request);
+  stage = "reply";
   while (!existsSync(reply)) {
     requireOk(Date.now() < deadline);
     await delay(500);
@@ -39,7 +43,7 @@ async function run() {
   unlinkSync(reply);
   unlinkSync(request);
   if (r.errorKind) {
-    result({ isError: true, errorKind: r.errorKind, resetAt: r.resetAt });
+    result({ isError: true, errorKind: r.errorKind, errorStage: r.errorStage, resetAt: r.resetAt });
     process.exitCode = 1;
     return;
   }
@@ -67,16 +71,20 @@ async function run() {
         pr.headRefOid === expected && pr.baseRefName === target && (!draft || pr.isDraft))));
       return pr?.url;
     };
+    stage = "publish";
     let url = currentPr(head);
     let expected = head;
     if (PHASE === "build") {
+      stage = "apply";
       requireOk(r.patch);
       call("git", ["apply", "--index", "--binary", "-"], r.patch);
       requireOk(!git("diff", "--cached", "--name-only", "--", "features/*/spec.md"));
       git("commit", "-m", `Factory #${ISSUE}`);
       expected = git("rev-parse", "HEAD");
+      stage = "verify";
       checks();
       requireOk(expected === git("rev-parse", "HEAD") && !git("status", "--porcelain"));
+      stage = "publish";
       git("push", "origin", `${expected}:refs/heads/${BRANCH}`);
       const body = r.body + (previous ? `\n\nStapel-Vorgänger: #${previous}` : "");
       if (url && r.body) call("gh", ["pr", "edit", url, "-R", REPO, "--body-file", "-"], body);
@@ -84,7 +92,11 @@ async function run() {
         "--title", `Factory #${ISSUE}`, "--body-file", "-", ...(draft ? ["--draft"] : [])], body || r.summary);
     } else {
       requireOk(url && r.body);
-      if (r.stage === "accepted") checks();
+      if (r.stage === "accepted") {
+        stage = "verify";
+        checks();
+        stage = "publish";
+      }
       const file = join(work, `report-${id}`);
       writeFileSync(file, r.body, { flag: "wx" });
       args.push("--body-file", file);
@@ -92,8 +104,13 @@ async function run() {
     requireOk(url && currentPr(expected) === url && git("rev-parse", "HEAD") === expected && !git("status", "--porcelain"));
     args.push("--pr", url);
   }
+  stage = "report";
   call("factory-report", args);
   result({ isError: false, reportedModel: MODEL, usage: r.usage && { ...r.usage, cacheReadTokens: r.usage.cachedInputTokens } });
 }
 
-run().catch(() => { process.exitCode = 1; });
+run().catch(() => {
+  process.exitCode = 1;
+  try { result({ isError: true, errorKind: Date.now() >= deadline ? "timeout" : "worker", errorStage: stage }); }
+  catch { /* Kein Rohtext, auch wenn die Ergebnisdatei nicht geschrieben werden kann. */ }
+});
