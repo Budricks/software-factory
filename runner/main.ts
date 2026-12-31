@@ -1136,6 +1136,8 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   }
 }
 
+class MissingPass extends Error {}
+
 /** Frist eines Agent-Laufs (#108): Startzeitpunkt plus `minutes`, als ISO-Zeit in UTC. */
 export function jobDeadline(start: Date, minutes: number): string {
   return new Date(start.getTime() + minutes * 60_000).toISOString();
@@ -1154,6 +1156,11 @@ export function dockerRunArgs(
   entry?: AccessEntry,
 ): { args: string[]; processEnv: Record<string, string> } {
   const { name, repo, issue, phase, mode, dir, scen } = job;
+  // Die Vorbereitung des Images kann lange dauern. Bis zum Docker-Start folgt kein await mehr.
+  if (job.basis?.predecessor) {
+    const blocked = stackRules(cfg, repo).passBlocker?.();
+    if (blocked) throw new MissingPass(`Codex-PASS fehlt. ${blocked}`);
+  }
   const p = getProvider(sel.provider).containerEnv(cfg, sel, env, entry);
   const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
   // Nur abweichende Anbieter bekommen ein Label; fehlt es, wertet finish() den Lauf als Claude-Lauf aus
@@ -2015,7 +2022,7 @@ function checkoutAuth() {
 }
 function stationIo(cfg: Config, station: StationConfig): StationIo {
   return {
-    dataDir: cfg.dataDir, config: station, manyRepos: cfg.repos.length > 1, log,
+    dataDir: cfg.dataDir, config: station, log,
     pull: (repo, n) => stackPr(gh, repo, n), ref: (repo, branch) => stackRef(gh, repo, branch),
     comment: (repo, n, text) => comment(repo, n, "codex", text),
     secrets: async () => [...await knownSecrets(cfg), cfg.preview?.password ?? ""].filter((v) => v.trim()),
@@ -2167,8 +2174,15 @@ function stackContext(cfg: Config, repo: string, issue: Issue, prTarget?: string
 }
 
 /** Regeln der Basiswahl: Mit eingeschalteter Prüfstation vier Karten und ein PASS je offenem Vorgänger, sonst drei ohne PASS (#175). */
-const stackRules = (cfg: Config, repo: string, station: boolean): StackRules =>
-  station ? { maxCards: 4, hasPass: (n, pr, sha) => hasCodexPass(cfg.dataDir, repo, n, pr, sha) } : { maxCards: 3 };
+function stackRules(cfg: Config, repo: string): StackRules {
+  if (cfg.codexStation?.enabled !== true) return { maxCards: 3 };
+  // Sollzustand und Verfügbarkeit trennen. Auch unmittelbar vor dem Start erneut prüfen.
+  return {
+    maxCards: 4,
+    passBlocker: () => stationConfig(cfg.codexStation, repo).warning,
+    hasPass: (n, pr, sha) => hasCodexPass(cfg.dataDir, repo, n, pr, sha),
+  };
+}
 
 function stackIo(cfg: Config, repo: string, issues: Issue[], running: Set<number>) {
   const [owner, name] = repo.split("/");
@@ -2282,7 +2296,7 @@ type ReconcileResult = { reason?: string; moved?: boolean; waiting?: boolean };
 async function registerCurrentStack(cfg: Config, repo: string, issue: Issue, numbers: number[], io: ReturnType<typeof stackIo>, pending?: Move): Promise<ReconcileResult> {
   const standard = await io.defaultBranch();
   // Nur die Tiefe: Hier startet kein Lauf. Das PASS der Vorgänger verlangt erst der nächste Lauf der Karte.
-  const { maxCards } = stackRules(cfg, repo, !!codexStation(cfg));
+  const { maxCards } = stackRules(cfg, repo);
   const basis = await selectBase(issue.number, numbers, standard, io.load, io.branchContains, { maxCards });
   if (basis.reason) return { reason: basis.reason, waiting: !basis.question };
   const head = await io.ref(factoryBranch(issue.number));
@@ -2443,7 +2457,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
   const io = stackIo(cfg, repo, listed, new Set(containers.filter((c) => c.repo === repo && c.running).map((c) => c.issue)));
 
   const codex = codexStation(cfg);
-  const rules = stackRules(cfg, repo, !!codex);
+  const rules = stackRules(cfg, repo);
   if (codex) for (const r of runningReviews(cfg.dataDir)) {
     if (r.repo !== repo || openNumbers.has(r.issue)) continue;
     const reason = await confirmedStopReason(cfg, repo, r.issue);
@@ -2760,7 +2774,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
           // Eine laufende Codex-Prüfung ist kein Job. Mit eingeschalteter Station hält sie die Karte über das fehlende PASS auf.
           ...await io.readCard(n), running: runningNow.some((c) => !c.codex && c.repo === repo && c.issue === n),
         }), io.branchContains, rules);
-        if (codex && fresh.reason) log("stack:start-wait", { repo, issue: issue.number, reason: fresh.reason });
+        if (rules.hasPass && fresh.reason) log("stack:start-wait", { repo, issue: issue.number, reason: fresh.reason });
         if (fresh.branch !== basis.branch || fresh.predecessor !== basis.predecessor || fresh.sha !== basis.sha || fresh.reason) return false;
         if (stacked && nextPhase !== "check") {
           const head = await io.ref(factoryBranch(issue.number));
@@ -3063,6 +3077,11 @@ async function tickOnce(cfg: Config) {
       lastStarted[c.repo] = new Date().toISOString();
       writeStateJson(cfg, LAST_STARTED_FILE, lastStarted);
     } catch (e) {
+      if (e instanceof MissingPass) {
+        log("stack:start-wait", { repo: c.repo, issue: c.issue, reason: e.message });
+        resolved.add(c);
+        continue;
+      }
       // Platz zurückgeben: nicht als gestartet zählen, halb angelegten Container entfernen; das Issue kommt später wieder dran
       log("job:start-failed", { repo: c.repo, issue: c.issue, error: redact(String(e)) });
       startFailed = true;

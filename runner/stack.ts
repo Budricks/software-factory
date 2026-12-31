@@ -81,6 +81,7 @@ export type StackRules = {
   /** Höchstens so viele Karten im Stapel, einschließlich der neuen Folgekarte */
   maxCards?: 3 | 4;
   /** Hat genau dieser Kopf des Vorgänger-PRs ein PASS? Ohne Angabe ist keines nötig. */
+  passBlocker?: () => string | null;
   hasPass?: (n: number, pr: number, sha: string) => boolean;
 };
 
@@ -91,7 +92,7 @@ export const mergeIncluded = async (mergeSha: string | undefined, branch: string
   isSha(mergeSha) && await contains(mergeSha, branch, head);
 
 export async function selectBase(child: number, deps: number[], standard: string, load: (n: number) => Promise<Card>, contains: BranchContains,
-  { maxCards = 3, hasPass }: StackRules = {}): Promise<SelectedBasis> {
+  { maxCards = 3, hasPass, passBlocker }: StackRules = {}): Promise<SelectedBasis> {
   type Link = { n: number; branch: string; sha: string; pr: number };
   const memo = new Map<number, Link[]>();
   const active = new Set([child]);
@@ -167,6 +168,8 @@ export async function selectBase(child: number, deps: number[], standard: string
     if (!leaf) return { branch: standard };
     const basis = { branch: leaf.branch, predecessor: leaf.n, sha: leaf.sha, openPredecessors: links.map((link) => link.n) };
     // Die ganze Kette zählt, je Karte genau der Kopf, aus dem die Basis bestimmt wurde
+    const blocked = passBlocker?.();
+    if (blocked) return { ...basis, awaitsPass: true, question: false, reason: `Codex-PASS fehlt. ${blocked}` };
     const missing = hasPass ? links.filter((link) => !hasPass(link.n, link.pr, link.sha)) : [];
     if (!missing.length) return basis;
     return { ...basis, awaitsPass: true, question: false,

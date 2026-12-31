@@ -10,7 +10,7 @@ Alle Handgriffe hier macht Thomas am Studio, die Factory macht keinen davon. Rei
 ### 1. Vor dem Merge: Prompt vergleichen
 
 `runner/codex-prompt.md` ist neu geschrieben, der bisherige Wortlaut lag der Factory nicht vor. Bitte beide nebeneinander lesen und Fehlendes ergänzen.
-Ausdrücklich bestätigen: **A = gering, B = mittel, C = hoch.** Ohne eindeutige Angabe im Issue gilt C. Die Zeile `URTEIL: PASS` bzw. `URTEIL: FAIL` am Ende muss bleiben.
+Ausdrücklich bestätigen: **A = gering, B = mittel, C = hoch.** Ohne eindeutige Angabe im Issue gilt C. Nur die letzte Zeile zählt. Sie muss exakt `URTEIL: PASS` oder `URTEIL: FAIL` lauten. Danach ist nur Leerraum zulässig. Weiterer Text macht das Urteil unklar.
 
 ### 2. Anmelden und Ordner anlegen
 
@@ -42,7 +42,7 @@ In der Config des Runners (`FACTORY_CONFIG`). Bedeutung der Felder: [Einschalten
 }
 ```
 
-Stehen **mehrere Repos** in der Config, liegen die Berichte je Repo in einem Unterordner `<owner>__<repo>` des Berichtsordners. Mit nur einem Repo liegen sie direkt darin.
+Jedes Projekt hat einen eigenen Unterordner `<owner>__<repo>`, auch wenn nur ein Projekt konfiguriert ist.
 
 ### 4. Probe am Studio (Voraussetzung für das Einschalten)
 
@@ -112,7 +112,7 @@ War eine Prüfung mit `factory-codex-retry` verlangt, meldet die Factory einmal,
 
 - **Wiedereinschalten** behält Rundenzähler und Urteile. Nichts Verworfenes startet nach, Karten in `review` prüft nur `factory-codex-retry`.
 - **Auch ungültige Angaben schalten ab**, zum Beispiel ein nicht eingehängter Berichtsordner (`config:warning`). Dann gilt dieselbe Tabelle: Vormerkungen und Rückfragen sind verworfen
-  und kommen nicht zurück.
+  und kommen nicht zurück. Bei eingeschalteter, aber nicht verfügbarer Station bleibt die PASS-Pflicht für offene Vorgänger bestehen. Die Folgekarte wartet mit Angabe des Grundes.
 - **Runner hart beendet, Neustart mit ausgeschalteter Station:** Der Runner sucht verwaiste Codex-Prozesse und Checkouts trotzdem und räumt sie auf. Die Angaben dazu merkt er sich beim Start jeder Prüfung in
   `state/codex-station.json` im Datenordner (Pfade und Kontoname, keine Zugänge). Das geht deshalb auch, wenn die Felder aus der Config entfernt sind. Gelingt es nicht, stehen `codex:orphan` oder
   `codex:cleanup-error` im Log, und jeder Durchlauf versucht es erneut.
@@ -169,8 +169,8 @@ Code: `runner/codex-station.ts`, verdrahtet in `runner/main.ts`.
 
 **Runde:** höchste bekannte Runde des PRs plus eins, aus Zustandsdatei und vorhandenen Berichten `codex-pr<nr>-r<runde>.txt`.
 
-**Mehrere Repos in der Config:** PR-Nummern überschneiden sich dann. Jedes Repo bekommt deshalb den Unterordner `<owner>__<repo>`, sonst
-gelangten Berichte eines Repos in die Prüfung eines anderen. Berichte direkt im Berichtsordner zählen als Runde mit, werden aber nicht vorgelegt.
+Die Rundenzählung, Vorberichte und Nachbesserungen beziehen sich auf das Projekt und die PR-Nummer.
+Alte Berichte direkt im Hauptordner bleiben erhalten. Ohne eindeutige Projektzuordnung verwendet die Station sie nicht.
 
 ### Automatischer Nachtrag
 

@@ -3,7 +3,7 @@
 // GitHub, Metrik und Codex selbst kommen über `StationIo` herein; Label setzt die Station nie.
 // Ablauf je Durchlauf: settleReviews → (Repo-Pflege) prepareCard → startDueReview, sobald der Planer einen Platz vergibt.
 
-import { chownSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { accessSync, constants, chownSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { acceptedText, askDecision, askText, bothText, isAskCommand, voidText, type AskReply, type CodexAsk } from "./codex-ask.ts";
 import { defuse, fixPrompt, isPlanned, quoteFindings, readFindings, type CodexFix } from "./codex-fix.ts";
@@ -35,8 +35,17 @@ export type CodexStationSettings = {
 };
 export type StationConfig = { reportDir: string; account: string; codexBin: string; workRoot: string };
 
+function readableFolder(dir: string): boolean {
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || !(st.mode & 0o444) || !(st.mode & 0o111)) return false;
+    accessSync(dir, constants.R_OK | constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
 /** Geprüfte Angaben. Wirft nie: Ein Fehler lässt nur die Station aus, nicht die Factory. */
-export function stationConfig(raw: unknown): { station: StationConfig | null; warning: string | null } {
+export function stationConfig(raw: unknown, requiredRepo?: string): { station: StationConfig | null; warning: string | null } {
   if (raw === undefined || raw === null) return { station: null, warning: null };
   const off = (why: string) => ({ station: null, warning: `Codex-Prüfstation bleibt aus: ${why}` });
   if (typeof raw !== "object" || Array.isArray(raw)) return off("`codexStation` ist kein Objekt.");
@@ -49,9 +58,10 @@ export function stationConfig(raw: unknown): { station: StationConfig | null; wa
   if (!isAccountName(account)) return off("`codexStation.account` fehlt, ist ungültig oder root.");
   if (!path(codexBin)) return off("`codexStation.codexBin` fehlt oder ist kein absoluter Pfad.");
   if (!path(workRoot)) return off("`codexStation.workRoot` fehlt oder ist kein absoluter Pfad.");
-  let found = false;
-  try { found = lstatSync(reportDir).isDirectory(); } catch {}
-  if (!found) return off("Der Berichtsordner aus `codexStation.reportDir` ist kein vorhandener Ordner.");
+  if (!readableFolder(reportDir)) return off("Der Berichtsordner fehlt oder ist nicht lesbar.");
+  if (requiredRepo && !readableFolder(reportFolder(reportDir, requiredRepo))) {
+    return off("Der Berichtsordner des Projekts fehlt oder ist nicht lesbar.");
+  }
   return { station: { reportDir, account, codexBin, workRoot }, warning: null };
 }
 
@@ -177,8 +187,6 @@ export type CodexRunRecord = {
 };
 export type StationIo = {
   dataDir: string; config: StationConfig;
-  /** Mehrere Repos teilen den Berichtsordner: Dann bekommt jedes einen Unterordner, sonst läsen Prüfungen fremde Berichte. */
-  manyRepos: boolean;
   /** Eindeutiger PR der Karte, frisch gelesen; wirft `PrNotUnique` bei mehreren und sonst bei Lesefehlern */
   pull: (repo: string, n: number) => Promise<StackPr | undefined>;
   ref: (repo: string, branch: string) => Promise<string | undefined>;
@@ -302,31 +310,30 @@ async function readPull(io: StationIo, repo: string, issue: number): Promise<{ p
 
 // ---------- Berichte ----------
 
-/** Eigener Ordner eines Repos im Berichtsordner */
-const ownFolder = (io: StationIo, repo: string) => join(io.config.reportDir, repo.replace("/", "__"));
-/** Wo ein Bericht liegen kann: Kommt ein Repo in die Config dazu oder fällt eines weg, wechselt der Ordner. */
-const reportFolders = (io: StationIo, repo: string) => [ownFolder(io, repo), io.config.reportDir];
-const reportFolder = (io: StationIo, repo: string) => io.manyRepos ? ownFolder(io, repo) : io.config.reportDir;
+/** Auch bei nur einem Projekt bleibt der Schlüssel aus Projekt und PR eindeutig. */
+const reportFolder = (root: string, repo: string) => join(root, repo.replace("/", "__"));
 
-/** Nächste Runde. Zählt auch Berichte im jeweils anderen Ordner, damit ein weiteres Repo in der Config keine Runde doppelt vergibt. */
-function nextRound(io: StationIo, s: CodexState, repo: string, pr: number): number {
-  const own = ownFolder(io, repo);
-  const inOwn = lstatSync(own, { throwIfNoEntry: false }) ? lastReportRound(own, pr) : 0;
-  return Math.max(s.rounds[pr] ?? 0, lastReportRound(io.config.reportDir, pr), inOwn) + 1;
+function reportFolders(io: StationIo, repo: string): string[] {
+  const dir = reportFolder(io.config.reportDir, repo);
+  return readableFolder(io.config.reportDir) && readableFolder(dir) ? [dir] : [];
 }
+
 function ensureReportFolder(io: StationIo, repo: string): string {
-  const dir = reportFolder(io, repo);
+  const dir = reportFolder(io.config.reportDir, repo);
+  if (!readableFolder(io.config.reportDir)) throw Error("Berichtsordner fehlt oder ist nicht lesbar.");
   if (!lstatSync(dir, { throwIfNoEntry: false })) {
     const parent = lstatSync(io.config.reportDir);
     mkdirSync(dir, { mode: parent.mode & 0o777 });
     if (parent.uid !== process.getuid?.()) chownSync(dir, parent.uid, parent.gid); // Der Betreiber soll seine Berichte lesen können
   }
+  if (!readableFolder(dir)) throw Error("Projektordner ist nicht lesbar.");
   return dir;
 }
 /** Bericht einer verworfenen Prüfung aus der Rundenzählung nehmen. Gelingt das nicht, zählt er mit: Das ist die sichere Seite. */
 function setReportAside(io: StationIo, repo: string, run: Live["run"]) {
-  if (!io.config.reportDir) return; // Station aus und Ordner nicht mehr bekannt
-  const path = join(reportFolder(io, repo), reportName(run.pr, run.round));
+  const [dir] = reportFolders(io, repo);
+  if (!dir) return;
+  const path = join(dir, reportName(run.pr, run.round));
   if (!readJobFile(path, 5_000_000)?.includes(`Kopf: ${run.head}`)) return;
   try { renameSync(path, path.replace(/\.txt$/, `.verworfen-${run.runId.slice(-8)}.txt`)); }
   catch (e) { io.log("codex:report-error", { repo, pr: run.pr, round: run.round, code: (e as NodeJS.ErrnoException).code ?? null }); }
@@ -648,7 +655,10 @@ export async function startDueReview(io: StationIo, c: Card & { title: string; b
     if (branch !== pull.sha) { io.log("codex:start-retry", { ...card, reason: "PR-Kopf und Zweig weichen noch voneinander ab" }); return false; }
     if (!baseSha) return await giveUp("Zielzweig fehlt", "Der Zielzweig des Pull Requests ist nicht lesbar.");
     let round: number, reportDir: string;
-    try { round = nextRound(io, s, repo, pull.number); reportDir = ensureReportFolder(io, repo); }
+    try {
+      reportDir = ensureReportFolder(io, repo);
+      round = Math.max(s.rounds[pull.number] ?? 0, lastReportRound(reportDir, pull.number)) + 1;
+    }
     catch { return await giveUp("Berichtsordner", "Der Berichtsordner ist nicht lesbar oder nicht beschreibbar."); }
     const secrets = await io.secrets();
     const run = { runId: `codex-${crypto.randomUUID()}`, trigger, pr: pull.number, head: pull.sha, round, startedAt: new Date().toISOString(), owner: ownProcess() };

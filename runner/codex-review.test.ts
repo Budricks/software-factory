@@ -73,22 +73,27 @@ test("Der Aufruf erbt die Umgebung des Runners nicht", async (t) => {
   assert.equal(s.seen().env.SF_TEST_NICHT_ERBEN, undefined);
 });
 
-test("Urteil: nur genau eine eindeutige Zeile der Abschlussantwort zählt", async (t) => {
+test("Urteilsende: nur die letzte Zeile der Abschlussantwort zählt", async (t) => {
   const cases: [string, string, string][] = [
+    ["abschließender Zeilenumbruch", "URTEIL: PASS\u0085", "PASS"],
+    ["Widerruf", "URTEIL: PASS\nKorrektur: Freigabe zurückgezogen.", "unklar"],
+    ["Nachtrag", "URTEIL: FAIL\n\nText", "unklar"],
+    ["nur Leerraum", "URTEIL: FAIL\r\nURTEIL: PASS  \t\r\n\n", "PASS"],
+    ["letzte Zeile ungültig", "URTEIL: PASS\nURTEIL: vielleicht", "unklar"],
     ["FAIL", "runner/x.ts:1 Fehler\nURTEIL: FAIL", "FAIL"],
     ["CRLF", "Text\r\nURTEIL: PASS\r\n", "PASS"],
     ["keine", "Alles gut.", "unklar"],
     ["leer", "", "unklar"],
-    ["zweimal PASS", "URTEIL: PASS\nURTEIL: PASS", "unklar"],
-    ["widersprüchlich", "URTEIL: PASS\nURTEIL: FAIL", "unklar"],
+    ["zweimal PASS", "URTEIL: PASS\nURTEIL: PASS", "PASS"],
+    ["widersprüchlich", "URTEIL: PASS\nURTEIL: FAIL", "FAIL"],
     ["klein", "Urteil: PASS", "unklar"],
     ["fett", "**URTEIL: PASS**", "unklar"],
     ["Zusatz", "URTEIL: PASS (mit Hinweisen)", "unklar"],
     ["Vorlage", "URTEIL: PASS|FAIL", "unklar"],
     ["ohne Doppelpunkt", "URTEIL PASS", "unklar"],
     ["im Satz", "Mein URTEIL: PASS", "unklar"],
-    ["PASS neben abweichendem FAIL", "**Urteil: FAIL**\nURTEIL: PASS", "unklar"],
-    ["PASS neben zitiertem FAIL", "> URTEIL: FAIL\nURTEIL: PASS", "unklar"],
+    ["PASS neben abweichendem FAIL", "**Urteil: FAIL**\nURTEIL: PASS", "PASS"],
+    ["PASS neben zitiertem FAIL", "> URTEIL: FAIL\nURTEIL: PASS", "PASS"],
   ];
   for (const [name, text, want] of cases) {
     const s = setup(t, print(answer(text)));

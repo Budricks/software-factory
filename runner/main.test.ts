@@ -6047,7 +6047,8 @@ const SECRET = "synthetisches-geheimnis-ohne-muster";
  */
 function codexWorld(t: TestContext, o: { config?: Partial<Config>; station?: object | null; issues?: FakeIssue[] } = {}) {
   const dir = tmp(), reportDir = join(dir, "berichte");
-  mkdirSync(reportDir);
+  const projectReports = join(reportDir, "a__b");
+  mkdirSync(projectReports, { recursive: true });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const codexStation = o.station === null ? undefined : { enabled: true, reportDir, account: "pruefer", codexBin: "/opt/codex", workRoot: join(dir, "arbeit"), ...o.station };
   const codex = fakeCodex(t);
@@ -6091,7 +6092,7 @@ function codexWorld(t: TestContext, o: { config?: Partial<Config>; station?: obj
     say("alex", `<!-- software-factory:${marker} -->\nfertig`, n);
   };
   const w = {
-    ...s, codex, reportDir, card, say, pr, poll, stop,
+    ...s, codex, reportDir: projectReports, card, say, pr, poll, stop,
     offline: (down: boolean) => { github = !down; },
     /** Startet die Abnahme und beendet sie; danach ein Durchlauf */
     accept: async (n = 7, status: object = { status: "review", unresolved: false }) => {
@@ -6235,12 +6236,12 @@ test("Codex-Station: vorhandene Berichte des PRs zählen mit, die anderer PRs ni
   assert.equal(s.codex.last().input.round, 5);
 });
 
-test("Codex-Station: mehrere Repos teilen keine Berichte, alte Berichte im Hauptordner zählen trotzdem", async (t) => {
+test("Codex-Station: mehrere Repos teilen keine Berichte, alte Berichte ohne Projekt bleiben unberücksichtigt", async (t) => {
   const s = codexWorld(t);
   s.conf.repos.push("c/d"); s.issues["c/d"] = [];
-  writeFileSync(join(s.reportDir, "codex-pr107-r2.txt"), "alt, Repo unbekannt");
+  writeFileSync(join(s.conf.codexStation!.reportDir!, "codex-pr107-r2.txt"), "alt, Repo unbekannt");
   await s.accept();
-  assert.deepEqual([s.codex.last().input.round, s.codex.last().input.reportDir], [3, join(s.reportDir, "a__b")]);
+  assert.deepEqual([s.codex.last().input.round, s.codex.last().input.reportDir], [1, s.reportDir]);
 });
 
 test("Codex-Station: „nicht ausgeführt“ meldet den Grund einmal, zählt nicht und startet nur mit Befehl neu", async (t) => {
@@ -7571,6 +7572,40 @@ for (const [name, spoil] of [
     assert.deepEqual(s.w.starts, ["a/b#4"]);
   });
 }
+
+for (const failure of ["fehlt", "unlesbar", "vor Start", "Projekt fehlt", "Projekt unlesbar"]) {
+  test(`Berichtsverlust: ${failure} sperrt die Folgekarte trotz gespeichertem PASS`, async t => {
+    const s = stackWorld(t, 2);
+    const dir = failure.startsWith("Projekt") ? s.reportDir : s.conf.codexStation!.reportDir!;
+    const lose = () => renameSync(dir, dir + ".weg");
+    if (failure.endsWith("fehlt")) lose();
+    if (failure.endsWith("unlesbar")) chmodSync(dir, 0o000);
+    if (failure === "vor Start") s.hooks.onRead = (n, count) => { if (n === 1 && count === 2) lose(); };
+    try {
+      await s.poll();
+      const reason = s.waits(2) ?? s.w.logs.find(l => l.event === "stack:start-wait")?.reason;
+      assert.match(reason ?? "", /Berichtsordner/);
+      assert.deepEqual(s.w.starts, []);
+    } finally { if (failure.endsWith("unlesbar")) chmodSync(dir, 0o700); }
+  });
+}
+
+test("Später Ordnerverlust nach der Basiswahl verhindert den Containerstart", async t => {
+  const s = stackWorld(t, 2);
+  const base = s.w.more;
+  let lost = false;
+  s.w.more = cmd => {
+    if (!lost && cmd[2]?.endsWith("/git/ref/heads/main")) {
+      lost = true;
+      renameSync(s.reportDir, s.reportDir + ".weg");
+    }
+    return base(cmd);
+  };
+  await s.poll();
+  assert.ok(lost);
+  assert.deepEqual(s.w.starts, []);
+  assert.match(s.w.logs.find(l => l.event === "stack:start-wait")?.reason ?? "", /Berichtsordner/);
+});
 
 test("PASS-Pflicht: geht das PASS zwischen Planung und Start verloren, startet nichts", async (t) => {
   for (const lose of ["Neustart der Prüfung", "neuer Kopf"]) {
