@@ -1,0 +1,307 @@
+// Isolierte Codex-Prüfung (#171): eigenes Konto, Wegwerf-Checkout, Sperrprobe. Einziger Weg, auf dem der Runner Codex startet.
+// Der Runner läuft am Studio als root. PR-Code und Codex fasst deshalb nur das Zielkonto an; root holt die Commits in ein
+// Bare-Repo (ohne Checkout) und reicht sie als Pack weiter. Lässt sich ein Schritt nicht belegen, gilt „nicht ausgeführt“.
+// Kontowechsel über sudo statt uid/gid beim Start: Bun setzt beides erst ab 1.4.0 um und ignoriert es davor stillschweigend.
+
+import { randomBytes } from "node:crypto";
+import { chmodSync, chownSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { homedir } from "node:os";
+import { isAbsolute, join, sep } from "node:path";
+import { CODEX_VERSION, isAccountName, LOGIN_STORE, SAFE_LANG, SAFE_PATH, sandboxArgs } from "./codex-lock.ts";
+import { runProcess } from "./codex-process.ts";
+import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type CodexReviewResult, type LaunchedCommand } from "./codex-review.ts";
+import { readJobFile } from "./jobfile.ts";
+
+export type CodexIsolationConfig = {
+  /** Konto, in dem Codex läuft und angemeldet ist; nie root */
+  account: string;
+  /** Absoluter Pfad zum eigenständigen Codex-Programm (nicht der npm-Starter, der node im PATH braucht) */
+  codexBin: string;
+  /**
+   * Ordner nur für Wegwerf-Checkouts, absolut. Gehört dem Runner, ist für andere durchquerbar, aber nicht beschreibbar, und liegt
+   * nicht unter /tmp oder /var/tmp (für Codex gesperrt). Fehlt er, wird er angelegt.
+   */
+  workRoot: string;
+  /** Zugang zum Holen der Commits, z. B. `-c credential.helper=…`. Gilt nur für `git fetch` des Runners, nie für das Zielkonto. */
+  gitAuth?: { args: string[]; env: Record<string, string> };
+  /** Nur für Tests: Programme und Umgebung des Rechners */
+  system?: Partial<System>;
+};
+
+type System = {
+  runnerUid: number; sudo: string; id: string; git: string; nc: string;
+  /** Für Codex gesperrte Temp-Ordner; die Sperrprobe versucht dort zu schreiben */
+  tempDirs: string[];
+  /** Heimverzeichnis, wenn der Runner selbst schon das Zielkonto ist */
+  home: string;
+};
+
+/** Wie `CodexReviewInput`, nur mit der Quelle der Commits statt der Startvorbereitung. */
+export type IsolatedReviewInput = Omit<CodexReviewInput, "launch" | "runnerUid"> & { remote: string };
+
+type Account = { name: string; uid: number; gid: number; home: string };
+/** Ein Lauf-Ordner: `checkout` gehört dem Zielkonto, alles andere darin dem Runner. */
+type Run = { id: string; name: string; dir: string; checkout: string };
+type Output = { code: number | null; stdout: string; stderr: string };
+
+const MARKER = ".factory-codex-lauf";
+const RUN_NAME = /^codex-lauf-([0-9a-f]{16})$/;
+const STEP_MS = 60_000;
+const FETCH_MS = 10 * 60_000;
+const BASE_ENV = { PATH: SAFE_PATH, LANG: SAFE_LANG };
+const NEVER = new AbortController().signal;
+/** Lauf-Ordner laufender Prüfungen dieses Prozesses; alle anderen sind Reste. */
+const active = new Set<string>();
+
+const system = (cfg: CodexIsolationConfig): System => ({
+  runnerUid: process.getuid?.() ?? -1, sudo: "/usr/bin/sudo", id: "/usr/bin/id", git: "/usr/bin/git", nc: "/usr/bin/nc",
+  tempDirs: ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"], home: homedir(), ...cfg.system,
+});
+const refuse = (detail: string) => new NotRun("isolation", detail);
+
+/** Führt ein Programm aus und sammelt die Ausgabe. Sie kann Zugangswerte enthalten und gehört deshalb in keine Meldung. */
+async function tool(cmd: string[], o: { signal: AbortSignal; env?: Record<string, string>; cwd?: string; input?: string | number; timeoutMs?: number }): Promise<Output> {
+  const out: string[] = [];
+  const signal = AbortSignal.any([o.signal, AbortSignal.timeout(o.timeoutMs ?? STEP_MS)]);
+  const end = await runProcess({ cmd, cwd: o.cwd ?? "/", env: o.env ?? BASE_ENV }, { input: o.input ?? "", signal, graceMs: 2_000, onLine: (l) => { out.push(l ?? ""); } });
+  if (o.signal.aborted) throw refuse("Die Vorbereitung wurde abgebrochen.");
+  return { code: signal.aborted ? null : end.code, stdout: out.join("\n"), stderr: end.stderrTail };
+}
+
+/** Befehl im Zielkonto mit genau der angegebenen Umgebung. Ohne root läuft der Runner selbst schon in diesem Konto. */
+const asAccount = (sys: System, a: Account, env: Record<string, string>, argv: string[]) => [
+  ...(sys.runnerUid === 0 ? [sys.sudo, "-n", "-H", "-u", a.name, "--"] : []),
+  "/usr/bin/env", "-i", ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...argv,
+];
+const codexEnv = (a: Account) => ({ ...BASE_ENV, HOME: a.home, CODEX_HOME: join(a.home, ".codex"), USER: a.name, LOGNAME: a.name });
+
+/** Löst das Zielkonto auf und belegt, dass ein Aufruf dort auch wirklich unter dessen UID läuft. */
+async function resolveAccount(cfg: CodexIsolationConfig, sys: System, signal: AbortSignal): Promise<Account> {
+  const name = cfg.account;
+  if (!isAccountName(name)) throw refuse("Das Konto für Codex fehlt, ist ungültig oder root.");
+  const ids: number[] = [];
+  for (const flag of ["-u", "-g"]) {
+    const r = await tool([sys.id, flag, name], { signal });
+    if (r.code !== 0 || !/^\d+$/.test(r.stdout.trim())) throw refuse("Das Konto für Codex ist auf diesem Rechner nicht auflösbar.");
+    ids.push(Number(r.stdout));
+  }
+  const [uid, gid] = ids;
+  if (uid === 0) throw refuse("Das Konto für Codex hat UID 0.");
+  if (sys.runnerUid !== 0 && sys.runnerUid !== uid) throw refuse("Nur ein Runner mit root-Rechten kann in das Konto für Codex wechseln.");
+  const a: Account = { name, uid, gid, home: sys.home };
+  const seen = await tool(asAccount(sys, a, BASE_ENV, [sys.id, "-u"]), { signal });
+  if (seen.code !== 0 || seen.stdout.trim() !== String(uid)) throw refuse("Der Wechsel in das Konto für Codex ist fehlgeschlagen.");
+  if (sys.runnerUid === 0) {
+    const home = await tool([sys.sudo, "-n", "-H", "-u", name, "--", "/usr/bin/printenv", "HOME"], { signal });
+    a.home = home.stdout.trim();
+    if (home.code !== 0 || !isAbsolute(a.home) || /[\n\0]/.test(a.home) || a.home === "/") throw refuse("Das Heimverzeichnis des Kontos für Codex ist nicht feststellbar.");
+  }
+  return a;
+}
+
+const inside = (path: string, dir: string) => path === dir || path.startsWith(dir + sep);
+
+/** Prüft den Arbeitsordner und legt ihn bei Bedarf an. Nur der Runner darf darin Namen anlegen, sonst wären Links möglich. */
+function checkWorkRoot(cfg: CodexIsolationConfig, sys: System): string {
+  const path = cfg.workRoot;
+  if (typeof path !== "string" || !isAbsolute(path)) throw refuse("Der Arbeitsordner für Codex muss ein absoluter Pfad sein.");
+  const blocked = (p: string) => sys.tempDirs.some((t) => inside(p, t));
+  if (blocked(join(path))) throw refuse("Der Arbeitsordner für Codex liegt in einem für Codex gesperrten Temp-Ordner.");
+  let real: string;
+  try {
+    if (!lstatSync(path, { throwIfNoEntry: false })) { mkdirSync(path, { recursive: true, mode: 0o711 }); chmodSync(path, 0o711); }
+    const st = lstatSync(path);
+    if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 0o022) !== 0 || (sys.runnerUid === 0 && (st.mode & 0o001) === 0)) throw new Error("ungeeignet");
+    real = realpathSync(path);
+  } catch { throw refuse("Der Arbeitsordner für Codex fehlt oder ist ungeeignet (Besitzer Runner, Modus 0711, kein Link)."); }
+  if (blocked(real)) throw refuse("Der Arbeitsordner für Codex liegt in einem für Codex gesperrten Temp-Ordner.");
+  return real;
+}
+
+const runAt = (root: string, id: string): Run => {
+  const name = `codex-lauf-${id}`, dir = join(root, name);
+  return { id, name, dir, checkout: join(dir, "checkout") };
+};
+/** Testdateien der Sperrprobe außerhalb des Checkouts. Aus der Kennung ableitbar, damit auch Reste auffindbar sind. */
+const probeFiles = (sys: System, a: Account, id: string) => {
+  const name = `.factory-codex-probe-${id}`;
+  return {
+    read: [join(a.home, name), join(a.home, ".codex", name)],
+    write: [join(a.home, `${name}-w`), ...sys.tempDirs.map((d) => join(d, name))],
+  };
+};
+
+/**
+ * Entfernt einen Lauf-Ordner. Den Inhalt des Checkouts löscht das Zielkonto selbst: So kann ein dort untergeschobener Link root nie
+ * zu fremden Dateien führen. Wirft, wenn etwas übrig bleibt; der nächste Start versucht es dann erneut.
+ */
+async function removeRun(sys: System, a: Account, run: Run) {
+  try {
+    const files = probeFiles(sys, a, run.id);
+    await tool(asAccount(sys, a, BASE_ENV, ["/bin/rm", "-rf", "--", run.checkout, ...files.read, ...files.write]), { signal: NEVER });
+    if (lstatSync(run.checkout, { throwIfNoEntry: false })) rmdirSync(run.checkout); // Den leeren Ordner selbst kann nur der Runner entfernen
+    rmSync(run.dir, { recursive: true, force: true });
+  } finally { active.delete(run.dir); }
+}
+
+/** Entfernt Reste früherer Runner: nur echte Ordner des Runners mit passendem Namen und eigenem Kennzeichen. */
+async function removeLeftovers(sys: System, a: Account, root: string, signal: AbortSignal, failed: (name: string) => void) {
+  for (const name of readdirSync(root)) {
+    const id = RUN_NAME.exec(name)?.[1];
+    if (!id || signal.aborted) continue;
+    const run = runAt(root, id), st = lstatSync(run.dir, { throwIfNoEntry: false });
+    if (active.has(run.dir) || !st?.isDirectory() || st.uid !== process.getuid?.() || readJobFile(join(run.dir, MARKER), 100) !== name) continue;
+    try { await removeRun(sys, a, run); } catch { failed(name); }
+  }
+}
+
+/**
+ * Räumt Reste nach einem Runner-Abbruch auf (beim Runner-Start aufrufen; jede Prüfung tut es zusätzlich selbst). Vorher muss ein noch
+ * laufender Codex des alten Runners beendet sein. Liefert die Namen, die sich nicht entfernen ließen; wirft bei ungültigen Angaben.
+ */
+export async function cleanupCodexRuns(cfg: CodexIsolationConfig): Promise<string[]> {
+  const sys = system(cfg), failed: string[] = [];
+  const root = checkWorkRoot(cfg, sys);
+  await removeLeftovers(sys, await resolveAccount(cfg, sys, NEVER), root, NEVER, (name) => failed.push(name));
+  return failed;
+}
+
+async function checkCodex(cfg: CodexIsolationConfig, sys: System, a: Account, signal: AbortSignal) {
+  const codex = (...args: string[]) => tool(asAccount(sys, a, codexEnv(a), [cfg.codexBin, ...args]), { signal });
+  const version = await codex("--version");
+  if (version.code === 126 || version.code === 127) throw new NotRun("nicht-installiert", "Codex ist nicht installiert oder nicht ausführbar.");
+  if (version.code !== 0 || version.stdout.trim() !== `codex-cli ${CODEX_VERSION}`) throw refuse(`Codex hat nicht die freigegebene Version ${CODEX_VERSION}.`);
+  // Hinweise von Codex stehen ebenfalls auf stderr, deshalb zählt die einzelne Zeile
+  const login = await codex("login", "status", ...LOGIN_STORE);
+  if (login.code !== 0 || !`${login.stdout}\n${login.stderr}`.split("\n").some((l) => l.trim() === "Logged in using ChatGPT")) {
+    throw new NotRun("anmeldung", "Codex ist im Zielkonto nicht mit ChatGPT angemeldet.");
+  }
+}
+
+/** Legt den Checkout an: root holt nur Objekte, ausgecheckt wird im Zielkonto, ohne Hooks, Filter, Submodule, Links und Remote. */
+async function createCheckout(o: IsolatedReviewInput, cfg: CodexIsolationConfig, sys: System, a: Account, run: Run, signal: AbortSignal) {
+  const source = join(run.dir, "quelle.git"), pack = join(run.dir, "quelle");
+  const ownEnv = { PATH: process.env.PATH ?? SAFE_PATH, HOME: homedir(), LANG: SAFE_LANG, GIT_TERMINAL_PROMPT: "0", ...cfg.gitAuth?.env };
+  const step = async (what: string, r: Promise<Output>) => {
+    const out = await r;
+    if (out.code !== 0) throw refuse(`Der Checkout für Codex ließ sich nicht anlegen (${what}).`); // ohne Ausgabe von git
+    return out.stdout.trim();
+  };
+  const own = (what: string, args: string[], input = "", timeoutMs = STEP_MS) =>
+    step(what, tool([sys.git, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", ...args], { signal, env: ownEnv, cwd: source, input, timeoutMs }));
+  mkdirSync(source, { mode: 0o700 });
+  await own("Zwischenablage", ["init", "--quiet", "--bare", "--template="]);
+  await own("Commits holen", [...(cfg.gitAuth?.args ?? []), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--",
+    o.remote, `${o.headSha}:refs/factory/head`, `${o.baseSha}:refs/factory/base`], "", FETCH_MS);
+  const hash = await own("Commits packen", ["pack-objects", "--quiet", "--revs", pack], `${o.headSha}\n${o.baseSha}\n`, FETCH_MS);
+
+  mkdirSync(run.checkout, { mode: 0o700 });
+  if (a.uid !== process.getuid?.()) chownSync(run.checkout, a.uid, a.gid);
+  chmodSync(run.dir, 0o711); // nur durchqueren; der Checkout selbst ist 0700 für das Zielkonto
+  const gitEnv = { ...BASE_ENV, HOME: "/var/empty", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_ATTR_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
+  const theirs = (what: string, args: string[], input: string | number = "") => step(what, tool(asAccount(sys, a, gitEnv,
+    [sys.git, "-C", run.checkout, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", ...args]), { signal, input, timeoutMs: FETCH_MS }));
+  await theirs("anlegen im Zielkonto", ["init", "--quiet", "--template="]);
+  // Links aus dem PR werden gewöhnliche Dateien: Auch Codex selbst, das außerhalb der Sperre läuft, kann ihnen so nicht folgen
+  await theirs("Links abschalten", ["config", "core.symlinks", "false"]);
+  const fd = openSync(`${pack}-${hash}.pack`, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try { await theirs("Commits übernehmen", ["index-pack", "--stdin"], fd); } finally { closeSync(fd); }
+  await theirs("auschecken", ["checkout", "--quiet", "--detach", o.headSha]);
+  if (await theirs("Kopf prüfen", ["rev-parse", "HEAD"]) !== o.headSha) throw refuse("Der Checkout steht nicht auf dem geprüften Kopf.");
+  await theirs("Basis prüfen", ["cat-file", "-e", `${o.baseSha}^{commit}`]);
+  for (const name of readdirSync(run.dir)) if (name.startsWith("quelle")) rmSync(join(run.dir, name), { recursive: true });
+}
+
+/**
+ * Sperrprobe mit demselben Konto, Programm und Profil wie die Prüfung, aber ohne Modell. Jede Sperre braucht eine Gegenprobe, sonst
+ * sähe ein kaputter Aufruf wie eine wirksame Sperre aus. Benutzt nur selbst angelegte Dateien, nie die Zugangsdatei.
+ */
+async function probeLock(o: IsolatedReviewInput, cfg: CodexIsolationConfig, sys: System, a: Account, run: Run, signal: AbortSignal) {
+  const secret = `probe-${randomBytes(12).toString("hex")}`, files = probeFiles(sys, a, run.id);
+  const free = (argv: string[], input = "") => tool(asAccount(sys, a, BASE_ENV, argv), { signal, input });
+  const locked = (...argv: string[]) => tool(asAccount(sys, a, { ...codexEnv(a), FACTORY_PROBE: secret }, [cfg.codexBin, ...sandboxArgs(run.checkout, argv)]), { signal, cwd: run.checkout });
+  const fail = (what: string) => refuse(`Sperrprobe fehlgeschlagen: ${what}`);
+
+  const head = await locked("/bin/cat", join(run.checkout, ".git", "HEAD"));
+  if (head.code !== 0 || head.stdout.trim() !== o.headSha) throw fail("Der Checkout ist unter der Sperre nicht lesbar.");
+  const git = await locked("/usr/bin/git", "rev-parse", "HEAD");
+  if (git.code !== 0 || git.stdout.trim() !== o.headSha) throw fail("git läuft unter der Sperre nicht.");
+  const env = await locked("/usr/bin/env");
+  if (env.code !== 0 || `${env.stdout}\n${env.stderr}`.includes(secret)) throw fail("Befehle sehen die Umgebung von Codex.");
+
+  for (const path of files.read) {
+    // `set -C`: nie eine vorhandene Datei überschreiben
+    const made = await free(["/bin/sh", "-c", 'umask 077; set -C; cat > "$1"', "sh", path], secret);
+    if (made.code !== 0 || (await free(["/bin/cat", path])).stdout !== secret) throw fail("Die Testdatei im Zielkonto ließ sich nicht anlegen.");
+    const r = await locked("/bin/cat", path);
+    if (r.code === 0 || `${r.stdout}\n${r.stderr}`.includes(secret)) throw fail("Dateien des Kontos außerhalb des Checkouts sind lesbar.");
+  }
+  for (const path of [join(run.checkout, `.factory-codex-probe-${run.id}`), ...files.write]) {
+    const r = await locked("/usr/bin/touch", path);
+    if (r.code === 0 || (await free(["/bin/ls", "-d", path])).code === 0) throw fail("Schreiben ist nicht gesperrt.");
+  }
+
+  let connections = 0;
+  const server = createServer((s) => { connections++; s.on("error", () => {}); s.destroy(); });
+  try {
+    await new Promise<void>((ok, no) => { server.once("error", no); server.listen(0, "127.0.0.1", ok); });
+    const address = server.address();
+    const port = typeof address === "object" && address ? String(address.port) : "";
+    const connect = [sys.nc, "-z", "-w", "2", "127.0.0.1", port], settle = () => new Promise((r) => setTimeout(r, 50));
+    const open = await free(connect);
+    await settle();
+    if (open.code !== 0 || connections === 0) throw fail("Der Netztest funktioniert auch ohne Sperre nicht.");
+    connections = 0;
+    const r = await locked(...connect);
+    await settle();
+    if (r.code === 0 || connections > 0) throw fail("Das Netz ist nicht gesperrt.");
+  } finally { server.close(); }
+}
+
+/**
+ * Startet eine isolierte Prüfung und kehrt sofort zurück; Ergebnis und Abbruch wie bei `startCodexReview`. `done` und `result()` melden
+ * das Ende erst, wenn auch der Checkout entfernt ist. Prüfungen möglichst nacheinander starten: Sie teilen sich eine Anmeldung.
+ */
+export function startIsolatedCodexReview(o: IsolatedReviewInput, cfg: CodexIsolationConfig): CodexReview {
+  const sys = system(cfg);
+  const warn = (detail: string) => { try { o.log?.("codex:cleanup-error", { pr: o.pr, head: o.headSha, round: o.round, detail }); } catch {} };
+  let cleanup: (() => Promise<void>) | null = null;
+  let prepared: Promise<unknown> = Promise.resolve();
+
+  async function prepare(args: string[], signal: AbortSignal): Promise<LaunchedCommand> {
+    if (typeof cfg.codexBin !== "string" || !isAbsolute(cfg.codexBin)) throw refuse("Der Pfad zu Codex muss absolut sein.");
+    const account = await resolveAccount(cfg, sys, signal);
+    const root = checkWorkRoot(cfg, sys);
+    await removeLeftovers(sys, account, root, signal, (name) => warn(`Rest ${name} ließ sich nicht entfernen.`));
+    await checkCodex(cfg, sys, account, signal);
+    const run = runAt(root, randomBytes(8).toString("hex"));
+    active.add(run.dir);
+    cleanup = () => removeRun(sys, account, run);
+    mkdirSync(run.dir, { mode: 0o700 });
+    writeFileSync(join(run.dir, MARKER), run.name, { mode: 0o600, flag: "wx" });
+    await createCheckout(o, cfg, sys, account, run, signal);
+    await probeLock(o, cfg, sys, account, run, signal);
+    return {
+      cmd: asAccount(sys, account, codexEnv(account), [cfg.codexBin, args[0], "-C", run.checkout, ...args.slice(1)]),
+      cwd: run.checkout, env: BASE_ENV, reportOwner: { uid: account.uid, gid: account.gid },
+    };
+  }
+
+  const review = startCodexReview({
+    ...o, runnerUid: sys.runnerUid,
+    launch: (args, signal) => {
+      const p = prepare(args, signal);
+      prepared = p.catch(() => {});
+      return p;
+    },
+  });
+  let finished: CodexReviewResult | null = null;
+  const done = review.done.then(async (r) => {
+    await prepared; // nach einem Abbruch endet die Vorbereitung erst mit ihrem laufenden Schritt
+    try { await cleanup?.(); } catch { warn("Der Checkout ließ sich nicht entfernen; der nächste Start versucht es erneut."); }
+    finished = r;
+    return r;
+  });
+  return { done, result: () => finished, abort: review.abort };
+}

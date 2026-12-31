@@ -336,3 +336,12 @@ test("Ohne Sperren kein Codex-Aufruf: Die Startvorbereitung kann sie weder wegla
   }
   assert.equal(existsSync(join(s.dir, "seen.json")), false, "Attrappe lief nie");
 });
+
+test("Der Bericht geht an das genannte Konto; misslingt die Übergabe, bleibt keine Datei und es gibt kein PASS", { skip: process.getuid?.() === 0 ? "root darf jede Datei übergeben" : false }, async (t) => {
+  const own = { uid: process.getuid!(), gid: process.getgid!() };
+  for (const [reportOwner, want] of [[own, "PASS"], [{ uid: 0, gid: 0 }, "nicht ausgeführt"]] as const) {
+    const s = setup(t, print(answer("URTEIL: PASS")));
+    const r = await startCodexReview({ ...s.input, launch: async (args, signal) => ({ ...await s.input.launch(args, signal), reportOwner }) }).done;
+    assert.deepEqual([r.outcome, r.reason, s.reports().length], want === "PASS" ? [want, null, 1] : [want, "bericht", 0]);
+  }
+});

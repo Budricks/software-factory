@@ -1,0 +1,98 @@
+# Codex-Prüfstation: Isolation
+
+So startet der Runner eine Codex-Prüfung, ohne dass PR-Code an Dateien, Zugänge oder das Netz kommt. Code: `runner/codex-isolation.ts`
+(Konto, Checkout, Sperrprobe) und `runner/codex-lock.ts` (Version, Profil, Argumente). Der Anschluss an den Runner folgt mit #172.
+
+**Grundsatz:** Lässt sich ein Schritt nicht belegen, lautet das Ergebnis „nicht ausgeführt“. Einen ungeschützten Lauf gibt es nicht.
+
+## Nur am Studio nachweisbar / ungeprüft
+
+Gebaut und getestet wurde unter Linux mit Attrappen für `sudo`, `codex` und `nc`. Die Tests belegen, welche Aufrufe der Runner absetzt
+und wie er auf Fehler reagiert. **Sie belegen nicht, dass macOS die Sperren durchsetzt.** Vor dem Einschalten am Studio prüfen:
+
+1. **Wirkt die Sperre?** Lesen im Heimverzeichnis und in `~/.codex`, Schreiben in Checkout, Heim- und Temp-Ordner, Netz. Die Sperrprobe
+   prüft das vor jedem Lauf und verhindert ihn sonst. Besonders offen: ob die Sperre der beiden Temp-Ordner greift.
+2. **Läuft git unter der Sperre?** `/usr/bin/git` verweist auf die Command Line Tools oder Xcode (`xcode-select -p`). Freigegeben ist nur
+   `/Library/Developer/CommandLineTools`. Auch das prüft die Sperrprobe.
+3. **Echter Kontowechsel:** `sudo -n` aus dem laufenden root-Runner heraus, samt macOS-Datenschutzfreigaben.
+4. **Übergabe an ein anderes Konto:** `chown` von Checkout und Bericht. Die Tests laufen ohne root, Runner und Zielkonto haben dort dieselbe UID.
+5. **Beenden:** Abbruch während eines laufenden Codex-Befehls lässt keinen Prozess übrig (`ps -axo pid,ppid,uid,command`).
+6. **Anmeldung liegt als Datei vor**, nicht im Schlüsselbund. Sonst meldet die Station „nicht angemeldet“.
+7. **Abgelaufene Anmeldung:** `codex login status` prüft nur, ob Zugangsdaten vorhanden sind. Ob sie noch gelten, zeigt erst der Lauf.
+8. **Gleichzeitige Nutzung** von `~/.codex` durch Thomas und die Station.
+
+Bekannte Grenzen:
+- Unter der Sperre bleiben Systempfade lesbar, unter anderem `/Applications`, `/Library/Preferences`, `/etc` und `/opt/homebrew/lib`.
+- Codex selbst läuft außerhalb der Sperre, denn es braucht Anmeldung und Netz. Gesperrt sind die Befehle, die es ausführt.
+- `/etc/codex/config.toml`, verwaltete Vorgaben und vermutlich `~/.codex/AGENTS.md` gelten weiter. Sie gehören dem Betreiber, nicht dem PR.
+- Startet ein Befehl einen Prozess in eigener Sitzung und endet Codex danach regulär, sucht der Runner nicht nach diesem Prozess. Er bliebe
+  unter der Sperre. Bei Abbruch und Zeitgrenze werden auch solche Prozesse beendet.
+
+## Voraussetzungen
+
+| Angabe | Bedeutung |
+|---|---|
+| `account` | Konto, in dem Codex läuft und angemeldet ist. Nie root, auch kein anderer Name mit UID 0. |
+| `codexBin` | Absoluter Pfad zum eigenständigen Programm. Der npm-Starter geht nicht: Er braucht `node`, das im festen `PATH` fehlt. |
+| `workRoot` | Eigener Ordner für Wegwerf-Checkouts: Besitzer root, Modus 0711, nicht unter `/tmp` oder `/var/tmp`. Fehlt er, wird er angelegt. Das Zielkonto muss auch die Ordner darüber durchqueren dürfen; ein Ordner unter `/var/root` geht deshalb nicht. |
+| `gitAuth` | Argumente und Umgebung für `git fetch` des Runners. Das Zielkonto bekommt sie nie. |
+
+**Codex-Version:** Freigegeben ist genau **0.180.0** (`CODEX_VERSION` in `runner/codex-lock.ts`). Das ist bewusst kein Config-Feld, weil die
+Wirkung der Sperren an der Version hängt. Aktualisiert sich Codex, meldet die Station „nicht ausgeführt“, bis Optionen und Sperrprobe für die
+neue Version geprüft sind und die Konstante geändert ist. Automatische Updates für dieses Programm deshalb abschalten.
+
+## Ablauf einer Prüfung
+
+1. Konto auflösen, UID prüfen, Kontowechsel mit `id -u` belegen.
+2. Arbeitsordner prüfen, Reste früherer Läufe entfernen.
+3. Version und Anmeldung prüfen. Die Ausgabe von `login status` wird nur verglichen, nie protokolliert.
+4. Checkout anlegen: root holt die Commits in ein Bare-Repo und gibt nur ein Pack weiter. Das Zielkonto checkt aus, ohne Hooks, Filter,
+   Submodule, Remote und eigene Git-Konfiguration. Links aus dem PR werden gewöhnliche Dateien. Der Checkout hat Modus 0700.
+5. Sperrprobe mit demselben Konto, Programm und Profil, ohne Modell. Sie nutzt nur selbst angelegte Testdateien
+   (`.factory-codex-probe-…`), nie die Zugangsdatei.
+6. Prüfung starten, Bericht ablegen (Modus 0600, Besitzer Zielkonto), Checkout entfernen.
+
+Entfernt werden nur echte Ordner `codex-lauf-<kennung>`, die dem Runner gehören und sein Kennzeichen enthalten. Den Inhalt des Checkouts löscht
+das Zielkonto selbst, damit root dort keinem Link folgen kann.
+
+## Verwendete Optionen
+
+Stand 31.12.2026, Codex 0.180.0. **D** = offizielle Dokumentation oder Hilfe des Programms, **Q** = nur aus dem Quellcode am Tag
+`rust-v0.180.0` (nicht zugesichert), **L** = mit dem offiziellen Linux-Programm ohne Anmeldung und ohne Modell probiert. Alle Argumente
+aus `codex-lock.ts` nimmt 0.180.0 an (**L**); das sagt nichts über ihre Wirkung unter macOS.
+
+| Option | Zweck | Beleg |
+|---|---|---|
+| `default_permissions`, `permissions.<name>.filesystem` mit `":root"="deny"`, `":minimal"="read"`, `":workspace_roots"` | Befehle lesen nur Checkout und Systempfade, schreiben nirgends | D [1] |
+| `permissions.<name>.network={enabled=false}` | kein Netz für Befehle | D [1] |
+| `":tmpdir"`, `":slash_tmp"`, `/private/tmp`, `/private/var/tmp` auf `deny` | `:minimal` öffnet diese Ordner unter macOS auch zum Schreiben | Q [2] |
+| kein `--sandbox`, kein `sandbox_mode` | beide setzen das Profil außer Kraft und geben die ganze Platte zum Lesen frei | D [1] |
+| `--ignore-user-config`, `--ignore-rules`, `--strict-config`, `--no-subagents` | nur die Angaben aus dem Code gelten; unbekannte Schlüssel brechen ab | D [3] |
+| kein `--trust` | `.codex/` aus dem PR (Config, Hooks, Regeln, MCP) wird nur in vertrauten Projekten geladen | D [4], [5] |
+| `project_doc_max_bytes=0` | `AGENTS.md` aus dem PR wird nicht geladen | Q [6], L |
+| `project_doc_fallback_filenames=[]`, `project_root_markers=[]` | keine Ersatznamen, keine Suche in Elternordnern | D [7] |
+| `skills.include_instructions=false`, `skills.bundled.enabled=false` | keine Skills; für Skills aus dem PR ist die Wirkung nicht nachgewiesen | D [8] |
+| `features.*=false`, `mcp_servers={}`, `--web-search disabled` | keine Wege am Profil vorbei (Apps, Hooks, Plugins, Browser, Websuche) | D [5], [8] |
+| `shell_environment_policy`, `allow_login_shell=false` | Befehle sehen nur `PATH` und `LANG` | D [7], [8] |
+| `approval_policy="never"` | keine Rückfragen im unbeaufsichtigten Lauf | D [8] |
+| `cli_auth_credentials_store="file"` | Anmeldung aus der Datei, nicht aus dem Schlüsselbund | D [9] |
+| kein `forced_login_method` | würde den Nutzer bei Abweichung abmelden | D [9] |
+| `--ephemeral`, `--json`, `-` | keine Sitzungsdateien, Ereignisse auf stdout, Prompt per stdin | D [4] |
+| `codex sandbox -P <profil> -C <ordner>` | Sperrprobe ohne Modell. Liest anders als `exec` auch `~/.codex/config.toml`; das Profil kommt trotzdem aus den Argumenten | D [3], Q [10], L |
+| `codex login status` | Exit 0 und die Zeile `Logged in using ChatGPT` (auf stderr) | D [11], Q [12] |
+| `sudo -n -H -u <konto> --`, `env -i` | Kontowechsel ohne Rückfrage, Umgebung nach Positivliste. `uid`/`gid` beim Start ignoriert Bun vor 1.4.0 [13] | D `man sudo` |
+
+Quellen:
+[1] <https://learn.chatgpt.com/docs/permissions.md> ·
+[2] <https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/sandboxing/src/seatbelt_scratch.rs> ·
+[3] `codex exec --help`, `codex sandbox --help` ·
+[4] <https://learn.chatgpt.com/docs/non-interactive-mode.md> ·
+[5] <https://learn.chatgpt.com/docs/config-file/config-basic.md> ·
+[6] <https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/agents_md.rs> ·
+[7] <https://learn.chatgpt.com/docs/config-file/config-advanced.md> ·
+[8] <https://learn.chatgpt.com/docs/config-file/config-reference.md> ·
+[9] <https://learn.chatgpt.com/docs/auth.md> ·
+[10] <https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/cli/src/debug_sandbox.rs> ·
+[11] <https://learn.chatgpt.com/docs/developer-commands.md> ·
+[12] <https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/cli/src/login.rs> ·
+[13] <https://github.com/oven-sh/bun/pull/33060>
