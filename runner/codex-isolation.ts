@@ -443,6 +443,23 @@ git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do
   git diff --no-index --no-ext-diff --no-textconv --binary -- /dev/null "$f" || test $? = 1
 done`;
 
+// Das Jobprotokoll und der Filter erwarten Text. Erst nach verlustfreier Prüfung weiterreichen.
+async function readPatch(cmd: string[], cwd: string, parent: AbortSignal): Promise<string> {
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(STEP_MS)]);
+  const bytes = new Uint8Array(4_000_000);
+  let size = 0;
+  const end = await runProcess({ cmd, cwd, env: BASE_ENV }, {
+    input: "", signal, graceMs: 2_000, onBytes(chunk) {
+      if (size + chunk.length <= bytes.length) bytes.set(chunk, size);
+      size += chunk.length;
+    },
+  });
+  if (signal.aborted || !end.stopped || end.code !== 0 || size > bytes.length) throw refuse("Änderungen nicht übertragbar.");
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size));
+  } catch { throw refuse("Patch enthält ungültiges UTF-8."); }
+}
+
 export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSignal) {
   const { sys, account, run, release } = await reserve(cfg, signal);
   let used = false;
@@ -471,9 +488,7 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
     }
     let patch = "";
     if (build) {
-      const diff = await tool(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), { cwd: run.checkout, signal });
-      if (diff.code !== 0) throw refuse("Änderungen nicht übertragbar.");
-      if (diff.stdout) patch = diff.stdout + "\n";
+      patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), run.checkout, signal);
     }
     return { text: out.finalText, patch, usage: out.usage };
   } };

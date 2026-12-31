@@ -389,6 +389,35 @@ test("Station aus: hart beendeter Runner, Aufräumen nur mit Konto und Arbeitsor
 
 import { reserveExtra } from "./codex-isolation.ts";
 
+test("Baupatch mit ungültigem UTF-8 wird vor der Übergabe abgewiesen", { skip }, async t => {
+  const s = setup(t, 'fs.writeFileSync("new.txt", Buffer.from([0x41, 0xe9, 0x0a]));' + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    await assert.rejects(slot.execute(s.input, "build", "auftrag", signal, async () => true), /UTF-8/);
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
+test("Baupatch erhält gültiges UTF-8, echtes Ersatzzeichen, CRLF und Binärdaten bytegenau", { skip }, async t => {
+  const text = Buffer.from("Aé\uFFFD\r\nZ");
+  const binary = Buffer.from([0, 0xe9, 0x0a]);
+  const s = setup(t, `fs.writeFileSync("a.txt", Buffer.from(${JSON.stringify([...text])}));
+    fs.writeFileSync("new.bin", Buffer.from(${JSON.stringify([...binary])}));` + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const result = await slot.execute(s.input, "build", "auftrag", signal, async () => true);
+    assert.ok(result.patch);
+    const reply = JSON.parse(JSON.stringify(result));
+    const applied = spawnSync("git", ["apply", "--index", "--binary", "-"], { cwd: s.at("remote"), input: reply.patch });
+    assert.equal(applied.status, 0, applied.stderr.toString());
+    assert.deepEqual(readFileSync(s.at("remote/a.txt")), text);
+    assert.deepEqual(readFileSync(s.at("remote/new.bin")), binary);
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
 test("Gemeinsame Sperre und Rechteprüfung, nur der Bau darf Änderungen liefern", { skip }, async t => {
   const s = setup(t, 'fs.writeFileSync("new.txt", "ok\\n");' + print('{"stage":"built","summary":"ok"}'));
   const signal = AbortSignal.timeout(30_000);

@@ -51,14 +51,17 @@ function family(now: Listed[], own: (p: Listed) => boolean): Listed[] {
 }
 
 /**
- * Startet `command`, übergibt `input` per stdin (Text oder offener Dateigriff) und liefert jede stdout-Zeile an `onLine` (null: Zeile zu lang). Bricht `signal` ab,
+ * Startet `command`, übergibt `input` per stdin (Text oder offener Dateigriff) und liefert stdout wahlweise als
+ * unveränderte Bytes oder zeilenweise an `onLine` (null: Zeile zu lang). Bricht `signal` ab,
  * bekommt die Prozessgruppe SIGTERM (Codex räumt damit selbst auf) und nach `graceMs` alles Übrige SIGKILL. Codex startet
  * Befehle in eigenen Sitzungen, die Gruppe allein genügt deshalb nicht: Zusätzlich zählen alle Nachfahren laut Prozessliste. Sie wird schon
  * während des Laufs alle `trackMs` gelesen: Endet ein Elternprozess, ist sein Kind danach nur noch an Nummer und Startzeit zu erkennen.
  * Auch nach regulärem Ende werden übrige Nachfahren beendet. Unentdeckt bleibt nur, wessen Elternprozess zwischen zwei Lesungen kam und ging.
  * Wirft nie. `command.env` ist die vollständige Umgebung, vom Runner wird nichts geerbt.
  */
-export function runProcess(command: ProcessCommand, o: { input: string | number; signal: AbortSignal; graceMs: number; trackMs?: number; onLine: (line: string | null) => void }): Promise<ProcessEnd> {
+export function runProcess(command: ProcessCommand, o: {
+  input: string | number; signal: AbortSignal; graceMs: number; trackMs?: number;
+} & ({ onLine: (line: string | null) => void } | { onBytes: (chunk: Uint8Array) => void })): Promise<ProcessEnd> {
   return new Promise((resolve) => {
     const end: ProcessEnd = { code: null, spawnError: null, stderrTail: "", stopped: true };
     const failed = (e: unknown) => ({ ...end, spawnError: (e as NodeJS.ErrnoException)?.code ?? "unbekannt" });
@@ -104,6 +107,8 @@ export function runProcess(command: ProcessCommand, o: { input: string | number;
       clearTimeout(timer);
       clearInterval(tracker);
       o.signal.removeEventListener("abort", stop);
+      // Bei Ablauf der Nachlesefrist darf ein Teilpatch nie als vollständig gelten.
+      if ("onBytes" in o && !child.stdout?.readableEnded) end.code = null;
       child.stdout?.destroy();
       child.stderr?.destroy();
       if (rest !== "" || tooLong) emit();
@@ -122,8 +127,9 @@ export function runProcess(command: ProcessCommand, o: { input: string | number;
     }
 
     let rest = "", tooLong = false;
-    const emit = () => { o.onLine(tooLong ? null : rest); rest = ""; tooLong = false; };
-    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+    const emit = () => { if ("onLine" in o) o.onLine(tooLong ? null : rest); rest = ""; tooLong = false; };
+    if ("onBytes" in o) child.stdout!.on("data", o.onBytes);
+    else child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
       const parts = chunk.split("\n");
       parts.forEach((part, i) => {
         if (tooLong || rest.length + part.length > MAX_LINE) { tooLong = true; rest = ""; } else rest += part;
