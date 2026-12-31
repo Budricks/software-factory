@@ -7,7 +7,7 @@ Spec = Issue #$ISSUE (Text nie ändern), Branch `factory/$ISSUE` (ist ausgecheck
 1. **Tickets lesen.** `factory-report architecture "Spec und Tickets werden gelesen"`.
    `gh issue view $ISSUE -R "$REPO" --json subIssues --jq '.subIssues.nodes[] | [.number, .state, .title] | @tsv'` und jedes offene Ticket mit `gh issue view <nr> -R "$REPO"`.
    Gibt es keine Sub-Issues, sind die User Stories der Spec deine Arbeitsliste. Lege keine neuen Issues an.
-   Bei Rückgabe aus der Abnahme, Änderungswunsch oder neuem Versuch (siehe Modus im Auftrag): Arbeitsliste sind die Befunde bzw. Hinweise aus den letzten Kommentaren und, falls vorhanden, der Abschnitt „Befunde der Codex-Prüfung“ im Auftrag.
+   Bei Rückgabe aus der Abnahme, Änderungswunsch oder neuem Versuch (siehe Modus im Auftrag): Arbeitsliste sind die Befunde bzw. Hinweise aus den letzten Kommentaren.
 2. **Umsetzen.** `factory-report implementing "<was du umsetzt>"`. Pro Ticket bzw. Befund: Test schreiben, Code ändern (`write_file`/`edit_file`), Tests laufen lassen (`run_command`),
    committen (`git add … && git commit -m "feat(#<ticket>): …"`). Halte dich an `docs/stack.md`, falls vorhanden.
 3. **Pushen.** `git push -u origin factory/$ISSUE`. Nie auf `$FACTORY_DEFAULT_BRANCH` pushen, nie force-pushen.
