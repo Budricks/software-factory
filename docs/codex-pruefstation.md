@@ -42,7 +42,7 @@ In der Config des Runners (`FACTORY_CONFIG`). Bedeutung der Felder: [Einschalten
 }
 ```
 
-Stehen **mehrere Repos** in der Config, liegen die Berichte je Repo in einem Unterordner `<owner>__<repo>` des Berichtsordners. Mit nur einem Repo liegen sie direkt darin.
+Jedes Projekt hat einen eigenen Unterordner `<owner>__<repo>`, auch wenn nur ein Projekt konfiguriert ist.
 
 ### 4. Probe am Studio (Voraussetzung für das Einschalten)
 
@@ -169,8 +169,8 @@ Code: `runner/codex-station.ts`, verdrahtet in `runner/main.ts`.
 
 **Runde:** höchste bekannte Runde des PRs plus eins, aus Zustandsdatei und vorhandenen Berichten `codex-pr<nr>-r<runde>.txt`.
 
-**Mehrere Repos in der Config:** PR-Nummern überschneiden sich dann. Jedes Repo bekommt deshalb den Unterordner `<owner>__<repo>`, sonst
-gelangten Berichte eines Repos in die Prüfung eines anderen. Berichte direkt im Berichtsordner zählen als Runde mit, werden aber nicht vorgelegt.
+Die Rundenzählung, Vorberichte und Nachbesserungen beziehen sich auf das Projekt und die PR-Nummer.
+Alte Berichte direkt im Hauptordner bleiben erhalten. Ohne eindeutige Projektzuordnung verwendet die Station sie nicht.
 
 ### Automatischer Nachtrag
 

@@ -1908,7 +1908,7 @@ function stationIo(cfg: Config, station: StationConfig): StationIo {
   const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
   for (const k of ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"]) if (process.env[k]) env[k] = process.env[k]!;
   return {
-    dataDir: cfg.dataDir, config: station, manyRepos: cfg.repos.length > 1, log,
+    dataDir: cfg.dataDir, config: station, log,
     pull: (repo, n) => stackPr(gh, repo, n), ref: (repo, branch) => stackRef(gh, repo, branch),
     comment: (repo, n, text) => comment(repo, n, "codex", text),
     secrets: async () => [...await knownSecrets(cfg), cfg.preview?.password ?? ""].filter((v) => v.trim()),
