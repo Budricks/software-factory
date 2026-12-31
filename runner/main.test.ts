@@ -7642,3 +7642,89 @@ test("Stapelzyklus startet in keiner Stellung", async (t) => {
     assert.match(s.waits(3) ?? "", /Zyklus/);
   }
 });
+
+// ---------- Nachzug bei vorgemerktem Nachtrag oder offener Rückfrage (#169) ----------
+
+/** Karte 2 (PR 102, begonnen) auf Karte 1. `merge()` mergt Karte 1 nach main; Git ist simuliert, der Nachzug gibt Karte 2 einen neuen Kopf. */
+function moveWorld(t: TestContext, status: string, round: number, extra: Partial<CodexState>, comments: FakeIssue["comments"] = []) {
+  const s = stackWorld(t, 2, { begun: true, last: { status, comments: [...acceptReady()!, bot("<!-- software-factory:review:accept -->\nfertig"), ...comments!] } });
+  const old = s.pr(2).sha, moved = "d".repeat(40), main = "e".repeat(40);
+  const verdict = { pr: 102, head: old, round, outcome: "FAIL" as const, report: `codex-pr102-r${round}.txt`, runId: "lauf-2", at: at(1) };
+  seedVerdict(s.conf.dataDir, 2, old, "FAIL", { rounds: { 102: round }, verdict, ...extra });
+  writeFileSync(join(s.reportDir, verdict.report), `Kopf: ${old}\n\n${FINDINGS}\nURTEIL: FAIL\n`);
+  const base = s.w.more;
+  s.w.more = (cmd) => {
+    if (cmd[0] === "git") {
+      if (cmd.includes("rev-parse")) return { out: cmd.at(-1) === "refs/factory/child" ? s.pr(2).sha : main };
+      if (cmd.includes("merge-base") && cmd.at(-2) === main && cmd.at(-1) === old) return { out: "", code: 1 };
+      if (cmd.includes("merge-tree")) return { out: "f".repeat(40) };
+      if (cmd.includes("commit-tree")) return { out: moved };
+      if (cmd.includes("push")) s.pr(2).sha = moved;
+      return { out: "" };
+    }
+    if (cmd[2]?.endsWith("/git/ref/heads/main")) return { out: main };
+    if (cmd[2]?.includes("/compare/")) return stackReply({ merge_base_commit: { sha: cmd[2].split("/compare/")[1].split("...")[0] }, status: "ahead" });
+    if (cmd.includes("PATCH")) { s.pr(2).base = "main"; return { out: "" }; }
+    return base(cmd);
+  };
+  const job = () => s.containers.get("sf-a-b-2")?.labels;
+  return { ...s, moved, job, merge: () => { s.pr(1).state = "merged"; s.card(1).status = "done"; },
+    /** Bau aus dem Nachzug läuft ohne Befunde, der Nachtrag ist mit genau einer Meldung weg; nach Bau und Abnahme prüft Codex den neuen Kopf */
+    assertBuilds: async (mode = "new") => {
+      assert.deepEqual([s.w.starts, job()?.["sf.phase"], job()?.["sf.mode"], job()?.["sf.codex-fix"]], [["a/b#2"], "build", mode, undefined], JSON.stringify(s.w.logs));
+      assert.deepEqual([s.state(2)?.fix, s.state(2)?.ask, s.codexComments(2).length, s.card(2).status], [undefined, undefined, 1, "working"]);
+      assert.match(s.codexComments(2)[0], /entfällt/); assert.match(s.codexComments(2)[0], /Bau und Abnahme/);
+      assert.doesNotMatch(s.codexComments(2)[0], /zurück in `review`/);
+      s.containers.clear();
+      s.card(2).status = "accepting";
+      s.say("alex", "<!-- software-factory:accepting:build -->\nPR", 2);
+      await s.accept(2);
+      assert.deepEqual([s.codex.reviews.length, s.codex.last().input.headSha], [1, moved]);
+    } };
+}
+const plannedFix = (round: number, by?: string) => ({ runId: "lauf-2", pr: 102, head: "2".padStart(40, "a"), round, ...(by ? { by } : {}) });
+const openAsk = { runId: "lauf-2", askedAt: at(20) };
+
+test("Nachzug: Ein vorgemerkter automatischer Nachtrag entfällt mit Meldung, Bau und Abnahme laufen", async (t) => {
+  const s = moveWorld(t, "review", 1, { fix: plannedFix(1) });
+  s.merge();
+  await s.poll(); await s.poll();
+  await s.assertBuilds();
+});
+
+test("Nachzug: factory-codex-fix im selben Durchlauf wie der Merge: Nachbessern entfällt mit Meldung, Bau und Abnahme laufen", async (t) => {
+  const s = moveWorld(t, "question", 2, { ask: openAsk });
+  s.say("chefin", `Nur Punkt 1\n${FIX}`, 2);
+  s.merge();
+  await s.poll(); await s.poll();
+  await s.assertBuilds();
+});
+
+test("Nachzug: offene Rückfrage hält ihn auf, nach factory-codex-accept laufen Nachzug, Bau und Abnahme", async (t) => {
+  const s = moveWorld(t, "question", 2, { ask: openAsk });
+  s.merge();
+  await s.poll(); await s.poll();
+  assert.deepEqual([s.card(2).status, s.pr(2).sha === s.moved, s.w.starts], ["question", false, []]);
+  s.say("chefin", ACCEPT, 2);
+  await s.poll(); await s.poll();
+  assert.deepEqual([s.w.starts, s.job()?.["sf.mode"], s.pr(2).sha, s.state(2)?.ask], [["a/b#2"], "new", s.moved, undefined]);
+});
+
+for (const by of [undefined, "chefin"]) test(`Nachzug: pausierte Karte mit vorgemerktem ${by ? "Nachbessern" : "Nachtrag"}: factory-resume baut ohne die Befunde`, async (t) => {
+  const s = moveWorld(t, "paused", 2, { fix: plannedFix(2, by), ...(by ? { ask: openAsk } : {}) }, [bot("<!-- software-factory:paused:build -->\nPause")]);
+  s.merge();
+  await s.poll(); await s.poll();
+  assert.deepEqual([s.card(2).status, s.w.starts], ["paused", []]);
+  s.say("chefin", "factory-resume", 2);
+  await s.poll();
+  await s.assertBuilds("retry");
+});
+
+test("Nachzug: Runner endet nach dem Labelwechsel, bevor der Nachtrag verworfen ist: Der Bau startet trotzdem", async (t) => {
+  const s = moveWorld(t, "approved", 1, { fix: plannedFix(1) });
+  s.merge();
+  s.pr(2).sha = s.moved; s.pr(2).base = "main";
+  rmSync(s.stackFile(2));
+  await s.poll();
+  await s.assertBuilds();
+});

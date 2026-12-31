@@ -25,6 +25,9 @@ export type CodexFix = {
   startedAt?: string;
 };
 
+/** Vorgemerkt, aber noch nicht gestartet */
+export const isPlanned = (fix: CodexFix | null | undefined): fix is CodexFix => !!fix && !fix.startedAt;
+
 /** Geschwärzter Bericht dieser Runde aus dem ersten passenden Ordner; null: fehlt, unlesbar, zu groß oder von einem anderen Kopf. */
 export function readFindings(dirs: string[], f: Pick<CodexFix, "pr" | "head" | "round">, secrets: string[]): string | null {
   for (const dir of dirs) {
@@ -35,14 +38,16 @@ export function readFindings(dirs: string[], f: Pick<CodexFix, "pr" | "head" | "
   return null;
 }
 
+/** Nimmt fremdem Text in einem Factory-Kommentar Marker und Erwähnungen. Zeilen (Befehlszeilen!) behandelt der Aufrufer. */
+export const defuse = (text: string) => text.replace(/<!--/g, "‹!--").replace(/software-factory:/g, "software-factory ").replace(/@/g, "@\u200b");
+
 /**
  * Befunde für einen Issue-Kommentar, begrenzt und wirkungslos: Codeblock, jede Zeile mit `| ` davor (sonst gälte eine Befehlszeile
  * auch im Codeblock), keine Marker und Erwähnungen.
  */
 export function quoteFindings(findings: string): string {
   const body = findings.replace(/^Codex-Prüfung PR #[\s\S]*?\n\n---\n\n/, "").trim();
-  const text = body.slice(0, COMMENT_MAX_CHARS)
-    .replace(/<!--/g, "‹!--").replace(/software-factory:/g, "software-factory ").replace(/@/g, "@\u200b")
+  const text = defuse(body.slice(0, COMMENT_MAX_CHARS))
     .split(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/).map((l) => `| ${l.replace(/[\u0000-\u0008\u000e-\u001f\u007f]/g, " ")}`).join("\n");
   const fence = "`".repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
   return `${fence}text\n${text}\n${fence}` + (body.length > COMMENT_MAX_CHARS ? "\n\n_Hier gekürzt. Vollständig im Bericht._" : "");

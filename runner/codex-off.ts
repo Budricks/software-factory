@@ -1,6 +1,7 @@
 // Rückweg beim Abschalten der Codex-Prüfstation (#176): Was wird aus dem gemerkten Zustand einer Karte, und was steht dazu im Issue?
 // Runden und Urteil bleiben, alles noch Ausstehende entfällt. Ablauf und Speichern stehen in codex-station.ts, die Label setzt main.ts.
 
+import { isPlanned } from "./codex-fix.ts";
 import type { CodexState } from "./codex-station.ts";
 import { CHANGE_COMMAND, CODEX_FIX_COMMAND, CODEX_RETRY_COMMAND, commandFooter } from "./command.ts";
 
@@ -22,7 +23,7 @@ export const offUnreadableText = () => offText("Rückfrage der Codex-Prüfung en
  * Liefert, ob sich etwas geändert hat.
  */
 export function retireState(s: CodexState, o: { back: boolean; replies: string[] }): boolean {
-  const { due, ask } = s, fix = s.fix?.startedAt ? undefined : s.fix;
+  const { due, ask } = s, fix = isPlanned(s.fix) ? s.fix : undefined;
   if (!due && !ask && !fix) return false;
   s.due = undefined;
   s.ask = undefined;

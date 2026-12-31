@@ -6,7 +6,7 @@
 import { chownSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { acceptedText, askDecision, askText, bothText, isAskCommand, voidText, type AskReply, type CodexAsk } from "./codex-ask.ts";
-import { fixPrompt, quoteFindings, readFindings, type CodexFix } from "./codex-fix.ts";
+import { defuse, fixPrompt, isPlanned, quoteFindings, readFindings, type CodexFix } from "./codex-fix.ts";
 import { cleanupCodexRuns, hasRunFolders, startIsolatedCodexReview, stopOrphanedCodexRuns, type CodexIsolationConfig, type IsolatedReviewInput } from "./codex-isolation.ts";
 import { isAccountName } from "./codex-lock.ts";
 import { OFF_REASON, offReviewText, retireState } from "./codex-off.ts";
@@ -249,12 +249,15 @@ export function forgetCodexReviews() {
 // ---------- Meldungen ----------
 
 /** Macht fremden Text für einen Factory-Kommentar wirkungslos: keine Marker, keine Erwähnungen, keine eigene Befehlszeile. */
-const harmless = (text: string) => text.replace(/\s+/g, " ").replace(/<!--/g, "‹!--").replace(/software-factory:/g, "software-factory ").replace(/@/g, "@\u200b").trim().slice(0, 500);
+const harmless = (text: string) => defuse(text.replace(/\s+/g, " ")).trim().slice(0, 500);
 const retryHint = commandFooter("Neu starten lässt sie sich nur mit einem Kommentar mit dieser eigenen Zeile:", CODEX_RETRY_COMMAND);
 const notRunText = (reason: string) => `### ⚠️ Codex-Prüfung nicht ausgeführt\n\n**Grund:** ${harmless(reason)}\n\nDas ist kein PASS und zählt nicht als Runde. Die Factory wiederholt die Prüfung nicht von selbst.\n\n${retryHint}`;
 const noFixText = (reason: string) => `### ℹ️ Automatischer Nachtrag entfällt\n\n**Grund:** ${harmless(reason)}\n\n` +
   `Die Factory startet ihn nicht von selbst. Ein Änderungswunsch, der schon vorliegt, startet ohne die Codex-Befunde.\n\n` +
   commandFooter("Für einen eigenen Änderungswunsch schreib einen Kommentar mit dieser eigenen Zeile (dazu den Wunsch als Text):", CHANGE_COMMAND);
+/** Der Nachtrag entfällt, die Karte wird trotzdem gebaut (Nachzug im Stapel) */
+const buildsAnywayText = (reason: string, by?: string) => `### ℹ️ ${by ? "Nachbesserung" : "Automatischer Nachtrag"} entfällt\n\n**Grund:** ${harmless(reason)}\n\n` +
+  `Bau und Abnahme der Karte laufen trotzdem, ohne die Codex-Befunde. Nach bestandener Abnahme prüft Codex den neuen Kopf.`;
 const count = (n: number | null | undefined) => (n == null ? "unbekannt" : n.toLocaleString("de-DE"));
 
 function verdictText(v: CodexVerdict, r: CodexReviewResult): string {
@@ -282,15 +285,23 @@ async function flushNotices(io: StationIo, c: Card, posted: (mark: string) => bo
   }
 }
 
+/** Wie `flushNotices`, aber ein Fehler hält nichts auf: Die Meldung bleibt vorgemerkt. */
+async function tryFlushNotices(io: StationIo, c: Card, posted: (mark: string) => boolean = () => false) {
+  try { await flushNotices(io, c, posted); }
+  catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
+}
+
 // ---------- Berichte ----------
 
+/** Eigener Ordner eines Repos im Berichtsordner */
+const ownFolder = (io: StationIo, repo: string) => join(io.config.reportDir, repo.replace("/", "__"));
 /** Wo ein Bericht liegen kann: Kommt ein Repo in die Config dazu oder fällt eines weg, wechselt der Ordner. */
-const reportFolders = (io: StationIo, repo: string) => [join(io.config.reportDir, repo.replace("/", "__")), io.config.reportDir];
-const reportFolder = (io: StationIo, repo: string) => io.manyRepos ? join(io.config.reportDir, repo.replace("/", "__")) : io.config.reportDir;
+const reportFolders = (io: StationIo, repo: string) => [ownFolder(io, repo), io.config.reportDir];
+const reportFolder = (io: StationIo, repo: string) => io.manyRepos ? ownFolder(io, repo) : io.config.reportDir;
 
 /** Nächste Runde. Zählt auch Berichte im jeweils anderen Ordner, damit ein weiteres Repo in der Config keine Runde doppelt vergibt. */
 function nextRound(io: StationIo, s: CodexState, repo: string, pr: number): number {
-  const own = join(io.config.reportDir, repo.replace("/", "__"));
+  const own = ownFolder(io, repo);
   const inOwn = lstatSync(own, { throwIfNoEntry: false }) ? lastReportRound(own, pr) : 0;
   return Math.max(s.rounds[pr] ?? 0, lastReportRound(io.config.reportDir, pr), inOwn) + 1;
 }
@@ -441,17 +452,16 @@ export async function checkFix(io: StationIo, c: Card): Promise<FixCheck> {
   return { kind: "ready", runId: fix.runId, prompt: fixPrompt(fix, findings) };
 }
 
-/** Änderungswunsch verwerfen; `why`: Meldung im Issue */
-export async function dropFix(io: StationIo, c: Card, why: string | null) {
+/** Änderungswunsch verwerfen; `why`: Meldung im Issue. `buildAnyway`: Die Karte wird ohne ihn gebaut. */
+export async function dropFix(io: StationIo, c: Card, why: string | null, buildAnyway = false) {
   const file = codexStateFile(io.dataDir, c.repo, c.issue), s = readCodexState(file);
   if (!s?.fix) return;
-  if (why) s.notices.push({ id: `nachtrag-${s.fix.runId}`, text: s.fix.by ? voidText("Nachbesserung entfällt", harmless(why)) : noFixText(why) });
+  if (why) s.notices.push({ id: `nachtrag-${s.fix.runId}`, text: buildAnyway ? buildsAnywayText(why, s.fix.by) : s.fix.by ? voidText("Nachbesserung entfällt", harmless(why)) : noFixText(why) });
   io.log("codex:fix-dropped", { ...c, round: s.fix.round, reason: why });
   s.fix = undefined;
   s.ask = undefined;
   writeCodexState(file, s);
-  try { await flushNotices(io, c, () => false); }
-  catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
+  await tryFlushNotices(io, c);
 }
 
 /** Gemerkter Stand einer Karte bei ausgeschalteter Station; ein kaputter Zustand gilt dann als keiner. */
@@ -492,12 +502,11 @@ export async function answerAsk(io: StationIo, c: Card, replies: AskReply[]): Pr
   if (!s?.ask || !v || s.ask.done) return "closed";
   const save = async (r: "open" | "fix" | "closed") => {
     writeCodexState(file, s);
-    try { await flushNotices(io, c, () => false); }
-    catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
+    await tryFlushNotices(io, c);
     return r;
   };
   const notice = (text: string) => s.notices.push({ id: `antwort-${crypto.randomUUID()}`, text });
-  const planned = !!s.fix && !s.fix.startedAt;
+  const planned = isPlanned(s.fix);
   const fresh = replies.filter((r) => !s.handled.includes(r.key));
   /** Zurück ins Review. Was bis hier geschrieben wurde, ist verbraucht und lebt dort nicht wieder auf. */
   const close = (text: string) => {
@@ -595,12 +604,9 @@ export async function prepareCard(io: StationIo, c: Card, o: { retries: string[]
     writeCodexState(file, s);
     io.log("codex:retry", { ...c, by: fresh });
   }
-  if (s?.notices.length) {
-    try { await flushNotices(io, c, o.posted); }
-    catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
-  }
+  if (s?.notices.length) await tryFlushNotices(io, c, o.posted);
   s = readCodexState(file); // flushNotices merkt sich das Absetzen selbst
-  return { locked: known, due: !known && !!s?.due && !(s.fix && !s.fix.startedAt), fix: s?.fix, ask: s?.ask, handled: s?.handled ?? [] };
+  return { locked: known, due: !known && !!s?.due && !isPlanned(s.fix), fix: s?.fix, ask: s?.ask, handled: s?.handled ?? [] };
 }
 
 /** Startet die vorgemerkte Prüfung, wenn der PR noch auf dem richtigen Kopf steht, und kehrt sofort zurück. true: Sie läuft. */
@@ -706,9 +712,6 @@ export async function retireCard(io: StationIo, c: Card, o: { back: boolean; rep
     writeCodexState(codexStateFile(io.dataDir, c.repo, c.issue), s);
     io.log("codex:retired", { ...c, back: o.back });
   }
-  if (s.notices.length && o.posted) {
-    try { await flushNotices(io, c, o.posted); }
-    catch (e) { io.log("codex:comment-error", { ...c, error: redactProtocol(String(e), []) }); }
-  }
+  if (s.notices.length && o.posted) await tryFlushNotices(io, c, o.posted);
   return { locked: false, fix: s.fix, handled: s.handled };
 }

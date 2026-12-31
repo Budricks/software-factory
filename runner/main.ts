@@ -24,7 +24,7 @@ import {
   type CodexRunRecord, type CodexStationSettings, type StationConfig, type StationIo,
 } from "./codex-station.ts";
 import { askHint, isAskCommand, type AskReply, type CodexAsk } from "./codex-ask.ts";
-import type { CodexFix } from "./codex-fix.ts";
+import { isPlanned, type CodexFix } from "./codex-fix.ts";
 import { offUnreadableText } from "./codex-off.ts";
 import { CHANGE_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter, STACK_QUESTION_MARK } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
@@ -1939,7 +1939,7 @@ async function retireCards(cfg: Config, repo: string, issues: Issue[], container
       }
       // PR gemergt, aber nicht nachweislich im Standardzweig: Der Abschluss der Karte geht vor
       if (ask && mergeOpen.has(n)) { out.locked.add(n); continue; }
-      const stage = stageOf(issue) ?? "", planned = !!fix && !fix.startedAt;
+      const stage = stageOf(issue) ?? "", planned = isPlanned(fix);
       // Pausiert oder fehlgeschlagen, bevor der Nachtrag lief: Ohne eigenen Wunsch eines Menschen gibt es nichts zu bauen
       const move = !!ask && stage === "question" || planned && ["paused", "failed"].includes(stage) && (!!fix.by || !changeSinceReview(cfg, issue));
       const replies = ask ? humanCommentsSinceFactory(cfg, issue).map(commentKey) : [];
@@ -2153,10 +2153,20 @@ async function stackQuestion(cfg: Config, repo: string, issue: Issue, reason: st
   await comment(repo, issue.number, "stack-question", message);
 }
 
-async function restartAfterStackChange(repo: string, issue: Issue) {
-  // Fachliche und menschliche Haltepunkte sind unabhängig von der Stapelbasis.
+async function restartAfterStackChange(cfg: Config, repo: string, issue: Issue, head: () => Promise<string | undefined>) {
+  const codex = codexStation(cfg), card = { repo, issue: issue.number };
+  const { fix } = codex ? storedCard(cfg.dataDir, card) : {};
+  // Fachliche und menschliche Haltepunkte sind unabhängig von der Stapelbasis. Mit beauftragtem Nachbessern ist die Codex-Rückfrage keiner mehr.
   const stage = stageOf(issue);
-  if (stage === "review" || stage === "accepting" || stage === "working" || stage === "approved") await setStage(repo, issue, "approved");
+  if (stage === "review" || stage === "accepting" || stage === "working" || stage === "approved" || (stage === "question" && isPlanned(fix))) await setStage(repo, issue, "approved");
+  // Ein neuer Kopf erledigt den Codex-Nachtrag, nicht den Bau. Scheitert das Verwerfen, holt es der Start aus `approved` nach.
+  if (!codex || !isPlanned(fix)) return;
+  try {
+    if (await head() === fix.head) return;
+    const { pending, ...progress } = getAccessProgress(cfg, repo, issue.number);
+    if (pending?.mode === "change-request" && (fix.by || !changeSinceReview(cfg, issue))) setAccessProgress(cfg, repo, issue.number, { ...progress, pending: { ...pending, mode: "retry" } });
+    await dropFix(codex, card, `Der PR steht nach dem Nachzug im Stapel nicht mehr auf dem geprüften Kopf ${fix.head}.`, true);
+  } catch (e) { log("codex:fix-drop-retry", { ...card, error: redact(String(e)) }); }
 }
 
 type ReconcileResult = { reason?: string; moved?: boolean; waiting?: boolean };
@@ -2178,7 +2188,7 @@ async function registerCurrentStack(cfg: Config, repo: string, issue: Issue, num
       (head && (!sha || !await io.contains(sha, head)))) {
     return { reason: `Neuregistrierung erfordert den Zielstand ${basis.branch} (${sha ?? "unbekannt"}) im Folge-Zweig und, falls vorhanden, einen passenden offenen PR.` };
   }
-  await restartAfterStackChange(repo, issue);
+  await restartAfterStackChange(cfg, repo, issue, async () => head);
   writeStack(cfg, repo, issue.number, basis.predecessor && sha ? { predecessor: basis.predecessor, branch: basis.branch, sha, deps: numbers } : undefined);
   log("stack:registered", { repo, issue: issue.number, baseBranch: basis.branch, baseSha: sha });
   return { moved: true };
@@ -2303,7 +2313,7 @@ async function reconcileStack(cfg: Config, repo: string, issue: Issue, link: Sta
   }, mayResume, recheckTarget);
   if (reason) return { reason: `${reason} Beobachteter Zweig-SHA: ${(await io.ref(factoryBranch(n)).catch(() => undefined)) ?? "unbekannt"}.` };
   io.invalidate(n);
-  await restartAfterStackChange(repo, issue);
+  await restartAfterStackChange(cfg, repo, issue, () => io.ref(factoryBranch(n)));
   writeStack(cfg, repo, n, move.predecessor ? { predecessor: move.predecessor, branch: move.to, sha: move.targetSha, deps: numbers } : undefined);
   log("stack:moved", { repo, issue: n, pr: move.pr, baseBranch: move.to, baseSha: move.targetSha });
   return { moved: true };
@@ -2460,7 +2470,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       if (r.locked) codexLocked.add(issue.number);
       if (r.due && inReview) codexDue.add(issue.number);
       codexHandled.set(issue.number, r.handled);
-      if (r.ask) await stepAsk(issue, r.ask, !!r.fix && !r.fix.startedAt, r.handled);
+      if (r.ask) await stepAsk(issue, r.ask, isPlanned(r.fix), r.handled);
     } catch (e) {
       codexFixes.set(issue.number, null);
       log("codex:state-error", { repo, issue: issue.number, error: redact(String(e)) });
@@ -2497,7 +2507,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
     if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
     const codexFix = codexFixes.get(issue.number);
     // Vorgemerkt und noch nicht gestartet: Auslöser ist dieser Zustand, nie der eigene Kommentar
-    const fixPlanned = !!codex && !!codexFix && !codexFix.startedAt;
+    const fixPlanned = !!codex && isPlanned(codexFix);
     if (reviewBlocked.has(issue.number) || (idle.has(issue.number) && !fixPlanned)) continue;
 
     const block = async (detail: string, question = false) => {
@@ -2599,7 +2609,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       }
     }
     // Nachbessern auf Befehl: Ein früheres `factory-change` hat während der Rückfrage nichts ausgelöst und zählt auch hier nicht
-    const humanChange = codexFix?.by && !codexFix.startedAt ? false : current === "review" ? !!phase : changeSinceReview(cfg, issue);
+    const humanChange = isPlanned(codexFix) && codexFix.by ? false : current === "review" ? !!phase : changeSinceReview(cfg, issue);
     if (current === "review" && fixPlanned && !phase) { phase = "build"; mode = "change-request"; }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};
@@ -2613,8 +2623,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
       if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
     // Im Review gehört ein schon gestarteter Änderungswunsch nur zu einem anstehenden Zugangswechsel, nicht zu einem neuen Wunsch
+    const ownMode = mode;
     const fixForRun = phase === "build" && codexFix && (current !== "review" || (codexFix.startedAt ? pending : codex)) ? codexFix : undefined;
-    if (fixForRun && (!fixForRun.startedAt || mode === "retry")) {
+    if (fixForRun && (isPlanned(fixForRun) || mode === "retry")) {
       mode = "change-request";
       prUrl ??= (await findPr(repo, issue.number, "open"))?.url;
     }
@@ -2684,14 +2695,17 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[]): Pro
         } else if (fixForRun.startedAt) {
           codexNote = "Dieser Lauf setzt einen Nachtrag aus der Codex-Prüfung fort. Die Prüfstation ist inzwischen ausgeschaltet, die Befunde liegen deshalb nicht bei: Schließe nur ab, was auf dem Branch begonnen ist.";
         } else {
-          // Hinfällig oder Station aus: Ohne eigenen Wunsch eines Menschen gibt es nichts zu bauen. Erst das Label, dann das Verwerfen.
-          if (!humanChange && current !== "review") {
+          // Hinfällig oder Station aus: Auf `approved` (Nachzug im Stapel) steht ohnehin ein Bau an, nur der Nachtrag entfällt. Sonst gibt es
+          // ohne eigenen Wunsch eines Menschen nichts zu bauen. Erst das Label, dann das Verwerfen.
+          const buildAnyway = current === "approved";
+          if (buildAnyway) mode = ownMode;
+          else if (!humanChange && current !== "review") {
             if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
             await setStage(repo, issue, "review");
             await syncBoard(cfg, issue.url, "review");
           }
-          if (codex && check?.kind === "void") await dropFix(codex, card, check.why);
-          if (!humanChange) return false;
+          if (codex && check?.kind === "void") await dropFix(codex, card, check.why, buildAnyway);
+          if (!humanChange && !buildAnyway) return false;
         }
       }
       const pinOriginal = async () => {
