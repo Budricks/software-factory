@@ -1,11 +1,12 @@
 // Eine Codex-Prüfung für einen PR-Kopf (#170): Auftrag zusammenstellen, Codex starten, Ausgabe auswerten, Bericht ablegen.
 // Grundsatz: PASS gibt es nur bei Exit-Code 0, abgeschlossenem Durchgang, eindeutiger Urteilszeile und abgelegtem Bericht.
-// Konto, Wegwerf-Checkout und Sperren (#171) kommen über `launch` herein, der Anschluss an den Runner folgt mit #172.
+// Konto und Wegwerf-Checkout kommen über `launch` herein: Der Runner startet Prüfungen nur über `codex-isolation.ts` (#171).
 
 import { accessSync, constants, existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { classifyCodexFailure, codexOutputReader, parseVerdict, type CodexFailure, type CodexOutput } from "./codex-output.ts";
 import { runProcess, type ProcessCommand } from "./codex-process.ts";
+import { CODEX_ARGS, isLocked } from "./codex-lock.ts";
 import { buildCodexPrompt, riskClass, type RiskClass } from "./codex-prompt.ts";
 import { readJobFile } from "./jobfile.ts";
 import { createPrivate, redactProtocol } from "./protocol.ts";
@@ -17,11 +18,8 @@ export const CODEX_TIMEOUT_MS = 30 * 60_000;
 const KILL_GRACE_MS = 5_000;
 const PREVIOUS_REPORT_MAX = 200_000;
 
-/**
- * Argumente für `codex`: JSON-Ereignisse auf stdout, keine Sitzungsdateien, nur lesend, Prompt per stdin (`-`).
- * `project_doc_max_bytes=0`: Die AGENTS.md des geprüften PRs wird nicht als Anweisung geladen.
- */
-export const CODEX_ARGS = ["exec", "--json", "--ephemeral", "--color", "never", "--sandbox", "read-only", "-c", "project_doc_max_bytes=0", "-"] as const;
+/** Fertiger Aufruf aus der Startvorbereitung. `reportOwner`: Konto, dem der Bericht gehören soll (sonst dem Runner). */
+export type LaunchedCommand = ProcessCommand & { reportOwner?: { uid: number; gid: number } };
 
 export type CodexReviewInput = {
   pr: number;
@@ -36,10 +34,12 @@ export type CodexReviewInput = {
   issueText: string;
   /**
    * Naht für #171: macht aus den Codex-Argumenten den vollständigen Aufruf (Programm, Konto, Checkout, Sperren). `env` ist die
-   * ganze Umgebung. Wirft sie, gilt die Prüfung als „nicht ausgeführt“. `signal` meldet Abbruch und Zeitgrenze; was sie danach
+   * ganze Umgebung. Fehlen im Ergebnis die Sperren oder der Kontowechsel, startet nichts. Wirft sie, gilt die Prüfung als „nicht ausgeführt“. `signal` meldet Abbruch und Zeitgrenze; was sie danach
    * noch anlegt, muss sie selbst aufräumen. Ein Checkout darf erst nach `done` entfernt werden.
    */
-  launch: (args: string[], signal: AbortSignal) => ProcessCommand | Promise<ProcessCommand>;
+  launch: (args: string[], signal: AbortSignal) => LaunchedCommand | Promise<LaunchedCommand>;
+  /** UID des Runners (Vorgabe: die eigene). Als root startet Codex nur mit Wechsel in ein anderes Konto. */
+  runnerUid?: number;
   /** Zugangsdatei von Codex: Geprüft wird nur, ob es sie gibt. Gelesen wird sie nie. */
   authFile?: string;
   /** Bekannte Zugangswerte, die zusätzlich zu den gemeinsamen Mustern geschwärzt werden */
@@ -50,7 +50,7 @@ export type CodexReviewInput = {
   log?: (event: string, data: Record<string, unknown>) => void;
 };
 
-export type NotRunReason = CodexFailure | "eingabe" | "bericht" | "zugangsdatei" | "start" | "zeitgrenze" | "abgebrochen" | "ausgabe";
+export type NotRunReason = CodexFailure | "isolation" | "eingabe" | "bericht" | "zugangsdatei" | "start" | "zeitgrenze" | "abgebrochen" | "ausgabe";
 
 type Common = { pr: number; headSha: string; round: number; risk: RiskClass; usage: Usage | null; costUsd: number | null; durationMs: number };
 export type CodexReviewResult =
@@ -75,7 +75,8 @@ const FAILURE_TEXT: Record<CodexFailure, string> = {
   "exit-code": "Codex endete mit einem Fehler.",
 };
 
-class NotRun extends Error {
+/** Grund für „nicht ausgeführt“; die Startvorbereitung kann ihn ebenfalls werfen. */
+export class NotRun extends Error {
   reason: NotRunReason;
   constructor(reason: NotRunReason, detail: string) { super(detail); this.reason = reason; }
 }
@@ -142,18 +143,22 @@ export function startCodexReview(o: CodexReviewInput): CodexReview {
   const timer = setTimeout(() => stop(new NotRun("zeitgrenze", `Zeitgrenze von ${Math.round(timeoutMs / 6_000) / 10} Minuten überschritten.`)), timeoutMs);
   const throwIfStopped = () => { if (stopReason) throw stopReason; };
 
-  async function prepare(): Promise<ProcessCommand> {
+  async function prepare(): Promise<LaunchedCommand> {
     const stopped = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(stopReason), { once: true }));
-    let command: ProcessCommand;
+    let command: LaunchedCommand;
     try { command = await Promise.race([(async () => o.launch([...CODEX_ARGS], signal))(), stopped]); }
     catch (e) {
       throwIfStopped();
+      if (e instanceof NotRun) throw e;
       throw new NotRun("start", `Codex ließ sich nicht vorbereiten: ${e instanceof Error ? e.message : String(e)}`);
     }
     throwIfStopped();
     // Ein fehlender Arbeitsordner meldet beim Start ebenfalls ENOENT und sähe sonst wie ein fehlendes Codex aus
     if (!command.cmd[0] || !statSync(command.cwd, { throwIfNoEntry: false })?.isDirectory()) {
       throw new NotRun("start", "Befehl oder Arbeitsordner für Codex fehlt.");
+    }
+    if (!isLocked(command.cmd, o.runnerUid ?? process.getuid?.() ?? 0)) {
+      throw new NotRun("isolation", "Der Aufruf von Codex enthält nicht alle Sperren oder keinen Kontowechsel.");
     }
     return command;
   }
@@ -193,7 +198,7 @@ export function startCodexReview(o: CodexReviewInput): CodexReview {
 
     const outcome = parseVerdict(out.finalText);
     let created: boolean;
-    try { created = createPrivate(reportPath, redact(reportText(o, risk, outcome, out))); }
+    try { created = createPrivate(reportPath, redact(reportText(o, risk, outcome, out)), command.reportOwner); }
     catch (e) { throw new NotRun("bericht", `Der Bericht ließ sich nicht schreiben (${(e as NodeJS.ErrnoException).code ?? "unbekannt"}).`); }
     if (!created) throw new NotRun("bericht", "Für diese Runde gibt es inzwischen einen anderen Bericht.");
     return { outcome, reportPath };

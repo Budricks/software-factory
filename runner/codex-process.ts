@@ -27,18 +27,18 @@ function processes(): Proc[] {
 }
 
 /**
- * Startet `command`, übergibt `input` per stdin und liefert jede stdout-Zeile an `onLine` (null: Zeile zu lang). Bricht `signal` ab,
+ * Startet `command`, übergibt `input` per stdin (Text oder offener Dateigriff) und liefert jede stdout-Zeile an `onLine` (null: Zeile zu lang). Bricht `signal` ab,
  * bekommt die Prozessgruppe SIGTERM (Codex räumt damit selbst auf) und nach `graceMs` alles Übrige SIGKILL. Codex startet
  * Befehle in eigenen Sitzungen, die Gruppe allein genügt deshalb nicht: Zusätzlich zählen alle Nachfahren laut Prozessliste.
  * Wirft nie. `command.env` ist die vollständige Umgebung, vom Runner wird nichts geerbt.
  */
-export function runProcess(command: ProcessCommand, o: { input: string; signal: AbortSignal; graceMs: number; onLine: (line: string | null) => void }): Promise<ProcessEnd> {
+export function runProcess(command: ProcessCommand, o: { input: string | number; signal: AbortSignal; graceMs: number; onLine: (line: string | null) => void }): Promise<ProcessEnd> {
   return new Promise((resolve) => {
     const end: ProcessEnd = { code: null, spawnError: null, stderrTail: "", stopped: true };
     const failed = (e: unknown) => ({ ...end, spawnError: (e as NodeJS.ErrnoException)?.code ?? "unbekannt" });
     let child: ChildProcess;
     try {
-      child = spawn(command.cmd[0], command.cmd.slice(1), { cwd: command.cwd, env: command.env, stdio: "pipe", detached: true });
+      child = spawn(command.cmd[0], command.cmd.slice(1), { cwd: command.cwd, env: command.env, stdio: [typeof o.input === "number" ? o.input : "pipe", "pipe", "pipe"], detached: true });
     } catch (e) { resolve(failed(e)); return; }
 
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -97,7 +97,7 @@ export function runProcess(command: ProcessCommand, o: { input: string; signal: 
       });
     });
     child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { end.stderrTail = (end.stderrTail + chunk).slice(-STDERR_TAIL); });
-    for (const s of [child.stdin!, child.stdout!, child.stderr!]) s.on("error", () => {}); // z. B. EPIPE, wenn Codex sofort endet
+    for (const s of [child.stdin, child.stdout, child.stderr]) s?.on("error", () => {}); // z. B. EPIPE, wenn Codex sofort endet
 
     child.on("error", (e) => { if (child.pid === undefined) { Object.assign(end, failed(e)); finish(); } });
     child.on("exit", (code) => {
@@ -111,7 +111,7 @@ export function runProcess(command: ProcessCommand, o: { input: string; signal: 
     });
     child.on("close", finish);
 
-    child.stdin!.end(o.input);
+    if (typeof o.input === "string") child.stdin!.end(o.input);
     o.signal.addEventListener("abort", stop, { once: true });
     if (o.signal.aborted) stop();
   });

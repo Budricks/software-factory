@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { assertLocked } from "./fixtures/codex-lock-check.ts";
 import { startCodexReview, type CodexReviewInput } from "./codex-review.ts";
 
 const HEAD = "a".repeat(40), BASE = "b".repeat(40);
@@ -37,7 +38,7 @@ ${script}
   const input: CodexReviewInput = {
     pr: 12, headSha: HEAD, baseSha: BASE, round: 1, reportDir, prText: "PR-Text", issueText: "Titel\n\n**Risikoklasse: B**",
     launch: (args) => ({ cmd: [process.execPath, fake, ...args], cwd, env: { PATH: process.env.PATH ?? "" } }),
-    killGraceMs: 300, log: (event, data) => { logs.push(JSON.stringify({ event, ...data })); }, ...extra,
+    runnerUid: 1001, killGraceMs: 300, log: (event, data) => { logs.push(JSON.stringify({ event, ...data })); }, ...extra,
   };
   return { dir, reportDir, cwd, seen: () => JSON.parse(readFileSync(seen, "utf8")), logs, input, reports: () => readdirSync(reportDir) };
 }
@@ -60,7 +61,7 @@ test("PASS: Codex bekommt den Prompt per stdin, der Bericht liegt im Ordner, Tok
   assert.ok(seen.prompt.includes("PR-Text") && seen.prompt.includes(HEAD) && seen.prompt.includes("Risikoklasse: B"));
   assert.equal(seen.args[0], "exec");
   assert.ok(seen.args.includes("--json"));
-  assert.equal(seen.args[seen.args.indexOf("--sandbox") + 1], "read-only");
+  assertLocked(seen.args);
   assert.ok(!seen.args.some((a: string) => a.includes("PR-Text")), "Prompt steht nicht in der Prozessliste");
 });
 
@@ -143,9 +144,9 @@ test("Nicht ausgeführt: Codex fehlt, Zugangsdatei fehlt, Arbeitsordner fehlt, S
   const s = setup(t, print(answer("URTEIL: PASS")));
   const env = { PATH: "" };
   const cases: [string, Partial<CodexReviewInput>, string][] = [
-    ["Programm fehlt", { launch: () => ({ cmd: [join(s.dir, "gibtsnicht")], cwd: s.cwd, env }) }, "nicht-installiert"],
+    ["Programm fehlt", { launch: (args) => ({ cmd: [join(s.dir, "gibtsnicht"), ...args], cwd: s.cwd, env }) }, "nicht-installiert"],
     ["Zugangsdatei fehlt", { authFile: join(s.dir, "auth.json") }, "zugangsdatei"],
-    ["Arbeitsordner fehlt", { launch: () => ({ cmd: [process.execPath], cwd: join(s.dir, "weg"), env }) }, "start"],
+    ["Arbeitsordner fehlt", { launch: (args) => ({ cmd: [process.execPath, ...args], cwd: join(s.dir, "weg"), env }) }, "start"],
     ["Vorbereitung wirft", { launch: async () => { throw new Error("Sandbox fehlt"); } }, "start"],
     ["leerer Befehl", { launch: () => ({ cmd: [], cwd: s.cwd, env }) }, "start"],
     ["PR-Nummer", { pr: 0 }, "eingabe"],
@@ -309,4 +310,29 @@ test("Vorgabe der Zeitgrenze: 30 Minuten, auch wenn mehr verlangt wird", async (
     assert.equal((await review.done).reason, "zeitgrenze");
     t.mock.timers.reset();
   }
+});
+
+test("Ohne Sperren kein Codex-Aufruf: Die Startvorbereitung kann sie weder weglassen noch aufheben", async (t) => {
+  const s = setup(t, print(answer("URTEIL: PASS")));
+  const fake = join(s.dir, "codex.mjs"), env = { PATH: "" };
+  const cases: [string, (args: string[]) => string[]][] = [
+    ["ohne Argumente", () => []],
+    ["nur exec", () => ["exec", "-"]],
+    ["ohne Profil", (a) => a.filter((x) => !x.startsWith("default_permissions"))],
+    ["--sandbox davor", (a) => ["exec", "--sandbox", "read-only", ...a.slice(1)]],
+    ["-s davor", (a) => ["-s", "read-only", ...a]],
+    ["sandbox_mode davor", (a) => ["exec", "-c", 'sandbox_mode="danger-full-access"', ...a.slice(1)]],
+    ["umgangene Sperre", (a) => ["exec", "--dangerously-bypass-approvals-and-sandbox", ...a.slice(1)]],
+    ["angehängt", (a) => [...a, "--yolo"]],
+  ];
+  for (const [name, change] of cases) {
+    const r = await startCodexReview({ ...s.input, launch: (args) => ({ cmd: [process.execPath, fake, ...change(args)], cwd: s.cwd, env }) }).done;
+    assert.deepEqual([r.outcome, r.reason], ["nicht ausgeführt", "isolation"], name);
+  }
+  // Als root nur mit Kontowechsel, und nie zu root
+  for (const prefix of [[], ["/usr/bin/sudo", "-n", "-H", "-u", "root", "--"], ["/usr/bin/sudo", "-n", "-H", "-u", "#0", "--"]]) {
+    const r = await startCodexReview({ ...s.input, runnerUid: 0, launch: (args) => ({ cmd: [...prefix, process.execPath, fake, ...args], cwd: s.cwd, env }) }).done;
+    assert.deepEqual([r.outcome, r.reason], ["nicht ausgeführt", "isolation"], prefix.join(" "));
+  }
+  assert.equal(existsSync(join(s.dir, "seen.json")), false, "Attrappe lief nie");
 });
