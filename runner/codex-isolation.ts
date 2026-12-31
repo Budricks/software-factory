@@ -145,6 +145,23 @@ async function removeRun(sys: System, a: Account, run: Run) {
   } finally { active.delete(run.dir); }
 }
 
+/** Neuer Lauf. `markRun` legt seinen Ordner an; vorher muss feststehen, wer ihn wieder entfernt. */
+function newRun(root: string): Run {
+  const run = runAt(root, randomBytes(8).toString("hex"));
+  active.add(run.dir);
+  return run;
+}
+function markRun(run: Run) {
+  mkdirSync(run.dir, { mode: 0o700 });
+  writeFileSync(join(run.dir, MARKER), `${run.name}\n${JSON.stringify(ownProcess())}`, { mode: 0o600, flag: "wx" });
+}
+
+/** Liegen dort Lauf-Ordner? Ohne Prüfung, ohne Aufruf und ohne den Ordner anzulegen; für die ausgeschaltete Station (#176). */
+export function hasRunFolders(workRoot: string): boolean {
+  try { return isAbsolute(workRoot) && readdirSync(workRoot).some((name) => RUN_NAME.test(name)); }
+  catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; }
+}
+
 /** Lauf-Ordner im Arbeitsordner, die keine laufende Prüfung dieses Prozesses sind: nur echte Ordner des Runners mit eigenem Kennzeichen. */
 function leftovers(root: string): { run: Run; foreign: boolean }[] {
   return readdirSync(root).flatMap((name) => {
@@ -193,20 +210,21 @@ export async function cleanupCodexRuns(cfg: CodexIsolationConfig): Promise<strin
   return failed;
 }
 
-async function checkCodex(cfg: CodexIsolationConfig, sys: System, a: Account, signal: AbortSignal) {
-  const codex = (...args: string[]) => tool(asAccount(sys, a, codexEnv(a), [cfg.codexBin, ...args]), { signal });
-  const version = await codex("--version");
+async function checkVersion(cfg: CodexIsolationConfig, sys: System, a: Account, signal: AbortSignal) {
+  const version = await tool(asAccount(sys, a, codexEnv(a), [cfg.codexBin, "--version"]), { signal });
   if (version.code === 126 || version.code === 127) throw new NotRun("nicht-installiert", "Codex ist nicht installiert oder nicht ausführbar.");
   if (version.code !== 0 || version.stdout.trim() !== `codex-cli ${CODEX_VERSION}`) throw refuse(`Codex hat nicht die freigegebene Version ${CODEX_VERSION}.`);
+}
+async function checkLogin(cfg: CodexIsolationConfig, sys: System, a: Account, signal: AbortSignal) {
   // Hinweise von Codex stehen ebenfalls auf stderr, deshalb zählt die einzelne Zeile
-  const login = await codex("login", "status", ...LOGIN_STORE);
+  const login = await tool(asAccount(sys, a, codexEnv(a), [cfg.codexBin, "login", "status", ...LOGIN_STORE]), { signal });
   if (login.code !== 0 || !`${login.stdout}\n${login.stderr}`.split("\n").some((l) => l.trim() === "Logged in using ChatGPT")) {
     throw new NotRun("anmeldung", "Codex ist im Zielkonto nicht mit ChatGPT angemeldet.");
   }
 }
 
 /** Legt den Checkout an: root holt nur Objekte, ausgecheckt wird im Zielkonto, ohne Hooks, Filter, Submodule, Links und Remote. */
-async function createCheckout(o: IsolatedReviewInput, cfg: CodexIsolationConfig, sys: System, a: Account, run: Run, signal: AbortSignal) {
+async function createCheckout(o: Pick<IsolatedReviewInput, "headSha" | "baseSha" | "remote">, cfg: CodexIsolationConfig, sys: System, a: Account, run: Run, signal: AbortSignal) {
   const source = join(run.dir, "quelle.git"), pack = join(run.dir, "quelle");
   const ownEnv = { PATH: process.env.PATH ?? SAFE_PATH, HOME: homedir(), LANG: SAFE_LANG, GIT_TERMINAL_PROMPT: "0", ...cfg.gitAuth?.env };
   const step = async (what: string, r: Promise<Output>) => {
@@ -243,7 +261,7 @@ async function createCheckout(o: IsolatedReviewInput, cfg: CodexIsolationConfig,
  * Sperrprobe mit demselben Konto, Programm und Profil wie die Prüfung, aber ohne Modell. Jede Sperre braucht eine Gegenprobe, sonst
  * sähe ein kaputter Aufruf wie eine wirksame Sperre aus. Benutzt nur selbst angelegte Dateien, nie die Zugangsdatei.
  */
-async function probeLock(o: IsolatedReviewInput, cfg: CodexIsolationConfig, sys: System, a: Account, run: Run, signal: AbortSignal) {
+async function probeLock(o: Pick<IsolatedReviewInput, "headSha">, cfg: CodexIsolationConfig, sys: System, a: Account, run: Run, signal: AbortSignal, passed: (what: string) => void = () => {}) {
   const secret = `probe-${randomBytes(12).toString("hex")}`, files = probeFiles(sys, a, run.id);
   const free = (argv: string[], input = "") => tool(asAccount(sys, a, BASE_ENV, argv), { signal, input });
   const locked = (...argv: string[]) => tool(asAccount(sys, a, { ...codexEnv(a), FACTORY_PROBE: secret }, [cfg.codexBin, ...sandboxArgs(run.checkout, argv)]), { signal, cwd: run.checkout });
@@ -255,6 +273,7 @@ async function probeLock(o: IsolatedReviewInput, cfg: CodexIsolationConfig, sys:
   if (git.code !== 0 || git.stdout.trim() !== o.headSha) throw fail("git läuft unter der Sperre nicht.");
   const env = await locked("/usr/bin/env");
   if (env.code !== 0 || `${env.stdout}\n${env.stderr}`.includes(secret)) throw fail("Befehle sehen die Umgebung von Codex.");
+  passed("Unter der Sperre: Checkout lesbar, git läuft, Umgebung von Codex unsichtbar");
 
   for (const path of files.read) {
     // `set -C`: nie eine vorhandene Datei überschreiben
@@ -263,10 +282,12 @@ async function probeLock(o: IsolatedReviewInput, cfg: CodexIsolationConfig, sys:
     const r = await locked("/bin/cat", path);
     if (r.code === 0 || `${r.stdout}\n${r.stderr}`.includes(secret)) throw fail("Dateien des Kontos außerhalb des Checkouts sind lesbar.");
   }
+  passed("Lesesperre: Testdateien im Heimverzeichnis und in ~/.codex sind für Befehle nicht lesbar");
   for (const path of [join(run.checkout, `.factory-codex-probe-${run.id}`), ...files.write]) {
     const r = await locked("/usr/bin/touch", path);
     if (r.code === 0 || (await free(["/bin/ls", "-d", path])).code === 0) throw fail("Schreiben ist nicht gesperrt.");
   }
+  passed("Schreibsperre: Checkout, Heimverzeichnis und Temp-Ordner sind für Befehle nicht beschreibbar");
 
   let connections = 0;
   const server = createServer((s) => { connections++; s.on("error", () => {}); s.destroy(); });
@@ -282,7 +303,48 @@ async function probeLock(o: IsolatedReviewInput, cfg: CodexIsolationConfig, sys:
     const r = await locked(...connect);
     await settle();
     if (r.code === 0 || connections > 0) throw fail("Das Netz ist nicht gesperrt.");
+    passed("Netzsperre: ein lokaler Testport ist nur ohne Sperre erreichbar");
   } finally { server.close(); }
+}
+
+/**
+ * Probe vor dem Einschalten (`scripts/codex-probe.ts`): derselbe Weg wie vor jeder Prüfung (Konto, Arbeitsordner, Version, Checkout,
+ * Sperrprobe), aber mit einem selbst angelegten Repo, ohne GitHub, ohne `login status`, ohne Modell und ohne Bericht. `passed` meldet jeden
+ * bestandenen Schritt. Wirft beim ersten nicht bestandenen und räumt in jedem Fall auf.
+ */
+export async function probeCodexIsolation(cfg: CodexIsolationConfig, passed: (what: string) => void, signal: AbortSignal = NEVER): Promise<void> {
+  const sys = system(cfg);
+  if (typeof cfg.codexBin !== "string" || !isAbsolute(cfg.codexBin)) throw refuse("Der Pfad zu Codex muss absolut sein.");
+  const account = await resolveAccount(cfg, sys, signal);
+  passed(`Kontowechsel: Befehle laufen als ${account.name} (UID ${account.uid}), nicht als root`);
+  const root = checkWorkRoot(cfg, sys);
+  passed("Arbeitsordner: Besitzer, Rechte und Ort sind geeignet");
+  await checkVersion(cfg, sys, account, signal);
+  passed(`Codex-Version ${CODEX_VERSION}`);
+  const run = newRun(root);
+  try {
+    markRun(run);
+    const remote = join(run.dir, "quelle-probe.git"); // `createCheckout` entfernt alles, was mit „quelle“ beginnt
+    const env = { ...BASE_ENV, HOME: "/var/empty", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Probe", GIT_AUTHOR_EMAIL: "probe@example.invalid", GIT_COMMITTER_NAME: "Probe", GIT_COMMITTER_EMAIL: "probe@example.invalid" };
+    const git = async (args: string[], input = "") => {
+      const r = await tool([sys.git, ...args], { signal, env, cwd: run.dir, input });
+      if (r.code !== 0) throw refuse("Das Test-Repo ließ sich nicht anlegen.");
+      return r.stdout.trim();
+    };
+    const inRepo = (...args: string[]) => ["--git-dir", remote, ...args];
+    await git(["init", "--quiet", "--bare", "--template=", remote]);
+    const blob = await git(inRepo("hash-object", "-w", "--stdin"), "Unkritische Testdatei der Codex-Probe\n");
+    const tree = await git(inRepo("mktree"), `100644 blob ${blob}\tprobe.txt\n`);
+    const baseSha = await git(inRepo("commit-tree", tree, "-m", "Basis"));
+    const headSha = await git(inRepo("commit-tree", tree, "-p", baseSha, "-m", "Kopf"));
+    await git(inRepo("update-ref", "refs/heads/basis", baseSha));
+    await git(inRepo("update-ref", "refs/heads/kopf", headSha));
+    await createCheckout({ remote, headSha, baseSha }, cfg, sys, account, run, signal);
+    passed("Checkout: Übergabe eines Test-Repos an das Zielkonto");
+    await probeLock({ headSha }, cfg, sys, account, run, signal, passed);
+  } finally { await removeRun(sys, account, run); }
+  passed("Aufgeräumt: Lauf-Ordner und Testdateien sind entfernt");
 }
 
 /**
@@ -300,12 +362,11 @@ export function startIsolatedCodexReview(o: IsolatedReviewInput, cfg: CodexIsola
     const account = await resolveAccount(cfg, sys, signal);
     const root = checkWorkRoot(cfg, sys);
     await removeLeftovers(sys, account, root, signal, (name) => warn(`Rest ${name} ließ sich nicht entfernen.`));
-    await checkCodex(cfg, sys, account, signal);
-    const run = runAt(root, randomBytes(8).toString("hex"));
-    active.add(run.dir);
+    await checkVersion(cfg, sys, account, signal);
+    await checkLogin(cfg, sys, account, signal);
+    const run = newRun(root);
     cleanup = () => removeRun(sys, account, run);
-    mkdirSync(run.dir, { mode: 0o700 });
-    writeFileSync(join(run.dir, MARKER), `${run.name}\n${JSON.stringify(ownProcess())}`, { mode: 0o600, flag: "wx" });
+    markRun(run);
     await createCheckout(o, cfg, sys, account, run, signal);
     await probeLock(o, cfg, sys, account, run, signal);
     return {

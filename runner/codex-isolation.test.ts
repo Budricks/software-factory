@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupCodexRuns, startIsolatedCodexReview, stopOrphanedCodexRuns, type CodexIsolationConfig, type IsolatedReviewInput } from "./codex-isolation.ts";
+import { cleanupCodexRuns, hasRunFolders, probeCodexIsolation, startIsolatedCodexReview, stopOrphanedCodexRuns, type CodexIsolationConfig, type IsolatedReviewInput } from "./codex-isolation.ts";
 import { assertLocked, assertProfile } from "./fixtures/codex-lock-check.ts";
 
 const AUTH = "SYNTHETISCHER-CODEX-ZUGANG", TOKEN = "SYNTHETISCHER-RUNNER-ZUGANG";
@@ -342,5 +342,47 @@ test("Wiederverwendete Prozessnummer: Ein fremder Prozess mit der Nummer des alt
   writeFileSync(s.at("arbeit", name, ".factory-codex-lauf"), `${name}\n${JSON.stringify({ pid: process.ppid, start: "Thu Jan  1 00:00:00 2015" })}`);
   assert.equal(await stopOrphanedCodexRuns(s.config, 300), true);
   assert.deepEqual(await cleanupCodexRuns(s.config), []);
+  s.assertClean();
+});
+
+// ---------- Probe am Studio (#176) ----------
+
+test("Probe: prüft Konto, Checkout, Lese-, Schreib- und Netzsperre über den echten Weg, ohne Modell, Anmeldung, GitHub und Zugangsdatei", { skip }, async (t) => {
+  const s = setup(t, print("URTEIL: PASS"));
+  const steps: string[] = [];
+  await probeCodexIsolation(s.config, (what) => { steps.push(what); });
+  for (const part of [/^Kontowechsel/, /^Codex-Version/, /^Checkout/, /^Lesesperre/, /^Schreibsperre/, /^Netzsperre/, /^Aufgeräumt/]) assert.ok(steps.some((x) => part.test(x)), String(part));
+  assert.equal(s.ran(), false, "kein codex exec");
+  const calls = s.calls().filter((c) => c.args.includes(s.at("codex")));
+  assert.deepEqual([...new Set(calls.map((c) => c.args[c.args.indexOf(s.at("codex")) + 1]))].sort(), ["--version", "sandbox"]);
+  for (const c of calls.filter((c) => c.args.includes("sandbox"))) assertProfile(c.args);
+  assert.ok(!JSON.stringify([s.calls(), steps]).includes("auth.json"));
+  assert.doesNotMatch(JSON.stringify([s.calls(), steps]), new RegExp(`${AUTH}|${TOKEN}`));
+  s.assertClean();
+});
+
+test("Probe: Greift eine Sperre nicht, scheitert sie mit dem Grund und räumt auf", { skip }, async (t) => {
+  for (const [mode, reason] of [[{ leaks: ["read-home"] }, /lesbar/], [{ leaks: ["read-codexhome"] }, /lesbar/], [{ leaks: ["write-tmp"] }, /Schreiben/], [{ leaks: ["net"] }, /Netz/],
+    [{ blockAll: true }, /Checkout/], [{ version: "codex-cli 0.181.0" }, /Version/]] as [Mode, RegExp][]) {
+    const s = setup(t, print("URTEIL: PASS"), mode);
+    await assert.rejects(probeCodexIsolation(s.config, () => {}), reason, JSON.stringify(mode));
+    s.assertClean(JSON.stringify(mode));
+  }
+  const s = setup(t, print("URTEIL: PASS"), {}, { account: "root" });
+  await assert.rejects(probeCodexIsolation(s.config, () => {}), /root/);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("Station aus: hart beendeter Runner, Aufräumen nur mit Konto und Arbeitsordner; ohne Reste wird nichts angelegt", { skip }, async (t) => {
+  const s = setup(t, HANG);
+  assert.deepEqual([hasRunFolders(s.at("arbeit")), existsSync(s.at("arbeit")), hasRunFolders("")], [false, false, false]);
+  const { runner, pid } = await otherRunner(t, s);
+  runner.kill("SIGKILL");
+  await until(() => !processAlive(runner.pid!));
+  assert.equal(hasRunFolders(s.at("arbeit")), true);
+  const config = { ...s.config, codexBin: "", gitAuth: undefined };
+  assert.equal(await stopOrphanedCodexRuns(config, 300), true);
+  assert.deepEqual(await cleanupCodexRuns(config), []);
+  assert.deepEqual([processAlive(pid), hasRunFolders(s.at("arbeit"))], [false, false]);
   s.assertClean();
 });
