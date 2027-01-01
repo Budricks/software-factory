@@ -8148,6 +8148,7 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
     : infoDiff(known ? value : "token " + value);
   const corrected = infoDiff("<PLATZHALTER>");
   let hint: string | undefined, recorded = false;
+  const before = calls.length;
   await serveExtra(conf, "a/b", 7, "build", {
     started: true, async release() {},
     async execute({ correction }) {
@@ -8170,7 +8171,10 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
   }
   if (correctedBuild) assert.equal(reply.patch, corrected);
   else if (kind === "Abbruch") assert.equal(reply.errorKind, "runner");
-  else assert.deepEqual(reply, { errorKind: "output", errorStage: "patch", errorCode: "patch-filter" });
+  else {
+    assert.deepEqual(reply, { errorKind: "output", errorStage: "patch", errorCode: "patch-filter" });
+    assert.ok(!calls.slice(before).some(c => c.cmd[2] === "repos/a/b"), "keine spätere GitHub-Pause darf die Ablehnung überdecken");
+  }
 
   // Ein Job darf dem Runner keine erfundenen Fundstellen unterschieben.
   const { failedComment, metric } = await finishRun("build", {

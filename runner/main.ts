@@ -1142,9 +1142,9 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     record(result.usage, result.usageComplete);
     if (result.errorKind === "limit") markAccess(cfg, EXTRA_ID, "limit", Date.now(), result.resetAt, ticket);
     if (signal.aborted) return;
-    if (!result.errorKind && !await allowed()) return respond({ errorKind: "access", errorStage: "eligibility" });
     if (result.errorKind) return respond(result);
     if (blocked) return respond({ errorKind: "output", errorStage, errorCode: "patch-filter" });
+    if (!await allowed()) return respond({ errorKind: "access", errorStage: "eligibility" });
     errorStage = "decode";
     const parsed = JSON.parse(result.text);
     const fields = Object.fromEntries(["stage", "summary", "body", "question", "scenarios"].map(k =>
@@ -1636,7 +1636,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     } catch { throw Error("Jobprotokoll nicht gesichert. Container bleibt für den nächsten Versuch erhalten."); }
   }
   // Nur der Runner kann außerhalb des Containers eine Unterbrechung für dieses Ticket belegen.
-  const interrupted = !reason && !violation && errorCode !== "patch-filter" && (!ended || status.status === "failed")
+  const interrupted = !reason && !violation && !patchState?.findings?.length && errorCode !== "patch-filter" && (!ended || status.status === "failed")
     && c.ticket && previous.githubInterruption?.ticket === hashText(c.ticket) ? previous.githubInterruption : undefined;
   const exhausted = !!interrupted && (previous.githubResumes ?? 0) >= 3;
   const waiting = exhausted ? undefined : interrupted?.pause;
