@@ -168,6 +168,12 @@ export function ownProcess(): ProcessId | null {
 /** Läuft ein anderer Prozess mit genau dieser Kennung? Der eigene zählt nicht. */
 export const otherProcessAlive = (id: ProcessId): boolean => id.pid !== process.pid && listAll().some((p) => sameProcess(p, id));
 
+/** Eine unlesbare Prozessliste beweist keinen Verlust des Host-Workers. */
+export function processEnded(id: ProcessId): boolean {
+  const processes = listAll();
+  return processes.length > 0 && !processes.some(p => sameProcess(p, id));
+}
+
 /**
  * Beendet Prozesse, deren Argumente eine der Angaben aus `needles` als ganze Argumente enthalten, samt Nachfahren und Prozessgruppe. Die
  * Angaben müssen unverwechselbar sein (zufällige Lauf-Kennung); ein Programmname genügt nie. Vor jedem Signal wird die Liste neu gelesen.

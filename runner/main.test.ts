@@ -1210,7 +1210,7 @@ async function tickWithNet(net: (n: number) => { out: string; code?: number }, o
     labels: [{ name: `factory:${o.status ?? "approved"}` }],
   };
   // Optional: ein laufender Job eines anderen Repos (belegt keinen Platz von a/b, verbietet aber den VM-Neustart)
-  const other = [{ Config: { Labels: { "sf.repo": "x/y", "sf.issue": "9", "sf.phase": "build" } },
+  const other = [{ Config: { Labels: { "software-factory": "1", "sf.repo": "x/y", "sf.issue": "9", "sf.phase": "build" } },
     State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }];
   let probes = 0;
   respond = (cmd) => {
@@ -2041,7 +2041,7 @@ async function tickTimedOut(branch: (cmd: string[]) => { out: string; code?: num
   return tickIssue(withIssue("working", []), { respond: (cmd) => {
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? "sf-a-b-7\n" : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify([{
-      Config: { Labels: { "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build" }, Env: [] },
+      Config: { Labels: { "software-factory": "1", "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build" }, Env: [] },
       State: { Running: true, StartedAt: new Date(Date.now() - 100 * 60000).toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
     if (cmd[0] === "gh" && cmd[1] === "api" && (/\/(git\/ref\/heads\/factory\/7|compare\/)/.test(String(cmd[2])) || cmd[4] === ".default_branch")) return branch(cmd);
     return undefined;
@@ -2567,7 +2567,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? running.map(name).join("\n") : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const r = running.find((x) => name(x) === cmd[2])!;
-      return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": r.repo, "sf.issue": String(r.issue), "sf.phase": "build" } },
+      return { out: JSON.stringify([{ Config: { Labels: { "software-factory": "1", "sf.repo": r.repo, "sf.issue": String(r.issue), "sf.phase": "build" } },
         State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
     }
     if (isOpenIssues(cmd)) {
@@ -3072,7 +3072,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const j = containers.get(cmd[cmd.length - 1]);
       if (!j) return { out: "Error: No such object", code: 1 };
-      return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build", ...j.labels }, Env: j.env },
+      return { out: JSON.stringify([{ Id: "container-id-" + cmd.at(-1), Config: { Labels: { "software-factory": "1", "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build", ...j.labels }, Env: j.env },
         State: { Running: j.running !== false, StartedAt: j.startedAt ?? new Date().toISOString(), FinishedAt: new Date().toISOString(), ExitCode: j.exitCode ?? 0 } }]) };
     }
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d")) {
@@ -3092,7 +3092,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     }
     if (cmd[0] === "docker" && cmd[1] === "kill") { w.kills.push(cmd[2]); return w.failStop ? { out: "Stop fehlgeschlagen", code: 1 } : { out: "" }; }
     if (cmd[0] === "docker" && cmd[1] === "rm") {
-      const n = cmd[cmd.length - 1];
+      const n = cmd[cmd.length - 1].replace(/^container-id-/, "");
       if ((w.failStop || !cmd.includes("-f")) && containers.get(n)?.running) return { out: "Container läuft", code: 1 };
       containers.delete(n); return { out: "" };
     }
@@ -3121,7 +3121,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") {
       const repo = cmd[cmd.indexOf("-R") + 1];
       const i = issues[repo]?.find((x) => x.number === Number(cmd[3]));
-      if (i) return { out: JSON.stringify(materialize(repo, i)) };
+      if (i) return { out: JSON.stringify({ ...materialize(repo, i), state: "OPEN" }) };
     }
     if (isOpenIssues(cmd)) {
       const repo = `${ghField(cmd, "owner")}/${ghField(cmd, "repo")}`;
@@ -9088,4 +9088,107 @@ test("GitHub-Pause: Abschlussfehler 502 hält den Container fest, andere Karten 
   assert.ok(!existsSync(join(s.conf.dataDir, "jobs/a__b__7")));
   assert.ok(existsSync(join(s.conf.dataDir, "jobs/a__b__9")));
   assert.ok(!s.w.logs.some(l => l.event === "github:paused"));
+});
+
+test("#200 Neustart: wartender Abo-Container ohne Runner-Zustand beendet sich und gibt den Platz frei", async t => {
+  const ticket = "00000000-0000-4000-8000-000000000200";
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [{
+    repo: "a/b", issue: 7, startedAt: new Date(Date.now() - 60_000).toISOString(),
+    labels: { "software-factory": "1", "sf.provider": "openai", "sf.access": EXTRA_ID, "sf.ticket": ticket },
+  }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  const request = join(dir, "request-" + ticket), reply = join(dir, "reply-" + ticket);
+  writeFileSync(request, "{}");
+
+  await s.ticks();
+  assert.ok(existsSync(reply), "der neu gestartete Runner muss den wartenden Job erreichen");
+  const response = JSON.parse(readFileSync(reply, "utf8"));
+  assert.equal(response.errorCode, "runner-restarted");
+  assert.deepEqual(s.w.starts, []);
+  // Der ausgelieferte Worker übernimmt Fehlerantworten und endet mit Exit 1.
+  writeFileSync(join(dir, "openai-result.json"), JSON.stringify({ isError: true, ...response }));
+  rmSync(reply);
+  rmSync(request);
+  Object.assign(s.containers.get("sf-a-b-7")!, { running: false, exitCode: 1 });
+  await s.ticks();
+  await s.ticks();
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  const finished = s.w.logs.filter(l => l.event === "job:finished");
+  assert.equal(finished.length, 1);
+  assert.match(finished[0].problem, /Neustart/);
+  assert.match(finished[0].problem, /Prüftor/); // fehlender Ausgangsstand sperrt den Retry
+  assert.equal(s.containers.size, 0);
+  assert.deepEqual(s.w.starts, []);
+});
+
+test("#200 Neustart: selbständiger Container wird bis zum tatsächlichen Ende übernommen", async t => {
+  const s = world({ "a/b": [{ number: 7, status: "checking" }] }, [{
+    repo: "a/b", issue: 7, labels: { "sf.phase": "check" }, startedAt: new Date(Date.now() - 120_000).toISOString(),
+  }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  await s.ticks();
+  assert.deepEqual(s.running(), ["a/b#7"]);
+  assert.deepEqual(s.w.kills, []);
+  assert.deepEqual(s.w.starts, []);
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "status.json"), JSON.stringify({ status: "rejected" }));
+  s.issues["a/b"][0].status = "rejected"; // factory-report setzt das Label noch im Container
+  s.containers.get("sf-a-b-7")!.running = false;
+  await s.ticks();
+  await s.ticks();
+  assert.deepEqual(s.w.logs.filter(l => l.event === "job:finished").map(l => l.status), ["rejected"]);
+  assert.equal(s.containers.size, 0);
+});
+
+test("#200 Neustart: vorhandene Antworten, lebende Eigentümer und fremde Container bleiben in Ruhe", async t => {
+  const ticket = crypto.randomUUID();
+  const { ownProcess } = await import("./codex-process.ts");
+  const owner = ownProcess();
+  assert.ok(owner);
+  for (const variant of ["Antwort vorhanden", "Eigentümer aktiv", "Altbesitzer aktiv", "anderer Name", "anderes Label"]) {
+    const labels = { "sf.ticket": ticket, "sf.access": EXTRA_ID, "sf.provider": "openai",
+      ...(variant === "Eigentümer aktiv" ? { "sf.host-owner": JSON.stringify(owner) } : {}),
+      ...(variant === "anderes Label" ? { "software-factory": "0" } : {}) };
+    const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7, labels, startedAt: new Date(Date.now() - 120_000).toISOString() }]);
+    t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+    if (variant === "Altbesitzer aktiv") {
+      const workRoot = join(s.conf.dataDir, "checkout"), name = "codex-lauf-" + "a".repeat(16);
+      mkdirSync(join(workRoot, name), { recursive: true });
+      writeFileSync(join(workRoot, name, ".factory-codex-lauf"), name + "\n" + JSON.stringify(owner));
+      s.conf.codexStation = { ...s.conf.codexStation, enabled: false, workRoot };
+    }
+    if (variant === "anderer Name") {
+      s.containers.set("sf-fremd", s.containers.get("sf-a-b-7")!);
+      s.containers.delete("sf-a-b-7");
+    }
+    const dir = join(s.conf.dataDir, "jobs/a__b__7"), reply = join(dir, "reply-" + ticket);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "request-" + ticket), "{}");
+    if (variant === "Antwort vorhanden") writeFileSync(reply, "vorhanden");
+    await s.ticks();
+    assert.equal(existsSync(reply) ? readFileSync(reply, "utf8") : null, variant === "Antwort vorhanden" ? "vorhanden" : null, variant);
+    assert.deepEqual(s.w.kills, [], variant);
+    assert.equal(s.containers.size, 1, variant);
+  }
+});
+
+test("#200 Neustart mit gültigem Prüftor: Rework wird in derselben Phase erneut eingeplant", async t => {
+  const s = world({ "a/b": [{ number: 7, status: "working" }] });
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const ticket = crypto.randomUUID(), startedAt = new Date().toISOString();
+  const dir = join(s.conf.dataDir, "state");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a__b__7.json"), JSON.stringify({ restart: { runId: "sf-a-b-7@" + startedAt } }));
+  writeFileSync(join(dir, "a__b__7.guard.json"), JSON.stringify({ issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: headSha }));
+  const job = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(job, { recursive: true });
+  writeFileSync(join(job, "openai-result.json"), JSON.stringify({ isError: true, errorKind: "runner", errorStage: "reply", errorCode: "runner-restarted" }));
+  s.containers.set("sf-a-b-7", { repo: "a/b", issue: 7, running: false, exitCode: 1, startedAt,
+    labels: { "sf.phase": "build", "sf.mode": "rework", "sf.ticket": ticket, "sf.access": EXTRA_ID, "sf.provider": "openai" } });
+  await s.ticks();
+  assert.deepEqual(s.w.logs.filter(l => l.event === "job:finished").map(l => l.problem), ["Lauf durch Neustart des Runners unterbrochen."]);
+  assert.deepEqual(s.w.logs.find(l => l.event === "plan")?.start, ["a/b#7"]);
 });

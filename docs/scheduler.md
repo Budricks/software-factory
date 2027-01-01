@@ -31,10 +31,17 @@ Das Projektlimit `maxParallelPerRepo` und Abhängigkeiten gelten weiter.
   eine berechtigte Person geantwortet. Fehlt die Meldung oder ist der Verlauf nicht lesbar, bleibt
   die Karte gesperrt. Ein erneuter Wechsel auf dasselbe Label macht frühere Antworten ungültig.
 - Für `failed` zählt nur die beim Abschluss gespeicherte Fehlerklasse. Automatisch wiederholbar sind
-  ein strukturiertes Anbieterlimit und ein Abbruch ohne Ergebnis (Exit 130, 137 oder 143).
+  ein strukturiertes Anbieterlimit, ein Abbruch ohne Ergebnis (Exit 130, 137 oder 143)
+  und eine vom Runner bestätigte Unterbrechung des Abo-Workers durch einen Neustart.
   Nach einem Neustart erkennt der Runner verlorene Läufe an `checking` oder `working` ohne Container.
   Unbekannte Fehler, ein gescheiterter Patchfilter und unlesbarer Kartenzustand sperren automatische Starts.
   Alte Fehlermeldungen ohne eindeutigen Befund bleiben zur manuellen Prüfung stehen.
+- Eigenständige Job-Container laufen über einen Runner-Neustart hinweg weiter. Der Poll liest
+  ihren Exit-Code und wertet das Ergebnis im Job-Ordner aus. Ein Abo-Container mit offener Anfrage
+  braucht dagegen seinen Host-Worker. Ist dessen Prozess beendet, antwortet der Runner auf das
+  Ticket mit einem Neustartfehler. Der Container beendet sich selbst. Der Laufbericht und die Karte
+  nennen den Grund. Nach bestandenen Prüftoren plant der Runner die ursprüngliche Phase erneut ein.
+  Ohne Selbstauffüller gilt die Grenze von einem Wiederanlauf für verlorene Läufe.
 - Höchstens zwei automatische Wiederholungen je Karte und Kalendertag in `Europe/Berlin`.
   Zugangswechsel und GitHub-Wiederaufnahmen zählen mit. Für GitHub gilt zusätzlich die dauerhafte
   Grenze von drei Wiederaufnahmen je Karte. Eine aktive GitHub-Pause stoppt jede weitere Vergabe.
