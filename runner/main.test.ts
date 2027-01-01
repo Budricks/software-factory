@@ -9376,3 +9376,48 @@ test("#205 Eigentümernachweis: fremdes Arbeitsverzeichnis und fehlende ID sperr
     assert.ok(!s.w.logs.some(l => l.event === "job:timeout"));
   }
 });
+
+test("#209 gesperrter Patch liegt ausschließlich in Thomas' privater Quarantäne", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  const parent = tmp(), quarantine = { dir: join(parent, "quarantaene"), uid: process.getuid!() };
+  t.after(() => { respond = null; rmSync(conf.dataDir, { recursive: true, force: true }); rmSync(parent, { recursive: true, force: true }); });
+  const ticket = crypto.randomUUID(), value = crypto.randomUUID(), marker = crypto.randomUUID();
+  const patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1,2 @@\n+token " + value + "\n+" + marker + "\n";
+  const dir = join(conf.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
+  respond = cmd => cmd[0] === "docker" && cmd[1] === "inspect" && !cmd.includes("{{.Id}}") ? { out: "true " + ticket }
+    : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
+  const logs: string[] = [];
+  t.mock.method(console, "log", (...args: unknown[]) => logs.push(JSON.stringify(args)));
+  const before = calls.length;
+  await serveExtra(conf, "a/b", 7, "build", {
+    started: true, async release() {}, async execute({ correction }) {
+      assert.ok(correction?.(patch));
+      return { text: "{}", patch, usage: null };
+    },
+  }, ticket, "Auftrag\nEnde", { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" }, "selected", undefined, false, quarantine);
+  const reply = JSON.parse(readFileSync(join(dir, "reply-" + ticket), "utf8"));
+  assert.equal(reply.errorCode, "patch-filter");
+  const external = calls.slice(before);
+  const result = await finishRun("build", { "openai-result.json": oaiResult({ ...reply, isError: true }) },
+    1, undefined, { config: conf, container: { ...oai.container, ticket, accessId: EXTRA_ID } });
+  assert.equal(result.metric.status, "failed");
+  assert.ok(existsSync(quarantine.dir), "Quarantäne fehlt");
+  const names = readdirSync(quarantine.dir);
+  assert.equal(names.length, 2, "erster und letzter gesperrter Versuch");
+  assert.equal(statSync(quarantine.dir).mode & 0o777, 0o700);
+  for (const name of names) {
+    const file = join(quarantine.dir, name), st = statSync(file);
+    assert.equal(st.uid, quarantine.uid);
+    assert.equal(st.mode & 0o777, 0o600);
+    assert.ok(readFileSync(file, "utf8") === patch, "Patch nicht bytegleich");
+  }
+  const outputs = [...logs, JSON.stringify([...external, ...calls]), result.failedComment];
+  for (const f of readdirSync(conf.dataDir, { recursive: true }) as string[]) {
+    const path = join(conf.dataDir, f);
+    if (lstatSync(path).isFile()) outputs.push(f, readFileSync(path, "utf8"));
+  }
+  assert.ok(outputs.every(out => !out.includes(value) && !out.includes(marker)), "Patchinhalt außerhalb der Quarantäne");
+});

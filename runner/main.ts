@@ -43,6 +43,7 @@ import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
 import { createPrivate, isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
+import { expireBlockedPatches, retentionDays, saveBlockedPatch, studioQuarantine, type Quarantine } from "./patch-quarantine.ts";
 import { buildPatchFilter } from "./patch-filter.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
@@ -1245,9 +1246,12 @@ function answerOrphan(cfg: Config, c: Container) {
 const patchReport = (cfg: Config, name: string, ticket: string) =>
   join(cfg.dataDir, "state", hashText(name + "/" + ticket) + ".patch-filter");
 
+let activeQuarantine: Quarantine | undefined;
+class QuarantineUnavailable extends Error {}
+
 // Der Job meldet seinen Stand. Nur der Runner bestimmt Quelle, Kopf, Phase und Rechte.
 async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase, slot: Slot, ticket: string,
-  prompt: string, guard: GuardStart, model: string, acceptHead?: string, last = false) {
+  prompt: string, guard: GuardStart, model: string, acceptHead?: string, last = false, quarantine = activeQuarantine) {
   const dir = jobDir(cfg, repo, issue);
   const request = join(dir, `request-${ticket}`), reply = join(dir, `reply-${ticket}`);
   const stopped = new AbortController();
@@ -1328,9 +1332,19 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       if (recorded) renameSync(target, file);
       recorded = true;
     };
+    let attempt: 1 | 2 = 1;
+    const quarantinePatch = (patch: string) => {
+      if (!quarantine) return;
+      try { saveBlockedPatch(quarantine, repo, issue, attempt, patch); }
+      catch { throw new QuarantineUnavailable(); }
+    };
     const correction = (patch: string, usage?: Usage | null) => {
       const hint = filter.correction(patch);
-      if (hint) record(usage, false); // Auch bei Abbruch der Korrektur steht der erste Befund schon fest.
+      if (hint) {
+        record(usage, false);
+        quarantinePatch(patch);
+        attempt = 2;
+      }
       return hint;
     };
     const result = await slot.execute({ headSha, baseSha, model, last, remote: `https://github.com/${repo}.git`,
@@ -1342,7 +1356,10 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     if (result.errorKind === "limit") markAccess(cfg, EXTRA_ID, "limit", Date.now(), result.resetAt, ticket);
     if (signal.aborted) return;
     if (result.errorKind) return respond(result);
-    if (blocked) return respond({ errorKind: "output", errorStage, errorCode: "patch-filter" });
+    if (blocked) {
+      quarantinePatch(result.patch);
+      return respond({ errorKind: "output", errorStage, errorCode: "patch-filter" });
+    }
     if (!await allowed()) return respond({ errorKind: "access", errorStage: "eligibility" });
     errorStage = "decode";
     const parsed = JSON.parse(result.text);
@@ -1350,6 +1367,11 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       [k, typeof parsed[k] === "string" ? filter.cleanField(parsed[k]).trim() : ""]));
     respond({ headSha, ...fields, patch: result.patch, usage: result.usage });
   } catch (e) {
+    if (e instanceof QuarantineUnavailable) {
+      log("quarantine:unavailable");
+      if (!stopped.signal.aborted) respond({ errorKind: "output", errorStage: "patch", errorCode: "patch-filter" });
+      return;
+    }
     const errorKind = errorStage === "decode" || errorStage === "patch" ? "output" : "runner";
     if (e instanceof GitHubPaused && e.pause && !stopped.signal.aborted) {
       setState(cfg, repo, issue, { ...getState(cfg, repo, issue), githubInterruption: { ticket: hashText(ticket), pause: e.pause } });
@@ -3663,6 +3685,12 @@ async function tick(cfg: Config, initialize?: () => Promise<void>) {
   if (ticking) { log("tick:skipped", { reason: "voriger Durchlauf läuft noch" }); return; }
   ticking = true;
   try {
+    if (activeQuarantine) {
+      try {
+        const count = expireBlockedPatches(activeQuarantine);
+        if (count) log("quarantine:expired", { count, ageDays: retentionDays });
+      } catch { log("quarantine:unavailable"); }
+    }
     const limit = limitFor(cfg);
     if (limit.paused) {
       // Lokale Laufzeitgrenze bleibt aktiv. Auswertung und GitHub warten.
@@ -3913,6 +3941,7 @@ async function showWaitReasons(cfg: Config, waiting: { candidate: StartCandidate
 }
 
 async function main() {
+  activeQuarantine = studioQuarantine();
   const once = process.argv.includes("--once");
   // Obergrenze für containerCpus (#130), vor dem ersten Laden der Config; unbekannt: Grenze aus
   setHostCpus(await hostCpusFrom((args) => docker(args, undefined, 30_000)));
