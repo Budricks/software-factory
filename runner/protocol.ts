@@ -71,6 +71,8 @@ function quotedValue(close: string) {
   return String.raw`(\\?["'])([^\s"'\\]{6,}(?=${close})|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=${close}(?:[\s,;|&<>)}\]"\\]|$)))${close}`;
 }
 
+const KEY_ASSIGNMENT = String.raw`((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)`;
+
 /**
  * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
  * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
@@ -84,12 +86,11 @@ function quotedValue(close: string) {
  * 4 Wert in Anführungszeichen, 5 Wert ohne.
  */
 function keyedValuePattern(mode: "protocol" | "shell" | "python") {
-  const key = String.raw`((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)`;
   const quoted = quotedValue(String.raw`\3`);
-  if (mode === "python") return new RegExp(`${key}${PYTHON_PREFIX}${quoted}`, "gi");
+  if (mode === "python") return new RegExp(`${KEY_ASSIGNMENT}${PYTHON_PREFIX}${quoted}`, "gi");
   const pipe = mode === "shell" ? "|" : "";
   const bare = String.raw`([^\s"'\\,;(){}<>\[\]&${pipe}\x60]{6,})(?=[\s"'\\,;)}<>\[\]&${pipe}\x60]|$)`;
-  return new RegExp(`${key}(?:${quoted}|${bare})`, "gi");
+  return new RegExp(`${KEY_ASSIGNMENT}(?:${quoted}|${bare})`, "gi");
 }
 // In Protokollen kann eine Pipe zum Wert gehören. Dort immer den ganzen Treffer
 // schwärzen. Für die Wiedererkennung die nächste Shell-Zuweisung getrennt lesen.
@@ -113,6 +114,88 @@ const IDENTIFIER = /^[A-Za-z_$]+$|^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/;
  */
 const SPACED_VALUE_KEY = /(?:pass(?:word|wd|phrase)?|secret|token|key|credential)s?\\?["']?[ \t]*[:=][ \t]*$/i;
 
+// Zusätzlicher Durchlauf für Python-Literale. Die bisherigen Muster laufen weiterhin
+// unabhängig, auch wenn in einem harmlosen äußeren String eine zweite Zuweisung steht.
+const LITERAL_START = new RegExp(`${KEY_ASSIGNMENT}(?:${PYTHON_PREFIX})?("""|'''|"|')`, "gi");
+const EXACT_KEY = new RegExp(`^${KEY_ASSIGNMENT}$`, "i");
+const COMPACT_MASK = "[entfernt]";
+type LiteralHit = { index: number; start: number; end: number; value: string };
+
+function* literalHits(text: string): Generator<LiteralHit> {
+  const starts = new RegExp(LITERAL_START);
+  let m: RegExpExecArray | null;
+  while ((m = starts.exec(text))) {
+    const quote = m[3], triple = quote.length === 3, start = starts.lastIndex;
+    let end = start, complex = triple;
+    while (end < text.length && !text.startsWith(quote, end)) {
+      const ch = text[end];
+      if (!triple && (ch === "\n" || ch === "\r")) break;
+      if (ch === "\\") { complex = true; end += Math.min(2, text.length - end); }
+      else { if (ch === "'" || ch === '"') complex = true; end++; }
+    }
+    if (!complex || end - start < 6 || !text.startsWith(quote, end)) continue;
+    const value = text.slice(start, end);
+    if (value === MASK || value === COMPACT_MASK || NOT_SECRET.test(value) || (/\s/.test(value) && !SPACED_VALUE_KEY.test(m[1]))) continue;
+    yield { index: m.index, start, end, value };
+    starts.lastIndex = end + quote.length;
+  }
+}
+
+// In JSONL gehört eingebetteter Quelltext zu genau einem String. Seine Escapes
+// erst dekodieren, dann Fundpositionen auf die unveränderte Eingabe zurückführen.
+function* complexLiteralHits(text: string): Generator<LiteralHit> {
+  if (!/['\\]|"{3}/.test(text)) return;
+  if (!/^\s*[{\[]/.test(text)) { yield* literalHits(text); return; }
+  let from = 0;
+  for (const row of text.matchAll(/^[ \t]*[{\[].*$/gm)) {
+    if (!/['\\]|"{3}/.test(row[0])) continue;
+    try { JSON.parse(row[0]); } catch { continue; }
+    for (const h of literalHits(text.slice(from, row.index))) {
+      yield { ...h, index: from + h.index, start: from + h.start, end: from + h.end };
+    }
+    const tokens = row[0].matchAll(/"(?:[^"\\]|\\.)*"/g);
+    let prior: RegExpMatchArray | undefined;
+    for (const token of tokens) {
+      const at = row.index + token.index, raw = token[0], source: string = JSON.parse(raw);
+      if (prior && /^[ \t]*:[ \t]*$/.test(row[0].slice(prior.index! + prior[0].length, token.index))
+          && /['"\\]/.test(source) && source.length >= 6 && !NOT_SECRET.test(source)) {
+        const key = prior[0] + ":";
+        if (EXACT_KEY.test(key) && (!/\s/.test(source) || SPACED_VALUE_KEY.test(key))) {
+          yield { index: row.index + prior.index!, start: at + 1, end: at + raw.length - 1, value: source };
+          prior = token;
+          continue;
+        }
+      }
+      prior = token;
+      let unit = 0, pos = 1;
+      const offset = (target: number) => {
+        while (unit < target) {
+          pos += raw[pos] !== "\\" ? 1 : raw[pos + 1] === "u" ? 6 : 2;
+          unit++;
+        }
+        return at + pos;
+      };
+      for (const h of literalHits(source)) {
+        yield { index: offset(h.index), start: offset(h.start), end: offset(h.end), value: h.value };
+      }
+    }
+    from = row.index + row[0].length;
+  }
+  for (const h of literalHits(text.slice(from))) {
+    yield { ...h, index: from + h.index, start: from + h.start, end: from + h.end };
+  }
+}
+
+function maskComplexLiterals(text: string) {
+  let out = "", from = 0;
+  for (const hit of complexLiteralHits(text)) {
+    // Ein Marker ohne Leerzeichen verkürzt den nachfolgenden Schutz kompakter NAME=Wert-Zuweisungen nicht.
+    out += text.slice(from, hit.start) + COMPACT_MASK;
+    from = hit.end;
+  }
+  return from ? out + text.slice(from) : text;
+}
+
 function keyedValue(m: string, key: string, _q: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) {
   const value = quoted ?? bare ?? "";
   if (NOT_SECRET.test(value)) return m;
@@ -133,8 +216,9 @@ function keyedValue(m: string, key: string, _q: string, quote: string | undefine
  * Schlüsselnamen. Ersetzt nur innerhalb von Zeichenketten-Inhalten, JSON-Zeilen bleiben gültig. Genutzt von `redactProtocol`
  * und `redact` (main.ts).
  */
-export function redactPatterns(text: string): string {
-  let out = text;
+export function redactPatterns(text: string, assignments?: RegExp): string {
+  let out = maskComplexLiterals(text);
+  if (assignments) out = out.replace(assignments, "$1=[entfernt]");
   for (const re of Object.values(TOKEN_PATTERNS)) out = out.replace(re, MASK);
   out = out.replace(URL_PASSWORD, `$1${MASK}`)
     .replace(PYTHON_KEYED_VALUE, (match, key, keyQuote, quote, value) => keyedValue(match, key, keyQuote, quote, value, undefined))
@@ -174,7 +258,7 @@ function knownValues(secrets: string[]) {
 export function redactProtocol(text: string, secrets: string[]): string {
   const known = knownValues(secrets);
   const out = known ? text.replace(known, MASK) : text;
-  return redactPatterns(out.replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]")).replace(AUTHORIZATION, "$1 " + MASK);
+  return redactPatterns(out, PROTOCOL_ASSIGNMENT).replace(AUTHORIZATION, "$1 " + MASK);
 }
 
 function* keyedMatches(text: string, pattern: RegExp) {
@@ -217,6 +301,7 @@ function* protocolMatches(text: string, secrets: string[]) {
     for (const m of text.matchAll(re)) yield { index: m.index, pattern: "TOKEN_PATTERNS." + name, value: m[0] };
   }
   for (const m of text.matchAll(URL_PASSWORD)) yield { index: m.index, pattern: "URL_PASSWORD", value: m[0].slice(m[1].length) };
+  for (const { index, value } of complexLiteralHits(text)) yield { index, value, pattern: "KEYED_VALUE" };
   yield* assignmentMatches(text);
   yield* keyedMatches(text, PYTHON_KEYED_VALUE);
   for (const m of text.matchAll(AUTHORIZATION)) {
@@ -255,7 +340,9 @@ export function protocolLocations(text: string, secrets: string[], limit: number
   const values = new Map<string, string>();
   let overflow = false;
   for (const { index, pattern, value } of protocolMatches(text, secrets)) {
-    if (matches.length < limit) matches.push({ index, pattern });
+    if (matches.length < limit && !matches.some(hit => hit.index === index && hit.pattern === pattern)) {
+      matches.push({ index, pattern });
+    }
     // Ein PEM-Block kann über viele Diffzeilen verteilt sein. Keine seiner Zeilen als Dateinamen ausgeben.
     if (pattern === "TOKEN_PATTERNS.pem") {
       for (const row of value.split(/\r?\n|\\{1,8}[nrt]/)) {
@@ -267,6 +354,13 @@ export function protocolLocations(text: string, secrets: string[], limit: number
       for (const form of repeatedValues(value)) {
         values.set(form, pattern);
         if (values.size > limit) break;
+      }
+      if (pattern === "KEYED_VALUE" && /[\r\n]/.test(value)) {
+        for (const row of value.split(/\r?\n/)) {
+          const part = row.replace(/^[+ -]/, "").trim();
+          if (part) values.set(part, pattern);
+          if (values.size > limit) break;
+        }
       }
       if (pattern === "TOKEN_PATTERNS.slackWebhook") {
         let end = value.length;
