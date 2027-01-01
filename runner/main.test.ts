@@ -1204,7 +1204,7 @@ const isNetProbe = (cmd: string[]) => cmd[0] === "docker" && cmd[1] === "run" &&
 const netOut = (code: string) => ({ out: `api.anthropic.com=${code}\napi.github.com=${code}\n` });
 
 /** Ein Durchlauf mit einem freigegebenen Issue, das gebaut werden soll. Liefert Aufrufe und Log-Zeilen. */
-type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean; comments?: any[] };
+type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean; improveBeforeRestart?: boolean; comments?: any[] };
 async function tickWithNet(net: (n: number) => { out: string; code?: number }, o: TickOpts = {}) {
   const config = cfg({ repos: ["a/b"], ...o.config });
   const approved = {
@@ -1217,6 +1217,7 @@ async function tickWithNet(net: (n: number) => { out: string; code?: number }, o
   let probes = 0;
   respond = (cmd) => {
     if (isNetProbe(cmd)) return net(++probes);
+    if (o.improveBeforeRestart && cmd[1] === "ps" && cmd.includes("-q") && cmd.includes("label=sf.improve=1")) return { out: "improve-id" };
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: o.runningElsewhere && cmd.includes("label=software-factory=1") ? "sf-x-y-9\n" : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify(other) };
     if (isDiscovery(cmd)) return discoveryPage(["a/b"]);
@@ -1294,6 +1295,12 @@ test("Kein Neustart der Docker-VM, solange ein anderer Job läuft", async () => 
   assert.equal(jobStarts(r.calls).length, 0);
   assert.ok(r.logs.some((l) => l.includes('"net:down"')));
   assert.equal(r.calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill").length, 0); // fremder Job bleibt unberührt
+});
+
+test("#205 Ein inzwischen gestarteter Verbesserungsjob sperrt den Neustart der Docker-VM", async () => {
+  resetNetState();
+  const r = await tickWithNet(() => netOut("000"), { ...restart, improveBeforeRestart: true });
+  assert.equal(restarts(r.calls), 0);
 });
 
 test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbraucht", async () => {

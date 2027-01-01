@@ -2328,7 +2328,7 @@ async function improveRunning(cfg: Config): Promise<boolean> {
     const info = JSON.parse(await docker(["inspect", name]))[0];
     if (!info?.Id || info.Config?.Labels?.["sf.improve"] !== "1" ||
         !info.Config.Env?.includes(`REPO=${cfg.factoryRepo}`) || !ownsWorkMount(info.Mounts, join(cfg.dataDir, "improve-work"))) {
-      running ||= state === "running";
+      running ||= info?.State?.Running ?? state === "running";
       continue;
     }
     if (info.State.Running) {
@@ -2407,7 +2407,8 @@ async function ensureNetwork(cfg: Config, canRestart: boolean): Promise<boolean>
   if (r.ok) { netRestartTried = false; return true; }
   const cmd = cfg.netCheck?.restartCommand;
   if (cmd?.length && canRestart && !netRestartTried &&
-      !(await docker(["ps", "-q", "--filter", "label=software-factory=1"])).trim()) {
+      !(await docker(["ps", "-q", "--filter", "label=software-factory=1"])).trim() &&
+      !(await docker(["ps", "-q", "--filter", "label=sf.improve=1"])).trim()) {
     netRestartTried = true;
     log("net:restarting", { command: cmd.join(" "), detail: r.detail });
     try { await run(cmd, { timeoutMs: 10 * 60_000 }); }
