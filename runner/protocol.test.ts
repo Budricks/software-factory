@@ -795,3 +795,15 @@ test("#208 ausgeschriebener alter Wert auf der neuen Seite ist keine reine Lösc
   assert.ok(filter.blocked(patch));
   assert.deepEqual(filter.findings, [{ attempt: 1, file: "modul.py", line: 9, pattern: "KEYED_VALUE" }]);
 });
+
+test("#208 hinter der Meldegrenze bleiben Sonderzeichen wörtlich geschützt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const values = Array.from({ length: 1200 }, () => crypto.randomUUID() + ".[x]+");
+  const removed = values.map(v => '-    password = "' + v + '"');
+  const filter = buildPatchFilter("", []);
+  const clean = issue208Diff("@@ -1,1200 +1 @@", ...removed, "+harmlos");
+  assert.equal(filter.correction(clean), undefined);
+  assert.equal(filter.blocked(clean), false);
+  assert.equal(filter.cleanField(values.at(-1)!), MASK);
+  assert.ok(filter.blocked(issue208Diff("@@ -1,1200 +1 @@", ...removed, "+Text " + values.at(-1))));
+});

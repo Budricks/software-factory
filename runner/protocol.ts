@@ -248,9 +248,40 @@ function* repeatedValues(value: string) {
   if (value.length < min || (stop && stop < min)) yield value.slice(0, stop) || value;
 }
 
+/** Viele gelöschte Werte gemeinsam als exakte Literale suchen. Begrenzte Gruppen
+ * halten die Regex-Kompilierung klein. Überlange einzelne Literale bleiben bei indexOf. */
+function literalSearch(values: Map<string, string>) {
+  const batches: (RegExp | string)[] = [];
+  const maxLength = 16_384;
+  let alternatives: string[] = [], length = 0;
+  function flush() {
+    if (alternatives.length) batches.push(new RegExp(alternatives.join("|")));
+    alternatives = [];
+    length = 0;
+  }
+  for (const value of values.keys()) {
+    const literal = escapeRe(value);
+    if (length + literal.length + 1 > maxLength) flush();
+    if (literal.length > maxLength) batches.push(value);
+    else { alternatives.push(literal); length += literal.length + 1; }
+  }
+  flush();
+  return (candidate: string) => {
+    for (const batch of batches) {
+      if (typeof batch === "string") {
+        const index = candidate.indexOf(batch);
+        if (index >= 0) return { index, pattern: values.get(batch)! };
+      } else {
+        const match = batch.exec(candidate);
+        if (match) return { index: match.index, pattern: values.get(match[0])! };
+      }
+    }
+  };
+}
+
 /** Nur Positionen und Klassen verlassen die Schwärzung. Ein an anderer Stelle erkannter Wert kann auch
  * im Dateinamen stehen, dort ohne Schlüsselwort. Bei zu vielen Treffern alle Namen vorsorglich verbergen. */
-export function protocolLocations(text: string, secrets: string[], limit: number) {
+export function protocolLocations(text: string, secrets: string[], limit: number, allValues = false) {
   const matches: { index: number; pattern: string }[] = [];
   const values = new Map<string, string>();
   let overflow = false;
@@ -261,12 +292,12 @@ export function protocolLocations(text: string, secrets: string[], limit: number
       for (const row of value.split(/\r?\n|\\{1,8}[nrt]/)) {
         const part = row.replace(/^[+ -]/, "").trim();
         if (part) values.set(part, pattern);
-        if (values.size > limit) break;
+        if (!allValues && values.size > limit) break;
       }
     } else {
       for (const form of repeatedValues(value)) {
         values.set(form, pattern);
-        if (values.size > limit) break;
+        if (!allValues && values.size > limit) break;
       }
       if (pattern === "TOKEN_PATTERNS.slackWebhook") {
         let end = value.length;
@@ -276,10 +307,13 @@ export function protocolLocations(text: string, secrets: string[], limit: number
       }
     }
     // Die Zahl der Vergleiche mit dem bis zu 4 MB großen Folgepatch bleibt begrenzt.
-    if (values.size > limit) { overflow = true; break; }
+    if (values.size > limit) {
+      overflow = true;
+      if (!allValues) break;
+    }
   }
   // Auch ohne das ursprüngliche Schlüsselwort darf derselbe Wert nicht wieder ausgegeben werden.
-  const repeated = (candidate: string) => {
+  const repeated = overflow && allValues ? literalSearch(values) : (candidate: string) => {
     for (const [value, pattern] of values) {
       const index = candidate.indexOf(value);
       if (index >= 0) return { index, pattern };

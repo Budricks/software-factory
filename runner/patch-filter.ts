@@ -127,18 +127,18 @@ export function buildPatchFilter(task: string, secrets: string[]) {
     const patch = deletionView(input, secrets);
     if (patch === input) return { patch };
     // Originalwerte bleiben für Pfade, Freitext und Wiederholungen geschützt.
-    const raw = protocolLocations(input, secrets, MAX_FINDINGS);
+    const raw = protocolLocations(input, secrets, MAX_FINDINGS, true);
     checks.push(raw.safe);
     for (const hit of findings) if (!raw.safe(hit.file)) hit.file = HIDDEN;
-    let all = raw;
-    const repeated = (candidate: string) => {
-      const hit = raw.repeated(candidate);
-      if (hit || !raw.overflow) return hit;
-      if (all === raw) all = protocolLocations(input, secrets, Infinity);
-      return all.repeated(candidate);
-    };
-    fieldChecks.push(repeated);
-    return { patch, raw, repeated };
+    fieldChecks.push(raw.repeated);
+    return { patch, raw, copied: raw.repeated(patch) };
+  }
+  // Korrektur und Abschluss erhalten häufig denselben Diff. Nur identischer
+  // Inhalt darf die bereits geprüfte Ansicht dieses Bauversuchs wiederverwenden.
+  let prepared: { input: string; result: ReturnType<typeof view> } | undefined;
+  function prepare(input: string) {
+    if (prepared?.input !== input) prepared = { input, result: view(input) };
+    return prepared.result;
   }
   function inspect(patch: string, repeated?: { index: number; pattern: string }) {
     if (!previous) checks.push(protocolLocations(task, secrets, MAX_FINDINGS).safe);
@@ -156,19 +156,18 @@ export function buildPatchFilter(task: string, secrets: string[]) {
       return fieldChecks.some(contains => contains(text)) || previous?.repeated(text) ? MASK : redactProtocol(text, secrets);
     },
     correction(input: string) {
-      const { patch, raw, repeated } = view(input);
-      const copied = repeated?.(patch);
+      const { patch, raw, copied } = prepare(input);
       if (!copied && redactProtocol(patch, secrets) === patch) return;
-      priorRaw = repeated;
+      priorRaw = raw?.repeated;
       const hits = inspect(patch, copied);
       if (!hits.length || raw?.overflow || previous?.overflow || hits.some(h => h.pattern === "KNOWN_SECRET")) return;
       findings.push(...hits.map(h => ({ attempt: 1, ...h })));
       return correctionHint(hits);
     },
     blocked(input: string) {
-      const current = view(input);
+      const current = prepare(input);
       const patch = current.patch;
-      const repeated = previous?.repeated(patch) ?? priorRaw?.(patch) ?? current.repeated?.(patch);
+      const repeated = previous?.repeated(patch) ?? current.copied ?? (priorRaw !== current.raw?.repeated ? priorRaw?.(patch) : undefined);
       if (!repeated && redactProtocol(patch, secrets) === patch) return false;
       const attempt = findings.length ? 2 : 1;
       findings.push(...inspect(patch, repeated).map(h => ({ attempt, ...h })));
