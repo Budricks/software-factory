@@ -132,7 +132,7 @@ type Issue = {
   parent?: { number: number } | null; author?: { login: string } | null;
 };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; stack?: boolean; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string;
-  id: string; ticket?: string; hostOwner?: string;
+  id: string; ticket?: string; hostOwner?: string; unstartedLaunch?: string;
   /** Kopf von `factory/<n>` unmittelbar vor dem Start der Abnahme (nur mit Codex-Prüfstation) */ acceptHead?: string;
   /** Kennung des Änderungswunsches mit Codex-Befunden, den dieser Lauf umsetzt */ codexFix?: string };
 type Phase = "check" | "build" | "accept";
@@ -1060,6 +1060,8 @@ async function inspectJob(cfg: Config, name: string): Promise<Container | undefi
       typeof info.Id !== "string" || !info.Id || !ownsWorkMount(info.Mounts, jobDir(cfg, repo, issue))) return;
   return {
     name, repo, issue, id: info.Id,
+    unstartedLaunch: info.State.Status === "created" && info.State.Running === false &&
+      info.State.StartedAt === "0001-01-01T00:00:00Z" ? labels["sf.launch"] : undefined,
     phase: (labels["sf.phase"] ?? "build") as Phase,
     mode: labels["sf.mode"] ?? "new",
     provider: providerOf(labels), stack: labels["sf.stack"] === "1", accessId: labels["sf.access"],
@@ -1378,6 +1380,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   recordGuard(cfg, repo, issue.number, guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis, acceptHead, codexFix: codexFix?.runId }, sel, process.env, entry);
   const ticket = randomUUID();
+  args.splice(-1, 0, "--label", `sf.launch=${ticket}`);
   const last = phase === "accept" && reworksSinceApproval(issue) >= cfg.maxReworks;
   if (isExtra(entry)) {
     if (!slot || !guard) throw Error("Reservierung fehlt.");
@@ -1391,6 +1394,12 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   checkPause();
   try { await docker(args, { ...processEnv, GH_TOKEN: ghToken }); }
   catch (e) {
+    // Docker kann nach dem Anlegen vor dem Prozessstart scheitern. Nur den
+    // ungestarteten Container dieses Startversuchs darf launch selbst entfernen.
+    const created = await inspectJob(cfg, name).catch(() => undefined);
+    if (created?.unstartedLaunch === ticket && created.repo === repo && created.issue === issue.number) {
+      await docker(["rm", created.id]).catch(() => {});
+    }
     if (entry) throw new Error(isExtra(entry) ? "Lauf konnte nicht starten." : `Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
     throw e;
   }

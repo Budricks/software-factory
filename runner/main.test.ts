@@ -9326,6 +9326,30 @@ test("#205 Startfehler: eine andere konfigurierte Karte mit demselben Containern
   assert.deepEqual(removed, []);
 });
 
+test("#205 Startfehler: ausschließlich der nachweislich nie gestartete eigene Container wird aufgeräumt", async t => {
+  const s = world({ "a/b": [{ number: 7 }] });
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  let created = false;
+  let labels: Record<string, string> = {};
+  s.w.more = cmd => {
+    if (cmd[0] !== "docker") return;
+    if (cmd[1] === "run" && cmd.includes("-d")) {
+      created = true;
+      labels = Object.fromEntries(cmd.filter((_, i) => cmd[i - 1] === "--label").map(label => label.split("=")));
+      return { out: "start failed", code: 125 };
+    }
+    if (created && cmd[1] === "inspect" && cmd.at(-1) === "sf-a-b-7") return { out: JSON.stringify([{
+      Id: "created-7", Mounts: workMount(s.conf.dataDir, "a/b", 7), Config: { Labels: labels },
+      State: { Status: "created", Running: false, StartedAt: "0001-01-01T00:00:00Z" },
+    }]) };
+    if (created && cmd[1] === "rm" && cmd[2] === "created-7") created = false;
+  };
+  await s.ticks();
+  assert.ok(s.w.logs.some(l => l.event === "job:start-failed"));
+  assert.equal(created, false);
+  assert.ok(!s.w.logs.some(l => l.event === "job:finished"));
+});
+
 test("#205 Eigentümernachweis: fremdes Arbeitsverzeichnis und fehlende ID sperren den Timeout", async t => {
   const s = world({ "a/b": [] });
   t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
