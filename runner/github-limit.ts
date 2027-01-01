@@ -3,47 +3,32 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const limit = /\brate[ _-]?limit(?:ed|ing)?\b|abuse detection|submitted too quickly|\bHTTP(?:\/[\d.]+)? 429\b|\b429 Too Many Requests\b/i;
-export const isThrottled = (e: unknown) => limit.test(String(e));
-
-// Nur Fehlermeldungen auswerten, nie Issue-Texte in erfolgreichen Antworten.
-export function githubResponse(out: string, err: string, failed: boolean, graphql: boolean) {
-  const headers = /^HTTP\/[\d.]+ \d{3}[^\n]*\n(?:[^\r\n][^\n]*\n)*\r?\n/.exec(out)?.[0] ?? "";
-  const body = out.slice(headers.length);
-  let message = failed ? err + "\n" + body : "";
-  if (graphql || failed) {
+// Ausschließlich der erste Headerblock von gh api --include ist vertrauenswürdig.
+// GraphQL kann auch mit HTTP 200 scheitern. Dann muss zusätzlich der Fehlertyp stimmen.
+export function githubResponse(out: string, graphql: boolean) {
+  const match = /^HTTP\/[\d.]+ (\d{3})\b[^\n]*\n(?:[^\r\n][^\n]*\n)*\r?\n/.exec(out);
+  if (!match) return { body: out };
+  const headers = match[0], status = Number(match[1]), body = out.slice(headers.length);
+  const empty = /^x-ratelimit-remaining:[ \t]*0[ \t]*\r?$/im.test(headers);
+  const retry = /^retry-after:[ \t]*([^\r\n]+)/im.exec(headers)?.[1].trim();
+  const after = retry && /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000
+    : retry && /^[A-Za-z]{3}, /.test(retry) ? Date.parse(retry) : NaN;
+  const hasRetry = Number.isFinite(after) && after <= 8.64e15 && (after > Date.now() || /^0+$/.test(retry ?? ""));
+  if (status === 200 && graphql && (empty || hasRetry)) {
     try {
-      const json = JSON.parse(body);
-      message = [err, failed && json?.message, ...(json?.errors ?? []).map((e: { type?: string; message?: string }) =>
-        e?.type + " " + e?.message)].join("\n");
-    } catch { /* gh liefert bei Fehlern auch Klartext */ }
-  }
-  const throttled = isThrottled(message) || /^HTTP\/\S+ 429\b/i.test(headers) ||
-    (failed && /^(?:retry-after:|x-ratelimit-remaining:\s*0\s*$)/im.test(headers));
-  return { body, hint: throttled ? waitUntil(headers + "\n" + message) : undefined };
-}
-
-function waitUntil(text: string): number {
-  const retry = /^retry-after:\s*([^\r\n]+)/im.exec(text)?.[1].trim();
-  const after = retry && /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry ?? "");
-  const reset = /^x-ratelimit-remaining:\s*0\s*$/im.test(text)
-    ? Number(/^x-ratelimit-reset:\s*(\d+)/im.exec(text)?.[1]) * 1000 : 0;
-  return Math.max(...[after, reset, 0].filter(t => Number.isFinite(t) && t <= 8.64e15));
-}
-
-// Unvertrauenswürdige Jobausgabe: Nur konkrete GitHub-Diagnosen gelten.
-// Kein Retry-After aus Containertext übernehmen, nur aus der eigenen gh-Antwort.
-export function jobLimit(text: string) {
-  const diagnostic = /^(?:(?:gh|GraphQL|GitHub(?: API)?):\s*)+(?:API rate limit (?:already )?exceeded|You have (?:exceeded (?:a |the )?(?:secondary )?rate limit|submitted too quickly|triggered an abuse detection mechanism)|HTTP 429|429 Too Many Requests|RATE_LIMITED)\b/i;
-  return text.split(/\r?\n/).some(line => diagnostic.test(line.trim()) ||
-    /^(?:gh|GraphQL|GitHub(?: API)?):.*\(HTTP 429\)$/i.test(line.trim()) ||
-    /^API rate limit (?:already )?exceeded for user ID\b/i.test(line.trim())) ? 0 : undefined;
+      const errors = JSON.parse(body)?.errors;
+      if (!Array.isArray(errors) || !errors.some(e => e?.type === "RATE_LIMITED")) return { body };
+    } catch { return { body }; }
+  } else if (status !== 429 && !(status === 403 && (empty || hasRetry))) return { body };
+  const reset = empty ? Number(/^x-ratelimit-reset:[ \t]*(\d+)[ \t]*\r?$/im.exec(headers)?.[1]) * 1000 : 0;
+  return { body, hint: hasRetry ? after : reset > Date.now() && reset <= 8.64e15 ? reset : 0 };
 }
 
 export class GitHubPaused extends Error {
-  constructor() { super("GitHub rate limit – der Runner wartet"); }
+  readonly pause?: Pause;
+  constructor(pause?: Pause) { super("GitHub rate limit – der Runner wartet"); this.pause = pause; }
 }
-type Pause = { status: "waiting"; reason: "github-rate-limit"; attempt: number; until: string };
+export type Pause = { status: "waiting"; reason: "github-rate-limit"; attempt: number; until: string };
 export class GitHubLimit {
   readonly file: string;
   state?: Pause;
@@ -59,17 +44,13 @@ export class GitHubLimit {
   }
 
   get paused() { return !!this.state && Date.parse(this.state.until) > Date.now(); }
-  check() { if (this.paused) throw new GitHubPaused(); }
-
-  pauseForJob(finishedAt: string) {
-    if (this.state && Date.parse(finishedAt) <= Date.parse(this.state.until)) return this.state;
-    return this.pause(0);
-  }
+  check() { if (this.paused) throw new GitHubPaused(this.state); }
 
   pause(hint: number) {
     const attempt = this.paused ? this.state!.attempt : (this.state?.attempt ?? 0) + 1;
     const backoff = Math.min(3600, 60 * 2 ** (attempt - 1));
-    const until = new Date(Math.max(hint, this.paused ? Date.parse(this.state!.until) : Date.now() + backoff * 1000)).toISOString();
+    const deadline = hint || Date.now() + backoff * 1000;
+    const until = new Date(this.paused ? Math.max(deadline, Date.parse(this.state!.until)) : deadline).toISOString();
     if (this.state?.until === until) return this.state;
     const state: Pause = this.state = { status: "waiting", reason: "github-rate-limit", attempt, until };
     this.log("github:paused", state);

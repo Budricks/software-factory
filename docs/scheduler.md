@@ -115,12 +115,17 @@ Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne 
 
 Sobald der Runner einen Ratenfehler erkennt, stellt er seine GitHub-Aufrufe und neue Starts für alle Repos ein.
 Bereits laufende Container behalten ihr Zeitlimit. Die Auswertung beendeter Container wartet bis zum nächsten
-Versuch. Meldet ein Job selbst einen GitHub-Ratenfehler, bekommt der Lauf den Status `waiting` und die Karte
-wartet auf dieselbe Phase. Das verbraucht keinen Versuch für einen verlorenen Lauf.
+Versuch. Der Runner erkennt eine Sperre nur an der Antwort von `gh api --include` (HTTP 429,
+403 mit Wartefrist oder erschöpftem Kontingent, bei GraphQL auch HTTP 200 mit passendem Header
+und Fehlertyp `RATE_LIMITED`). Text in Karten, Jobausgaben oder Fehlermeldungen löst keine Sperre aus.
+Unterbricht die Sperre einen Runner-Aufruf der Zusatzstufe, merkt der Runner das betroffene Ticket
+und setzt die Phase nach der Pause fort. Nach drei solchen Wiederaufnahmen pro Karte führt eine
+weitere Unterbrechung zu `failed` mit Begründung. Ein ausstehender Abschluss kostet keinen neuen Start.
 
-Die Pause beginnt bei einer Minute und verdoppelt sich bei weiteren Sperren bis auf eine Stunde.
-Eine längere Frist aus `Retry-After` oder bei erschöpftem Kontingent aus `X-RateLimit-Reset` hat Vorrang,
-wenn GitHub die Header über die CLI liefert. Der erste vollständige Durchlauf ohne Ratenfehler setzt die Stufe zurück.
+`Retry-After` (Sekunden oder HTTP-Datum) hat Vorrang, auch bei kurzen Fristen. Danach gilt bei
+erschöpftem Kontingent `X-RateLimit-Reset`. Fehlen beide, beginnt die Pause bei einer Minute und
+verdoppelt sich bei weiteren Sperren bis auf eine Stunde. Der erste vollständige Durchlauf ohne
+Ratenfehler setzt die Stufe zurück.
 
 Die Frist in `data/github-pause.json` übersteht einen Neustart. `data/runs/github-pause.json` zeigt
 `waiting` mit Stufe (`attempt`) und frühestem Wiederanlauf (`until`, UTC), danach `resumed` mit `resumedAt`.

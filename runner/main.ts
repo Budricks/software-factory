@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { discover } from "./github-discovery.ts";
-import { GitHubLimit, GitHubPaused, githubResponse, isThrottled, jobLimit } from "./github-limit.ts";
+import { GitHubLimit, GitHubPaused, githubResponse, type Pause } from "./github-limit.ts";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
 import { gruenerVerifyNachweis, istCommitSha, verifyAbweichung } from "./verify.ts";
@@ -260,7 +260,8 @@ function spawnCommand(cmd: string[], opts: RunOptions = {}) {
 async function run(cmd: string[], opts: RunOptions = {}): Promise<string> {
   const isGh = cmd[0] === "gh";
   if (isGh || (cmd[0] === "docker" && cmd[1] === "run")) checkPause();
-  const include = isGh && cmd[1] === "api" && !cmd.includes("--include") && !cmd.includes("--paginate");
+  const withHeaders = isGh && cmd[1] === "api" && !cmd.includes("--paginate");
+  const include = withHeaders && !cmd.includes("--include");
   const proc = spawnCommand(include ? [...cmd, "--include"] : cmd, opts);
   // Kein Aufruf darf den Runner dauerhaft blockieren
   let timedOut = false;
@@ -269,10 +270,9 @@ async function run(cmd: string[], opts: RunOptions = {}): Promise<string> {
     new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
   ]).finally(() => clearTimeout(timer));
   if (timedOut) throw new Error(`${cmd.slice(0, 3).join(" ")}: Zeitlimit überschritten`);
-  const response = isGh && cmd[1] !== "auth" ? githubResponse(out, err, code !== 0, cmd[2] === "graphql") : undefined;
+  const response = withHeaders ? githubResponse(out, cmd[2] === "graphql") : undefined;
   if (response?.hint !== undefined) {
-    github.getStore()?.pause(response.hint);
-    throw new GitHubPaused();
+    throw new GitHubPaused(github.getStore()?.pause(response.hint));
   }
   if (code !== 0) throw new Error(`${cmd.slice(0, 3).join(" ")}: ${err.trim() || (response?.body ?? out).trim()}`);
   return include ? response!.body : out;
@@ -307,9 +307,10 @@ export function redact(text: string): string {
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
 type IssueState = {
-  githubRetry?: { runId: string; phase: Phase; mode: Mode; finishedAt: string };
+  githubRetry?: { source: "runner"; runId: string; phase: Phase; mode: Mode; finishedAt: string };
   timeoutStart?: string;
-  githubTicket?: string;
+  githubInterruption?: { ticket: string; pause: Pause };
+  githubResumes?: number;
   lostRetries?: number;
   /** Eine Abnahme wurde gestartet und noch nicht von finish() ausgewertet. Ohne laufenden Container: verlorene Abnahme. */
   acceptRunning?: boolean;
@@ -323,7 +324,9 @@ function getState(cfg: Config, repo: string, n: number): IssueState {
 }
 function setState(cfg: Config, repo: string, n: number, s: IssueState) {
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
-  writeFileSync(stateFile(cfg, repo, n), JSON.stringify(s));
+  const file = stateFile(cfg, repo, n);
+  writeFileSync(file + ".tmp", JSON.stringify(s));
+  renameSync(file + ".tmp", file);
 }
 
 // Festgehaltene Anbieterwahl in eigener Datei: setState/finish()/lostJob setzen den Zustand zurück, die Auswahl
@@ -833,7 +836,7 @@ async function reconcileBoard(cfg: Config) {
   boardReconciledAt = now;
   let cards: BoardCard[];
   try { cards = await listBoardCards(board.id); } catch (e) {
-    log("board:archive-error", { error: redact(String(e)), ...(isThrottled(e) ? { throttled: true } : {}) });
+    log("board:archive-error", { error: redact(String(e)), ...(e instanceof GitHubPaused ? { throttled: true } : {}) });
     return;
   }
   // Änderungen in diesem Abgleich (Archivieren und Verschieben zusammen)
@@ -904,7 +907,7 @@ async function movePrCard(cfg: Config, card: PrCard, mode: ArchiveMode, count: (
 
 /** Protokolliert den Fehler eines Karten-Schritts unter `event`; true, wenn GitHub drosselt. */
 function logCardError(event: string, ref: Record<string, unknown>, e: unknown): boolean {
-  const throttled = isThrottled(e);
+  const throttled = e instanceof GitHubPaused;
   log(event, { ...ref, error: redact(String(e)), ...(throttled ? { throttled } : {}) });
   return throttled;
 }
@@ -1147,10 +1150,10 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     const fields = Object.fromEntries(["stage", "summary", "body", "question", "scenarios"].map(k =>
       [k, typeof parsed[k] === "string" ? filter.cleanField(parsed[k]).trim() : ""]));
     respond({ headSha, ...fields, patch: result.patch, usage: result.usage });
-  } catch {
+  } catch (e) {
     const errorKind = errorStage === "decode" || errorStage === "patch" ? "output" : "runner";
-    if (github.getStore()?.paused && !stopped.signal.aborted) {
-      setState(cfg, repo, issue, { ...getState(cfg, repo, issue), githubTicket: hashText(ticket) });
+    if (e instanceof GitHubPaused && e.pause && !stopped.signal.aborted) {
+      setState(cfg, repo, issue, { ...getState(cfg, repo, issue), githubInterruption: { ticket: hashText(ticket), pause: e.pause } });
     }
     if (!stopped.signal.aborted) respond({ errorKind, errorStage });
   }
@@ -1163,7 +1166,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
 }
 
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
-  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis, acceptHead?: string, codexFix?: { runId: string; prompt: string }, slot?: Slot) {
+  sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis, acceptHead?: string, codexFix?: { runId: string; prompt: string }, slot?: Slot, githubResume = false) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -1198,8 +1201,9 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     if (entry) throw new Error(isExtra(entry) ? "Lauf konnte nicht starten." : `Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
     throw e;
   }
-  const { githubRetry, githubTicket, timeoutStart, ...rest } = getState(cfg, repo, issue.number);
-  if (githubRetry || githubTicket || timeoutStart) setState(cfg, repo, issue.number, rest);
+  const { githubRetry, githubInterruption, timeoutStart, ...rest } = getState(cfg, repo, issue.number);
+  if (githubResume) rest.githubResumes = (rest.githubResumes ?? 0) + 1;
+  if (githubRetry || githubInterruption || timeoutStart) setState(cfg, repo, issue.number, rest);
   if (slot && guard) {
     slot.started = true;
     void serveExtra(cfg, repo, issue.number, phase, slot, ticket, prompt, guard, sel.model!, acceptHead, last)
@@ -1480,7 +1484,7 @@ const EXTRA_CODES = new Set(["invalid-document", "invalid-workflow", "context-si
   "invalid-state", "command-failed", "io", "patch-timeout", "patch-size", "patch-command", "patch-encoding", "patch-filter"]);
 
 // Beide Docker-Kanäle sind fremde Eingaben. Nur bekannte Ereignisse archivieren, nie Argumente oder Modelltexte.
-async function saveJobLog(name: string, file: string | undefined, diagnostic: string) {
+async function saveJobLog(name: string, file: string, diagnostic: string) {
   const proc = spawnCommand(["docker", "logs", "--tail", "200", name]);
   const timer = setTimeout(() => proc.kill(), 10_000);
   const collect = async (stream: ReadableStream<Uint8Array>) => {
@@ -1503,8 +1507,7 @@ async function saveJobLog(name: string, file: string | undefined, diagnostic: st
   try {
     const [out, err, code] = await Promise.all([collect(proc.stdout), collect(proc.stderr), proc.exited]);
     if (code !== 0) throw Error();
-    if (file) writeFileSync(file, ["stdout", ...clean(out), "stderr", ...clean(err), diagnostic, ""].join("\n"), { flag: "wx", mode: 0o600 });
-    return jobLimit(out + "\n" + err);
+    writeFileSync(file, ["stdout", ...clean(out), "stderr", ...clean(err), diagnostic, ""].join("\n"), { flag: "wx", mode: 0o600 });
   } finally { clearTimeout(timer); }
 }
 
@@ -1542,10 +1545,10 @@ async function stopExtra(cfg: Config, c: Container, reason: StopReason) {
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const limit = limitFor(cfg);
-  if (!limit.paused) await github.run(limit, () => finishJob(cfg, c, limit, reason));
+  if (!limit.paused) await github.run(limit, () => finishJob(cfg, c, reason));
 }
 
-async function finishJob(cfg: Config, c: Container, limit: GitHubLimit, reason?: string) {
+async function finishJob(cfg: Config, c: Container, reason?: string) {
   const runId = `${c.name}@${c.startedAt}`;
   const removeFinished = async () => {
     await docker(["rm", "-f", c.name]);
@@ -1626,28 +1629,24 @@ async function finishJob(cfg: Config, c: Container, limit: GitHubLimit, reason?:
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   const runsDir = join(cfg.dataDir, "runs");
   const runBase = `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}`;
-  let jobHint: number | undefined;
   if (extraJob) {
     try {
       mkdirSync(runsDir, { recursive: true });
-      jobHint = await saveJobLog(c.name, join(runsDir, runBase + ".job.log"), diagnostic);
+      await saveJobLog(c.name, join(runsDir, runBase + ".job.log"), diagnostic);
     } catch { throw Error("Jobprotokoll nicht gesichert. Container bleibt für den nächsten Versuch erhalten."); }
   }
-  const failedJob = !reason && !violation && (!ended || status.status === "failed");
-  if (failedJob && !extraJob) {
-    jobHint = await saveJobLog(c.name, undefined, "").catch(() => undefined);
-  }
-  const interrupted = c.ticket && hashText(c.ticket) === previous.githubTicket;
-  const diagnosticText = [result.errTail, result.resultText, status.summary].filter(v => typeof v === "string").join("\n");
-  const throttled = failedJob && (interrupted || jobHint !== undefined || jobLimit(diagnosticText) !== undefined);
-  // Mehrere Container aus derselben Sperrzeit sind kein erneuter Fehlversuch.
-  const waiting = throttled ? limit.pauseForJob(c.finishedAt) : undefined;
+  // Nur der Runner kann außerhalb des Containers eine Unterbrechung für dieses Ticket belegen.
+  const interrupted = !reason && !violation && errorCode !== "patch-filter" && (!ended || status.status === "failed")
+    && c.ticket && previous.githubInterruption?.ticket === hashText(c.ticket) ? previous.githubInterruption : undefined;
+  const exhausted = !!interrupted && (previous.githubResumes ?? 0) >= 3;
+  const waiting = exhausted ? undefined : interrupted?.pause;
   if (waiting) problem = "GitHub-Ratenlimit – Karte wartet auf automatische Wiederaufnahme.";
-  const exhaustion = !waiting && !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
+  if (exhausted) problem = "GitHub-Ratenlimit – Obergrenze von 3 Wiederaufnahmen für diese Karte erreicht.";
+  const exhaustion = !interrupted && !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
     ? result.errorKind : undefined;
   let switching = false;
   // Das Job-Ergebnis gilt auch nach einem Konfigurationswechsel. Ältere Jobs melden nur exec.
-  const unavailableNow = !waiting && !reason && !violation && !ended && isExtra(entry) && result.errorKind === "access"
+  const unavailableNow = !interrupted && !reason && !violation && !ended && isExtra(entry) && result.errorKind === "access"
     && errorStage !== "login" && (!cfg.access?.extra?.dedicatedProfile || errorStage === "eligibility");
   if (entry && (exhaustion || unavailableNow) && cascade) {
     if (unavailableNow) await unavailable(c.repo, c.issue);
@@ -1663,7 +1662,7 @@ async function finishJob(cfg: Config, c: Container, limit: GitHubLimit, reason?:
     // Auch nach einem abrupten Ende zwischen Docker-Start und Speicherung gilt der tatsächlich gestartete Zugang.
     setAccessProgress(cfg, c.repo, c.issue, { active: { id: c.accessId, provider: provider.id, model: c.model } });
   }
-  const failStage = violation ? "failed" : entry && (exhaustion || unavailableNow) ? "paused"
+  const failStage = violation || exhausted ? "failed" : entry && (exhaustion || unavailableNow) ? "paused"
     : provider.id === "openai" ? failureStage(result, reason) : "failed";
   const metricStatus = waiting ? "waiting" : ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status)
     : switching ? "access-retry" : failStage;
@@ -1708,7 +1707,7 @@ async function finishJob(cfg: Config, c: Container, limit: GitHubLimit, reason?:
   // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
   const privateFailure = !!waiting || extraFailed || (!!c.accessId && !ended);
   const errTail = extraFailed && result.errorKind === "worker" ? diagnostic : privateFailure ? "" : redact(result.errTail);
-  if (!ended && !switching && !waiting) {
+  if ((!ended || exhausted) && !switching && !waiting) {
     let detail = !privateFailure && result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail && !privateFailure) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
@@ -1774,7 +1773,7 @@ async function finishJob(cfg: Config, c: Container, limit: GitHubLimit, reason?:
   const { acceptRunning, ...rest } = getState(cfg, c.repo, c.issue);
   if (acceptRunning) setState(cfg, c.repo, c.issue, rest);
   if (waiting) {
-    setState(cfg, c.repo, c.issue, { ...rest, githubRetry: { runId, phase: c.phase, mode: c.mode, finishedAt: c.finishedAt } });
+    setState(cfg, c.repo, c.issue, { ...rest, githubRetry: { source: "runner", runId, phase: c.phase, mode: c.mode, finishedAt: c.finishedAt } });
     await removeFinished();
     return;
   }
@@ -1783,7 +1782,7 @@ async function finishJob(cfg: Config, c: Container, limit: GitHubLimit, reason?:
     return; // Der Planer startet dieselbe Phase mit dem nächsten Zugang, ohne lostJob.
   }
   if (ended) {
-    setState(cfg, c.repo, c.issue, {});
+    setState(cfg, c.repo, c.issue, { githubResumes: rest.githubResumes });
   }
   await removeFinished().catch(() => {});
 }
@@ -2347,7 +2346,7 @@ export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Ph
   await comment(repo, issue.number, `failed:${phase}`,
     `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n` +
     retryFooter("Für einen neuen Versuch schreib einen Kommentar mit dieser eigenen Zeile:"));
-  setState(cfg, repo, issue.number, {});
+  setState(cfg, repo, issue.number, { githubResumes: s.githubResumes });
   return false;
 }
 
@@ -2765,7 +2764,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     await syncBoard(cfg, issue.url, "done");
     rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
     rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
-    rmSync(stateFile(cfg, repo, issue.number), { force: true });
+    const { githubResumes } = getState(cfg, repo, issue.number);
+    if (githubResumes) setState(cfg, repo, issue.number, { githubResumes });
+    else rmSync(stateFile(cfg, repo, issue.number), { force: true });
     writeStack(cfg, repo, issue.number);
     rmSync(selectionFile(cfg, repo, issue.number), { force: true });
     rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
@@ -2924,8 +2925,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     const askFix = codexAsks.get(issue.number) === "fix";
     // factory-report tauscht zuerst das Label. Scheitert erst der Kommentar,
     // kann z. B. schon "failed" stehen. Neuere manuelle Änderungen haben Vorrang.
-    const retry = getState(cfg, repo, issue.number).githubRetry;
-    if (retry && current !== "paused" && !(Date.parse(issue.updatedAt ?? "") > Date.parse(retry.finishedAt))) {
+    const state = getState(cfg, repo, issue.number);
+    const retry = state.githubRetry;
+    const githubResume = retry?.source === "runner" && current !== "paused" &&
+      !(Date.parse(issue.updatedAt ?? "") > Date.parse(retry.finishedAt));
+    if (githubResume) {
       ({ phase, mode } = retry);
       if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
@@ -3161,9 +3165,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
             // Vor dem Start gelesen: Ein Push danach ergibt einen anderen Kopf und gilt nie als abgenommen
             const head = codexStation(cfg) || slot ? await remoteBranchSha(repo, factoryBranch(issue.number)).catch(() => "") : "";
             await launch(cfg, repo, issue, "accept", mode, prUrl,
-              `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry, stacked, isSha(head) ? head : undefined, undefined, slot);
+              `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry, stacked, isSha(head) ? head : undefined, undefined, slot, githubResume);
           } else {
-            await launch(cfg, repo, issue, nextPhase, mode, prUrl, codexNote, sel, guard, entry, stacked, undefined, codexRun, slot);
+            await launch(cfg, repo, issue, nextPhase, mode, prUrl, codexNote, sel, guard, entry, stacked, undefined, codexRun, slot, githubResume);
           }
         } catch (e) {
           // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
