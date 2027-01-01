@@ -25,6 +25,14 @@ for (const call of ["sorted(xs,", "min(xs,", "max(xs,", "xs.sort("]) {
     }
   });
 }
+test("Bei einer Präfix-Zuweisung neben einem Sortierschlüssel bleibt nur das Lambda ein AST-Kandidat", () => {
+  const line = 'items = sorted(xs, key=lambda x: x); password = f"' + synthetic + '"\n';
+  const patch = added(line);
+  assert.deepEqual(pythonKeyCandidates(patch, [], new Map([[file, { old: null, next: line }]])), [patch.indexOf("key=lambda")]);
+  assert.ok(buildPatchFilter("", []).blocked(added(line.slice(line.indexOf("password")))));
+  assert.ok(!redactProtocol(patch, []).includes(synthetic));
+});
+
 test("Kommentare, Strings, andere Aufrufe, fehlerhafte Syntax und abweichender Dateistand bleiben ungeklärt", () => {
   for (const line of ['# sorted(xs, key=lambda x: x)', '"""xs.sort(key=lambda x: x)"""',
     'foo(xs, key=lambda x: x)', 'sorted(xs, key=lambda x: x', 'sorted(xs, key="' + synthetic + '")']) {
