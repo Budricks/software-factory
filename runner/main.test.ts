@@ -9099,7 +9099,7 @@ test("#200 Neustart: wartender Abo-Container ohne Runner-Zustand beendet sich un
   }]);
   t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
   const dir = join(s.conf.dataDir, "jobs/a__b__7");
-  s.conf.codexStation = { enabled: false, workRoot: join(s.conf.dataDir, "checkout") };
+  s.conf.codexStation = { enabled: false, workRoot: mkdtempSync(join(s.conf.dataDir, "checkout-")) };
   mkdirSync(dir, { recursive: true });
   const request = join(dir, "request-" + ticket), reply = join(dir, "reply-" + ticket);
   writeFileSync(request, "{}");
@@ -9136,7 +9136,7 @@ test("#200 Neustart: während der GitHub-Pause erreicht nur die lokale Antwort d
     labels: { "sf.provider": "openai", "sf.access": EXTRA_ID, "sf.ticket": ticket },
   }]);
   t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
-  s.conf.codexStation = { enabled: false, workRoot: join(s.conf.dataDir, "checkout") };
+  s.conf.codexStation = { enabled: false, workRoot: mkdtempSync(join(s.conf.dataDir, "checkout-")) };
   const dir = join(s.conf.dataDir, "jobs/a__b__7");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "request-" + ticket), "{}");
@@ -9174,12 +9174,13 @@ test("#200 Neustart: vorhandene Antworten, lebende Eigentümer und fremde Contai
   const { ownProcess } = await import("./codex-process.ts");
   const owner = ownProcess();
   assert.ok(owner);
-  for (const variant of ["Antwort vorhanden", "Eigentümer aktiv", "Altbesitzer aktiv", "anderer Name", "anderes Label"]) {
+  for (const variant of ["Antwort vorhanden", "Eigentümer aktiv", "Altbesitzer aktiv", "Arbeitsordner fehlt", "anderer Name", "anderes Label"]) {
     const labels = { "sf.ticket": ticket, "sf.access": EXTRA_ID, "sf.provider": "openai",
       ...(variant === "Eigentümer aktiv" ? { "sf.host-owner": JSON.stringify(owner) } : {}),
       ...(variant === "anderes Label" ? { "software-factory": "0" } : {}) };
     const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7, labels, startedAt: new Date(Date.now() - 120_000).toISOString() }]);
     t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+    if (variant === "Arbeitsordner fehlt") s.conf.codexStation = { enabled: false, workRoot: join(s.conf.dataDir, "fehlt") };
     if (variant === "Altbesitzer aktiv") {
       const workRoot = join(s.conf.dataDir, "checkout"), name = "codex-lauf-" + "a".repeat(16);
       mkdirSync(join(workRoot, name), { recursive: true });

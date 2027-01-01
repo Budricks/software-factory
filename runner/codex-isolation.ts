@@ -209,7 +209,7 @@ export function legacyHostGone(root: string): boolean {
       const owner = parseProcessId(line);
       return !owner || !processEnded(owner);
     }).some(r => r.foreign);
-  } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT"; }
+  } catch { return false; }
 }
 
 /** Entfernt Reste früherer Runner. Prüfungen eines anderen, noch laufenden Runners bleiben unberührt. */
