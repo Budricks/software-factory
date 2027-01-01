@@ -9254,6 +9254,25 @@ test("#205 Namenswechsel: der Timeout adressiert ausschließlich die inspizierte
   assert.ok(replacementRunning);
 });
 
+test("#205 Startfehler: eine andere konfigurierte Karte mit demselben Containernamen behält ihr Ergebnis", async t => {
+  const s = world({ "a/b-c": [{ number: 7 }], "a-b/c": [] });
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const removed: string[] = [];
+  s.w.more = cmd => {
+    if (cmd[0] !== "docker") return;
+    if (cmd[1] === "inspect" && cmd.at(-1) === "sf-a-b-c-7") return { out: JSON.stringify([{
+      Id: "job-B", Mounts: workMount(s.conf.dataDir, "a-b/c", 7),
+      Config: { Labels: { "software-factory": "1", "sf.repo": "a-b/c", "sf.issue": "7" } },
+      State: { Running: false },
+    }]) };
+    if (cmd[1] === "run" && cmd.includes("-d")) return { code: 125, out: "name in use" };
+    if (cmd[1] === "rm") removed.push(cmd.at(-1)!);
+  };
+  await s.ticks();
+  assert.ok(s.w.logs.some(l => l.event === "job:start-failed"));
+  assert.deepEqual(removed, []);
+});
+
 test("#205 Eigentümernachweis: fremdes Arbeitsverzeichnis und fehlende ID sperren den Timeout", async t => {
   const s = world({ "a/b": [] });
   t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));

@@ -1082,9 +1082,11 @@ async function listContainers(cfg: Config): Promise<Container[]> {
   return result;
 }
 
-async function removeStoppedJob(cfg: Config, name: string) {
-  const job = await inspectJob(cfg, name).catch(() => undefined);
-  if (job && !job.running && job.accessId !== EXTRA_ID) await docker(["rm", job.id]).catch(() => {});
+async function removeStoppedJob(cfg: Config, repo: string, issue: number) {
+  const job = await inspectJob(cfg, containerName(repo, issue)).catch(() => undefined);
+  if (job?.repo === repo && job.issue === issue && !job.running && job.accessId !== EXTRA_ID) {
+    await docker(["rm", job.id]).catch(() => {});
+  }
 }
 
 export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, codexFindings?: string): string {
@@ -1373,7 +1375,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  await removeStoppedJob(cfg, name);
+  await removeStoppedJob(cfg, repo, issue.number);
   recordGuard(cfg, repo, issue.number, guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis, acceptHead, codexFix: codexFix?.runId }, sel, process.env, entry);
   const ticket = randomUUID();
@@ -3809,7 +3811,7 @@ async function tickOnce(cfg: Config) {
         running.push(c);
       } else {
         // Ohne -f: auch bei einem unklaren Inspect-Ergebnis niemals einen laufenden Job löschen.
-        await removeStoppedJob(cfg, containerName(c.repo, c.issue));
+        await removeStoppedJob(cfg, c.repo, c.issue);
         // Docker muss die freie Kapazität bestätigen, bevor ein weiterer Start versucht wird.
         // Erfolgreiche Starts in diesem Durchlauf bleiben aber bis zum nächsten Poll reserviert.
         for (const live of (await listContainers(cfg)).filter((j) => j.running)) {
