@@ -200,10 +200,11 @@ test("Patchfilter #192 R1: numerischer erster Schlüssel bleibt auch ohne Namen 
   const first = "987654321", second = crypto.randomUUID();
   const text = "API_KEY=" + first + '|API_KEY="' + second + '"';
   assert.ok(!redactPatterns(text).includes(first));
-  const filter = buildPatchFilter("Auftrag", []);
-  assert.ok(filter.correction("+" + text));
-  assert.ok(filter.blocked("+" + first));
-  assert.ok(filter.blocked("+" + second));
+  for (const repeated of [first, second]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    assert.ok(filter.correction("+" + text));
+    assert.ok(filter.blocked("+" + repeated));
+  }
   for (const input of [text, JSON.stringify({ text })]) {
     const out = redactProtocol(input, []);
     assert.ok(!out.includes(first) && !out.includes(second));
@@ -229,9 +230,48 @@ test("Patchfilter #192 R1: nur das passende Anführungszeichen schließt den Wer
   }
 });
 
+test("Patchfilter #192 R1: harmlose Hinweistexte verdecken keine innere Zuweisung", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const text = 'tokenMessage="Now set API_KEY=\'' + value + '\'"';
+  for (const input of [text, JSON.stringify({ text }), "+" + JSON.stringify({ text })]) {
+    assert.ok(!redactProtocol(input, []).includes(value));
+  }
+  const filter = buildPatchFilter("Auftrag", []);
+  assert.ok(filter.correction("+" + text));
+  assert.ok(filter.blocked("+" + value));
+});
+
+test("Patchfilter #192 R1: ein maskiertes Doppelquote gehört auch am Rand zum JSON-Wert", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const part = crypto.randomUUID();
+  for (const key of ["API_KEY", "GH_TOKEN"]) for (const value of ['"' + part, part + '"', part + '", mitte|ende']) {
+    const row = JSON.stringify({ text: key + "='" + value + "'", next: "bleibt" });
+    const out = JSON.parse(redactProtocol("+" + row, []).slice(1));
+    assert.ok(!out.text.includes(part));
+    assert.equal(out.next, "bleibt");
+    const filter = buildPatchFilter("Auftrag", []);
+    assert.ok(filter.correction("+" + row));
+    assert.ok(filter.blocked("+" + value));
+  }
+});
+
+test("Patchfilter #192 R1: gemischte Protokolle behalten den Schutz über Zeilengrenzen", () => {
+  const marker = crypto.randomUUID().replaceAll("-", "");
+  const pem = ["-----BEGIN ", "PRIVATE KEY-----\n", marker, "\n-----END PRIVATE KEY-----"].join("");
+  const text = "[INFO] GH_TOKEN='anfang\", mitte|ende'";
+  const row = JSON.stringify({ text: "API_KEY='anfang\", mitte|ende'", next: "bleibt" });
+  const out = redactProtocol([text, pem, row].join("\n"), []);
+  assert.ok(!out.includes(marker));
+  assert.ok(!/anfang|mitte|ende'/.test(out));
+  assert.equal(JSON.parse(out.split("\n").at(-1)!).next, "bleibt");
+});
+
 test("Patchfilter #192 R1: ein offenes Zitat endet am JSON-Feldrand", () => {
   const row = { text: "GH_TOKEN='anfang", next: "bleibt' erhalten" };
   assert.deepEqual(JSON.parse(redactProtocol(JSON.stringify(row), [])), { ...row, text: "GH_TOKEN=[entfernt]" });
+  const empty = { text: "GH_TOKEN=anfang|API_KEY=", next: "bleibt" };
+  assert.equal(JSON.parse(redactProtocol(JSON.stringify(empty), [])).next, empty.next);
 });
 
 test("Patchfilter #192: ein leerer Wert am JSON-Feldende verschluckt kein Nachbarfeld", () => {
@@ -250,6 +290,10 @@ test("Patchfilter #192: auch leere und kurze Präfixe verdecken keine zitierte Z
   for (const prefix of ["", "a", "git", "kurz", "fuenf"]) {
     for (const op of ["|", "||"]) {
       const text = "API_KEY=" + prefix + op + 'API_KEY="' + second + '"';
+      const known = "GH_TOKEN=" + prefix + op + 'API_KEY="test ' + second + '"';
+      for (const input of [known, JSON.stringify({ known })]) {
+        assert.ok(!redactProtocol(input, []).includes(second));
+      }
       assert.ok(!redactProtocol(text, []).includes(second));
       const filter = buildPatchFilter("Auftrag", []);
       assert.ok(filter.correction("+" + text));

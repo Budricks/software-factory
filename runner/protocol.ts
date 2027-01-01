@@ -65,33 +65,50 @@ const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]
 
 // Vor einem zitierten Folgewert muss der Schlüssel für den nächsten Treffer stehen
 // bleiben. Sonst kann die breite Schwärzung z. B. beide Seiten einer Pipe erfassen.
-const quotedAssignmentAhead = String.raw`[|&;<>][|&]?(?:\\?["'])?[A-Za-z0-9_.-]+(?:\\?["'])?[ \t]*[:=][ \t]*\\?["']`;
+const nextKey = String.raw`[|&;<>][|&]?(?:\\?["'])?[A-Za-z0-9_.-]+(?:\\?["'])?[ \t]*[:=][ \t]*`;
+const quotedAssignmentAhead = String.raw`${nextKey}\\?["']`;
 
 /**
  * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
  * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
  * Zwischen Schlüssel, Trenner und Wert nur Leerzeichen/Tab, kein Zeilenumbruch. Werte in Anführungszeichen dürfen Leerzeichen und Tabs
  * enthalten (`PASSWORD="my secret phrase"`, in JSON-Zeilen auch `\\t`), enden aber spätestens am Zeilenende
- * bzw. am nächsten Anführungszeichen oder Backslash (eindeutig, damit linear). Gegen Fehltreffer im Quelltext beginnt und endet ein
+ * bzw. am passenden Anführungszeichen oder Backslash. Gegen Fehltreffer im Quelltext beginnt und endet ein
  * solcher Wert ohne Leerraum, beginnt nicht mit `,` `+` `)` und hinter dem schließenden Anführungszeichen folgt Leerraum, Satzzeichen
  * oder das Ende (sonst träfe `"token: ", value, "…"` die Strecke zwischen zwei Zeichenketten); siehe auch `SPACED_VALUE_KEY`.
  * Vor und nach dem Stichwort höchstens 64 Zeichen Schlüsselname: Ohne Grenze kostete ein langer Lauf ohne Trenner (`tokentoken…`) quadratisch viel Backtracking.
  * Gruppen: 1 Schlüssel samt Trenner, 2 Anführungszeichen des Schlüssels, 3 Anführungszeichen des Werts,
- * 4 Wert in Anführungszeichen, 5 Wert ohne.
+ * 4 Wert in Anführungszeichen, 5 ursprünglicher unzitierter Treffer, 6 dessen einzeln zu schützender Teil.
  */
-function keyedValuePattern(pipe: "" | "|") {
+function keyedValuePattern(pipe: "" | "|", mixed?: "raw" | "json") {
   const key = String.raw`((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)`;
-  const quoted = String.raw`(\\?["'])([^\s"'\\]{6,}(?=\3)|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=\3(?:[\s,;|&<>)}\]"\\]|$)))\3`;
-  // Mindestlänge am ursprünglichen Treffer prüfen. Würde der Verbrauch mit
-  // sechs Zeichen beginnen, ginge nach einem kurzen Präfix der Folgeschlüssel verloren.
+  const content = (end: string) => {
+    const compact = String.raw`[^\s${end}\\]{6,}(?=\3)`;
+    const spaced = String.raw`[^\s${end}\\,+)](?:[^${end}\\\r\n]|\\t){4,}[^\s${end}\\](?=\3(?:[\s,;|&<>)}\]"\\]|$))`;
+    return compact + "|" + spaced;
+  };
+  // Erst die bisherigen Treffer sichern. Sonst kann ein harmloser Hinweis
+  // wie tokenMessage="… API_KEY='…'" eine innere Zuweisung verbrauchen.
+  if (mixed) {
+    const single = mixed === "json"
+      ? String.raw`(?:[^\s'"\\,+)]|\\")(?:[^'"\\\r\n]|\\[t"]){4,}(?:[^\s'"\\]|\\")`
+      : content("'");
+    return new RegExp(String.raw`${key}(\\?["'])((?<=')(?:${single})|(?<=")(?:${content('"')}))\3`, "gi");
+  }
+  const quoted = String.raw`(\\?["'])(${content(`'"`)})\3`;
+  // Mindestlänge und Ausnahmen gelten für den ursprünglichen Treffer (Gruppe 5).
+  // Nur Gruppe 6 verbrauchen, damit der Folgeschlüssel erhalten bleibt. Sonst
+  // würde etwa eine Zahl vor der Pipe nachträglich als JSON-Literal gelten.
   const char = String.raw`[^\s"'\\,;(){}<>\[\]&${pipe}\x60]`;
-  const bare = String.raw`(?=${char}{6})(?!${quotedAssignmentAhead})(${char}+?)(?=${quotedAssignmentAhead}|[\s"'\\,;)}<>\[\]&${pipe}\x60]|$)`;
+  const bare = String.raw`(?=(${char}{6,}))(?!${quotedAssignmentAhead})(${char}+?)(?=${quotedAssignmentAhead}|[\s"'\\,;)}<>\[\]&${pipe}\x60]|$)`;
   return new RegExp(`${key}(?:${quoted}|${bare})`, "gi");
 }
 // In Protokollen kann eine Pipe zum Wert gehören. Dort immer den ganzen Treffer
 // schwärzen. Für die Wiedererkennung die nächste Shell-Zuweisung getrennt lesen.
 const KEYED_VALUE = keyedValuePattern("");
 const SHELL_KEYED_VALUE = keyedValuePattern("|");
+const MIXED_VALUE = keyedValuePattern("", "raw");
+const JSON_MIXED_VALUE = keyedValuePattern("", "json");
 /** Werte, die keine Zugangsdaten sind: Variablenbezüge ($X, %X%, process.env.X), Versionsangaben, Pfade, URLs. */
 const NOT_SECRET = /^(?:\$|%|process\.env\.|[\^~<>=]*\d+(?:\.[\dx*]+)+(?:[-+][\w.]+)?$|\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i;
 /**
@@ -112,7 +129,10 @@ const SPACED_VALUE_KEY = /(?:pass(?:word|wd|phrase)?|secret|token|key|credential
 function keyedValue(m: string, key: string, _q: string, quote: string | undefined, quoted: string | undefined, bare: string | undefined) {
   const value = quoted ?? bare ?? "";
   if (NOT_SECRET.test(value)) return m;
-  if (quoted !== undefined && /\s|\\t/.test(quoted) && !SPACED_VALUE_KEY.test(key)) return m;
+  if (quoted !== undefined) {
+    if (/\s|\\t/.test(quoted) && !SPACED_VALUE_KEY.test(key)) return m;
+    return `${key}${quote}${MASK}${quote}`;
+  }
   // Ausnahme: Ohne Anführungszeichen am Schlüssel (`PASSWORD=12345678`, `db_pass: 98765432`) ist eine Zahl hinter einem
   // Passwort-, Secret- oder Credential-Namen ein Zugangswert und wird geschwärzt (keine JSON-Zeile, die ungültig würde).
   if (bare !== undefined && JSON_LITERAL.test(bare) && (_q !== "" || !/pass|secret|credential/i.test(key))) return m;
@@ -120,7 +140,20 @@ function keyedValue(m: string, key: string, _q: string, quote: string | undefine
   // eine Zuweisung ohne Leerzeichen (`NAME=Wert`, Umgebungsvariable) wird immer geschwärzt.
   if (bare !== undefined && !/\S=$/.test(key) && IDENTIFIER.test(bare)) return m;
   if (bare !== undefined && /^[A-Za-z_][\w.-]*[:=]$/.test(bare)) return m; // leerer Wert, danach beginnt der nächste Schlüssel
-  return quote ? `${key}${quote}${MASK}${quote}` : key + MASK;
+  return key + MASK;
+}
+
+// Bei gemischten Zitaten und Folgezuweisungen kann ein " ein JSON-Feld beenden.
+// JSON nicht neu serialisieren (Zahlen, Leerraum und Escape-Sequenzen erhalten).
+function redactByLine(text: string, apply: (line: string, json: boolean) => string) {
+  if (!text.includes('"') || !/['|&;<>]/.test(text)) return apply(text, false);
+  return text.replace(/[^\r\n]+/g, line => {
+    if (/^[+-]?[ \t]*[{"\[]/.test(line)) {
+      try { JSON.parse(line.replace(/^[+-]/, "")); } catch { return apply(line, false); }
+      return apply(line, true);
+    }
+    return apply(line, false);
+  });
 }
 
 /**
@@ -133,25 +166,38 @@ export function redactPatterns(text: string): string {
   for (const re of Object.values(TOKEN_PATTERNS)) out = out.replace(re, MASK);
   out = out.replace(URL_PASSWORD, `$1${MASK}`).replace(KEYED_VALUE, keyedValue);
   // Ein erlaubter Variablenbezug kann im breiten Treffer die nächste Zuweisung verdecken.
-  return out.includes("|") ? out.replace(SHELL_KEYED_VALUE, keyedValue) : out;
+  if (out.includes("|")) out = out.replace(SHELL_KEYED_VALUE, keyedValue);
+  if (!out.includes("'") || !out.includes('"')) return out;
+  return redactByLine(out, (line, json) => line.replace(json ? JSON_MIXED_VALUE : MIXED_VALUE, keyedValue));
 }
 
 /** Bekannte Zugangsvariablen. Ein einfach zitiertes Wort kann Leerzeichen
  * und Operatoren enthalten. Ein direkt angehängter Rest gehört noch zum Wort. */
-export function secretAssignment(mode: "public" | "protocol" | "shell"): RegExp {
+export function secretAssignment(mode: "public" | "protocol" | "shell" | "json"): RegExp {
   const key = "(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=";
-  const single = String.raw`'[^'"\r\n]*(?:"(?![ \t]*[:,}\]])[^'"\r\n]*)*'`;
-  const suffix = mode === "public" ? String.raw`[^\s|&;<>]*` : String.raw`[^\s"\\|&;<>]*`;
-  // Doppelte Anführungszeichen sind in JSON auch Feldgrenzen. Im Protokoll
-  // behandelt KEYED_VALUE diese Form einschließlich leerer Werte und Variablen.
-  const quoted = mode === "public" ? String.raw`(?:${single}|"[^"\r\n]*")` : single;
-  const bare = mode === "public" ? String.raw`\S+?(?=\s|${quotedAssignmentAhead}|$)`
-    : mode === "shell" ? String.raw`[^\s"\\|&;<>]+`
-    : String.raw`[^\s"\\]+?(?=[\s"\\]|${quotedAssignmentAhead}|$)`;
+  // In JSON gehört nur ein maskiertes Doppelquote zum Feldinhalt.
+  const single = mode === "json" ? String.raw`'[^'"\\\r\n]*(?:\\[^\r\n][^'"\\\r\n]*)*'` : String.raw`'[^'\r\n]*'`;
+  // Nur die Wiedererkennung trennt am Operator. Die Ausgabe schützt wie
+  // bisher den ganzen zusammenhängenden Text, auch bei kurzen Folgewerten.
+  if (mode === "shell") {
+    const word = String.raw`[^\s"\\|&;<>]`;
+    return new RegExp(String.raw`${key}(?![$%])(?:${single}${word}*|${word}+)`, "g");
+  }
+  const double = String.raw`"[^"\r\n]*"`;
+  // Am Anfang darf ein " auch das Ende eines JSON-Felds sein. Diese Form
+  // übernimmt im Protokoll KEYED_VALUE (inkl. Prüfung auf Variablenbezüge).
+  const quoted = mode === "public" ? `(?:${single}|${double})` : single;
+  const part = mode === "public" ? String.raw`\S` : String.raw`[^\s"\\]`;
+  const stop = `(?=${quotedAssignmentAhead}|(?!${part}))`;
+  const tail = `${part}*?${stop}`;
+  const followingQuote = mode === "json" ? String.raw`\\"[^"\\\r\n]*\\"` : double;
+  const follow = `${nextKey}(?:${single}|${followingQuote})`;
   const guard = mode === "public" ? "" : "(?![$%])";
-  return new RegExp(`${key}${guard}(?!${quotedAssignmentAhead})(?:${quoted}${suffix}|${bare})`, "g");
+  const first = `(?:${quoted}${tail}|(?=${quotedAssignmentAhead})|${part}+?${stop})`;
+  return new RegExp(`${key}${guard}${first}(?:${follow}${tail})*`, "g");
 }
 const PROTOCOL_ASSIGNMENT = secretAssignment("protocol");
+const JSON_ASSIGNMENT = secretAssignment("json");
 const SHELL_ASSIGNMENT = secretAssignment("shell");
 const AUTHORIZATION = /\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi;
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -173,16 +219,20 @@ function knownValues(secrets: string[]) {
 export function redactProtocol(text: string, secrets: string[]): string {
   const known = knownValues(secrets);
   const out = known ? text.replace(known, MASK) : text;
-  return redactPatterns(out.replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]")).replace(AUTHORIZATION, "$1 " + MASK);
+  const clean = redactByLine(out, (line, json) =>
+    line.replace(json ? JSON_ASSIGNMENT : PROTOCOL_ASSIGNMENT, "$1=[entfernt]"));
+  return redactPatterns(clean).replace(AUTHORIZATION, "$1 " + MASK);
 }
 
 function* keyedMatches(text: string, pattern: RegExp) {
   for (const m of text.matchAll(pattern)) {
+    if (pattern === MIXED_VALUE && !m[4].includes(m[3].endsWith("'") ? '"' : "'")) continue;
+    if (pattern === JSON_MIXED_VALUE && !m[4].includes('\\"')) continue;
     // Nach der Trennung ist ein kurzer Präfix kein eigenständiger Treffer.
     // Sonst könnte schon „git“ im Kopf jeden bereinigten Folgepatch sperren.
-    if (m[5] !== undefined && m[5].length < 6) continue;
+    if (m[6] !== undefined && m[6].length < 6) continue;
     if (keyedValue(m[0], m[1], m[2], m[3], m[4], m[5]) !== m[0]) {
-      yield { index: m.index, pattern: "KEYED_VALUE", value: m[4] ?? m[5] };
+      yield { index: m.index, pattern: "KEYED_VALUE", value: m[4] ?? m[6] };
     }
   }
 }
@@ -220,6 +270,10 @@ function* protocolMatches(text: string, secrets: string[]) {
   }
   for (const m of text.matchAll(URL_PASSWORD)) yield { index: m.index, pattern: "URL_PASSWORD", value: m[0].slice(m[1].length) };
   yield* assignmentMatches(text);
+  if (text.includes("'") && text.includes('"')) {
+    yield* keyedMatches(text, MIXED_VALUE);
+    if (text.includes('\\"')) yield* keyedMatches(text, JSON_MIXED_VALUE);
+  }
   for (const m of text.matchAll(AUTHORIZATION)) {
     yield { index: m.index, pattern: m[1].toUpperCase(), value: m[0].slice(m[1].length + 1) };
   }
@@ -228,6 +282,12 @@ function* protocolMatches(text: string, secrets: string[]) {
 // Markdown, Anführungszeichen und Shell-Trenner können im Treffer stecken, im Folgepatch aber fehlen.
 // Nur die Ränder abschneiden, auch bei langen Zeichenfolgen linear. Nie nach dem leeren Text suchen.
 function* repeatedValues(value: string) {
+  // Im Folgepatch kann derselbe Wert ohne die JSON-Maskierung stehen.
+  if (value.includes('\\"')) yield* trimmedValues(value.replaceAll('\\"', '"'));
+  yield* trimmedValues(value);
+}
+
+function* trimmedValues(value: string) {
   const edges = " \t.,;:!?*_`~'\"„“”‚‘’«»‹›|&<>()[]{}";
   let start = 0, end = value.length;
   while (start < end && edges.includes(value[start])) start++;

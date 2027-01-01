@@ -85,6 +85,18 @@ test("redact #192 R1: bisherige Schwärzung vor zitierten Folgezuweisungen bleib
   }
 });
 
+test("redact #192 R1: main schützt auch kurze und unbenannte Folgewerte bekannter Variablen", async () => {
+  const { redactProtocol } = await import("./protocol.ts");
+  for (const first of ["test-anfang", "'test-anfang'"]) {
+    for (const key of ["API_KEY", "OTHER"]) for (const last of ["kurz", "test-ende"]) {
+      const text = "GH_TOKEN=" + first + "|" + key + "='" + last + "'";
+      for (const out of [redactProtocol(text, []), redactProtocol(JSON.stringify({ text }), []), redact(text)]) {
+        assert.ok(!out.includes(last));
+      }
+    }
+  }
+});
+
 test("redact #192 R1: das andere Anführungszeichen vor einem Komma beendet den Wert nicht", () => {
   const tail = crypto.randomUUID();
   for (const [quote, inner] of [["'", '"'], ['"', "'"]]) {
