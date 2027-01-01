@@ -23,6 +23,13 @@ const TRACK_MS = 1_000;
 
 /** Ein Prozess, eindeutig über Nummer und Startzeit: Nummern werden wieder vergeben, die Nummer allein genügt nicht. */
 export type ProcessId = { pid: number; start: string };
+export function parseProcessId(value?: string): ProcessId | null {
+  try {
+    const p = JSON.parse(value ?? "null");
+    return Number.isSafeInteger(p?.pid) && p.pid > 0 && typeof p.start === "string" &&
+      Number.isFinite(Date.parse(p.start + " UTC")) ? { pid: p.pid, start: p.start } : null;
+  } catch { return null; }
+}
 type Listed = ProcessId & { ppid: number; pgid: number; args: string };
 
 /** Aufruf der Prozessliste. Feste Sprache und Zeitzone, damit Startzeiten über Runner-Neustarts vergleichbar bleiben. */

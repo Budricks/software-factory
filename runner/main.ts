@@ -35,7 +35,7 @@ import { checkSelection, confirmationBody, decideSelection, extraSelection, PROV
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { EXTRA_ID, assertPrivateSource, eligibleAccess, extraSources, isExtra, preferredAccess } from "./extra.ts";
 import { JobProfileError, legacyHostGone, reviewBusy, reserveExtra } from "./codex-isolation.ts";
-import { ownProcess, processEnded, type ProcessId } from "./codex-process.ts";
+import { ownProcess, parseProcessId, processEnded } from "./codex-process.ts";
 import { estimateCost, type Pricing, type Usage } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
@@ -1191,10 +1191,9 @@ function answerOrphan(cfg: Config, c: Container) {
   const reply = join(dir, `reply-${c.ticket}`);
   if (!existsSync(join(dir, `request-${c.ticket}`)) || existsSync(reply)) return;
   if (c.hostOwner) {
-    const owner: ProcessId = JSON.parse(c.hostOwner);
+    const owner = parseProcessId(c.hostOwner);
     const self = ownProcess();
-    if (self && self.pid === owner?.pid && self.start === owner.start) return;
-    if (!Number.isSafeInteger(owner?.pid) || typeof owner?.start !== "string" || !processEnded(owner)) return;
+    if (!owner || (self && self.pid === owner.pid && self.start === owner.start) || !processEnded(owner)) return;
   } else if (!(Date.parse(c.startedAt) < runnerStartedAt) || !cfg.codexStation?.workRoot ||
       !legacyHostGone(cfg.codexStation.workRoot)) return;
 
@@ -1752,8 +1751,8 @@ function claimRestartFinish(dir: string): boolean {
     catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
     const value = readlinkSync(path);
     if (value === self) return true;
-    const prior: ProcessId = JSON.parse(value);
-    if (!Number.isSafeInteger(prior?.pid) || !Number.isFinite(Date.parse(prior.start + " UTC")) || !processEnded(prior)) return false;
+    const prior = parseProcessId(value);
+    if (!prior || !processEnded(prior)) return false;
     name = hashText(name + value);
   }
 }

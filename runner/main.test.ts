@@ -9114,6 +9114,10 @@ test("#200 Neustart: wartender Abo-Container ohne Runner-Zustand beendet sich un
   rmSync(reply);
   rmSync(request);
   Object.assign(s.containers.get("sf-a-b-7")!, { running: false, exitCode: 1 });
+  s.w.more = cmd => cmd[0] === "docker" && cmd[1] === "rm" ? { out: "busy", code: 1 } : undefined;
+  await s.ticks();
+  assert.equal(s.containers.size, 1, "Docker-Aufräumen fehlgeschlagen");
+  s.w.more = () => undefined;
   await s.ticks();
   await s.ticks();
   assert.equal(s.issues["a/b"][0].status, "failed");
@@ -9122,6 +9126,26 @@ test("#200 Neustart: wartender Abo-Container ohne Runner-Zustand beendet sich un
   assert.match(finished[0].problem, /Neustart/);
   assert.match(finished[0].problem, /Prüftor/); // fehlender Ausgangsstand sperrt den Retry
   assert.equal(s.containers.size, 0);
+  assert.deepEqual(s.w.starts, []);
+});
+
+test("#200 Neustart: während der GitHub-Pause erreicht nur die lokale Antwort den Worker", async t => {
+  const ticket = crypto.randomUUID();
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [{
+    repo: "a/b", issue: 7, startedAt: new Date(performance.timeOrigin - 600_000).toISOString(),
+    labels: { "sf.provider": "openai", "sf.access": EXTRA_ID, "sf.ticket": ticket },
+  }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  s.conf.codexStation = { enabled: false, workRoot: join(s.conf.dataDir, "checkout") };
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "request-" + ticket), "{}");
+  writeFileSync(join(s.conf.dataDir, "github-pause.json"), JSON.stringify({
+    status: "waiting", reason: "github-rate-limit", attempt: 1, until: new Date(Date.now() + 60_000).toISOString(),
+  }));
+  await s.ticks();
+  assert.equal(JSON.parse(readFileSync(join(dir, "reply-" + ticket), "utf8")).errorCode, "runner-restarted");
+  assert.ok(s.w.calls.every(call => call.cmd[0] !== "gh"));
   assert.deepEqual(s.w.starts, []);
 });
 

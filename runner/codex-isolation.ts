@@ -9,7 +9,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { CODEX_VERSION, isAccountName, isLocked, jobArgs, LOGIN_STORE, SAFE_LANG, SAFE_PATH, sandboxArgs } from "./codex-lock.ts";
-import { otherProcessAlive, ownProcess, processEnded, runProcess, stopProcessesWith, type ProcessId } from "./codex-process.ts";
+import { otherProcessAlive, ownProcess, parseProcessId, processEnded, runProcess, stopProcessesWith } from "./codex-process.ts";
 import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type CodexReviewResult, type LaunchedCommand } from "./codex-review.ts";
 import { extraFailure, codexOutputReader } from "./codex-output.ts";
 import { sumUsage, type Usage } from "./usage.ts";
@@ -197,13 +197,8 @@ function leftovers(root: string, foreignOwner = ownerAlive): { run: Run; foreign
   });
 }
 /** Zweite Zeile des Kennzeichens: der Runner, der den Lauf angelegt hat. Fehlt sie oder läuft er nicht mehr, ist der Ordner ein Rest. */
-function readOwner(line: string | undefined): ProcessId | null {
-  let owner: ProcessId | null = null;
-  try { owner = JSON.parse(line ?? "null"); } catch {}
-  return owner && Number.isSafeInteger(owner.pid) && Number.isFinite(Date.parse(owner.start + " UTC")) ? owner : null;
-}
 function ownerAlive(line: string | undefined): boolean {
-  const owner = readOwner(line);
+  const owner = parseProcessId(line);
   return !!owner && otherProcessAlive(owner);
 }
 
@@ -211,7 +206,7 @@ function ownerAlive(line: string | undefined): boolean {
 export function legacyHostGone(root: string): boolean {
   try {
     return !leftovers(root, line => {
-      const owner = readOwner(line);
+      const owner = parseProcessId(line);
       return !owner || !processEnded(owner);
     }).some(r => r.foreign);
   } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT"; }
