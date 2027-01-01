@@ -134,6 +134,9 @@ function* literalHits(text: string): Generator<LiteralHit> {
       else { if (ch === "'" || ch === '"') complex = true; end++; }
     }
     if (!complex || end - start < 6 || !text.startsWith(quote, end)) continue;
+    // Bei einer unzitierten Beschriftung vor ":" kann das vermeintliche
+    // öffnende Anführungszeichen das Ende des Beschriftungstextes sein.
+    if (!triple && !m[2] && m[1].trimEnd().endsWith(":") && /^[,+)]/.test(text[start])) continue;
     const value = text.slice(start, end);
     if (value === MASK || value === COMPACT_MASK || NOT_SECRET.test(value) || (/\s/.test(value) && !SPACED_VALUE_KEY.test(m[1]))) continue;
     yield { index: m.index, start, end, value };

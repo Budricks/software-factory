@@ -757,6 +757,7 @@ test("Werte in Anführungszeichen enden am Zeilenende: kein Schwärzen über Zei
 test("Werte mit Leerzeichen: Quelltext und Hinweistexte bleiben stehen, kein Schwärzen über zwei Zeichenketten hinweg", () => {
   const harmless = [
     'console.log("token: ", value, "more text here")',
+    `console.log("token: ", labels.get('name'), "fertig")`,
     "x='token: ' + y + ' end of text'",
     'const tokenMessage = "Please enter your token";',
     'passwordHint: "Mindestens acht Zeichen"',
