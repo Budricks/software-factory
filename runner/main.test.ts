@@ -3009,6 +3009,11 @@ type WorldJob = { repo: string; issue: number; running?: boolean; startedAt?: st
  * Eine kleine simulierte Welt: Issues je Repo und Job-Container. `docker run -d` legt einen laufenden Container an
  * (außer `failStart` sagt nein), `docker kill`/`rm` entfernen ihn. So lassen sich mehrere Durchläufe hintereinander prüfen.
  */
+function historyPage(nodes: unknown[], before: string | null = null) {
+  return { out: JSON.stringify({ data: { repository: { issue: { timelineItems: { nodes,
+    pageInfo: { hasPreviousPage: before !== null, startCursor: before } } } } } }) };
+}
+
 function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], config: Partial<Config> = {}) {
   const conf = cfg({ repos: Object.keys(issues), netCheck: { enabled: false }, ...config });
   const name = (r: { repo: string; issue: number }) => `sf-${r.repo.replace("/", "-")}-${r.issue}`;
@@ -3066,11 +3071,18 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       return detail ? { out: JSON.stringify(detail) } : { out: "Issue nicht lesbar", code: 1 };
     }
     const materialize = (repo: string, i: FakeIssue) => ({
-      ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
+      ...issue((i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]).map((c, j) => ({ ...c, id: "c" + j }))), number: i.number,
       author: { login: "chefin" }, body: i.body ?? "B", url: issueUrl(repo, i.number),
       labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }, ...(i.labels ?? []).map(name => ({ name }))],
       createdAt: i.createdAt, updatedAt: i.updatedAt, parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i, repo),
     });
+    if (ghField(cmd, "query")?.startsWith("query FactoryStatusHistory")) {
+      const repo = ghField(cmd, "owner") + "/" + ghField(cmd, "repo");
+      const i = issues[repo].find(i => i.number === Number(ghField(cmd, "number")))!;
+      const nodes = [{ __typename: "LabeledEvent", id: "label", label: { name: "factory:" + i.status } },
+        ...materialize(repo, i).comments.map(c => ({ ...c, __typename: "IssueComment" }))];
+      return historyPage(nodes);
+    }
     const fresh = cmd[0] === "gh" && cmd[1] === "api" && cmd[2]?.match(/^repos\/(.+)\/issues\/(\d+)$/);
     if (fresh) {
       const i = issues[fresh[1]]?.find(i => i.number === Number(fresh[2]));
@@ -3218,6 +3230,87 @@ test("66A: strukturiertes Anbieterlimit erlaubt einen Versuch, ein Textzitat nie
   }
 });
 
+for (const status of ["question", "failed"]) test(`66A Statuswechsel: alte Antwort auf ${status} ohne aktuelle Meldung sperren`, async () => {
+  const old = bot(`<!-- software-factory:${status}:build -->`);
+  const reply = human(status === "failed" ? "factory-retry" : "Danke für die Zwischenmeldung");
+  const s = world({ "a/b": [{ number: 7, status, comments: [old, reply] }] }, [], { ...trustedCfg(), autoFill: fill });
+  if (status === "failed") {
+    mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+    writeFileSync(join(s.conf.dataDir, "state/a__b__7.json"), JSON.stringify({ patchBlocked: true }));
+  }
+  const event = (id: string) => ({ __typename: "LabeledEvent", id, label: { name: "factory:" + status } });
+  const msg = (c: ReturnType<typeof human>, id: string) => ({ __typename: "IssueComment", ...c, id });
+  const timeline = [event("old"), msg(old, "c0"), msg(reply, "c1"), event("current")];
+  s.w.more = cmd => ghField(cmd, "query")?.startsWith("query FactoryStatusHistory") ? historyPage(timeline) : undefined;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, [], "Alter Kommentar gehört zum früheren Labelwechsel");
+  const later = { ...reply, createdAt: "2026-11-12T10:00:00Z" };
+  s.issues["a/b"][0].comments!.push(later);
+  timeline.push(msg(later, "c2"));
+  await s.ticks();
+  assert.deepEqual(s.w.starts, [], "Antwort ohne zugehörige Statusmeldung");
+  const current = { ...old, createdAt: "2026-11-13T10:00:00Z" };
+  const fresh = { ...reply, createdAt: "2026-11-14T10:00:00Z" };
+  s.issues["a/b"][0].comments!.push(current, fresh);
+  timeline.push(msg(current, "c3"), msg(fresh, "c4"));
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+});
+
+test("66A Statuswechsel: fehlende Timeline und ein Wechsel vor dem Containerstart sperren, auch bei gleichen Zeitstempeln", async () => {
+  const report = bot("<!-- software-factory:question:check -->"), reply = human("Weiter");
+  const s = world({ "a/b": [{ number: 7, status: "question", comments: [report, reply] }] }, [], { ...trustedCfg(), autoFill: fill });
+  let epoch = "erste", reads = 0;
+  s.w.more = cmd => {
+    if (!ghField(cmd, "query")?.startsWith("query FactoryStatusHistory")) return;
+    if (!reads++) return { out: "", code: 1 };
+    if (!ghField(cmd, "before")) return historyPage([{ __typename: "IssueComment", id: "c1", ...reply }], "seite2");
+    const page = historyPage([{ __typename: "LabeledEvent", id: epoch, label: { name: "factory:question" } },
+      { __typename: "IssueComment", id: "c0", ...report }]);
+    epoch = "zweite";
+    return page;
+  };
+  await s.ticks();
+  assert.deepEqual(s.w.starts, [], "unlesbarer Verlauf");
+  await s.ticks();
+  assert.deepEqual(s.w.starts, [], "anderer Wechsel zwischen Auswahl und Start");
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"], "bestätigter Wechsel auf der vorigen Seite");
+});
+
+test("66A: quittiertes factory-resume nach Abbruch vor Docker gehört zur laufenden Pause", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "paused", comments: [
+    bot("<!-- software-factory:paused:check -->"), human("factory-resume"), bot("<!-- software-factory:resumed:check -->"),
+  ] }] }, [], { ...trustedCfg(), autoFill: fill });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  assert.equal(s.containers.get("sf-a-b-7")?.labels?.["sf.phase"], "check");
+});
+
+test("66A Statuswechsel: eine Antwort vor der Meldung in der Timeline gibt die Karte nicht frei", async () => {
+  const report = bot("<!-- software-factory:question:check -->"), reply = human("Weiter");
+  const s = world({ "a/b": [{ number: 7, status: "question", comments: [report, reply] }] }, [], { ...trustedCfg(), autoFill: fill });
+  const response = { __typename: "IssueComment", id: "c1", ...reply }, status = { __typename: "IssueComment", id: "c0", ...report };
+  let reads = 0;
+  s.w.more = cmd => ghField(cmd, "query")?.startsWith("query FactoryStatusHistory") ? historyPage([
+    { __typename: "LabeledEvent", id: "frage", label: { name: "factory:question" } },
+    ...(reads++ === 1 ? [status, response] : [response, status]),
+  ]) : undefined;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, [], "bei der Auswahl");
+  await s.ticks();
+  assert.deepEqual(s.w.starts, [], "bei der letzten Prüfung vor Docker");
+  assert.equal(reads, 3);
+});
+
+test("66A Statuswechsel: ein alter Hinweis verbraucht keinen anderen Kommentar derselben Sekunde", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "review", comments: [human("Danke"),
+    bot(`${HINT}\n<!-- zu: chefin@2026-11-11T10:00:00Z -->\nHinweis`), reviewMarker(), human("factory-change")] }] },
+    [], { ...trustedCfg(), autoFill: fill });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+});
+
 test("66A: ausdrücklicher Änderungswunsch im Review bleibt möglich", async () => {
   const s = world({ "a/b": [{ number: 7, status: "review", comments: [reviewMarker(), human("factory-change")] }] },
     [], { ...trustedCfg(), autoFill: fill });
@@ -3246,7 +3339,7 @@ test("66A: scheitert die Statusänderung, startet derselbe menschliche Auftrag n
     s.containers.clear();
     await s.ticks();
     assert.deepEqual(s.w.starts, ["a/b#7"], status);
-    s.issues["a/b"][0].comments!.push({ ...human(command), createdAt: "2026-11-11T12:00:00Z" });
+    s.issues["a/b"][0].comments!.push(human(command)); // GitHub-Zeitstempel haben nur Sekundenauflösung.
     await s.ticks();
     assert.equal(s.w.starts.length, 2);
   }
@@ -7281,6 +7374,21 @@ test("Rückfrage: factory-codex-accept führt zurück ins Review: protokolliert,
   s.say("chefin", "Doch noch blau\nfactory-change");
   await s.poll();
   assert.equal(s.w.starts.length, 2, "das Review arbeitet wie gewohnt weiter");
+});
+
+test("66A Statuswechsel: neue Codex-Rückfrage und Rückkehr ins Review erlauben die aktuellen Befehle", async t => {
+  const s = codexWorld(t);
+  writeFileSync(join(s.reportDir, "codex-pr107-r1.txt"), "alt");
+  await judged(s, "FAIL");
+  s.conf.autoFill = fill;
+  await s.poll();
+  assert.equal(s.card().status, "question");
+  s.say("chefin", ACCEPT);
+  await s.poll();
+  assert.equal(s.card().status, "review");
+  s.say("chefin", "Noch ändern\nfactory-change");
+  await s.poll();
+  assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"]);
 });
 
 test("Rückfrage: Unberechtigte und Befehle vor der Rückfrage lösen nichts aus", async (t) => {

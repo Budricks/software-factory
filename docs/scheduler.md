@@ -24,6 +24,10 @@ Das Projektlimit `maxParallelPerRepo` und Abhängigkeiten gelten weiter.
   Damit pausieren auch der automatische Übergang von der Freigabe zum Bau und der Start der Abnahme.
   Berechtigte Antworten auf Rückfragen und Ablehnungen sowie ein ausdrückliches `factory-change`
   bleiben möglich. Für `paused` gilt weiter `factory-resume`. Merge, Deploy und Freigaben bleiben beim Menschen.
+  Für eine Antwort oder einen manuellen Retry muss GitHub die Reihenfolge belegen: Das aktuelle
+  Statuslabel wurde gesetzt, die Factory hat dazu eine Statusmeldung geschrieben und anschließend hat
+  eine berechtigte Person geantwortet. Fehlt die Meldung oder ist der Verlauf nicht lesbar, bleibt
+  die Karte gesperrt. Ein erneuter Wechsel auf dasselbe Label macht frühere Antworten ungültig.
 - Für `failed` zählt nur die beim Abschluss gespeicherte Fehlerklasse. Automatisch wiederholbar sind
   ein strukturiertes Anbieterlimit und ein Abbruch ohne Ergebnis (Exit 130, 137 oder 143).
   Nach einem Neustart erkennt der Runner verlorene Läufe an `checking` oder `working` ohne Container.

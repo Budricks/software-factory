@@ -21,16 +21,16 @@ import { mergeSetup } from "../image/setup-config.mjs";
 import { DockerfileRejected, projectImage } from "./image.ts";
 import { revisionWarning, startInfo } from "./startinfo.ts";
 import { DEFAULT_SELECTION, getProvider, isProviderId, providerOf, readOpenaiKey, type Env, type ProviderId, type ProviderSelection } from "./provider.ts";
-import { decidePaused, failureStage, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
+import { decidePaused, failureStage, hasResumeCommand, pauseNotice, resumeNotice, type PausedDecision } from "./pause.ts";
 import {
   answerAsk, cardsWithAsk, cardsWithState, checkFix, clearAsk, CodexStateError, dropFix, dropReview, forgetCard, hasCodexPass, lastStation, markFixStarted, noteRunEnd, noticeMark, prepareCard, retireCard, runningReviews, settleReviews, startDueReview,
   shutDownStation, stationConfig, stopCodexReviews, storedCard,
   type CodexRunRecord, type CodexStationSettings, type StationConfig, type StationIo,
 } from "./codex-station.ts";
-import { askHint, isAskCommand, type AskReply, type CodexAsk } from "./codex-ask.ts";
+import { askHint, askText, isAskCommand, type AskReply, type CodexAsk } from "./codex-ask.ts";
 import { isPlanned, type CodexFix } from "./codex-fix.ts";
 import { offUnreadableText } from "./codex-off.ts";
-import { CHANGE_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter, STACK_QUESTION_MARK } from "./command.ts";
+import { CHANGE_COMMAND, CODEX_FIX_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, hasCommandLine, HINT_MARK, missingCommandHint, noOpenPrHint, RETRY_COMMAND, retryFooter, STACK_QUESTION_MARK } from "./command.ts";
 import { checkSelection, confirmationBody, decideSelection, extraSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { EXTRA_ID, assertPrivateSource, eligibleAccess, extraSources, isExtra, preferredAccess } from "./extra.ts";
@@ -122,8 +122,9 @@ export type Config = {
 /** Stellung des Board-Abgleichs (siehe Config.project.archive) */
 export type ArchiveMode = "off" | "dry-run" | "on";
 
-type Comment = { author: { login: string } | null; body: string; createdAt: string; lastEditedAt?: string | null };
+type Comment = { id?: string; author: { login: string } | null; body: string; createdAt: string; lastEditedAt?: string | null };
 type Issue = {
+  statusHistory?: StatusHistory | null;
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
   blockedBy?: { nodes: { state: string; number?: number; repository?: { nameWithOwner: string }; url?: string }[]; totalCount: number };
   state?: string; updatedAt?: string; createdAt?: string;
@@ -310,7 +311,7 @@ export function redact(text: string): string {
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
 type IssueState = {
-  lastStart?: { stage: string; through?: string };
+  lastStart?: { stage: string; through?: string; commentId?: string; event?: string; report?: string };
   attempts?: Attempts;
   autoFailure?: { phase: Phase; reason: "rate_limit" | "missing-result" };
   patchBlocked?: boolean;
@@ -414,17 +415,35 @@ async function confirmStart(cfg: Config, repo: string, issue: Issue) {
       locked(cfg.autoFill, cfg.factoryRepo, repo, fresh) || stageOf(fresh) !== stageOf(issue)) {
     throw new StartBlocked();
   }
+  if (issue.statusHistory) {
+    const prior = issue.statusHistory;
+    const current = await readStatusHistory(repo, issue);
+    if (!current || current.event !== prior.event || current.report !== prior.report) throw new StartBlocked();
+    let previous = -1;
+    for (const id of prior.comments.keys()) {
+      const position = current.comments.get(id);
+      if (position === undefined || position <= previous) throw new StartBlocked();
+      previous = position;
+    }
+  }
 }
 
 async function setStage(repo: string, issue: Issue, stage: string) {
   const args = ["issue", "edit", String(issue.number), "-R", repo, "--add-label", `factory:${stage}`];
   for (const l of issue.labels) if (l.name.startsWith("factory:") && !halt(l.name) && l.name !== `factory:${stage}`) args.push("--remove-label", l.name);
   await gh(args);
+  if (issue.statusHistory !== undefined) issue.statusHistory = null;
   issue.labels = issue.labels.filter((l) => !l.name.startsWith("factory:") || halt(l.name)).concat({ name: `factory:${stage}` });
 }
 
 async function comment(repo: string, n: number, stage: string, text: string) {
   await gh(["issue", "comment", String(n), "-R", repo, "--body-file", "-"], `${MARK}${stage} -->\n${text}`);
+}
+
+async function returnToReview(cfg: Config, repo: string, issue: Issue) {
+  await setStage(repo, issue, "review");
+  if (cfg.autoFill) await comment(repo, issue.number, "review:accept",
+    "Die Karte ist wieder im Review. Mit `factory-change` in einer eigenen Kommentarzeile kannst du Änderungen anfordern.");
 }
 
 const loginOf = (c: Comment) => c.author?.login ?? "";
@@ -457,12 +476,26 @@ export function reworksSinceApproval(issue: Issue): number {
 }
 
 /** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. */
-export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
-  let last = -1;
+export function humanCommentsSinceFactory(cfg: Config, issue: Issue, askRunId?: string, consumed = -1): Comment[] {
+  let last = consumed;
   issue.comments.forEach((c, i) => {
-    if (isFactoryComment(c) && ![ACCESS_MARK, HINT_MARK, STACK_QUESTION_MARK, CODEX_MARK].some((mark) => c.body.startsWith(mark))) last = i;
+    if (cfg.autoFill && stageOf(issue) === "paused" && c.body.startsWith(MARK + "resumed:")) return;
+    if (i > last && isFactoryComment(c) && ![ACCESS_MARK, HINT_MARK, STACK_QUESTION_MARK, CODEX_MARK].some((mark) => c.body.startsWith(mark))) last = i;
   });
+  const history = issue.statusHistory;
+  let reportPosition = -1;
+  if (history !== undefined) {
+    const stage = stageOf(issue);
+    if (!history) return [];
+    const marker = issue.comments.findLastIndex(c => c.id && history.comments.has(c.id) && isFactoryComment(c) &&
+      (askRunId ? stage === "question" && isAskMarker(c, askRunId)
+        : c.id === history.report && ["check", "build", "accept"].some(p => c.body.startsWith(`${MARK}${stage}:${p} -->`))));
+    if (marker < 0) return [];
+    reportPosition = history.comments.get(issue.comments[marker].id!)!;
+    last = Math.max(last, marker);
+  }
   return issue.comments.slice(last + 1).filter((c) => {
+    if (history && (!c.id || (history.comments.get(c.id) ?? Infinity) >= reportPosition)) return false;
     if (c.body.includes(MARK) || !isTrusted(cfg, loginOf(c))) return false;
     const lines = c.body.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     return !lines.length || lines.some((line) => line !== STACK_CONTINUE);
@@ -477,7 +510,7 @@ const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: Strin
       nodes {
         number title body url createdAt updatedAt author { login } parent { number }
         labels(first: 100) { nodes { name } }
-        comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt lastEditedAt } }
+        comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { id author { login } body createdAt lastEditedAt } }
         blockedBy(first: 50) { totalCount nodes { number state repository { nameWithOwner } } }
       }
     }
@@ -495,7 +528,7 @@ type IssuePage = {
 const ISSUE_COMMENTS_QUERY = `query FactoryIssueComments($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     issue(number: $number) {
-      comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt lastEditedAt } }
+      comments(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { id author { login } body createdAt lastEditedAt } }
     }
   }
 }`;
@@ -505,6 +538,50 @@ const isCommentPage = (page: CommentPage | undefined): page is CommentPage =>
 
 /** Harte Grenze für Kommentar-Folgeseiten (#151): Selbst wenn GitHub stets neue Cursor liefert, endet der Abruf. */
 const MAX_COMMENT_PAGES = 1000;
+
+// Die Position zählt ab dem neuesten unveränderten Kommentar rückwärts, auch über Seitengrenzen.
+type StatusHistory = { event: string; report?: string; comments: Map<string, number> };
+const STATUS_HISTORY = `query FactoryStatusHistory($owner:String!, $repo:String!, $number:Int!, $before:String) {
+  repository(owner:$owner,name:$repo) { issue(number:$number) {
+    timelineItems(last:100,before:$before,itemTypes:[LABELED_EVENT,UNLABELED_EVENT,ISSUE_COMMENT]) {
+      pageInfo { hasPreviousPage startCursor }
+      nodes { __typename ... on IssueComment { id lastEditedAt author { login } body } ... on LabeledEvent { id label { name } }
+        ... on UnlabeledEvent { id label { name } } }
+    }
+  } }
+}`;
+
+// Die Reihenfolge trennt auch gleichnamige Wechsel innerhalb derselben Sekunde.
+async function readStatusHistory(repo: string, issue: Issue): Promise<StatusHistory | null> {
+  const [owner, name] = repo.split("/");
+  const label = "factory:" + stageOf(issue);
+  const comments = new Map<string, number>(), cursors = new Set<string>();
+  let before: string | undefined;
+  let report: string | undefined;
+  for (let i = 0; i < MAX_COMMENT_PAGES; i++) {
+    const response = JSON.parse(await gh(["api", "graphql", "-f", "query=" + STATUS_HISTORY, "-f", "owner=" + owner,
+      "-f", "repo=" + name, "-F", "number=" + issue.number, ...(before ? ["-f", "before=" + before] : [])]));
+    const page = response.data?.repository?.issue?.timelineItems;
+    if (response.errors?.length || !Array.isArray(page?.nodes) || typeof page.pageInfo?.hasPreviousPage !== "boolean") return null;
+    for (const node of page.nodes.reverse()) {
+      if (typeof node?.id !== "string" || !node.id) return null;
+      if (node.__typename === "IssueComment") {
+        if (typeof node.body !== "string") return null;
+        if (node.lastEditedAt === null) comments.set(node.id, comments.size);
+        // Die Resume-Quittung wird noch vor dem Containerstart veröffentlicht und ist kein neuer Status.
+        if (!report && isFactoryComment(node) && !node.body.startsWith(MARK + "resumed:") &&
+            /^<!-- software-factory:\w+:(check|build|accept) -->/.test(node.body)) report = node.id;
+      } else {
+        if (!["LabeledEvent", "UnlabeledEvent"].includes(node.__typename) || !node.label?.name) return null;
+        if (node.label.name === label) return node.__typename === "LabeledEvent" ? { event: node.id, report, comments } : null;
+      }
+    }
+    before = page.pageInfo.startCursor;
+    if (!page.pageInfo.hasPreviousPage || !before || cursors.has(before)) break;
+    cursors.add(before);
+  }
+  return null;
+}
 
 async function readCommentPage(owner: string, name: string, n: number, cursor?: string): Promise<CommentPage> {
   let output: string;
@@ -1241,7 +1318,9 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   if (githubResume) rest.githubResumes = (rest.githubResumes ?? 0) + 1;
   if (cfg.autoFill) {
     // Auch wenn die anschließende Labeländerung fehlschlägt, ist der Start bereits erfolgt.
-    rest.lastStart = { stage: stageOf(issue)!, through: humanCommentsSinceFactory(cfg, issue).at(-1)?.createdAt ?? rest.lastStart?.through };
+    const lastReply = humanCommentsSinceFactory(cfg, issue).at(-1);
+    rest.lastStart = { stage: stageOf(issue)!, through: lastReply?.createdAt ?? rest.lastStart?.through,
+      commentId: lastReply?.id, event: issue.statusHistory?.event, report: issue.statusHistory?.report };
   }
   if (cfg.autoFill || githubRetry || githubInterruption || timeoutStart || autoFailure || patchBlocked) setState(cfg, repo, issue.number, rest);
   if (slot && guard) {
@@ -2198,11 +2277,12 @@ export function lostPhase(status: string | undefined, issue: Issue): Phase {
 }
 
 const commentKey = (c: Comment) => `${c.author?.login ?? ""}@${c.createdAt}`;
+const replyKey = (cfg: Config, c: Comment) => cfg.autoFill && c.id ? c.id : commentKey(c);
 
 /** Noch nicht protokollierte Kommentare (gemerkt im Issue-Zustand, Schlüssel aus `commentKey`). */
 function unseenComments(cfg: Config, repo: string, n: number, comments: Comment[]): Comment[] {
   const seen = new Set(getState(cfg, repo, n).ignoredComments ?? []);
-  return comments.filter((c) => !seen.has(commentKey(c)));
+  return comments.filter((c) => !seen.has(replyKey(cfg, c)));
 }
 
 /**
@@ -2214,7 +2294,7 @@ function logCommentsOnce(cfg: Config, repo: string, n: number, event: string, fi
   if (!fresh.length) return;
   for (const c of fresh) log(event, { repo, issue: n, ...fields, by: c.author?.login ?? null, at: c.createdAt });
   const s = getState(cfg, repo, n);
-  setState(cfg, repo, n, { ...s, ignoredComments: [...(s.ignoredComments ?? []), ...fresh.map(commentKey)] });
+  setState(cfg, repo, n, { ...s, ignoredComments: [...(s.ignoredComments ?? []), ...fresh.map(c => replyKey(cfg, c))] });
 }
 
 /** Zeile im Hinweis mit den Kommentaren, die er beantwortet (Schlüssel aus `commentKey`, durch Leerzeichen getrennt). */
@@ -2222,9 +2302,20 @@ const HINT_FOR = "<!-- zu: ";
 
 /** Kommentare, die weder protokolliert noch in einem Hinweis im Issue genannt sind (noch ohne Antwort der Factory). */
 function unanswered(cfg: Config, repo: string, issue: Issue, comments: Comment[]): Comment[] {
-  const hinted = new Set(issue.comments.filter((c) => isFactoryComment(c) && c.body.startsWith(HINT_MARK))
-    .flatMap((c) => c.body.split("\n").find((l) => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? []));
-  return unseenComments(cfg, repo, issue.number, comments.filter((c) => !hinted.has(commentKey(c))));
+  const hinted = new Map<string, number>();
+  issue.comments.forEach((c, i) => {
+    if (!isFactoryComment(c) || !c.body.startsWith(HINT_MARK)) return;
+    const keys = c.body.split("\n").find(l => l.startsWith(HINT_FOR))?.slice(HINT_FOR.length).replace(/\s*-->\s*$/, "").split(" ") ?? [];
+    for (const key of keys) hinted.set(key, i);
+  });
+  const seen = new Set(getState(cfg, repo, issue.number).ignoredComments ?? []);
+  return comments.filter(c => {
+    const key = replyKey(cfg, c), legacy = commentKey(c);
+    if (seen.has(key) || hinted.has(key)) return false;
+    // Alte Hinweise benennen nur Login und Sekunde. Sie können nur frühere Kommentare beantworten.
+    const oldHint = hinted.get(legacy);
+    return oldHint === undefined ? !seen.has(legacy) : oldHint < issue.comments.indexOf(c);
+  });
 }
 
 /**
@@ -2237,7 +2328,7 @@ async function hintOnce(cfg: Config, repo: string, issue: Issue, comments: Comme
   if (!fresh.length) return;
   // Erst der Hinweis, dann das Merken: Scheitert der Kommentar, versucht es der nächste Durchlauf erneut.
   try {
-    await comment(repo, issue.number, "hinweis", `${HINT_FOR}${fresh.map(commentKey).join(" ")} -->\n${text}`);
+    await comment(repo, issue.number, "hinweis", `${HINT_FOR}${fresh.map(c => replyKey(cfg, c)).join(" ")} -->\n${text}`);
   } catch (e) {
     log("hinweis:error", { repo, issue: issue.number, error: redact(String(e)) });
     return;
@@ -2274,9 +2365,13 @@ function changeSinceReview(cfg: Config, issue: Issue): boolean {
 }
 
 /** Kommentare berechtigter Personen seit der letzten Statusmeldung; `after`: nach der offenen Rückfrage der Codex-Prüfung */
-function askReplies(cfg: Config, issue: Issue, ask: CodexAsk): (AskReply & { comment: Comment })[] {
-  const asked = issue.comments.findIndex((c) => isFactoryComment(c) && c.body.startsWith(`${CODEX_MARK}\n${noticeMark(ask.runId)}`));
-  return humanCommentsSinceFactory(cfg, issue).map((c) => ({ comment: c, key: commentKey(c), by: loginOf(c), body: c.body,
+const askStatusMark = (id: string) => `<!-- codex-rueckfrage: ${id} -->`;
+const isAskMarker = (c: Comment, id: string) => isFactoryComment(c) &&
+  [noticeMark(id), askStatusMark(id)].some(mark => c.body.startsWith(`${CODEX_MARK}\n${mark}`));
+function askReplies(cfg: Config, issue: Issue, ask: CodexAsk, handled: string[]): (AskReply & { comment: Comment })[] {
+  const asked = issue.comments.findLastIndex(c => isAskMarker(c, ask.runId));
+  return humanCommentsSinceFactory(cfg, issue, ask.runId).map((c) => ({ comment: c,
+    key: handled.includes(commentKey(c)) ? commentKey(c) : replyKey(cfg, c), by: loginOf(c), body: c.body,
     after: asked >= 0 ? issue.comments.indexOf(c) > asked : !!ask.askedAt && Date.parse(c.createdAt) > Date.parse(ask.askedAt) }));
 }
 
@@ -2343,13 +2438,13 @@ async function retireCards(cfg: Config, repo: string, issues: Issue[], container
       const stage = stageOf(issue) ?? "", planned = isPlanned(fix);
       // Pausiert oder fehlgeschlagen, bevor der Nachtrag lief: Ohne eigenen Wunsch eines Menschen gibt es nichts zu bauen
       const move = !!ask && stage === "question" || planned && ["paused", "failed"].includes(stage) && (!!fix.by || !changeSinceReview(cfg, issue));
-      const replies = ask ? humanCommentsSinceFactory(cfg, issue).map(commentKey) : [];
+      const replies = ask ? humanCommentsSinceFactory(cfg, issue, ask.runId).map(c => replyKey(cfg, c)) : [];
       if (move) {
         if (planned) {
           const { pending, ...progress } = getAccessProgress(cfg, repo, n);
           if (pending) setAccessProgress(cfg, repo, n, progress);
         }
-        await setStage(repo, issue, "review");
+        await returnToReview(cfg, repo, issue);
         await syncBoard(cfg, issue.url, "review");
       }
       const r = await retireCard(io, card, { back: move || stage === "review", replies, posted: (mark) => issue.comments.some((c) => isFactoryComment(c) && c.body.includes(mark)) });
@@ -2369,7 +2464,7 @@ async function retireCards(cfg: Config, repo: string, issues: Issue[], container
           const text = `${OFF_UNREADABLE}\n${offUnreadableText()}`;
           // Erst die Meldung: An ihr ist erkennbar, welche Kommentare verbraucht sind
           if (noted() < 0) { await comment(repo, n, "codex", text); out.locked.add(n); }
-          await setStage(repo, issue, "review");
+          await returnToReview(cfg, repo, issue);
           await syncBoard(cfg, issue.url, "review");
         }
         out.handled.set(n, issue.comments.slice(0, Math.max(0, noted())).map(commentKey));
@@ -2842,6 +2937,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
   const codexAsks = new Map<number, "open" | "fix">();
   /** Verbrauchte Befehle an die Prüfstation; im Review kein Anlass für einen Hinweis */
   const codexHandled = new Map<number, string[]>();
+  if (cfg.autoFill) for (const issue of issues) {
+    if (!["question", "rejected", "review", "paused", "failed"].includes(stageOf(issue) ?? "")) continue;
+    const needsProof = humanCommentsSinceFactory(cfg, issue).length > 0;
+    issue.statusHistory = null;
+    if (!needsProof || containers.some(c => c.repo === repo && c.issue === issue.number)) continue;
+    try { issue.statusHistory = await readStatusHistory(repo, issue); }
+    catch { checkPause(); log("job:status-unconfirmed", { repo, issue: issue.number }); }
+  }
   if (!codex) await retireCards(cfg, repo, issues, containers, reviewBlocked, { locked: codexLocked, fixes: codexFixes, handled: codexHandled });
   /** Zustandsgetriebener Schritt einer Karte mit Rückfrage; nach einem Abbruch an jeder Stelle wiederholbar. */
   const stepAsk = async (issue: Issue, ask: CodexAsk, fixPlanned: boolean, handled: string[]) => {
@@ -2853,18 +2956,22 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     }
     codexAsks.set(issue.number, "open"); // Zuerst: Scheitert ein Schritt unten, ruht die Karte
     try {
-      if (!ask.done && stage !== "question") await setStage(repo, issue, "question");
-      const replies = askReplies(cfg, issue, ask);
+      if (!ask.done && stage !== "question") {
+        await setStage(repo, issue, "question");
+        if (cfg.autoFill) await comment(repo, issue.number, "codex", `${askStatusMark(ask.runId)}\n${askText}`);
+      }
+      const replies = askReplies(cfg, issue, ask, handled);
       const step = await answerAsk(codex!, card, replies);
       if (step === "closed") {
-        if (stageOf(issue) !== "review") await setStage(repo, issue, "review");
+        if (stageOf(issue) !== "review") await returnToReview(cfg, repo, issue);
         await syncBoard(cfg, issue.url, "review");
         clearAsk(cfg.dataDir, card);
         codexAsks.delete(issue.number); codexFixes.delete(issue.number);
         codexHandled.set(issue.number, [...handled, ...replies.map((r) => r.key)]);
         return;
       }
-      codexAsks.set(issue.number, step);
+      const provenFix = replies.some(r => r.after && hasCommandLine(r.body, CODEX_FIX_COMMAND));
+      codexAsks.set(issue.number, cfg.autoFill && step === "fix" && !provenFix ? "open" : step);
       const { fix } = storedCard(cfg.dataDir, card);
       if (fix) codexFixes.set(issue.number, fix); else codexFixes.delete(issue.number);
       // Erst wenn die Rückfrage im Issue steht; ein gemergter PR (reviewBlocked) hat seine eigene Rückfrage
@@ -2940,7 +3047,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     catch { await block("Kartenzustand nicht lesbar"); continue; }
     const protectedCard = !!cfg.autoFill && protectedStage(current);
     const started = cfg.autoFill && state.lastStart;
-    const replies = humanCommentsSinceFactory(cfg, issue).filter(c => !started?.through || c.createdAt > started.through);
+    const consumed = started?.commentId ? issue.comments.findIndex(c => c.id === started.commentId) : -1;
+    const newEvent = started?.event && issue.statusHistory && started.event !== issue.statusHistory.event;
+    const replies = humanCommentsSinceFactory(cfg, issue, undefined, consumed)
+      .filter(c => newEvent || consumed >= 0 || !started?.through || c.createdAt > started.through);
     const requested = protectedCard && current === "review" ? unansweredChange(cfg, repo, issue, replies) :
       (current === "question" || current === "rejected") && (replies.length || codexAsks.get(issue.number) === "fix");
     if (protectedCard && !requested) {
@@ -2996,7 +3106,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
     // Ein Neustart der Codex-Prüfung ist oben schon verarbeitet und kein Kommentar, der einen Hinweis auf `factory-change` braucht
-    const humanSince = replies.filter((c) => !(current === "review" && (codex && isCodexRetry(c) || codexHandled.get(issue.number)?.includes(commentKey(c)))));
+    const handled = codexHandled.get(issue.number) ?? [];
+    const humanSince = replies.filter((c) => !(current === "review" && (codex && isCodexRetry(c) ||
+      handled.includes(replyKey(cfg, c)) || handled.includes(commentKey(c)))));
     const answered = humanSince.length > 0;
     const askFix = codexAsks.get(issue.number) === "fix";
     // factory-report tauscht zuerst das Label. Scheitert erst der Kommentar,
@@ -3004,7 +3116,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     const retry = state.githubRetry;
     const githubResume = !protectedCard && retry?.source === "runner" && current !== "paused" &&
       !(Date.parse(issue.updatedAt ?? "") > Date.parse(retry.finishedAt));
-    const manualRetry = current === "failed" && humanSince.some(c => hasCommandLine(c.body, RETRY_COMMAND));
+    const oldFailure = state.patchBlocked && started?.stage === "failed" && started.report &&
+      started.event === issue.statusHistory?.event && started.report === issue.statusHistory?.report;
+    const manualRetry = current === "failed" && !oldFailure && humanSince.some(c => hasCommandLine(c.body, RETRY_COMMAND));
     const autoFailure = cfg.autoFill && current === "failed" && !manualRetry ? state.autoFailure : undefined;
     if (cfg.autoFill && state.patchBlocked && !manualRetry) { await block("Patch abgelehnt"); continue; }
     if (githubResume) {
@@ -3041,7 +3155,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     else if (current === "paused") {
       // Nur ein ausdrückliches `factory-resume` einer berechtigten Person setzt fort (runner/pause.ts)
       const alreadyStarted = started?.stage === "paused" && marker?.status === "resumed";
-      const d = decidePaused(humanSince, alreadyStarted ? { phase: marker.phase } : marker);
+      const canReplay = !cfg.autoFill || humanSince.some(c => hasResumeCommand(c.body));
+      const d = decidePaused(humanSince, marker?.status === "resumed" && (alreadyStarted || !canReplay) ? { phase: marker.phase } : marker);
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
     else if (answered && current === "review") {
@@ -3158,7 +3273,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
           if (buildAnyway) mode = ownMode;
           else if (!humanChange && current !== "review") {
             if (pending) setAccessProgress(cfg, repo, issue.number, { active: progress.active });
-            await setStage(repo, issue, "review");
+            await returnToReview(cfg, repo, issue);
             await syncBoard(cfg, issue.url, "review");
           }
           if (codex && check?.kind === "void") await dropFix(codex, card, check.why, buildAnyway);
