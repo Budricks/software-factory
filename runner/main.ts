@@ -1355,11 +1355,9 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
   sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis, acceptHead?: string, codexFix?: { runId: string; prompt: string }, slot?: Slot, githubResume = false) {
   const name = containerName(repo, issue.number);
-  const prior = await inspectJob(cfg, name).catch(e => {
-    if (/no such (object|container)/i.test(String(e))) return undefined;
-    throw e;
-  });
-  if (prior?.repo === repo && prior.issue === issue.number) throw new StartBlocked();
+  // Auch ein gerade beendeter Vorgänger braucht seine Ergebnisdateien noch.
+  const present = await docker(["ps", "-a", "--filter", `name=^/${name}$`, "--format", "{{.Names}}"]);
+  if (present.split("\n").includes(name)) throw new StartBlocked();
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
@@ -1791,6 +1789,10 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   }
   const receipt = finishReceipt(cfg, c);
   const removeFinished = async () => {
+    if (!existsSync(receipt)) {
+      mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+      writeFileSync(receipt, "");
+    }
     await docker(recovery ? ["rm", c.id] : ["rm", "-f", c.id]);
     // Abo-Starts ersetzen ihre Prüftore vor docker run. Ein alter Abschluss
     // darf die gleichnamige Guard-Datei eines Folgecontainers nicht löschen.
@@ -2067,8 +2069,6 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     return;
   }
   if (switching) {
-    mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
-    writeFileSync(receipt, "");
     await removeFinished();
     return; // Der Planer startet dieselbe Phase mit dem nächsten Zugang, ohne lostJob.
   }
@@ -2078,8 +2078,6 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
       autoFailure: !keepStage && retryReason ? { phase: c.phase, reason: retryReason, ...(restarted ? { mode: c.mode } : {}) } : undefined });
   }
   if (restarted && patchFile) rmSync(patchFile, { force: true });
-  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
-  writeFileSync(receipt, "");
   await removeFinished().catch(() => {});
 }
 
@@ -3050,6 +3048,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
   const reviewKey = (n: number) => `${cfg.dataDir}:${repo}#${n}`;
   for (const [key, saved] of quietReviews) if (saved.until <= Date.now()) quietReviews.delete(key);
   for (const issue of [...closedReviews, ...issues.filter((i) => stageOf(i) === "review" || stageOf(i) === "question" && withAsk.has(i.number))]) {
+    // Der Merge-Abschluss entfernt den Arbeitsordner. Zuerst das Containerergebnis sichern.
+    if (containers.some(c => c.repo === repo && c.issue === issue.number)) continue;
     const revision = reviewRevision(issue);
     const key = reviewKey(issue.number);
     if (revision && quietReviews.get(key)?.revision === revision) { idle.add(issue.number); continue; }
