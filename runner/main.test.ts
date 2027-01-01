@@ -3,8 +3,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,7 +16,7 @@ import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access
 import { getProvider } from "./provider.ts";
 import { hasCommandLine, RETRY_COMMAND } from "./command.ts";
 import { fragmentMitSurrogat } from "../scripts/setup-config-fixtures.ts";
-import { git, IMAGE_BIN } from "../image/openai/testkit.ts";
+import { git, IMAGE_BIN, REPO_ROOT } from "../image/openai/testkit.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -293,7 +293,7 @@ type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
 let headSha = "abc1234".padEnd(40, "0");
 /** Optionale Antwort pro Aufruf (Vorrang vor den Standardantworten), z. B. für Docker-Netzprüfung und Issue-Listen */
-let respond: ((cmd: string[], cwd?: string) => { out: string; code?: number } | undefined) | null = null;
+let respond: ((cmd: string[], cwd?: string) => { out: string; err?: string; code?: number } | undefined) | null = null;
 /** Optionale Antwort auf das Lesen der .factory/Dockerfile (sonst 404: keine Datei) */
 let dockerfileRespond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
 const ghField = (cmd: string[], key: string) => cmd.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
@@ -329,7 +329,7 @@ const issuePage = (issues: { labels: unknown[]; comments: unknown[] }[], endCurs
     const r = noDockerfile ? dockerfileRespond?.(cmd) ?? null : respond?.(cmd, opts.cwd);
     if (r) { out = r.out; code = r.code ?? 0; }
     return {
-      stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
+      stdout: new Blob([out]).stream(), stderr: new Blob([r && "err" in r && typeof r.err === "string" ? r.err : ""]).stream(), kill() {},
       exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return code; })(),
     };
   },
@@ -7861,7 +7861,7 @@ test("Zusatzstufe meldet fehlendes Ergebnis und schützt den Fehler am Prüftor"
       const { metric, failedComment } = await finishRun("build", {}, 1, undefined,
         { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
       const dir = join(conf.dataDir, "runs");
-      const raw = readFileSync(join(dir, readdirSync(dir)[0]), "utf8");
+      const raw = readFileSync(join(dir, readdirSync(dir).find(n => n.endsWith(".json"))!), "utf8");
       assert.doesNotMatch(raw + failedComment, /synthetischer-Zugang/);
       assert.equal(metric.errorKind, guardError ? "runner" : "worker");
     } finally { respond = previous; }
@@ -7878,10 +7878,99 @@ test("Zusatzstufe schützt Fehlermeldungen auch ohne Fehlerflag und bei Zeitübe
       "openai-result.json": oaiResult({ reportedModel: reflectedAccess, errTail: reflectedAccess, resultText: reflectedAccess }),
     }, 0, reason, { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
     const dir = join(conf.dataDir, "runs");
-    const raw = readFileSync(join(dir, readdirSync(dir)[0]), "utf8");
+    const raw = readFileSync(join(dir, readdirSync(dir).find(n => n.endsWith(".json"))!), "utf8");
     assert.doesNotMatch(raw + failedComment + JSON.stringify(metric), /synthetischer-Zugang/);
     assert.equal(metric.errorKind, reason ? "timeout" : "worker");
   }
+});
+
+test("Zusatzstufe sichert das Joblog vor dem Entfernen und erklärt die abgelehnte Antwort", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  t.after(() => { respond = null; rmSync(conf.dataDir, { recursive: true, force: true }); });
+  let saved = false;
+  const runs = join(conf.dataDir, "runs");
+  respond = cmd => {
+    if (cmd[0] !== "docker") return;
+    if (cmd[1] === "logs") return { out: "[factory] Klone a/b\n" + reflectedAccess, err: "[factory] worker reply invalid-stage\n" + reflectedAccess };
+    if (cmd[1] === "rm") saved = readdirSync(runs).some(n => n.endsWith(".job.log"));
+  };
+  const { failedComment } = await finishRun("accept", {
+    "openai-result.json": oaiResult({ isError: true, errorKind: "worker", errorStage: "reply", errorCode: "invalid-stage", errTail: reflectedAccess }),
+  }, 1, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
+  const file = join(runs, readdirSync(runs).find(n => n.endsWith(".json"))!);
+  const raw = readFileSync(file, "utf8");
+  assert.match(JSON.parse(raw).errTail, /reply.*invalid-stage/);
+  assert.equal(saved, true);
+  const log = file.replace(/\.json$/, ".job.log");
+  assert.equal(statSync(log).mode & 0o777, 0o600);
+  const contents = readFileSync(log, "utf8");
+  assert.match(contents, /Klone/);
+  assert.match(contents, /worker reply invalid-stage/);
+  assert.doesNotMatch(contents + failedComment + raw, /synthetischer-Zugang/);
+  assert.doesNotMatch(failedComment, /invalid-stage/);
+});
+
+test("Zusatzstufe entfernt bei fehlender Logsicherung den Container nicht", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  t.after(() => { respond = null; rmSync(conf.dataDir, { recursive: true, force: true }); });
+  respond = cmd => cmd[0] === "docker" && cmd[1] === "logs" ? { code: 1, out: reflectedAccess } : undefined;
+  await assert.rejects(finishRun("check", {}, 1, undefined,
+    { config: conf, container: { ...oai.container, accessId: EXTRA_ID } }), /Jobprotokoll nicht gesichert/);
+  assert.ok(!calls.some(c => c.cmd[0] === "docker" && c.cmd[1] === "rm"));
+  assert.equal(existsSync(join(conf.dataDir, "metrics.jsonl")), false);
+});
+
+test("Zusatzstufe behält nach Logfehler den Stopp der Karte über den nächsten Poll", async t => {
+  const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 5, labels: {
+    "sf.access": EXTRA_ID, "sf.provider": "openai", "sf.ticket": "stop-test" } }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  s.w.issueDetails.set("a/b#5", { state: "CLOSED", labels: [] });
+  let attempts = 0;
+  s.w.more = cmd => {
+    if (cmd[0] !== "docker") return;
+    if (cmd[1] === "logs") return { out: "", code: attempts++ ? 0 : 1 };
+  };
+  await s.ticks();
+  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  s.containers.get("sf-a-b-5")!.running = false;
+  await s.ticks();
+  assert.equal(attempts, 2);
+  assert.equal(s.containers.size, 0);
+  assert.ok(!s.w.calls.some(({ cmd }) => cmd[0] === "gh" && ["edit", "comment"].includes(cmd[2])));
+  assert.ok(!existsSync(join(s.conf.dataDir, "metrics.jsonl")));
+});
+
+test("Zusatzstufe stoppt die Karte auch ohne beschreibbaren Protokollordner", async t => {
+  const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 5, labels: {
+    "sf.access": EXTRA_ID, "sf.provider": "openai", "sf.ticket": "disk-test" } }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  s.w.issueDetails.set("a/b#5", { state: "CLOSED", labels: [] });
+  const dir = join(s.conf.dataDir, "runs");
+  writeFileSync(dir, "belegt");
+  await s.ticks();
+  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  s.containers.get("sf-a-b-5")!.running = false;
+  rmSync(dir);
+  await s.ticks();
+  assert.equal(s.containers.size, 0);
+  assert.ok(readdirSync(dir).some(f => f.endsWith(".job.log")));
+  assert.ok(!existsSync(join(s.conf.dataDir, "metrics.jsonl")));
+});
+
+test("Zusatzstufe behält nach Logfehler die Zeitüberschreitung beim erneuten Abschluss", async t => {
+  const s = world({ "a/b": [{ number: 5, status: "working" }] }, [{ repo: "a/b", issue: 5,
+    startedAt: new Date(1).toISOString(), labels: { "sf.access": EXTRA_ID, "sf.provider": "openai", "sf.ticket": "timeout-test" } }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  let attempts = 0;
+  s.w.more = cmd => cmd[0] === "docker" && cmd[1] === "logs" ? { out: "", code: attempts++ ? 0 : 1 } : undefined;
+  await s.ticks();
+  s.containers.get("sf-a-b-5")!.running = false;
+  await s.ticks();
+  assert.equal(attempts, 2);
+  const dir = join(s.conf.dataDir, "runs");
+  assert.equal(JSON.parse(readFileSync(join(dir, readdirSync(dir).find(n => n.endsWith(".json"))!), "utf8")).errorKind, "timeout");
 });
 
 test("Zusatzstufe schreibt nur zugelassene Fehlerklassen und Schritte in den Laufbericht", async t => {
@@ -7895,13 +7984,14 @@ test("Zusatzstufe schreibt nur zugelassene Fehlerklassen und Schritte in den Lau
         resultText: reflectedAccess, reportedModel: reflectedAccess }),
     }, 1, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
     const dir = join(conf.dataDir, "runs");
-    const raw = readFileSync(join(dir, readdirSync(dir)[0]), "utf8");
+    const raw = readFileSync(join(dir, readdirSync(dir).find(n => n.endsWith(".json"))!), "utf8");
     assert.doesNotMatch(raw + failedComment + readFileSync(join(conf.dataDir, "metrics.jsonl"), "utf8"), /synthetischer-Zugang/);
     const report = JSON.parse(raw);
     assert.equal(report.status, "failed");
     assert.equal(report.errorKind, kind === reflectedAccess ? "other" : kind);
     assert.equal(report.errorStage, stage === reflectedAccess ? undefined : stage);
-    assert.equal(report.errTail, "");
+    if (kind === "worker") assert.match(report.errTail, /worker.*verify/);
+    else assert.equal(report.errTail, "");
   }
 });
 
@@ -7928,6 +8018,98 @@ for (const config of [{ maxParallel: 1 }, { maxParallel: 3, maxParallelPerRepo: 
   });
 }
 
+test("Zusatzstufe liefert Projektkarte, Pflichtquellen und Workflow bis zum Modell", { skip: process.getuid?.() === 0 }, async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  const dir = join(conf.dataDir, "jobs", "a__b__7"), repo = join(dir, "repo");
+  mkdirSync(join(repo, "docs", "agents"), { recursive: true });
+  git(repo, "init", "-q");
+  const files = ["CLAUDE.md", "docs/stack.md", "docs/briefing.md", "docs/PRD.md", "docs/design-system.md", "docs/agents/check.md"];
+  for (const name of files) writeFileSync(join(repo, name), "Beleg-" + name);
+  writeFileSync(join(repo, "privat.md"), "außerhalb der Auswahl");
+  writeFileSync(join(repo, "docs/agents/a.md\tnotes.txt"), "außerhalb der Auswahl");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "Projekt");
+  const before = headSha;
+  headSha = git(repo, "rev-parse", "HEAD");
+  const ticket = "12345678-1234-1234-1234-123456789012";
+  writeFileSync(join(dir, "factory-report"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const image = join(dir, "image");
+  mkdirSync(join(image, "worker"), { recursive: true });
+  for (const [from, to] of [["image/openai-worker/extra.mjs", "worker/extra.mjs"], ["image/setup-config.mjs", "setup-config.mjs"]]) {
+    copyFileSync(join(REPO_ROOT, from), join(image, to));
+  }
+  symlinkSync(join(REPO_ROOT, "workflows"), join(image, "workflows"));
+  const child = spawn(process.execPath, [join(image, "worker/extra.mjs")], {
+    cwd: repo, env: { PATH: dir + ":" + process.env.PATH, FACTORY_TICKET: ticket, FACTORY_WORK: dir, FACTORY_BASE_SHA: headSha,
+      FACTORY_DEADLINE: new Date(Date.now() + 12000).toISOString(), FACTORY_BASE_BRANCH: "main", WORKFLOW: "pocock",
+      ISSUE: "7", BRANCH: "factory/7", REPO: "a/b", PHASE: "check", MODEL: "selected" },
+  });
+  const exit = new Promise(resolve => child.once("close", resolve));
+  t.after(() => { child.kill(); respond = null; headSha = before; rmSync(conf.dataDir, { recursive: true, force: true }); });
+  respond = cmd => cmd[0] === "docker" ? { out: child.exitCode === null ? "true " + ticket : "false" }
+    : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
+  let task = "";
+  await serveExtra(conf, "a/b", 7, "check", {
+    started: true, async release() {},
+    async execute(_source, _phase, prompt) {
+      task = prompt;
+      return { text: '{"stage":"question","summary":"ok","question":"?"}', patch: "", usage: null };
+    },
+  }, ticket, "Auftrag\nSchluss", { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" }, "selected");
+  assert.equal(await exit, 0, readFileSync(join(dir, "openai-result.json"), "utf8"));
+  for (const name of files) assert.ok(task.includes("Beleg-" + name), name);
+  assert.ok(task.includes(readFileSync(join(REPO_ROOT, "workflows/pocock/workflow.md"), "utf8").trim()));
+  assert.doesNotMatch(task, /außerhalb der Auswahl/);
+});
+
+test("Zusatzstufe überträgt nur freigegebene private Quellen der Karte und stoppt bei Widerspruch", async t => {
+  const { conf } = cascadeWorld();
+  const commit = "b".repeat(40), sha = "c".repeat(40);
+  const source = { target: "a/b", issue: 7, repo: "x/y", commit, path: "docs/note.md" };
+  conf.access!.extra = { enabled: true, repos: ["a/b"], sources: [source, { ...source, issue: 8, repo: "other/other" }] };
+  t.after(() => { respond = null; rmSync(conf.dataDir, { recursive: true, force: true }); });
+  const dir = join(conf.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  for (const ticket of ["private", "public", "link", "changed", "late"]) {
+    let task = "", requests = 0, privacyChecks = 0;
+    respond = cmd => {
+      if (cmd[0] === "docker") return { out: "true " + ticket };
+      const path = cmd[2];
+      if (path === "repos/a/b") return { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) };
+      if (path === "repos/x/y") {
+        privacyChecks++;
+        const ok = ticket !== "public" && (ticket !== "changed" || privacyChecks === 1) && (ticket !== "late" || privacyChecks < 4);
+        return { out: JSON.stringify({ full_name: "x/y", private: ok, visibility: ok ? "private" : "public" }) };
+      }
+      if (path === `repos/x/y/git/trees/${commit}?recursive=1`) return { out: JSON.stringify({ truncated: false,
+        tree: [{ path: source.path, type: "blob", mode: ticket === "link" ? "120000" : "100644", sha, size: 5 }] }) };
+      if (path === `repos/x/y/git/blobs/${sha}`) {
+        requests++;
+        return { out: JSON.stringify({ sha, encoding: "base64", content: Buffer.from("Beleg").toString("base64") }) };
+      }
+    };
+    writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
+    await serveExtra(conf, "a/b", 7, "check", {
+      started: true, async release() {},
+      async execute(_source, _phase, prompt, _signal, allowed) {
+        if (!await allowed() || !await allowed()) throw Error();
+        task = prompt;
+        return { text: '{"stage":"approved","summary":"ok"}', patch: "", usage: null };
+      },
+    }, ticket, "Auftrag\nEnde", { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" }, "selected");
+    if (ticket === "private") {
+      assert.match(task, /Beleg/);
+      assert.ok(task.includes(commit) && task.includes(source.path));
+    } else {
+      assert.equal(task, "");
+      assert.equal(JSON.parse(readFileSync(join(dir, "reply-" + ticket), "utf8")).errorStage, "sources");
+      assert.equal(requests, ["changed", "late"].includes(ticket) ? 1 : 0);
+    }
+    assert.ok(!calls.some(c => c.cmd.includes("repos/other/other")));
+  }
+});
+
 test("Zusatzstufe meldet eine unlesbare Antwort als output ohne Rohtext", async t => {
   const { conf } = cascadeWorld();
   conf.access!.extra = { enabled: true, repos: ["a/b"] };
@@ -7936,7 +8118,7 @@ test("Zusatzstufe meldet eine unlesbare Antwort als output ohne Rohtext", async 
   mkdirSync(dir, { recursive: true });
   respond = cmd => cmd[0] === "docker" ? { out: "true decode" }
     : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
-  writeFileSync(join(dir, "request-decode"), JSON.stringify({ head: headSha, base: headSha }));
+  writeFileSync(join(dir, "request-decode"), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
   await serveExtra(conf, "a/b", 7, "check", {
     started: true,
     async execute() { return { text: reflectedAccess, patch: "", usage: null }; },
@@ -7956,7 +8138,7 @@ test("Parallelplätze beachten Limits vor Freigabe und vor Modellstart, fertige 
   for (const ticket of ["limit", "waiting", "finished"]) {
     respond = cmd => cmd[0] === "docker" ? { out: "true " + ticket }
       : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
-    writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha }));
+    writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
     let mayStart: boolean | undefined, atRelease: number | undefined;
     if (ticket === "finished") markAccess(conf, EXTRA_ID, null);
     await serveExtra(conf, "a/b", 7, "check", {

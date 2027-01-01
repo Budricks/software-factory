@@ -627,3 +627,46 @@ Nur der Bau darf in einer frischen Arbeitskopie schreiben. Die übrigen Phasen l
 Die Befehle haben keinen Netzzugriff. Der Job übernimmt Änderungen nur am vereinbarten Commit,
 führt die Pflichtprüfungen durch und veröffentlicht auf dem Zweig der Karte. Der Bau erhält
 keine gesonderten Abnahmeszenarien. Eine Freigabe für andere Anwendungen ergibt sich daraus nicht.
+
+### Projektkontext und zusätzliche Quellen
+
+Runner und Job-Image müssen zusammen aktualisiert werden. Der Job übergibt das Playbook,
+die Workflowbeschreibung und vorhandene Projektunterlagen aus dem geprüften Git-Stand.
+Dazu gehören `CLAUDE.md`, `docs/briefing.md`, `docs/PRD.md`, `docs/stack.md`,
+`docs/design-system.md` und Markdown-Dateien direkt unter `docs/agents`.
+Die Auswahl ist auf 64 Dokumente mit insgesamt 250 000 Bytes begrenzt. Die gesamte
+Anfrage des Jobs darf 500 000 Bytes umfassen. Bei Überschreitung bricht der Job ab.
+Weitere Projektdateien bleiben in der isolierten Arbeitskopie lesbar.
+
+Das Profil der Zusatzstufe darf keine globalen `AGENTS.md` oder `AGENTS.override.md` enthalten.
+Mit `access.extra.dedicatedProfile` auf `true` verwendet sie ein eigenes Profil
+(`.codex-factory`). Dieses muss vorab separat eingerichtet und angemeldet werden.
+Die Prüfstation behält ihr Profil. Der Runner kopiert keine Anmeldedaten.
+
+Standardmäßig erhält das Modell keine Dokumente aus anderen Projekten.
+Jeder Eintrag in der optionalen Liste `access.extra.sources` gibt genau eine Datei frei.
+
+| Feld | Bedeutung |
+|---|---|
+| `target` | Vollständiger Name des freigegebenen privaten Zielprojekts |
+| `issue` | Positive ganzzahlige Kartennummer im Zielprojekt |
+| `repo` | Vollständiger Name des privaten Quellprojekts |
+| `commit` | Fester Commit mit 40 kleinen Hexadezimalzeichen |
+| `path` | Relativer Pfad einer regulären UTF-8-Datei mit Endung `.md` oder `.txt` |
+
+Der Runner lädt höchstens acht Dateien mit zusammen 160 000 Bytes je Karte.
+Er prüft Namen und private Sichtbarkeit der Quelle vor und nach dem Lesen sowie
+vor dem Modellstart. Ein fehlender Nachweis, ein Link oder ein unvollständiger
+Dateibaum stoppt den Lauf. Die Freigabe gilt für alle Phasen der Karte.
+Nur für das Zielprojekt geeignete Inhalte freigeben. Der Modelllauf selbst bleibt offline.
+
+### Fehlerdiagnose
+
+Die zulässigen Antworten richten sich nach Phase und Abnahmerunde.
+Der Laufbericht enthält bei Worker-Fehlern eine bereinigte Kurzdiagnose in `errTail`.
+`errorStage` und `errorCode` unterscheiden beispielsweise eine unzulässige
+Antwort von einem zu großen Patch oder einem abgelaufenen Zeitlimit der Patch-Erzeugung.
+Vor dem Entfernen des Containers sichert der Runner die letzten 200 Logzeilen
+als `.job.log` mit Modus 0600. Er übernimmt nur bekannte Ereignisse aus beiden
+Ausgabekanälen und ersetzt freie Texte. Scheitert die Sicherung, bleibt der Container
+bis zum nächsten Versuch erhalten.

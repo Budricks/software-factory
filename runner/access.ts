@@ -3,7 +3,7 @@ import { appendFileSync, constants, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { ProviderId } from "./provider.ts";
 
-import { EXTRA_ID, extraParallelism, type ExtraConfig, type ExtraEntry } from "./extra.ts";
+import { EXTRA_ID, extraParallelism, validateExtra, type ExtraConfig, type ExtraEntry } from "./extra.ts";
 
 export type AccessEntry = ExtraEntry | { extra?: never; id: string; provider: ProviderId } & (
   { keyFile: string; oauthTokenFile?: never } | { provider: "claude"; oauthTokenFile: string; keyFile?: never }
@@ -19,6 +19,7 @@ const defaultMarksPath = (dataDir: string) => join(dataDir, "state", "access.jso
 
 export function accessCascade(cfg: { dataDir?: string; access?: { extra?: ExtraConfig; cascade?: unknown; stateFile?: unknown } }): AccessEntry[] | undefined {
   extraParallelism(cfg.access?.extra?.maxParallel);
+  validateExtra(cfg.access?.extra);
   const entries = cfg.access?.cascade;
   if (entries === undefined) return undefined;
   if (!Array.isArray(entries) || !entries.length) throw new Error("access.cascade muss eine nicht leere Liste sein.");

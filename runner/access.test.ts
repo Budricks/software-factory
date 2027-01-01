@@ -8,6 +8,15 @@ import { dockerRunArgs, type Config } from "./main.ts";
 import { getProvider } from "./provider.ts";
 import { codexOutputReader, extraFailure } from "./codex-output.ts";
 import { isLocked, jobArgs } from "./codex-lock.ts";
+import { validateExtra } from "./extra.ts";
+
+test("Zusatzstufe verweigert ungenaue Quellenfreigaben", () => {
+  const source = { target: "a/b", issue: 7, repo: "x/y", commit: "a".repeat(40), path: "docs/a.md" };
+  for (const invalid of [{ target: "*" }, { issue: 0 }, { repo: "x/.." }, { path: "../file.md" },
+    { path: "auth.json" }, { path: ".git/config.md" }, { commit: "main" }]) {
+    assert.throws(() => validateExtra({ sources: [{ ...source, ...invalid }] }));
+  }
+});
 
 test("Zusatzstufe lehnt abweichende oder doppelte Modellargumente ab", () => {
   const job = { build: true, model: "selected" };

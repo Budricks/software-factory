@@ -16,6 +16,8 @@ import { extraParallelism, extraReset } from "./extra.ts";
 import { readJobFile } from "./jobfile.ts";
 
 export type CodexIsolationConfig = {
+  /** Separates, vom Betreiber eingerichtetes Profil nur für Zusatzläufe. */
+  dedicatedProfile?: boolean;
   /** Konto, in dem Codex läuft und angemeldet ist; nie root */
   account: string;
   /** Absoluter Pfad zum eigenständigen Codex-Programm (nicht der npm-Starter, der node im PATH braucht) */
@@ -42,7 +44,7 @@ type System = {
 /** Wie `CodexReviewInput`, nur mit der Quelle der Commits statt der Startvorbereitung. */
 export type IsolatedReviewInput = Omit<CodexReviewInput, "launch" | "runnerUid"> & { remote: string };
 
-type Account = { name: string; uid: number; gid: number; home: string };
+type Account = { name: string; uid: number; gid: number; home: string; dedicatedProfile?: boolean };
 /** Ein Lauf-Ordner: `checkout` gehört dem Zielkonto, alles andere darin dem Runner. */
 type Run = { id: string; name: string; dir: string; checkout: string };
 type Output = { code: number | null; stdout: string; stderr: string };
@@ -81,7 +83,18 @@ const asAccount = (sys: System, a: Account, env: Record<string, string>, argv: s
   ...(sys.runnerUid === 0 ? [sys.sudo, "-n", "-H", "-u", a.name, "--"] : []),
   "/usr/bin/env", "-i", ...Object.entries(env).map(([k, v]) => `${k}=${v}`), ...argv,
 ];
-const codexEnv = (a: Account) => ({ ...BASE_ENV, HOME: a.home, CODEX_HOME: join(a.home, ".codex"), USER: a.name, LOGNAME: a.name });
+const codexEnv = (a: Account) => ({ ...BASE_ENV, HOME: a.home,
+  CODEX_HOME: join(a.home, a.dedicatedProfile ? ".codex-factory" : ".codex"), USER: a.name, LOGNAME: a.name });
+
+export class JobProfileError extends Error {}
+function checkJobProfile(a: Account) {
+  const dir = codexEnv(a).CODEX_HOME;
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.uid !== a.uid || (st.mode & 0o022) !== 0 ||
+      ["AGENTS.override.md", "AGENTS.md"].some(name => lstatSync(join(dir, name), { throwIfNoEntry: false }))) throw Error();
+  } catch { throw new JobProfileError("Zusatzstufe benötigt ein geschütztes Profil ohne persönliche Anweisungen."); }
+}
 
 /** Löst das Zielkonto auf und belegt, dass ein Aufruf dort auch wirklich unter dessen UID läuft. */
 async function resolveAccount(cfg: CodexIsolationConfig, sys: System, signal: AbortSignal): Promise<Account> {
@@ -134,7 +147,7 @@ const runAt = (root: string, id: string): Run => {
 const probeFiles = (sys: System, a: Account, id: string) => {
   const name = `.factory-codex-probe-${id}`;
   return {
-    read: [join(a.home, name), join(a.home, ".codex", name)],
+    read: [join(a.home, name), join(codexEnv(a).CODEX_HOME, name)],
     write: [join(a.home, `${name}-w`), ...sys.tempDirs.map((d) => join(d, name))],
   };
 };
@@ -146,7 +159,9 @@ const probeFiles = (sys: System, a: Account, id: string) => {
 async function removeRun(sys: System, a: Account, run: Run) {
   try {
     const files = probeFiles(sys, a, run.id);
-    await tool(asAccount(sys, a, BASE_ENV, ["/bin/rm", "-rf", "--", run.checkout, ...files.read, ...files.write]), { signal: NEVER });
+    // Nach einem Neustart ist die Profilwahl des abgebrochenen Laufs unbekannt.
+    const other = probeFiles(sys, { ...a, dedicatedProfile: !a.dedicatedProfile }, run.id);
+    await tool(asAccount(sys, a, BASE_ENV, ["/bin/rm", "-rf", "--", run.checkout, ...files.read, other.read[1], ...files.write]), { signal: NEVER });
     if (lstatSync(run.checkout, { throwIfNoEntry: false })) rmdirSync(run.checkout); // Den leeren Ordner selbst kann nur der Runner entfernen
     rmSync(run.dir, { recursive: true, force: true });
   } finally { active.delete(run.dir); }
@@ -426,6 +441,10 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal, kind: key
     if (!isAbsolute(cfg.codexBin)) throw refuse("Programm fehlt.");
     const sys = system(cfg);
     const account = await resolveAccount(cfg, sys, signal);
+    if (kind === "extra") {
+      account.dedicatedProfile = cfg.dedicatedProfile;
+      checkJobProfile(account);
+    }
     const root = checkWorkRoot(cfg, sys);
     if (!await stopOrphanedCodexRuns(cfg)) throw refuse("Belegt.");
     await removeLeftovers(sys, account, root, signal, () => { throw refuse("Rest nicht entfernt."); });
@@ -464,16 +483,20 @@ async function readPatch(cmd: string[], cwd: string, parent: AbortSignal): Promi
       size += chunk.length;
     },
   });
-  if (signal.aborted || !end.stopped || end.code !== 0 || size > bytes.length) throw refuse("Änderungen nicht übertragbar.");
+  if (signal.aborted) throw new PatchFailure("patch-timeout");
+  if (!end.stopped || end.code !== 0) throw new PatchFailure("patch-command");
+  if (size > bytes.length) throw new PatchFailure("patch-size");
   try {
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size));
-  } catch { throw refuse("Patch enthält ungültiges UTF-8."); }
+  } catch { throw new PatchFailure("patch-encoding"); }
 }
+
+class PatchFailure extends Error {}
 
 export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSignal, maxParallel?: number) {
   const { sys, account, run, release } = await reserve(cfg, signal, "extra", extraParallelism(maxParallel));
   let used = false;
-  return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha"> & { model: string },
+  return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha"> & { model: string; last?: boolean },
     phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {
     if (used || !active.has(run.dir)) throw refuse("Keine Reservierung.");
     used = true;
@@ -484,9 +507,18 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
     try { await probeLock(source, cfg, sys, account, run, signal, undefined, build); }
     catch { return { errorKind: "isolation", errorStage: "probe" } as const; }
     const command = (args: string[]) => asAccount(sys, account, codexEnv(account), [cfg.codexBin, ...args]);
-    const cmd = command(["exec", "-C", run.checkout, ...jobArgs(build, source.model).slice(1)]);
-    if (!isLocked(cmd, sys.runnerUid, { build, model: source.model })) throw refuse("Ungültiges Profil.");
+    const stages = phase === "check" ? ["approved", "rejected"] : build ? ["built"] : ["accepted", source.last ? "unresolved" : "rework"];
+    const schema = join(run.dir, "result-schema.json");
+    writeFileSync(schema, JSON.stringify({
+      type: "object", additionalProperties: false, required: ["stage", "summary", "question", "body", "scenarios"],
+      properties: { stage: { type: "string", enum: [...stages, "question"] }, summary: { type: "string" },
+        question: { type: "string" }, body: { type: "string" }, scenarios: { type: "string" } },
+    }), { flag: "wx" });
+    chmodSync(schema, 0o444);
+    const cmd = command(["exec", "-C", run.checkout, ...jobArgs(build, source.model, schema).slice(1)]);
+    if (!isLocked(cmd, sys.runnerUid, { build, model: source.model, schema })) throw refuse("Ungültiges Profil.");
     if (!await allowed() || signal.aborted) return { errorKind: "access", errorStage: "eligibility" } as const;
+    checkJobProfile(account);
     const reader = codexOutputReader();
     const end = await runProcess({ cmd, cwd: run.checkout, env: BASE_ENV },
       { input: prompt, signal, graceMs: 2000, onLine: reader.line });
@@ -504,7 +536,9 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
     if (build) {
       try {
         patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), run.checkout, signal);
-      } catch { return { errorKind: "output", errorStage: "patch" } as const; }
+      } catch (e) {
+        return { errorKind: "output", errorStage: "patch", errorCode: e instanceof PatchFailure ? e.message : "patch-command" } as const;
+      }
     }
     return { text: out.finalText, patch, usage: out.usage };
   } };
