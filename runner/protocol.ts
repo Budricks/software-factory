@@ -131,7 +131,9 @@ function keyedValue(m: string, key: string, _q: string, quote: string | undefine
 export function redactPatterns(text: string): string {
   let out = text;
   for (const re of Object.values(TOKEN_PATTERNS)) out = out.replace(re, MASK);
-  out = out.replace(URL_PASSWORD, `$1${MASK}`).replace(PYTHON_KEYED_VALUE, keyedValue).replace(KEYED_VALUE, keyedValue);
+  out = out.replace(URL_PASSWORD, `$1${MASK}`)
+    .replace(PYTHON_KEYED_VALUE, (match, key, keyQuote, quote, value) => keyedValue(match, key, keyQuote, quote, value, undefined))
+    .replace(KEYED_VALUE, keyedValue);
   // Ein erlaubter Variablenbezug kann im breiten Treffer die nächste Zuweisung verdecken.
   return out.includes("|") ? out.replace(SHELL_KEYED_VALUE, keyedValue) : out;
 }

@@ -59,6 +59,16 @@ for (const prefix of ["r", "R", "u", "U", "b", "B", "f", "F", "t", "T",
   });
 }
 
+test("Python-Präfix: Schlüsselname und Fundposition ändern die Maskierung nicht", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  for (const start of ["token = ", "    api_key = ", 'config = {"client_token": ']) {
+    const source = start + 'r"' + value + '"' + (start.includes("{") ? "}" : "");
+    assert.ok(buildPatchFilter("", []).blocked(source));
+    assert.equal(redactProtocol(source, []), source.replace(value, MASK));
+  }
+});
+
 test("Kompakte Zugangszuweisungen behalten den bisherigen Maskierungsumfang", async () => {
   const { redact } = await import("./main.ts");
   const first = crypto.randomUUID(), second = crypto.randomUUID();
