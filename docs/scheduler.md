@@ -97,14 +97,35 @@ Bei Rückfrage oder Ablehnung genügt weiterhin normaler Text als Antwort, ohne 
   genau einen Container-Namen, also höchstens einen aktiven Lauf.
 - **Gesenktes Limit.** Laufende Jobs werden nie wegen eines Limits abgebrochen. Neue Jobs starten erst, wenn weniger
   Jobs laufen als das neue globale bzw. Projektlimit erlaubt.
-- **Vollständige Kandidatenliste.** Pro Repo liest der Runner die offenen Issues mit Factory-Label über alle Seiten
-  der GitHub-Repository-Abfrage (nicht über die begrenzte GitHub-Suche). Schlägt eine Seite fehl, gibt es für dieses Repo
-  in diesem Durchlauf keine Teilvergabe.
+- **Gebündelte Suche.** Je acht konfigurierte Repos teilen sich eine GraphQL-Anfrage für offene Issues mit dem
+  konfigurierten Label (standardmäßig `factory`) und für ausstehende Abschlüsse mit `factory:review`.
+  Bei einer vollen Trefferseite sucht der Runner nur noch in den übrigen Repos. Neue Karten werden im nächsten
+  Durchlauf nach ihrer Aufnahme in den GitHub-Suchindex sichtbar.
+- **Vollständige Kandidatenliste.** Nur für Repos mit offenen Treffern liest der Runner alle Seiten der
+  Repository-Abfrage. Bei einem Seitenfehler vergibt er aus diesem Repo keine Aufträge. Eine fehlerhafte Suchgruppe
+  blockiert die anderen Gruppen nur bei einem Ratenlimit. Für laufende Container, Vorschauen, Prüfungen und
+  ausstehende Abschlüsse bleiben gezielte Kontrollen auch nach Schließung der letzten Karte möglich.
 - **Stopp nur nach Bestätigung.** Fehlt ein laufender Auftrag in der Liste, fragt der Runner das Issue einzeln ab.
   Nur bestätigter Labelentzug oder ein bestätigtes geschlossenes Issue lösen den Stopp aus. Bei unklarer Sicht oder
   fehlgeschlagenem Stopp zählt der Container weiter, solange Docker ihn als laufend meldet.
 - **Verlorene Läufe** werden wie bisher höchstens einmal automatisch neu gestartet, danach `failed`.
 - **Sub-Issues** bekommen nie einen eigenen Lauf; sie gehören zum Lauf ihres Elternauftrags.
+
+## Bei einem GitHub-Ratenlimit
+
+Sobald der Runner einen Ratenfehler erkennt, stellt er seine GitHub-Aufrufe und neue Starts für alle Repos ein.
+Bereits laufende Container behalten ihr Zeitlimit. Die Auswertung beendeter Container wartet bis zum nächsten
+Versuch. Meldet ein Job selbst einen GitHub-Ratenfehler, bekommt der Lauf den Status `waiting` und die Karte
+wartet auf dieselbe Phase. Das verbraucht keinen Versuch für einen verlorenen Lauf.
+
+Die Pause beginnt bei einer Minute und verdoppelt sich bei weiteren Sperren bis auf eine Stunde.
+Eine längere Frist aus `Retry-After` oder bei erschöpftem Kontingent aus `X-RateLimit-Reset` hat Vorrang,
+wenn GitHub die Header über die CLI liefert. Der erste vollständige Durchlauf ohne Ratenfehler setzt die Stufe zurück.
+
+Die Frist in `data/github-pause.json` übersteht einen Neustart. `data/runs/github-pause.json` zeigt
+`waiting` mit Stufe (`attempt`) und frühestem Wiederanlauf (`until`, UTC), danach `resumed` mit `resumedAt`.
+Im Runner-Log stehen `github:paused` und `github:resumed`. Der Laufbericht und die Metrik einer wegen
+GitHub wartenden Karte enthalten die Frist unter `githubPause`.
 
 ## Wartegründe
 
