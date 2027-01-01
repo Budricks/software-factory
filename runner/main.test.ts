@@ -298,6 +298,14 @@ let respond: ((cmd: string[], cwd?: string) => { out: string; err?: string; code
 let dockerfileRespond: ((cmd: string[]) => { out: string; code?: number } | undefined) | null = null;
 const ghField = (cmd: string[], key: string) => cmd.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
 const isOpenIssues = (cmd: string[]) => cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((a) => a.startsWith("query=query FactoryOpenIssues"));
+const isDiscovery = (cmd: string[]) => ghField(cmd, "query")?.startsWith("query FactoryDiscovery");
+function discoveryPage(open: string[], reviews: string[] = []) {
+  const search = (repos: string[]) => ({
+    nodes: repos.map(nameWithOwner => ({ repository: { nameWithOwner } })),
+    pageInfo: { hasNextPage: false },
+  });
+  return { out: JSON.stringify({ data: { open: search(open), reviews: search(reviews) } }) };
+}
 /** Kommentarseite wie bei GitHub: höchstens 100 ab `offset`, Cursor = Anzahl der bisher gelieferten Kommentare. */
 const commentPage = (all: unknown[], offset = 0) => ({
   nodes: all.slice(offset, offset + 100),
@@ -1179,6 +1187,7 @@ async function tickWithNet(net: (n: number) => { out: string; code?: number }, o
     if (isNetProbe(cmd)) return net(++probes);
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: o.runningElsewhere && cmd.includes("label=software-factory=1") ? "sf-x-y-9\n" : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify(other) };
+    if (isDiscovery(cmd)) return discoveryPage(["a/b"]);
     if (isOpenIssues(cmd)) return issuePage([approved]);
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: "[]" };
     return undefined;
@@ -1961,6 +1970,7 @@ async function tickIssue(i: any, o: { config?: Partial<Config>; state?: object; 
     if (own) return own;
     if (isNetProbe(cmd)) return netOut("200");
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: "" };
+    if (isDiscovery(cmd)) return discoveryPage(["a/b"]);
     if (isOpenIssues(cmd)) return issuePage([i]);
     if (isIssueComments(cmd) && ghField(cmd, "number") === String(i.number ?? 7)) return issueCommentsPage(cmd, i.comments);
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") return { out: "[]" };
@@ -2523,6 +2533,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
   respond = (cmd, cwd) => {
     const m = more?.(cmd, cwd);
     if (m) return m;
+    if (isDiscovery(cmd)) return discoveryPage(Object.keys(issues).filter(r => issues[r].length));
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? running.map(name).join("\n") : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const r = running.find((x) => name(x) === cmd[2])!;
@@ -3019,6 +3030,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
   const handler = (cmd: string[]): { out: string; code?: number } | undefined => {
     const own = w.more(cmd);
     if (own) return own;
+    if (isDiscovery(cmd)) return discoveryPage(Object.keys(issues).filter(r => issues[r].length));
     if (cmd[0] === "docker" && cmd[1] === "ps") {
       return { out: cmd.includes("label=software-factory=1") ? [...containers.keys()].filter((n) => !w.hidden.has(n)).join("\n") : "" };
     }
@@ -4672,7 +4684,8 @@ function boardWorld(cards: BoardCard[], opts: {
   const repos = opts.repos ?? ["a/b"];
   const archive = opts.archive === undefined ? "on" : opts.archive;
   const proj = archive === null ? project : { ...project, archive };
-  const run = (dataDir = tmp()) => tickRepos(Object.fromEntries(repos.map((r) => [r, []])), [], { project: proj, dataDir, maxParallel: 2 }, handler);
+  const run = (dataDir = tmp()) => tickRepos(Object.fromEntries(repos.map((r) => [r, []])), [], { project: proj, dataDir, maxParallel: 2 },
+    cmd => isDiscovery(cmd) ? discoveryPage([], opts.closedReview?.length ? repos : []) : handler(cmd));
   return { cards, lists, run };
 }
 
@@ -4993,7 +5006,7 @@ test("Board-Abgleich: Drosselung bzw. Rate-Limit bricht die Schleife ab, der nä
   await freshBoard();
   const cards: BoardCard[] = [1, 2, 3].map((n) =>
     ({ id: `I${n}`, repo: "a/b", number: n, state: "CLOSED", labels: ["factory:failed"], column: "Fehlgeschlagen" }));
-  const opts = { failArchive: ["I2"], failMessage: "gh: You have exceeded a secondary rate limit. (HTTP 403)" };
+  const opts = { failArchive: ["I2"], failMessage: "HTTP/2 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\r\n" };
   const b = boardWorld(cards, opts);
   const r = await b.run();
   assert.deepEqual(archivedIds(calls), ["I1", "I2"], "nach der Drosselung kein weiterer Aufruf");
@@ -5789,6 +5802,7 @@ test("#166 geschlossenes Review: identische Stapelfrage hinter Kommentar 100 wir
   const dataDir = tmp(); t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const comments = Array.from({ length: 100 }, (_, i) => c("alex", `Kommentar ${i + 1}`));
   const poll = () => tickRepos({ "a/b": [] }, [], { dataDir }, (cmd) => {
+    if (isDiscovery(cmd)) return discoveryPage([], ["a/b"]);
     if (cmd[1] === "issue" && cmd.includes("closed")) return stackReply([{ ...issue(comments.slice(0, 100)), labels: [{ name: "factory:review" }] }]);
     if (isIssueComments(cmd)) return issueCommentsPage(cmd, comments);
     if (cmd[1] === "pr" && cmd.includes("merged")) return stackReply([{ number: 17, baseRefName: "factory/2", mergeCommit: { oid: "b".repeat(40) } }]);
@@ -5953,7 +5967,7 @@ for (const size of [0, 1, 10]) test(`Stapel-Abruflast: ${size} ruhende Reviews m
   await poll(); const idle = cost();
   t.diagnostic(`GitHub-CLI-Datenabrufe: ${cold} beim Lesen, ${idle} im Ruhe-Poll`);
   if (size) assert.ok(cold > idle);
-  assert.equal(idle, 2);
+  assert.equal(idle, size ? 2 : 1); // ohne Karten nur die Sammelabfrage
 });
 
 test("#166 Vergleich 012b2ab: Start, Warten und Abschluss ohne Stapel", async (t) => {
@@ -5997,6 +6011,7 @@ for (const kind of ["Standard", "Stapel", "geschlossener Stapel"]) test(`Nachpr�
   assert.ok(!calls.find(({ cmd }) => cmd[0] === "docker" && cmd[1] === "run")!.cmd.some((arg) => /^FACTORY_(BASE_|STACK_)/.test(arg)));
   const stacked = kind !== "Standard", closed = kind === "geschlossener Stapel";
   const result = await tickRepos({ "a/b": closed ? [] : [{ number: 138, status: "review", ...(stacked ? { body: depsBody(1) } : {}) }] }, [], { dataDir }, (cmd) => {
+    if (closed && isDiscovery(cmd)) return discoveryPage([], ["a/b"]);
     if (closed && cmd[1] === "issue" && cmd.includes("closed")) {
       return stackReply([{ ...issue([]), number: 138, body: depsBody(1), labels: [{ name: "factory:review" }] }]);
     }
@@ -8133,6 +8148,7 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
     : infoDiff(known ? value : "token " + value);
   const corrected = infoDiff("<PLATZHALTER>");
   let hint: string | undefined, recorded = false;
+  const before = calls.length;
   await serveExtra(conf, "a/b", 7, "build", {
     started: true, async release() {},
     async execute({ correction }) {
@@ -8155,7 +8171,10 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
   }
   if (correctedBuild) assert.equal(reply.patch, corrected);
   else if (kind === "Abbruch") assert.equal(reply.errorKind, "runner");
-  else assert.deepEqual(reply, { errorKind: "output", errorStage: "patch", errorCode: "patch-filter" });
+  else {
+    assert.deepEqual(reply, { errorKind: "output", errorStage: "patch", errorCode: "patch-filter" });
+    assert.ok(!calls.slice(before).some(c => c.cmd[2] === "repos/a/b"), "keine spätere GitHub-Pause darf die Ablehnung überdecken");
+  }
 
   // Ein Job darf dem Runner keine erfundenen Fundstellen unterschieben.
   const { failedComment, metric } = await finishRun("build", {
@@ -8302,4 +8321,295 @@ test("Zusatzstufe setzt bei Limit eine ablaufende Marke und wechselt bei ungült
     assert.ok(!failedComment.includes(reflectedAccess));
     if (errorKind === "access") assert.match(failedComment, /übersprungen/);
   }
+});
+
+test("GitHub-Pause: ein explizites --include beim Image-Abruf schützt auch den nächsten Start", async t => {
+  const s = world({ "a/b": [{ number: 7 }, { number: 8 }] });
+  t.after(() => { dockerfileRespond = null; });
+  dockerfileRespond = () => ({ code: 1, out: "HTTP/2 429\r\nRetry-After: 10\r\n\r\n" });
+  await s.ticks();
+  assert.equal(s.w.logs.filter(l => l.event === "github:paused").length, 1);
+  assert.equal(calls.filter(x => x.cmd[2]?.endsWith("/contents/.factory/Dockerfile")).length, 1);
+  assert.deepEqual(s.w.starts, []);
+});
+
+test("GitHub-Pause: Zitate in Status, Modell, Log und CLI-Text lösen keine Wiederaufnahme aus", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "working" }] },
+    [{ repo: "a/b", issue: 7, running: false, exitCode: 1 }]);
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  const quote = "Beispiel:\ngh: HTTP 429\nRetry-After: 7200";
+  writeFileSync(join(dir, "status.json"), JSON.stringify({ status: "failed", summary: quote }));
+  writeFileSync(join(dir, "claude.err"), quote);
+  s.w.more = cmd => cmd[1] === "logs" ? { out: quote } : undefined;
+  await s.ticks();
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  assert.equal(s.w.logs.some(l => l.event === "github:paused"), false);
+  await s.ticks();
+  assert.deepEqual(s.w.starts, []);
+});
+
+test("GitHub-Pause: Retry-After 10 Sekunden schlägt Reset und jede Backoff-Stufe", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [] });
+  s.w.more = cmd => isDiscovery(cmd) ? { code: 1, out:
+    "HTTP/2 429\r\nRetry-After: 10\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 2000000000\r\n\r\n" } : undefined;
+  for (let i = 1; i <= 2; i++) {
+    await s.ticks();
+    const state = JSON.parse(readFileSync(join(s.conf.dataDir, "github-pause.json"), "utf8"));
+    assert.equal(Date.parse(state.until) - now, 10_000);
+    assert.equal(state.attempt, i);
+    now += 10_000;
+  }
+});
+
+function interruptedJob(s: ReturnType<typeof world>, ticket: string) {
+  const path = join(s.conf.dataDir, "state/a__b__7.json");
+  mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+  const old = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+  const pause = { status: "waiting", reason: "github-rate-limit", attempt: 1, until: new Date(Date.now() - 1).toISOString() };
+  writeFileSync(path, JSON.stringify({ ...old, githubInterruption: { ticket: hashText(ticket), pause } }));
+  s.containers.set("sf-a-b-7", { repo: "a/b", issue: 7, running: false, exitCode: 1,
+    startedAt: new Date(Date.now() - 1000).toISOString(), labels: { "sf.ticket": ticket } });
+}
+
+test("GitHub-Pause: drei Wiederaufnahmen je Karte, danach failed mit Grund", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] });
+  for (let i = 1; i <= 4; i++) {
+    interruptedJob(s, "job-" + i);
+    await s.ticks();
+    assert.equal(s.w.starts.length, Math.min(i, 3));
+    now += 120_000;
+  }
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  assert.match(s.w.logs.filter(l => l.event === "job:finished").at(-1).problem, /GitHub.*3/);
+  await s.ticks();
+  assert.equal(s.w.starts.length, 3);
+});
+
+test("GitHub-Pause: GraphQL sperrt auch schon eingeplante Karten, Folgeaufrufe und den nächsten Poll", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 1 }], "c/d": [{ number: 2 }], "e/f": [{ number: 3 }] });
+  let limited = true;
+  s.w.more = cmd => limited && isOpenIssues(cmd) && ghField(cmd, "repo") === "d"
+    ? { code: 1, out: "HTTP/2 403 Forbidden\r\nRetry-After: 90\r\n\r\nGraphQL: API rate limit already exceeded for user ID …" }
+    : undefined;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, []);
+  assert.equal(ghWrites(calls).length, 0);
+  assert.equal(calls.filter(x => x.cmd[0] === "gh").at(-1)?.cmd.includes("repo=d"), true);
+  assert.ok(s.w.logs.some(l => l.event === "github:paused" && Date.parse(l.until) === now + 90_000));
+  now += 89_999;
+  await s.ticks();
+  assert.ok(calls.every(({ cmd }) => cmd[0] === "docker" && ["ps", "inspect"].includes(cmd[1])));
+  now++;
+  await s.ticks();
+  assert.ok(s.w.logs.some(l => l.event === "github:paused" && l.attempt === 2 && Date.parse(l.until) === now + 90_000));
+  limited = false;
+  now += 89_999;
+  await s.ticks();
+  assert.ok(calls.every(({ cmd }) => cmd[0] === "docker" && ["ps", "inspect"].includes(cmd[1])));
+  now++;
+  await s.ticks();
+  assert.ok(existsSync(join(s.conf.dataDir, "jobs/a__b__1")));
+  assert.equal(existsSync(join(s.conf.dataDir, "github-pause.json")), false);
+});
+
+test("GitHub-Pause: eine gemeinsame Suche, keine Einzelabfragen an inaktive Repos", async () => {
+  const s = world({ "a/b": [], "c/d": [{ number: 7, status: "question" }], "e/f": [] });
+  await s.ticks();
+  assert.equal(calls.filter(({ cmd }) => isDiscovery(cmd)).length, 1);
+  assert.deepEqual(calls.filter(({ cmd }) => isOpenIssues(cmd)).map(({ cmd }) => ghField(cmd, "repo")), ["d"]);
+  assert.ok(!calls.some(({ cmd }) => cmd.includes("a/b") || cmd.includes("e/f") || cmd.includes("closed")));
+  s.issues["a/b"].push({ number: 3, status: "question" });
+  await s.ticks();
+  assert.deepEqual(calls.filter(({ cmd }) => isOpenIssues(cmd)).map(({ cmd }) => ghField(cmd, "repo")), ["b", "d"]);
+});
+
+test("GitHub-Pause: Abschluss wartet ohne Fehlermetrik, nach Neustart genau einmal abgerechnet", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [{ repo: "a/b", issue: 7, running: false, exitCode: 1 }]);
+  s.containers.get("sf-a-b-7")!.labels = { "sf.provider": "openai" };
+  mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+  writeFileSync(join(s.conf.dataDir, "state/a__b__7.guard.json"),
+    JSON.stringify({ issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: headSha }));
+  s.w.more = cmd => cmd[2]?.includes("/git/ref/heads/") ?
+    { code: 1, out: "HTTP/2 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n\r\n" } : undefined;
+  await s.ticks();
+  assert.equal(s.containers.size, 1);
+  assert.equal(s.w.logs.some(l => l.event === "job:finished"), false);
+  assert.equal(existsSync(join(s.conf.dataDir, "metrics.jsonl")), false);
+  assert.equal(ghWrites(calls).length, 0);
+  assert.equal(JSON.parse(readFileSync(join(s.conf.dataDir, "runs/github-pause.json"), "utf8")).status, "waiting");
+  await world({}).ticks(); // anderer Datenordner verdrängt den Schutz aus dem Speicher
+  s.w.more = () => undefined;
+  await s.ticks();
+  assert.ok(calls.every(({ cmd }) => cmd[0] === "docker" && ["ps", "inspect"].includes(cmd[1])));
+  now += 60_000;
+  await s.ticks();
+  assert.equal(s.containers.size, 0);
+  assert.equal(s.w.logs.filter(l => l.event === "job:finished").length, 1);
+  assert.equal(s.issues["a/b"][0].status, "failed"); // der Job selbst war ein gewöhnlicher Fehler
+});
+
+test("GitHub-Pause: unterbrochener Runner-Aufruf wartet bis zum Ablauf der Frist, kein verlorener Versuch", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [{ repo: "a/b", issue: 7, running: false, exitCode: 1 }]);
+  mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+  writeFileSync(join(s.conf.dataDir, "state/a__b__7.json"), '{"lostRetries":1}');
+  s.containers.get("sf-a-b-7")!.labels = { "sf.ticket": "job" };
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "request-job"), "{}");
+  respond = cmd => cmd[0] === "docker" ? { out: "true job" }
+    : cmd[2]?.includes("/git/ref/heads/") ? { code: 1, out: "HTTP/2 429\r\nRetry-After: 10\r\n\r\n" } : undefined;
+  try {
+    await tick(s.conf, () => serveExtra(s.conf, "a/b", 7, "build", {
+      started: true, async release() {}, async execute() { throw Error("kein Modellstart"); },
+    }, "job", "", { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" }, "selected"));
+  } finally { respond = null; }
+  await s.ticks();
+  assert.equal(s.containers.size, 1);
+  assert.equal(s.w.starts.length, 0);
+  now += 10_000;
+  await s.ticks();
+  const report = JSON.parse(readFileSync(join(s.conf.dataDir, "metrics.jsonl"), "utf8"));
+  assert.equal(report.status, "waiting");
+  assert.equal(report.githubPause.reason, "github-rate-limit");
+  assert.equal(Date.parse(report.githubPause.until), now);
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  assert.equal(s.containers.get("sf-a-b-7")?.labels?.["sf.phase"], "build");
+  assert.equal(s.issues["a/b"][0].status, "working");
+  assert.ok(!s.w.logs.some(l => l.event === "job:finished" && l.status === "failed"));
+});
+
+test("GitHub-Pause: HTTP 200 mit GraphQL-Fehler, längere Reset-Frist und keine Daten im Bericht", async t => {
+  const now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7 }] });
+  s.w.more = cmd => isDiscovery(cmd) ? {
+    out: 'HTTP/2 200 OK\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1800007200\r\n\r\n' +
+      JSON.stringify({ errors: [{ type: "RATE_LIMITED", message: "private Diagnose" }] }),
+  } : undefined;
+  await s.ticks();
+  assert.ok(calls.some(({ cmd }) => isDiscovery(cmd) && cmd.includes("--include")));
+  assert.equal(calls.filter(({ cmd }) => cmd[0] === "gh").length, 1);
+  const report = readFileSync(join(s.conf.dataDir, "runs/github-pause.json"), "utf8");
+  assert.equal(Date.parse(JSON.parse(report).until), now + 7_200_000);
+  assert.doesNotMatch(report + JSON.stringify(s.w.logs), /private Diagnose/);
+});
+
+test("GitHub-Pause: gleichzeitige volle Trefferlisten suchen die Restgruppe nur einmal", async () => {
+  const s = world({ "a/b": [], "c/d": [] });
+  s.w.more = cmd => {
+    if (!isDiscovery(cmd) || !ghField(cmd, "open")?.includes("repo:a/b")) return;
+    const full = { nodes: Array(100).fill({ repository: { nameWithOwner: "a/b" } }), pageInfo: { hasNextPage: true } };
+    return { out: JSON.stringify({ data: { open: full, reviews: full } }) };
+  };
+  await s.ticks();
+  assert.equal(calls.filter(({ cmd }) => isDiscovery(cmd)).length, 2);
+  assert.ok(!calls.some(({ cmd }) => cmd.includes("repo=d")));
+});
+
+test("GitHub-Pause: Modell-429, Issue 429 und Texte über Ratenlimits bleiben lokal", async () => {
+  const { githubResponse } = await import("./github-limit.ts");
+  const date = new Date(Date.now() + 60_000).toUTCString();
+  assert.equal(githubResponse(`HTTP/2 403 Forbidden\r\nRetry-After: ${date}\r\n\r\n`, false).hint, Date.parse(date));
+  assert.equal(githubResponse("HTTP/2 429\r\nRetry-After: Tue, 01 Jan 2019 00:00:00 GMT\r\n\r\n", false).hint, 0);
+  assert.equal(githubResponse("HTTP/2 429\r\nRetry-After: 0\r\n\r\n", false).hint! <= Date.now(), true);
+  for (const out of ["gh: HTTP 429", "GraphQL: API rate limit already exceeded",
+    'HTTP/2 200 OK\r\n\r\n{"data":{"body":"API rate limit exceeded"}}',
+    "HTTP/2 403 Forbidden\r\n\r\nRetry-After: 10", "HTTP/2 502\r\nRetry-After: 10\r\n\r\n",
+    'HTTP/2 200 OK\r\nX-RateLimit-Remaining: 0\r\n\r\n{"errors":[{"message":"RATE_LIMITED"}]}']) {
+    assert.equal(githubResponse(out, true).hint, undefined);
+  }
+  assert.equal(githubResponse("HTTP/2 429\r\n\r\n", false).hint, 0);
+
+});
+
+test("GitHub-Pause: ein echtes Fehlerlabel vor einem abgebrochenen Kommentar blockiert die Fortsetzung nicht", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "failed" }] }, [{ repo: "a/b", issue: 7, running: false, exitCode: 1 }]);
+  interruptedJob(s, "job");
+  now += 60_000;
+  await s.ticks();
+  assert.ok(existsSync(join(s.conf.dataDir, "jobs/a__b__7")));
+});
+
+test("GitHub-Pause: gewöhnlicher Fehler einer Suchgruppe lässt andere Gruppen arbeiten", async () => {
+  const repos = Object.fromEntries(Array.from({ length: 9 }, (_, i) => ["a/r" + i, [{ number: 7, status: "question" }]]));
+  const s = world(repos);
+  s.w.more = cmd => isDiscovery(cmd) && ghField(cmd, "open")?.includes("repo:a/r8")
+    ? { code: 1, out: "gh: HTTP 502" } : undefined;
+  await s.ticks();
+  assert.equal(calls.filter(({ cmd }) => isOpenIssues(cmd)).length, 8);
+  assert.ok(!s.w.logs.some(l => l.event === "github:paused"));
+});
+
+test("GitHub-Pause: Zeitlimit bleibt aktiv und der Grund überlebt die Pause", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] },
+    [{ repo: "a/b", issue: 7, startedAt: new Date(now - 89 * 60_000).toISOString() }]);
+  s.w.more = cmd => isDiscovery(cmd) ? { code: 1, out: "HTTP/2 429\r\nRetry-After: 120\r\n\r\n" } : undefined;
+  await s.ticks();
+  now += 90_000;
+  await s.ticks();
+  assert.deepEqual(s.w.kills, ["sf-a-b-7"]);
+  assert.ok(!s.w.logs.some(l => l.event === "job:finished"));
+  assert.ok(calls.every(({ cmd }) => cmd[0] !== "gh"));
+  s.containers.get("sf-a-b-7")!.running = false;
+  s.w.more = () => undefined;
+  now += 30_000;
+  await s.ticks();
+  assert.match(s.w.logs.find(l => l.event === "job:finished")?.problem, /Zeitlimit von 90/);
+});
+
+test("GitHub-Pause: Zeitlimit bleibt bei gesperrter Branch-Abfrage erhalten", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] },
+    [{ repo: "a/b", issue: 7, startedAt: new Date(now - 91 * 60_000).toISOString() }]);
+  s.w.more = cmd => cmd[2]?.includes("/git/ref/heads/") ? { code: 1, out: "HTTP/2 429\r\n\r\n" } : undefined;
+  await s.ticks();
+  assert.deepEqual(s.w.kills, ["sf-a-b-7"]);
+  assert.ok(!s.w.logs.some(l => l.event === "job:finished"));
+  s.containers.get("sf-a-b-7")!.running = false;
+  s.w.more = () => undefined;
+  now += 60_000;
+  await s.ticks();
+  assert.match(s.w.logs.find(l => l.event === "job:finished")?.problem, /Zeitlimit von 90/);
+});
+
+test("GitHub-Pause: fehlgeschlagenes Aufräumen zählt dieselbe Wartezeit nur einmal", async t => {
+  let now = Date.now(), busy = true;
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] },
+    [{ repo: "a/b", issue: 7, running: false, exitCode: 1, startedAt: new Date(now - 1000).toISOString() }]);
+  interruptedJob(s, "job");
+  s.w.more = cmd => busy && cmd[1] === "rm" ? { code: 1, out: "busy" } : undefined;
+  await s.ticks();
+  assert.equal(s.containers.size, 1);
+  busy = false;
+  now += 60_000;
+  await s.ticks();
+  assert.equal(readFileSync(join(s.conf.dataDir, "metrics.jsonl"), "utf8").trim().split("\n").length, 1);
+  assert.ok(!calls.some(({ cmd }) => cmd[1] === "logs"));
+});
+
+test("GitHub-Pause: Abschlussfehler 502 hält den Container fest, andere Karten bleiben frei", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "working" }, { number: 9 }] },
+    [{ repo: "a/b", issue: 7, running: false, exitCode: 1 }], { maxParallel: 2 });
+  s.w.more = cmd => cmd[1] === "issue" && cmd[2] === "view" ? { code: 1, out: "gh: HTTP 502" } : undefined;
+  await s.ticks();
+  assert.ok(!existsSync(join(s.conf.dataDir, "jobs/a__b__7")));
+  assert.ok(existsSync(join(s.conf.dataDir, "jobs/a__b__9")));
+  assert.ok(!s.w.logs.some(l => l.event === "github:paused"));
 });

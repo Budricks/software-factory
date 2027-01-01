@@ -1,3 +1,4 @@
+import { GitHubPaused } from "./github-limit.ts";
 import type { AccessEntry } from "./access.ts";
 import type { ProviderId } from "./provider.ts";
 
@@ -70,7 +71,7 @@ export async function eligibleAccess(entries: AccessEntry[], config: ExtraConfig
     try {
       const info = await lookup() as { full_name?: string; private?: boolean; visibility?: string };
       if (info?.full_name === repo && info.private === true && info.visibility === "private") return entries;
-    } catch { /* Ohne Nachweis bleibt nur die reguläre Liste. */ }
+    } catch (e) { if (e instanceof GitHubPaused) throw e; /* Sonst nur reguläre Zugänge. */ }
   }
   return entries.filter(e => !isExtra(e));
 }
