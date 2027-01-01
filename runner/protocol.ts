@@ -75,8 +75,16 @@ const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]
  * Gruppen: 1 Schlüssel samt Trenner, 2 Anführungszeichen des Schlüssels, 3 Anführungszeichen des Werts,
  * 4 Wert in Anführungszeichen, 5 Wert ohne.
  */
-const KEYED_VALUE =
-  /((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)(?:(\\?["'])([^\s"'\\]{6,}(?=\3)|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=\3(?:[\s,;)}\]"\\]|$)))\3|([^\s"'\\,;(){}<>\[\]&`]{6,})(?=[\s"'\\,;)}<>\[\]&`]|$))/gi;
+function keyedValuePattern(pipe: "" | "|") {
+  const key = String.raw`((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)`;
+  const quoted = String.raw`(\\?["'])([^\s"'\\]{6,}(?=\3)|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=\3(?:[\s,;|&<>)}\]"\\]|$)))\3`;
+  const bare = String.raw`([^\s"'\\,;(){}<>\[\]&${pipe}\x60]{6,})(?=[\s"'\\,;)}<>\[\]&${pipe}\x60]|$)`;
+  return new RegExp(`${key}(?:${quoted}|${bare})`, "gi");
+}
+// In Protokollen kann eine Pipe zum Wert gehören. Dort immer den ganzen Treffer
+// schwärzen. Für die Wiedererkennung die nächste Shell-Zuweisung getrennt lesen.
+const KEYED_VALUE = keyedValuePattern("");
+const SHELL_KEYED_VALUE = keyedValuePattern("|");
 /** Werte, die keine Zugangsdaten sind: Variablenbezüge ($X, %X%, process.env.X), Versionsangaben, Pfade, URLs. */
 const NOT_SECRET = /^(?:\$|%|process\.env\.|[\^~<>=]*\d+(?:\.[\dx*]+)+(?:[-+][\w.]+)?$|\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i;
 /**
@@ -116,13 +124,17 @@ function keyedValue(m: string, key: string, _q: string, quote: string | undefine
 export function redactPatterns(text: string): string {
   let out = text;
   for (const re of Object.values(TOKEN_PATTERNS)) out = out.replace(re, MASK);
-  return out.replace(URL_PASSWORD, `$1${MASK}`).replace(KEYED_VALUE, keyedValue);
+  out = out.replace(URL_PASSWORD, `$1${MASK}`).replace(KEYED_VALUE, keyedValue);
+  // Ein erlaubter Variablenbezug kann im breiten Treffer die nächste Zuweisung verdecken.
+  return out.includes("|") ? out.replace(SHELL_KEYED_VALUE, keyedValue) : out;
 }
 
 /** Zuweisungen bekannter Zugangsvariablen (NAME=Wert); `value` ist das Muster für den Wert. Ersatz: `$1=[entfernt]`. */
 export const secretAssignment = (value: string): RegExp =>
   new RegExp(`(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=${value}`, "g");
 const PROTOCOL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])[^\s"\\]+`);
+const SHELL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])(?:'[^'\r\n]+'|[^\s"\\|&;<>]+)`);
+const AUTHORIZATION = /\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi;
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Formen, in denen ein Zugangswert in einer JSON-Zeilen-Datei stehen kann: roh, JSON-maskiert, mit \u-Maskierung. */
@@ -132,18 +144,128 @@ function forms(value: string): string[] {
   return [...new Set([json, ascii, ascii.replace(/\\u([0-9a-f]{4})/g, (_, h) => "\\u" + h.toUpperCase()), value])];
 }
 
-/**
- * Schwärzt bekannte Zugangswerte (in allen Formen aus `forms`), die gemeinsamen Muster (`redactPatterns`),
- * bekannte `NAME=Wert`-Zuweisungen und `Bearer …`/`token …`.
- * Ersetzt wird nur innerhalb von Zeichenketten-Inhalten, damit JSON-Zeilen gültig bleiben.
- */
-export function redactProtocol(text: string, secrets: string[]): string {
+function knownValues(secrets: string[]) {
   const values = [...new Set(secrets.map((s) => s.trim()).filter((s) => s.length >= 8))].flatMap(forms)
     .sort((a, b) => b.length - a.length);
-  let out = text;
-  if (values.length) out = out.replace(new RegExp(values.map(escapeRe).join("|"), "g"), MASK);
-  return redactPatterns(out.replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]"))
-    .replace(/\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi, `$1 ${MASK}`);
+  return values.length ? new RegExp(values.map(escapeRe).join("|"), "g") : null;
+}
+
+/** Schwärzt bekannte Werte und Muster. Der Vergleich mit diesem Ergebnis bleibt die verbindliche Patch-Sperre. */
+export function redactProtocol(text: string, secrets: string[]): string {
+  const known = knownValues(secrets);
+  const out = known ? text.replace(known, MASK) : text;
+  return redactPatterns(out.replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]")).replace(AUTHORIZATION, "$1 " + MASK);
+}
+
+function* keyedMatches(text: string, pattern: RegExp) {
+  for (const m of text.matchAll(pattern)) {
+    if (keyedValue(m[0], m[1], m[2], m[3], m[4], m[5]) !== m[0]) {
+      yield { index: m.index, pattern: "KEYED_VALUE", value: m[4] ?? m[5] };
+    }
+  }
+}
+
+// Bei gleicher Position zählt der Shell-Wert. Ist der Teil vor der Pipe zu
+// kurz, bleibt der vollständige Protokolltreffer geschützt. Beide Suchen
+// laufen in Textreihenfolge, ohne alle Treffer zwischenspeichern zu müssen.
+function* assignmentMatches(text: string) {
+  if (!text.includes("|")) return yield* keyedMatches(text, KEYED_VALUE);
+  const broad = keyedMatches(text, KEYED_VALUE);
+  let next = broad.next();
+  for (const hit of keyedMatches(text, SHELL_KEYED_VALUE)) {
+    while (!next.done && next.value.index < hit.index) {
+      yield next.value;
+      next = broad.next();
+    }
+    if (!next.done && next.value.index === hit.index) next = broad.next();
+    yield hit;
+  }
+  if (!next.done) yield next.value;
+  yield* broad;
+}
+
+/** Diagnose auf dem Original, damit frühere Ersetzungen (auch mehrzeiliges PEM) keine Positionen verschieben.
+ * Bekannte Werte zuerst, damit sie auch bei begrenzter Ausgabe immer die Nachbesserung sperren. */
+function* protocolMatches(text: string, secrets: string[]) {
+  const known = knownValues(secrets);
+  if (known) for (const m of text.matchAll(known)) yield { index: m.index, pattern: "KNOWN_SECRET", value: m[0] };
+  for (const m of text.matchAll(SHELL_ASSIGNMENT)) {
+    const value = m[0].slice(m[1].length + 1);
+    if (value !== "[entfernt]") yield { index: m.index, pattern: "PROTOCOL_ASSIGNMENT", value };
+  }
+  for (const [name, re] of Object.entries(TOKEN_PATTERNS)) {
+    for (const m of text.matchAll(re)) yield { index: m.index, pattern: "TOKEN_PATTERNS." + name, value: m[0] };
+  }
+  for (const m of text.matchAll(URL_PASSWORD)) yield { index: m.index, pattern: "URL_PASSWORD", value: m[0].slice(m[1].length) };
+  yield* assignmentMatches(text);
+  for (const m of text.matchAll(AUTHORIZATION)) {
+    yield { index: m.index, pattern: m[1].toUpperCase(), value: m[0].slice(m[1].length + 1) };
+  }
+}
+
+// Markdown, Anführungszeichen und Shell-Trenner können im Treffer stecken, im Folgepatch aber fehlen.
+// Nur die Ränder abschneiden, auch bei langen Zeichenfolgen linear. Nie nach dem leeren Text suchen.
+function* repeatedValues(value: string) {
+  const edges = " \t.,;:!?*_`~'\"„“”‚‘’«»‹›|&<>()[]{}";
+  let start = 0, end = value.length;
+  while (start < end && edges.includes(value[start])) start++;
+  while (end > start && edges.includes(value[end - 1])) end--;
+  const min = 6; // Mindestlänge aus KEYED_VALUE
+  if (end - start >= min) {
+    yield value.slice(start, end);
+    return;
+  }
+  // Kürzere Reste wie „git“ würden jeden Diffkopf sperren. Randzeichen können aber
+  // zum Wert gehören. Jede mögliche Mindestform muss den gesamten Kern enthalten.
+  if (start === end) end = 0; // Nur Sonderzeichen: kein fester Kern.
+  for (let i = Math.max(0, end - min); i <= start && i + min <= value.length; i++) {
+    yield value.slice(i, i + min);
+  }
+  // Auch bisher erfasste kurze Werte ohne abschließende Satzzeichen schützen.
+  let stop = value.length;
+  while (stop && ".,;:!?".includes(value[stop - 1])) stop--;
+  if (value.length < min || (stop && stop < min)) yield value.slice(0, stop) || value;
+}
+
+/** Nur Positionen und Klassen verlassen die Schwärzung. Ein an anderer Stelle erkannter Wert kann auch
+ * im Dateinamen stehen, dort ohne Schlüsselwort. Bei zu vielen Treffern alle Namen vorsorglich verbergen. */
+export function protocolLocations(text: string, secrets: string[], limit: number) {
+  const matches: { index: number; pattern: string }[] = [];
+  const values = new Map<string, string>();
+  let overflow = false;
+  for (const { index, pattern, value } of protocolMatches(text, secrets)) {
+    if (matches.length < limit) matches.push({ index, pattern });
+    // Ein PEM-Block kann über viele Diffzeilen verteilt sein. Keine seiner Zeilen als Dateinamen ausgeben.
+    if (pattern === "TOKEN_PATTERNS.pem") {
+      for (const row of value.split(/\r?\n|\\{1,8}[nrt]/)) {
+        const part = row.replace(/^[+ -]/, "").trim();
+        if (part) values.set(part, pattern);
+        if (values.size > limit) break;
+      }
+    } else {
+      for (const form of repeatedValues(value)) {
+        values.set(form, pattern);
+        if (values.size > limit) break;
+      }
+      if (pattern === "TOKEN_PATTERNS.slackWebhook") {
+        let end = value.length;
+        while (end && value[end - 1] === "/") end--;
+        const tail = value.slice(value.lastIndexOf("/", end - 1) + 1, end);
+        if (tail) values.set(tail, pattern);
+      }
+    }
+    // Die Zahl der Vergleiche mit dem bis zu 4 MB großen Folgepatch bleibt begrenzt.
+    if (values.size > limit) { overflow = true; break; }
+  }
+  // Auch ohne das ursprüngliche Schlüsselwort darf derselbe Wert nicht wieder ausgegeben werden.
+  const repeated = (candidate: string) => {
+    for (const [value, pattern] of values) {
+      const index = candidate.indexOf(value);
+      if (index >= 0) return { index, pattern };
+    }
+  };
+  const safe = (file: string) => !overflow && !repeated(file) && redactProtocol(file, secrets) === file;
+  return { matches, safe, repeated, overflow };
 }
 
 /**

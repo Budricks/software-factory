@@ -392,6 +392,83 @@ test("Station aus: hart beendeter Runner, Aufräumen nur mit Konto und Arbeitsor
 
 import { JobProfileError, reserveExtra } from "./codex-isolation.ts";
 
+test("Patchfilter: genau eine Korrektur im selben Checkout und Verbrauch beider Aufrufe", { skip }, async t => {
+  const s = setup(t, `
+    if (!fs.existsSync("work.txt")) fs.writeFileSync("work.txt", "Arbeit bleibt");
+    else if (prompt.includes("Korrekturhinweis")) fs.appendFileSync("work.txt", " erhalten");
+  ` + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const r = await slot.execute({ ...s.input, correction: () => "Korrekturhinweis" }, "build", "auftrag", signal, async () => true);
+    assert.equal(s.calls().filter(c => c.args.includes("exec")).length, 2);
+    assert.match(r.patch ?? "", /Arbeit bleibt erhalten/);
+    assert.equal(r.usage?.inputTokens, 10);
+    assert.equal(r.usage?.outputTokens, 6);
+    await assert.rejects(slot.execute(s.input, "build", "erneut", signal, async () => true));
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
+test("Patchfilter: unvollständiger Verbrauch erhält die bekannte Teilsumme", { skip }, async t => {
+  const s = setup(t, `
+    if (!fs.existsSync("work.txt")) {
+      fs.writeFileSync("work.txt", "Arbeit");
+      ${print('{"stage":"built","summary":"ok"}')}
+    } else {
+      console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ok" } }));
+      console.log(JSON.stringify({ type: "turn.completed" }));
+    }
+  `);
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const r = await slot.execute({ ...s.input, correction: () => "Korrektur" }, "build", "auftrag", signal, async () => true);
+    assert.equal(r.usage?.inputTokens, 5);
+    assert.equal(r.usageComplete, false);
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
+test("Patchfilter: eine Rückfrage bleibt eine Rückfrage ohne Patch", { skip }, async t => {
+  const s = setup(t, 'fs.writeFileSync("work.txt", "Arbeit");' + print('{"stage":"question","question":"Wie?"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const r = await slot.execute({ ...s.input, correction: () => "Korrektur" }, "build", "auftrag", signal, async () => true);
+    assert.equal(s.calls().filter(c => c.args.includes("exec")).length, 1);
+    assert.equal(JSON.parse(r.text!).stage, "question");
+    assert.equal(r.patch, "");
+  } finally { await slot.release(); }
+});
+
+test("Patchfilter: Verbrauch bleibt bei ungültigem zweitem Patch vollständig", { skip }, async t => {
+  const s = setup(t, 'fs.writeFileSync("work.txt", fs.existsSync("work.txt") ? Buffer.from([0xe9]) : "Arbeit");' +
+    print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const r = await slot.execute({ ...s.input, correction: () => "Korrektur" }, "build", "auftrag", signal, async () => true);
+    assert.equal(r.errorCode, "patch-encoding");
+    assert.equal(r.usage?.inputTokens, 10);
+    assert.equal(r.usageComplete, true);
+  } finally { await slot.release(); }
+});
+
+test("Patchfilter: entzogene Freigabe verhindert den zweiten Modellstart", { skip }, async t => {
+  const s = setup(t, 'fs.writeFileSync("work.txt", "Inhalt");' + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  let allowed = true;
+  try {
+    const correction = () => { allowed = false; return "Korrekturhinweis"; };
+    const r = await slot.execute({ ...s.input, correction }, "build", "auftrag", signal, async () => allowed);
+    assert.equal(r.errorKind, "access");
+    assert.equal(s.calls().filter(c => c.args.includes("exec")).length, 1);
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
 test("Baupatch mit ungültigem UTF-8 wird vor der Übergabe abgewiesen", { skip }, async t => {
   const s = setup(t, 'fs.writeFileSync("new.txt", Buffer.from([0x41, 0xe9, 0x0a]));' + print('{"stage":"built","summary":"ok"}'));
   const signal = AbortSignal.timeout(30_000);
