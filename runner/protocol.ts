@@ -63,6 +63,14 @@ export const TOKEN_PATTERNS = {
  */
 const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]+(?=@)/gi;
 
+// Python-Literalpräfixe. Die Schreibung ist auch bei kombinierten Präfixen je Buchstabe frei.
+const PYTHON_PREFIX = "(?:[bBfFtT][rR]|[rR][bBfFtT]|[bBfFrRtTuU])";
+
+// Derselbe Literalinhalt für alle Zuweisungen; close verweist auf das öffnende Anführungszeichen.
+function quotedValue(close: string) {
+  return String.raw`(\\?["'])([^\s"'\\]{6,}(?=${close})|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=${close}(?:[\s,;|&<>)}\]"\\]|$)))${close}`;
+}
+
 /**
  * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
  * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
@@ -75,16 +83,19 @@ const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]
  * Gruppen: 1 Schlüssel samt Trenner, 2 Anführungszeichen des Schlüssels, 3 Anführungszeichen des Werts,
  * 4 Wert in Anführungszeichen, 5 Wert ohne.
  */
-function keyedValuePattern(pipe: "" | "|") {
+function keyedValuePattern(mode: "protocol" | "shell" | "python") {
   const key = String.raw`((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)`;
-  const quoted = String.raw`(\\?["'])([^\s"'\\]{6,}(?=\3)|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=\3(?:[\s,;|&<>)}\]"\\]|$)))\3`;
+  const quoted = quotedValue(String.raw`\3`);
+  if (mode === "python") return new RegExp(`${key}${PYTHON_PREFIX}${quoted}`, "gi");
+  const pipe = mode === "shell" ? "|" : "";
   const bare = String.raw`([^\s"'\\,;(){}<>\[\]&${pipe}\x60]{6,})(?=[\s"'\\,;)}<>\[\]&${pipe}\x60]|$)`;
   return new RegExp(`${key}(?:${quoted}|${bare})`, "gi");
 }
 // In Protokollen kann eine Pipe zum Wert gehören. Dort immer den ganzen Treffer
 // schwärzen. Für die Wiedererkennung die nächste Shell-Zuweisung getrennt lesen.
-const KEYED_VALUE = keyedValuePattern("");
-const SHELL_KEYED_VALUE = keyedValuePattern("|");
+const KEYED_VALUE = keyedValuePattern("protocol");
+const SHELL_KEYED_VALUE = keyedValuePattern("shell");
+const PYTHON_KEYED_VALUE = keyedValuePattern("python");
 /** Werte, die keine Zugangsdaten sind: Variablenbezüge ($X, %X%, process.env.X), Versionsangaben, Pfade, URLs. */
 const NOT_SECRET = /^(?:\$|%|process\.env\.|[\^~<>=]*\d+(?:\.[\dx*]+)+(?:[-+][\w.]+)?$|\.{0,2}\/|~\/|[a-z][a-z0-9+.-]*:\/\/)/i;
 /**
@@ -113,7 +124,8 @@ function keyedValue(m: string, key: string, _q: string, quote: string | undefine
   // eine Zuweisung ohne Leerzeichen (`NAME=Wert`, Umgebungsvariable) wird immer geschwärzt.
   if (bare !== undefined && !/\S=$/.test(key) && IDENTIFIER.test(bare)) return m;
   if (bare !== undefined && /^[A-Za-z_][\w.-]*[:=]$/.test(bare)) return m; // leerer Wert, danach beginnt der nächste Schlüssel
-  return quote ? `${key}${quote}${MASK}${quote}` : key + MASK;
+  // Alles vor dem Wert behalten, einschließlich Python-Präfix und ggf. JSON-maskierter Anführungszeichen.
+  return quote ? m.slice(0, -(value.length + quote.length)) + MASK + quote : key + MASK;
 }
 
 /**
@@ -124,16 +136,24 @@ function keyedValue(m: string, key: string, _q: string, quote: string | undefine
 export function redactPatterns(text: string): string {
   let out = text;
   for (const re of Object.values(TOKEN_PATTERNS)) out = out.replace(re, MASK);
-  out = out.replace(URL_PASSWORD, `$1${MASK}`).replace(KEYED_VALUE, keyedValue);
+  out = out.replace(URL_PASSWORD, `$1${MASK}`)
+    .replace(PYTHON_KEYED_VALUE, (match, key, keyQuote, quote, value) => keyedValue(match, key, keyQuote, quote, value, undefined))
+    .replace(KEYED_VALUE, keyedValue);
   // Ein erlaubter Variablenbezug kann im breiten Treffer die nächste Zuweisung verdecken.
   return out.includes("|") ? out.replace(SHELL_KEYED_VALUE, keyedValue) : out;
 }
 
-/** Zuweisungen bekannter Zugangsvariablen (NAME=Wert); `value` ist das Muster für den Wert. Ersatz: `$1=[entfernt]`. */
-export const secretAssignment = (value: string): RegExp =>
-  new RegExp(`(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=${value}`, "g");
-const PROTOCOL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])[^\s"\\]+`);
-const SHELL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])(?:'[^'\r\n]+'|[^\s"\\|&;<>]+)`);
+// Bei diesen Namen greift die spezielle Schwärzung zuerst. Ein Präfix vor dem
+// öffnenden Anführungszeichen gehört zum Literal und ist kein eigener Wert.
+const PYTHON_ASSIGNMENT = PYTHON_PREFIX + quotedValue(String.raw`\2`);
+
+/** Zuweisungen bekannter Zugangsvariablen. Hinter einem Literal auch den bislang maskierten Tokenrest erfassen. */
+export const secretAssignment = (value: string, tail = value): RegExp =>
+  new RegExp(`(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=(?:${PYTHON_ASSIGNMENT}(?:${tail})?|${value})`, "g");
+const protocolBare = String.raw`[^\s"\\]+`;
+const shellBare = String.raw`[^\s"\\|&;<>]+`;
+const PROTOCOL_ASSIGNMENT = secretAssignment(`(?![$%])${protocolBare}`, protocolBare);
+const SHELL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])(?:'[^'\r\n]+'|${shellBare})`, shellBare);
 const AUTHORIZATION = /\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi;
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -198,6 +218,7 @@ function* protocolMatches(text: string, secrets: string[]) {
   }
   for (const m of text.matchAll(URL_PASSWORD)) yield { index: m.index, pattern: "URL_PASSWORD", value: m[0].slice(m[1].length) };
   yield* assignmentMatches(text);
+  yield* keyedMatches(text, PYTHON_KEYED_VALUE);
   for (const m of text.matchAll(AUTHORIZATION)) {
     yield { index: m.index, pattern: m[1].toUpperCase(), value: m[0].slice(m[1].length + 1) };
   }

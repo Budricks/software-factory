@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { keepProtocol, protocolRetention, redactProtocol, DEFAULT_PROTOCOL_RETENTION } from "./protocol.ts";
+import { keepProtocol, protocolRetention, redactProtocol, DEFAULT_PROTOCOL_RETENTION, MASK } from "./protocol.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-protocol-"));
 const setup = (content?: string) => {
@@ -31,6 +31,68 @@ test("Patchfilter: Klassen und Quellzeilen über mehrere Dateien, Kontext, Lösc
     { file: "neu.md", line: 1, pattern: "TOKEN" },
   ]);
   assert.deepEqual(patchFindings("+token " + "A".repeat(15), []), []);
+});
+
+// Jede zulässige Groß-/Kleinschreibung bekommt einen eigenen Testfall.
+for (const prefix of ["r", "R", "u", "U", "b", "B", "f", "F", "t", "T",
+  ...["br", "rb", "fr", "rf", "tr", "rt"].flatMap(([a, b]) =>
+    [a + b, a.toUpperCase() + b, a + b.toUpperCase(), (a + b).toUpperCase()])]) {
+  test(`Python-Präfix ${prefix}: Patch sperren, Literal im Protokoll vollständig maskieren`, async () => {
+    const { buildPatchFilter } = await import("./patch-filter.ts");
+    for (const quote of ["'", '"']) {
+      const value = "synthetische Probe " + crypto.randomUUID();
+      const source = `password = ${prefix}${quote}${value}${quote}`;
+      const patch = "+++ b/modul.py\n@@ -0,0 +1 @@\n+" + source;
+      const filter = buildPatchFilter("", []);
+      assert.ok(filter.blocked(patch));
+      assert.deepEqual(filter.findings, [{ attempt: 1, file: "modul.py", line: 1, pattern: "KEYED_VALUE" }]);
+      const expected = source.replace(value, MASK);
+      assert.equal(redactProtocol(source, []), expected);
+      assert.equal(JSON.parse(redactProtocol(JSON.stringify({ source }), [])).source, expected);
+
+      // Die Sonderbehandlung benannter Zugangsvariablen darf keinen Teil des Werts stehen lassen.
+      const compact = `GH_TOKEN=${prefix}${quote}${value}${quote}`;
+      for (const part of value.split(" ")) {
+        assert.ok(!redactProtocol(compact, []).includes(part));
+      }
+    }
+  });
+}
+
+test("Python-Präfix: Schlüsselname und Fundposition ändern die Maskierung nicht", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  for (const start of ["token = ", "    api_key = ", 'config = {"client_token": ']) {
+    const source = start + 'r"' + value + '"' + (start.includes("{") ? "}" : "");
+    assert.ok(buildPatchFilter("", []).blocked(source));
+    assert.equal(redactProtocol(source, []), source.replace(value, MASK));
+  }
+});
+
+test("Ein unvollständiges Literal in einem JSON-Protokollfeld lässt die übrigen Felder intakt", () => {
+  for (const quote of ["", "'", '"']) {
+    const source = JSON.stringify({ first: "GH_TOKEN=f" + quote, event: "Schritt beendet", last: quote });
+    const record = JSON.parse(redactProtocol(source, []));
+    assert.equal(record.event, "Schritt beendet");
+    assert.equal(record.last, quote);
+  }
+});
+
+test("Kompakte Zugangszuweisungen behalten den bisherigen Maskierungsumfang", async () => {
+  const { redact } = await import("./main.ts");
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  const source = "GH_TOKEN=r'" + first + "'+'" + second + "'";
+  for (const masked of [redact(source), redactProtocol(source, [])]) {
+    assert.ok(!masked.includes(first) && !masked.includes(second));
+  }
+});
+
+test("Bestehende Treffer innerhalb eines harmlosen Python-Strings bleiben geschützt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const source = 'tokenMessage = r"Beispiel password=' + value + ' Ende"';
+  assert.ok(!redactProtocol(source, []).includes(value));
+  assert.ok(buildPatchFilter("", []).blocked(source));
 });
 
 test("Patchfilter: auch ein im Dateinamen wiederholter Treffer bleibt geheim", async () => {
