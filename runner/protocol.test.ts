@@ -786,3 +786,12 @@ test("#208 viele reine Löschungen lassen den Status lesbar und verbergen gelös
   assert.equal(filter.cleanField("built"), "built");
   assert.equal(filter.cleanField(values.at(-1)!), MASK);
 });
+
+test("#208 ausgeschriebener alter Wert auf der neuen Seite ist keine reine Löschung", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const patch = issue208Diff("@@ -3 +9 @@", '-    password = "' + value + '"', "+Text " + value);
+  const filter = buildPatchFilter("", []);
+  assert.ok(filter.blocked(patch));
+  assert.deepEqual(filter.findings, [{ attempt: 1, file: "modul.py", line: 9, pattern: "KEYED_VALUE" }]);
+});

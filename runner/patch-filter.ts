@@ -120,27 +120,25 @@ export function buildPatchFilter(task: string, secrets: string[]) {
   const findings: (PatchFinding & { attempt: number })[] = [];
   const checks: ((file: string) => boolean)[] = [];
   let previous: ReturnType<typeof protocolLocations> | undefined;
-  const fieldChecks: ((text: string) => boolean)[] = [];
-  let rawPrevious: ReturnType<typeof protocolLocations> | undefined;
-  function view(patch: string) {
-    const retained = deletionView(patch, secrets);
-    if (retained !== patch) {
-      // Gelöschte Werte dürfen weder im Bericht noch im Pfad einer Fundstelle erscheinen.
-      const raw = protocolLocations(patch, secrets, MAX_FINDINGS);
-      rawPrevious = raw;
-      let all: typeof raw | undefined;
-      fieldChecks.push(text => {
-        if (!raw.overflow) return !!raw.repeated(text);
-        // Bei großen Löschungen die kurzen Statusfelder weiterhin gezielt prüfen.
-        // Freitext bleibt im Überlauffall vollständig maskiert.
-        if (text.length > 64) return true;
-        all ??= protocolLocations(patch, secrets, Infinity);
-        return !!all.repeated(text);
-      });
-      checks.push(raw.safe);
-      for (const hit of findings) if (!raw.safe(hit.file)) hit.file = HIDDEN;
-    }
-    return retained;
+  type Locations = ReturnType<typeof protocolLocations>;
+  const fieldChecks: Locations["repeated"][] = [];
+  let priorRaw: Locations["repeated"] | undefined;
+  function view(input: string) {
+    const patch = deletionView(input, secrets);
+    if (patch === input) return { patch };
+    // Originalwerte bleiben für Pfade, Freitext und Wiederholungen geschützt.
+    const raw = protocolLocations(input, secrets, MAX_FINDINGS);
+    checks.push(raw.safe);
+    for (const hit of findings) if (!raw.safe(hit.file)) hit.file = HIDDEN;
+    let all = raw;
+    const repeated = (candidate: string) => {
+      const hit = raw.repeated(candidate);
+      if (hit || !raw.overflow) return hit;
+      if (all === raw) all = protocolLocations(input, secrets, Infinity);
+      return all.repeated(candidate);
+    };
+    fieldChecks.push(repeated);
+    return { patch, raw, repeated };
   }
   function inspect(patch: string, repeated?: { index: number; pattern: string }) {
     if (!previous) checks.push(protocolLocations(task, secrets, MAX_FINDINGS).safe);
@@ -158,17 +156,19 @@ export function buildPatchFilter(task: string, secrets: string[]) {
       return fieldChecks.some(contains => contains(text)) || previous?.repeated(text) ? MASK : redactProtocol(text, secrets);
     },
     correction(input: string) {
-      const patch = view(input);
-      if (redactProtocol(patch, secrets) === patch) return;
-      const hits = inspect(patch);
-      if (!hits.length || rawPrevious?.overflow || previous?.overflow || hits.some(h => h.pattern === "KNOWN_SECRET")) return;
+      const { patch, raw, repeated } = view(input);
+      const copied = repeated?.(patch);
+      if (!copied && redactProtocol(patch, secrets) === patch) return;
+      priorRaw = repeated;
+      const hits = inspect(patch, copied);
+      if (!hits.length || raw?.overflow || previous?.overflow || hits.some(h => h.pattern === "KNOWN_SECRET")) return;
       findings.push(...hits.map(h => ({ attempt: 1, ...h })));
       return correctionHint(hits);
     },
     blocked(input: string) {
-      const prior = rawPrevious;
-      const patch = view(input);
-      const repeated = previous?.repeated(patch) ?? prior?.repeated(patch);
+      const current = view(input);
+      const patch = current.patch;
+      const repeated = previous?.repeated(patch) ?? priorRaw?.(patch) ?? current.repeated?.(patch);
       if (!repeated && redactProtocol(patch, secrets) === patch) return false;
       const attempt = findings.length ? 2 : 1;
       findings.push(...inspect(patch, repeated).map(h => ({ attempt, ...h })));
