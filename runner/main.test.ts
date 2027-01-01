@@ -3157,6 +3157,40 @@ test("66A Phasenübergang: gespeicherter Patchfilter-Befund sperrt Bau und Abnah
   }
 });
 
+test("66A Phasenübergang: verlorene Bauten bei ausgebliebenem Labelwechsel zählen gegen die Tagesgrenze", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "approved" }] }, [], { autoFill: fill });
+  s.w.more = cmd => cmd[1] === "issue" && cmd[2] === "edit" ? { out: "", code: 1 } : undefined;
+  for (let poll = 0; poll < 4; poll++) {
+    await s.ticks();
+    s.containers.clear();
+  }
+  assert.equal(s.issues["a/b"][0].status, "approved");
+  assert.equal(s.w.starts.length, 3); // Regulärer Start und zwei Wiederaufnahmen.
+  assert.equal(issueState(s.conf.dataDir).attempts.count, 2);
+});
+
+test("66A Phasenübergang: eine erneute Freigabe nach working ist ein regulärer Bau", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "approved" }] }, [], { autoFill: fill });
+  await s.ticks();
+  assert.equal(s.issues["a/b"][0].status, "working");
+  s.containers.clear();
+  s.issues["a/b"][0].status = "approved";
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7", "a/b#7"]);
+  assert.equal(s.containers.get("sf-a-b-7")?.labels?.["sf.mode"], "new");
+  assert.equal(issueState(s.conf.dataDir).attempts, undefined);
+});
+
+test("66A Phasenübergang: ein Fehler aus einer fremden Phase überschreibt den aktuellen Status nicht", async () => {
+  for (const [status, stalePhase, nextPhase] of [["approved", "accept", "build"], ["accepting", "check", "accept"]]) {
+    const s = world({ "a/b": [{ number: 7, status }] },
+      [{ repo: "a/b", issue: 7, running: false, exitCode: 1, labels: { "sf.phase": stalePhase } }], { autoFill: fill });
+    await s.ticks();
+    assert.deepEqual(s.w.starts, ["a/b#7"], status);
+    assert.equal(s.containers.get("sf-a-b-7")?.labels?.["sf.phase"], nextPhase);
+  }
+});
+
 test("66A: frei gewordener Platz wird im selben Poll aufgefüllt", async () => {
   const s = world({ "a/b": [{ number: 1, status: "checking" }, { number: 2, status: "new" }] },
     [{ repo: "a/b", issue: 1, labels: { "sf.phase": "check" } }], { autoFill: fill });
