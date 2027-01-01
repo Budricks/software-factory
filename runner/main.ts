@@ -322,6 +322,8 @@ type IssueState = {
   lostRetries?: number;
   /** Eine Abnahme wurde gestartet und noch nicht von finish() ausgewertet. Ohne laufenden Container: verlorene Abnahme. */
   acceptRunning?: boolean;
+  /** Docker-Start aus approved ist erfolgt, der Wechsel auf working noch nicht bestätigt. */
+  buildAwaitingWorking?: boolean;
   /** Altbestand: früher hier festgehaltene Anbieterwahl (jetzt eigene Datei) */ selection?: ProviderSelection;
   /** Kommentare ohne nötige Befehlszeile, schon als `kommentar-ohne-befehl` protokolliert (Schlüssel aus `commentKey`). */
   ignoredComments?: string[];
@@ -401,7 +403,7 @@ const stageOf = (issue: { labels: { name: string }[] }) =>
   issue.labels.map((l) => l.name).find((n) => n.startsWith("factory:") && !halt(n))?.slice("factory:".length);
 
 const protectedStage = (stage?: string) =>
-  !!stage && ["question", "review", "accepting", "approved", "done", "rejected"].includes(stage);
+  !!stage && ["question", "review", "done", "rejected"].includes(stage);
 
 class StartBlocked extends Error {
   constructor() { super("Karte vor dem Start gesperrt oder geändert"); }
@@ -1318,6 +1320,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   if (githubResume) rest.githubResumes = (rest.githubResumes ?? 0) + 1;
   if (cfg.autoFill) {
     // Auch wenn die anschließende Labeländerung fehlschlägt, ist der Start bereits erfolgt.
+    rest.buildAwaitingWorking = phase === "build" && stageOf(issue) === "approved" || undefined;
     const lastReply = humanCommentsSinceFactory(cfg, issue).at(-1);
     rest.lastStart = { stage: stageOf(issue)!, through: lastReply?.createdAt ?? rest.lastStart?.through,
       commentId: lastReply?.id, event: issue.statusHistory?.event, report: issue.statusHistory?.report };
@@ -1347,6 +1350,11 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     }
     const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
     await setStage(repo, issue, status);
+    if (rest.buildAwaitingWorking) {
+      const latest = getState(cfg, repo, issue.number);
+      delete latest.buildAwaitingWorking;
+      setState(cfg, repo, issue.number, latest);
+    }
     await syncBoard(cfg, issue.url, status);
   } catch (e) {
     log("job:stage-error", { repo, issue: issue.number, error: redact(String(e)) });
@@ -1842,8 +1850,13 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     if (!detail && !privateFailure) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
     const issue: Issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    if (cfg.autoFill && (issue.labels.length >= 100 || issue.labels.some(l =>
-      /^factory:/i.test(l.name) && protectedStage(l.name.slice("factory:".length).toLowerCase())))) {
+    if (cfg.autoFill && (issue.labels.length >= 100 || issue.labels.some(l => {
+      if (!/^factory:/i.test(l.name)) return false;
+      const stage = l.name.slice("factory:".length).toLowerCase();
+      if (stage === "approved") return c.phase !== "check" && !(c.phase === "build" && previous.buildAwaitingWorking);
+      if (stage === "accepting") return c.phase === "check";
+      return protectedStage(stage);
+    }))) {
       // Der aktuelle Kartenstatus geht vor dem Ergebnis eines älteren Containers.
       keepStage = true;
     } else if (failStage === "paused") {
@@ -1903,9 +1916,9 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
       accepted: !!codexStation(cfg) && ended && c.phase === "accept" && status.status === "review" && status.unresolved === false });
   } catch (e) { log("codex:state-error", { repo: c.repo, issue: c.issue, error: redact(String(e)) }); }
 
-  // Jedes Ende eines Laufs (auch Fehler, Pause, Zugangswechsel) löscht das Merkmal einer laufenden Abnahme
-  const { acceptRunning, ...rest } = getState(cfg, c.repo, c.issue);
-  if (acceptRunning) setState(cfg, c.repo, c.issue, rest);
+  // Nach einem ausgewerteten Lauf (auch Fehler, Pause, Zugangswechsel) bedeutet kein Container keinen Verlust.
+  const { acceptRunning, buildAwaitingWorking, ...rest } = getState(cfg, c.repo, c.issue);
+  if (acceptRunning || buildAwaitingWorking) setState(cfg, c.repo, c.issue, rest);
   if (waiting) {
     setState(cfg, c.repo, c.issue, { ...rest, githubRetry: { source: "runner", runId, phase: c.phase, mode: c.mode, finishedAt: c.finishedAt } });
     await removeFinished();
@@ -3134,7 +3147,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     else if (!protectedCard && current === "question" && codexFix?.by && codexFix.startedAt && marker?.status === "review") { phase = "build"; mode = "retry"; lost = true; }
     else if (current === "new") { phase = "check"; lost = started?.stage === "new"; }
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
-    else if (current === "approved") phase = "build";
+    else if (current === "approved") {
+      phase = "build";
+      if (cfg.autoFill && state.buildAwaitingWorking) { mode = "retry"; lost = true; }
+    }
     else if (current === "working") {
       phase = "build";
       mode = marker?.status === "rework" ? "rework" : "retry";                                  // Rückgabe aus der Abnahme oder Job verloren
