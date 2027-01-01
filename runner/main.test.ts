@@ -8659,6 +8659,7 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
     },
   }, ticket, "Auftrag\nEnde", { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" }, "selected");
   const raw = readFileSync(join(dir, "reply-" + ticket), "utf8"), reply = JSON.parse(raw);
+  assert.equal(statSync(join(dir, "reply-" + ticket)).mode & 0o777, 0o600);
   assert.ok(!(raw + (hint ?? "")).includes(value));
   if (known) assert.equal(hint, undefined);
   else {
