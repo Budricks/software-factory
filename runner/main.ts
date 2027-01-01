@@ -1099,6 +1099,13 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     `- Phase: ${phase === "check" ? "Prüfung" : phase === "build" ? "Bau" : "Abnahme"}`,
     `- Modus: ${modeText[mode]}`,
     ...(extra ? [`- ${extra}`] : []),
+    ...(phase === "build" ? [
+      "", "## Schreibweisen für den Bau",
+      "- Schreibe reine Zahlenlimits als Zahlen, etwa 20000 statt 20_000. Erhalte Betrag, Einheit, Datentyp und Rückgabewert.",
+      "- Formuliere eine Prüfmeldung im Erklärungstext verständlich, etwa „Prüfung bestanden“. Behalte PASS als vereinbarten Status und bestehende Protokollfelder und Schnittstellen bei.",
+      "- Verwende in der Dokumentation <PLATZHALTER> im Freitext und ${NAME} in Zuweisungen oder JSON-Stringwerten. Zeige keine vollständigen Anbieterwerte.",
+      "- Erzeuge synthetische Testdaten erst zur Laufzeit, etwa mit uuid.uuid4() in Python oder crypto.randomUUID() in JavaScript. Echte Zugangsdaten niemals übernehmen, aufteilen oder verschleiern.",
+    ] : []),
     ``, `## Issue: ${issue.title}`, ``, issue.body || "_(kein Text)_",
     ``, `## Verlauf`, ``, comments || "_(keine Kommentare)_",
     ...(codexFindings ? [``, codexFindings] : []),

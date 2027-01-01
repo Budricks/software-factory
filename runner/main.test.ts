@@ -137,6 +137,36 @@ test("Prompt im Modus change-request nennt den Auslöser `factory-change` und wo
   assert.match(modus, /https:\/\/x\/pull\/1/);
 });
 
+for (const workflow of ["starter-kit", "pocock"]) test(`#189: Schreibweisen erreichen den Bauauftrag für ${workflow}`, async () => {
+  const s = world({ "a/b": [{ number: 7, status: "approved" }] }, [], { workflow });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  const prompt = readFileSync(join(s.conf.dataDir, "jobs/a__b__7/prompt.md"), "utf8");
+  assert.match(prompt, /Zahlenlimits.*20000.*20_000/);
+  assert.match(prompt, /Prüfmeldung.*Prüfung bestanden.*PASS/);
+  assert.match(prompt, /Dokumentation.*<PLATZHALTER>.*\$\{NAME\}/);
+  assert.match(prompt, /Testdaten.*zur Laufzeit.*uuid\.uuid4\(\).*crypto\.randomUUID\(\)/);
+  assert.match(prompt, /Zugangsdaten.*aufteilen.*verschleiern/);
+});
+
+test("#189: bereinigte Beispiele behalten ihre Bedeutung und der Patchfilter sperrt zusätzliche Geheimwerte", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const budget = JSON.parse('{"maxTotalTokens": 20000}').maxTotalTokens;
+  assert.equal(budget, 20_000);
+  assert.equal(typeof budget, "number");
+  const message = { PASS: "Prüfung bestanden" };
+  const config = { api_key: "${NAME}" };
+  const fixture = () => crypto.randomUUID();
+  assert.notEqual(fixture(), fixture());
+  const examples = [`maxTotalTokens: ${budget}`, `Prüfmeldung: ${message.PASS}`,
+    "Dokumentation: <PLATZHALTER>", JSON.stringify(config), "probe = uuid.uuid4()", "const probe = crypto.randomUUID();"];
+  for (const example of examples) {
+    const diff = "+++ b/beispiel.md\n@@ -0,0 +1 @@\n+" + example;
+    assert.equal(buildPatchFilter("", []).blocked(diff), false);
+    assert.ok(buildPatchFilter("", []).blocked(diff + '\n+password = "' + fixture() + '"'));
+  }
+});
+
 // ---------- Vorschau ----------
 
 test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
