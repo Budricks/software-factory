@@ -9091,7 +9091,7 @@ test("GitHub-Pause: Abschlussfehler 502 hält den Container fest, andere Karten 
 });
 
 for (const variant of ["erfolgreicher Nachzug", "Konflikt", "alter Nachweis", "fehlender Pflichtcheck", "rote Prüfung",
-  "Schutzfilter", "PR unlesbar", "zweiter Merge", "Prüfung ohne Zweig", "Stapelprüfung ohne Zweig", "Bau"] as const)
+  "Schutzfilter", "PR unlesbar", "Merge beim Fetch", "zweiter Merge", "Prüfung ohne Zweig", "Stapelprüfung ohne Zweig", "Bau"] as const)
 test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
   const root = tmp(), repo = join(root, "repo");
   mkdirSync(repo);
@@ -9115,12 +9115,17 @@ test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
   const phase = noBranch ? "check" : variant === "Bau" ? "build" : "accept";
   const reported = noBranch ? "approved" : phase === "build" ? "accepting" : "review";
   let basis = g("rev-parse", "HEAD");
-  let checks = 0;
+  let checks = 0, fetchMoved = false;
   const oldMockSha = headSha;
   t.after(() => { headSha = oldMockSha; respond = null; rmSync(root, { recursive: true, force: true }); });
   headSha = cardHead;
   respond = (cmd, cwd) => {
     if (cmd[0] === "git") {
+      if (variant === "Merge beim Fetch" && cmd.includes("fetch") && !fetchMoved) {
+        fetchMoved = true;
+        g("commit", "--allow-empty", "-qm", "Neue Basis beim Fetch");
+        basis = g("rev-parse", "HEAD");
+      }
       const r = spawnSync("git", cmd.slice(1).map(a => a === "https://github.com/a/b.git" ? repo : a), { cwd, encoding: "utf8" });
       return { code: r.status ?? 1, out: r.stdout };
     }
@@ -9152,7 +9157,7 @@ test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
     assert.ok(!existsSync(join(root, "metrics.jsonl")));
     return;
   }
-  if (variant === "zweiter Merge") {
+  if (variant === "zweiter Merge" || variant === "Merge beim Fetch") {
     await assert.rejects(finishPhase());
     assert.equal(g("rev-parse", "factory/7"), cardHead);
     assert.ok(!existsSync(join(root, "metrics.jsonl")));
@@ -9168,11 +9173,14 @@ test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
     assert.equal(g("branch", "--list", "factory/7"), "");
     return;
   }
-  if (variant !== "erfolgreicher Nachzug" && variant !== "zweiter Merge" && variant !== "Bau") {
+  if (variant !== "erfolgreicher Nachzug" && variant !== "zweiter Merge" && variant !== "Merge beim Fetch" && variant !== "Bau") {
     assert.equal(r.metric.status, "failed");
     assert.equal(g("rev-parse", "factory/7"), cardHead);
     if (variant === "Konflikt") assert.match(r.failedComment, /Konflikt/);
-    if (variant === "Schutzfilter") assert.match(r.failedComment, /patch-filter/);
+    if (variant === "Schutzfilter") {
+      assert.match(r.failedComment, /patch-filter/);
+      assert.equal(r.metric.errorCode, "patch-filter");
+    }
     return;
   }
   assert.equal(r.metric.status, "rechecking");

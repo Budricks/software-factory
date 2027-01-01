@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { factoryBranch, isSha, type Move, type PreparedPush } from "./stack.ts";
 
 export class MergeConflict extends Error {}
+export class TargetChanged extends Error {}
 
 type Git = (args: string[], cwd: string, timeoutMs?: number) => Promise<string>;
 const FETCH_TIMEOUT_MS = 5 * 60_000; // Vollständige Historie für merge-base und merge-tree.
@@ -31,8 +32,8 @@ export async function prepareBranchPush(remote: string, move: BranchUpdate, run:
     await git("init", "--bare", "--template=");
     await run(["-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "--", remote,
       ...(sourceSha ? [`${source}:refs/factory/child`] : []), `${target}:refs/factory/target`], cwd, FETCH_TIMEOUT_MS);
-    if ((sourceSha && (await git("rev-parse", "refs/factory/child")).trim() !== sourceSha) ||
-        (await git("rev-parse", "refs/factory/target")).trim() !== move.targetSha) throw Error("Zweigstand hat sich geändert");
+    if (sourceSha && (await git("rev-parse", "refs/factory/child")).trim() !== sourceSha) throw Error("Kartenkopf hat sich geändert");
+    if ((await git("rev-parse", "refs/factory/target")).trim() !== move.targetSha) throw new TargetChanged("Zweigstand hat sich geändert");
     try {
       if (move.oldBase && move.head) await git("merge-base", "--is-ancestor", move.oldBase, move.head);
       await git("merge-base", "--is-ancestor", move.mergeSha, move.targetSha);
@@ -67,8 +68,9 @@ export async function prepareBranchPush(remote: string, move: BranchUpdate, run:
         return path;
       },
       push: async () => {
-      if (!move.head || sha === move.head) return;
-      await run(["-c", `core.hooksPath=${cwd}`, "-c", "push.followTags=false", "push", "--", remote, `${sha}:${child}`], cwd);
-    } };
+        if (!move.head || sha === move.head) return;
+        await run(["-c", `core.hooksPath=${cwd}`, "-c", "push.followTags=false", "push", "--", remote, `${sha}:${child}`], cwd);
+      },
+    };
   } catch (e) { cleanup(); throw e; }
 }

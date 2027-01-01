@@ -39,7 +39,7 @@ import { estimateCost, type Pricing, type Usage } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
 import { verifyCandidate } from "./refresh-base.ts";
-import { MergeConflict, prepareBranchPush, prepareStackPush } from "./stack-git.ts";
+import { MergeConflict, prepareBranchPush, prepareStackPush, TargetChanged } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
 import { createPrivate, isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
@@ -1620,16 +1620,20 @@ async function refreshBase(cfg: Config, c: Container, start: GuardStart, base: s
   try {
     const filter = buildPatchFilter("", await knownSecrets(cfg));
     const patch = await prepared.patch(start.baseSha ?? base);
-    if (filter.blocked(patch)) throw new RefreshRejected("patch-filter");
+    if (filter.blocked(patch)) throw new RefreshRejected("patch-filter", filter.findings);
     const bundle = await prepared.bundle(start.baseSha ?? base);
     const seconds = Math.max(1, Math.ceil(cfg.jobTimeoutMinutes * 60));
+    const image = await imageFor(cfg, c.repo);
     let raw: string;
     try {
       raw = await docker(["run", "--rm", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", String(CONTAINER_UID), ...agentLimits(cfg), "--mount", `type=bind,source=${bundle},target=/candidate.bundle,readonly`,
-        "--entrypoint", "timeout", await imageFor(cfg, c.repo), "-k", "5", String(seconds), "bash", "-c",
+        "--entrypoint", "timeout", image, "-k", "5", String(seconds), "bash", "-c",
         verifyCandidate, "verify", prepared.sha], undefined, (seconds + 15) * 1000);
-    } catch { throw new RefreshRejected("Pflichtchecks auf der neuen Basis fehlgeschlagen."); }
+    } catch (e) {
+      if ((e as { exitCode?: number }).exitCode === 125) throw new BaseMoved("Prüfcontainer nicht gestartet.");
+      throw new RefreshRejected("Pflichtchecks auf der neuen Basis fehlgeschlagen.");
+    }
     const newline = raw.indexOf("\n");
     if (newline < 1) throw new RefreshRejected("Prüfvorgaben für den neuen Kopf fehlen.");
     const expectedChecks = new Map<string, string>(JSON.parse(raw.slice(0, newline)));
@@ -1657,7 +1661,13 @@ async function refreshBase(cfg: Config, c: Container, start: GuardStart, base: s
   } finally { prepared.cleanup(); }
 }
 
-class RefreshRejected extends Error {}
+class RefreshRejected extends Error {
+  readonly findings?: ReturnType<typeof buildPatchFilter>["findings"];
+  constructor(message: string, findings?: ReturnType<typeof buildPatchFilter>["findings"]) {
+    super(message);
+    this.findings = findings;
+  }
+}
 
 /** Zugangswerte, die der Runner kennt (GitHub-Token, Claude-Zugang, OpenAI-Schlüssel, Kaskadenzugänge): werden in Protokollkopien geschwärzt. */
 async function knownSecrets(cfg: Config): Promise<string[]> {
@@ -1872,7 +1882,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string, onRefresh?:
   // Prüftore von OpenAI und Stapelläufen (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
   const repeat = previous.repeatBase?.phase === c.phase ? previous.repeatBase : undefined;
   let checked: CheckedBase | undefined;
-  let refreshFilter = false;
+  let refreshFindings: ReturnType<typeof buildPatchFilter>["findings"] | undefined;
   const reported = status.status ?? "";
   const positive = (c.phase === "build" && reported === "accepting") || (c.phase === "accept" && reported === "review" && !status.unresolved) ||
     (c.phase === "check" && reported === "approved");
@@ -1888,7 +1898,8 @@ async function finishJob(cfg: Config, c: Container, reason?: string, onRefresh?:
       return null;
     } catch (e) {
       if (e instanceof BaseMoved || e instanceof GitHubPaused) throw e;
-      if (e instanceof RefreshRejected) { refreshFilter = e.message === "patch-filter"; return `Prüftor: ${e.message}`; }
+      if (e instanceof TargetChanged || typeof (e as { exitCode?: number }).exitCode === "number") throw new BaseMoved("Zweig oder Dienst beim Nachzug vorübergehend nicht verfügbar.");
+      if (e instanceof RefreshRejected) { refreshFindings = e.findings; return `Prüftor: ${e.message}`; }
       if (e instanceof MergeConflict) return `Prüftor verletzt: Auf den Standardzweig \`${start.defaultBranch}\` wurde während des Laufs gepusht. Konflikt beim Nachziehen.`;
       return `Prüftor für den Standardzweig \`${start.defaultBranch}\` nicht auswertbar. Kartenkopf, Freigabe oder Git-Stand nicht eindeutig.`;
     }
@@ -1940,6 +1951,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string, onRefresh?:
     result.errorKind = reason ? "timeout" : verificationFailed ? "runner" : "worker";
     if (verificationFailed) errorStage = "verify";
   }
+  if (refreshFindings) { errorStage = "patch"; errorCode = "patch-filter"; }
   if (extraFailed && result.errorKind === "worker" && !errorCode && !errorStage) errorCode = "missing-result";
   const diagnostic = extraFailed ? [result.errorKind, errorStage, errorCode].filter(Boolean).join(" ") : "";
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
@@ -1952,7 +1964,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string, onRefresh?:
     } catch { throw Error("Jobprotokoll nicht gesichert. Container bleibt für den nächsten Versuch erhalten."); }
   }
   // Nur der Runner kann außerhalb des Containers eine Unterbrechung für dieses Ticket belegen.
-  const patchBlocked = refreshFilter || errorCode === "patch-filter" || (extraFailed && (!!patchState?.findings?.length || previous.patchBlocked));
+  const patchBlocked = errorCode === "patch-filter" || (extraFailed && (!!patchState?.findings?.length || previous.patchBlocked));
   if (cfg.autoFill && patchBlocked) setState(cfg, c.repo, c.issue, { ...previous, patchBlocked: true });
   const interrupted = !reason && !violation && !patchBlocked && (!ended || status.status === "failed")
     && c.ticket && previous.githubInterruption?.ticket === hashText(c.ticket) ? previous.githubInterruption : undefined;
@@ -2089,7 +2101,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string, onRefresh?:
       status: metricStatus, problem, reported: waiting || extraFailed ? {} : status, ...runBasis,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail,
-      ...(patchState ? { patchFilter: patchState.findings } : {}),
+      ...(refreshFindings ? { patchFilter: refreshFindings } : patchState ? { patchFilter: patchState.findings } : {}),
       cliDurationMs: result.durationMs, wallSeconds, cliComplete, ...usageReport,
       // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
       ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
