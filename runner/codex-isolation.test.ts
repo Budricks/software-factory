@@ -392,6 +392,40 @@ test("Station aus: hart beendeter Runner, Aufräumen nur mit Konto und Arbeitsor
 
 import { JobProfileError, reserveExtra } from "./codex-isolation.ts";
 
+test("Patchfilter: genau eine Korrektur im selben Checkout und Verbrauch beider Aufrufe", { skip }, async t => {
+  const s = setup(t, `
+    if (!fs.existsSync("work.txt")) fs.writeFileSync("work.txt", "Arbeit bleibt");
+    else if (prompt.includes("Korrekturhinweis")) fs.appendFileSync("work.txt", " erhalten");
+  ` + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const r = await slot.execute(s.input, "build", "auftrag", signal, async () => true, () => "Korrekturhinweis");
+    assert.equal(s.calls().filter(c => c.args.includes("exec")).length, 2);
+    assert.match(r.patch ?? "", /Arbeit bleibt erhalten/);
+    assert.equal(r.usage?.inputTokens, 10);
+    assert.equal(r.usage?.outputTokens, 6);
+    await assert.rejects(slot.execute(s.input, "build", "erneut", signal, async () => true));
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
+test("Patchfilter: entzogene Freigabe verhindert den zweiten Modellstart", { skip }, async t => {
+  const s = setup(t, 'fs.writeFileSync("work.txt", "Inhalt");' + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  let allowed = true;
+  try {
+    const r = await slot.execute(s.input, "build", "auftrag", signal, async () => allowed, () => {
+      allowed = false;
+      return "Korrekturhinweis";
+    });
+    assert.equal(r.errorKind, "access");
+    assert.equal(s.calls().filter(c => c.args.includes("exec")).length, 1);
+  } finally { await slot.release(); }
+  s.assertClean();
+});
+
 test("Baupatch mit ungültigem UTF-8 wird vor der Übergabe abgewiesen", { skip }, async t => {
   const s = setup(t, 'fs.writeFileSync("new.txt", Buffer.from([0x41, 0xe9, 0x0a]));' + print('{"stage":"built","summary":"ok"}'));
   const signal = AbortSignal.timeout(30_000);

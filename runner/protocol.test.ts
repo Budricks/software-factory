@@ -15,6 +15,35 @@ const setup = (content?: string) => {
 };
 const line = (o: object) => JSON.stringify(o) + "\n";
 
+test("Patchfilter: Klassen und Quellzeilen über mehrere Dateien, Kontext, Löschungen und neue Blöcke", async () => {
+  const { patchFindings } = await import("./patch-filter.ts");
+  const patch = [
+    "diff --git a/alt.md b/alt.md", "--- a/alt.md", "+++ b/alt.md",
+    "@@ -30,2 +32,2 @@", " Kontext", "-token " + "Beschreibungstext", "+normal",
+    "@@ -50 +52,2 @@", " maxTotalTokens: " + "20_000,", "+Format: " + "sk-" + "Beispieltext",
+    "diff --git a/neu.md b/neu.md", "--- /dev/null", "+++ b/neu.md", "@@ -0,0 +1 @@",
+    "+token " + "A".repeat(16), "\\ No newline at end of file",
+  ].join("\n");
+  assert.deepEqual(patchFindings(patch, []), [
+    { file: "alt.md", line: 31, side: "old", pattern: "TOKEN" },
+    { file: "alt.md", line: 52, pattern: "KEYED_VALUE" },
+    { file: "alt.md", line: 53, pattern: "TOKEN_PATTERNS.openai" },
+    { file: "neu.md", line: 1, pattern: "TOKEN" },
+  ]);
+  assert.deepEqual(patchFindings("+token " + "A".repeat(15), []), []);
+});
+
+test("Patchfilter: mehrzeilige Treffer und vertrauliche Pfade bleiben wertfrei", async () => {
+  const { patchFindings } = await import("./patch-filter.ts");
+  const secret = crypto.randomUUID();
+  const patch = ["diff --git a/" + secret + " b/" + secret, "--- /dev/null", "+++ b/" + secret, "@@ -0,0 +1,3 @@",
+    "+-----BEGIN " + "PRIVATE KEY-----", "+Text", "+-----END " + "PRIVATE KEY-----"].join("\n");
+  const hits = patchFindings(patch, [secret]);
+  assert.ok(hits.some(h => h.pattern === "KNOWN_SECRET"));
+  assert.ok(hits.some(h => h.pattern === "TOKEN_PATTERNS.pem" && h.line === 1));
+  assert.ok(!JSON.stringify(hits).includes(secret));
+});
+
 test("Zwei Läufe desselben Issues ergeben zwei getrennte Kopien, die erste bleibt unverändert", () => {
   const { jobDir, runsDir } = setup(line({ type: "result", result: "erster Lauf" }));
   const first = keepProtocol({ jobDir, runsDir, base: "2026-12-11T10-00-00-000Z__a__b__7__check", secrets: [] });
