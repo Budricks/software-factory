@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { keepProtocol, protocolRetention, redactProtocol, DEFAULT_PROTOCOL_RETENTION } from "./protocol.ts";
+import { keepProtocol, protocolRetention, redactPatterns, redactProtocol, DEFAULT_PROTOCOL_RETENTION } from "./protocol.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-protocol-"));
 const setup = (content?: string) => {
@@ -194,6 +194,45 @@ for (const op of ["|", "||", "&&", ";", ">", "<"]) {
     assert.ok(filter.blocked("+" + value));
   });
 }
+
+test("Patchfilter #192 R1: numerischer erster Schlüssel bleibt auch ohne Namen gesperrt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const first = "987654321", second = crypto.randomUUID();
+  const text = "API_KEY=" + first + '|API_KEY="' + second + '"';
+  assert.ok(!redactPatterns(text).includes(first));
+  const filter = buildPatchFilter("Auftrag", []);
+  assert.ok(filter.correction("+" + text));
+  assert.ok(filter.blocked("+" + first));
+  assert.ok(filter.blocked("+" + second));
+  for (const input of [text, JSON.stringify({ text })]) {
+    const out = redactProtocol(input, []);
+    assert.ok(!out.includes(first) && !out.includes(second));
+  }
+});
+
+test("Patchfilter #192 R1: nur das passende Anführungszeichen schließt den Wert", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  for (const [quote, inner] of [["'", '"'], ['"', "'"]]) {
+    const tail = crypto.randomUUID();
+    const value = "anfang " + inner + ", mitte|" + tail;
+    const text = "GH_TOKEN=" + quote + value + quote + " fertig";
+    const row = JSON.parse(redactProtocol(JSON.stringify({ text, next: "bleibt" }), []));
+    assert.equal(row.next, "bleibt");
+    for (const out of [redactPatterns(text), redactProtocol(text, []), row.text]) {
+      assert.ok(!out.includes("anfang") && !out.includes("mitte") && !out.includes(tail));
+      assert.ok(out.endsWith(" fertig"));
+    }
+    const filter = buildPatchFilter("Auftrag", []);
+    assert.ok(filter.correction("+" + text));
+    assert.equal(filter.blocked("+anfang"), false);
+    assert.ok(filter.blocked("+" + value));
+  }
+});
+
+test("Patchfilter #192 R1: ein offenes Zitat endet am JSON-Feldrand", () => {
+  const row = { text: "GH_TOKEN='anfang", next: "bleibt' erhalten" };
+  assert.deepEqual(JSON.parse(redactProtocol(JSON.stringify(row), [])), { ...row, text: "GH_TOKEN=[entfernt]" });
+});
 
 test("Patchfilter #192: ein leerer Wert am JSON-Feldende verschluckt kein Nachbarfeld", () => {
   const row = { text: "GH_TOKEN=", "GH_TOKEN=": "leer", type: "log" };

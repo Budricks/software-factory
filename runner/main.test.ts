@@ -67,6 +67,32 @@ test("redact entfernt Zugangsdaten aus öffentlichen Texten", () => {
   assert.ok(!out.includes("geheim"));
 });
 
+// Referenzfälle aus main (a3e225b). Dort verschwindet jeweils der erste Wert
+// vollständig. Die Tabelle funktioniert auch im Job-Image ohne Git-Historie.
+test("redact #192 R1: bisherige Schwärzung vor zitierten Folgezuweisungen bleibt erhalten", async () => {
+  const { redactProtocol } = await import("./protocol.ts");
+  for (const key of ["API_KEY=", "apiKey: ", "TOKEN = ", "SECRET=", "GH_TOKEN="]) {
+    for (const first of ["987654321", "1.23.456", "synthetisch", "beispiel.wert", "probe-123"]) {
+      for (const op of ["|", "||"]) for (const quote of ["'", '"']) {
+        const text = key + first + op + "API_KEY=" + quote + "test-ende" + quote;
+        const row = JSON.parse(redactProtocol(JSON.stringify({ text, count: 42 }), []));
+        assert.equal(row.count, 42);
+        for (const out of [redactProtocol(text, []), row.text, redact(text)]) {
+          assert.ok(!out.includes(first), key + op + quote);
+        }
+      }
+    }
+  }
+});
+
+test("redact #192 R1: das andere Anführungszeichen vor einem Komma beendet den Wert nicht", () => {
+  const tail = crypto.randomUUID();
+  for (const [quote, inner] of [["'", '"'], ['"', "'"]]) {
+    const text = "GH_TOKEN=" + quote + "anfang" + inner + ", mitte|" + tail + quote + " fertig";
+    assert.equal(redact(text), "GH_TOKEN=[entfernt] fertig");
+  }
+});
+
 test("redact #192: öffentliche Texte enthalten keinen Rest eines zitierten Werts", () => {
   const tail = crypto.randomUUID();
   const out = redact("GH_TOKEN='" + crypto.randomUUID() + " im Sommer|" + tail + "' fertig");
