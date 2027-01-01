@@ -14,7 +14,7 @@ if (process.getuid?.() === 0) {
   process.setuid!(65534);
   assert.notEqual(process.getuid(), 0);
 }
-for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "model", "accept", "moved", "dirty"]) {
+for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "model", "accept", "moved", "dirty", "invalid-document"]) {
   test(`Job mit Attrappen: ${mode}`, t => {
     const dir = mkdtempSync(join(tmpdir(), "job-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -24,6 +24,8 @@ for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "mo
     copyFileSync(join(import.meta.dirname, "extra.mjs"), at("worker/extra.mjs"));
     copyFileSync(join(import.meta.dirname, "../setup-config.mjs"), at("setup-config.mjs"));
     writeFileSync(at("playbook.md"), "Test");
+    mkdirSync(at("workflows/test"), { recursive: true });
+    writeFileSync(at("workflows/test/workflow.md"), "Ablauf");
     const id = randomUUID(), head = "7".repeat(40);
     const cmd = (name: string, script: string) => writeFileSync(at("bin", name), `#!/bin/sh
 echo "${name} $*" >> "$FACTORY_WORK/calls"
@@ -33,6 +35,8 @@ ${script}
     const pr = JSON.stringify([{ url: "pr", headRefOid: head, baseRefName: "main" }]);
     cmd("git", `case "$1" in
       rev-parse) echo ${head} ;;
+      ls-tree) if [ "${mode}" = invalid-document ]; then printf '100644 blob ${head}\\tCLAUDE.md\\0'; fi ;;
+      cat-file) if [ "$2" = -s ]; then echo 2; else printf 'A\\377'; fi ;;
       apply) cat > "$FACTORY_WORK/patch" ;;
       status) if [ "${mode}" = dirty ] && [ -f verified ]; then echo dirty; fi ;;
     esac`);
@@ -50,7 +54,7 @@ ${script}
     };
     writeFileSync(at(`reply-${id}`), JSON.stringify(response));
     const r = spawnSync(process.execPath, [at("worker/extra.mjs")], { cwd: dir, encoding: "utf8", env: {
-      PATH: at("bin") + ":" + process.env.PATH, MODEL: "test-selected", FACTORY_TICKET: id, FACTORY_WORK: dir, FACTORY_BASE_SHA: head,
+      PATH: at("bin") + ":" + process.env.PATH, WORKFLOW: "test", MODEL: "test-selected", FACTORY_TICKET: id, FACTORY_WORK: dir, FACTORY_BASE_SHA: head,
       FACTORY_DEADLINE: new Date(Date.now() + 10000).toISOString(), FACTORY_BASE_BRANCH: "main",
       ISSUE: "7", BRANCH: "factory/7", REPO: "a/b", PHASE: accept ? "accept" : "build", GH_TOKEN: "synthetisch",
     } });
@@ -62,10 +66,15 @@ ${script}
       assert.equal(readFileSync(at("patch"), "utf8"), "test");
     } else assert.doesNotMatch(calls, /git push|gh pr create/);
     if (mode === "accept") assert.match(calls, /factory-verify[\s\S]+factory-report accepted/);
+    if (mode === "invalid-document") assert.match(r.stderr, /worker request invalid-document/);
     if (mode === "dirty" || mode === "moved") assert.doesNotMatch(calls, /factory-report/);
     if (mode === "limit") assert.deepEqual(JSON.parse(readFileSync(at("openai-result.json"), "utf8")), { isError: true, ...response });
+    if (mode === "wrong-stage") {
+      assert.equal(JSON.parse(readFileSync(at("openai-result.json"), "utf8")).errorCode, "invalid-stage");
+      assert.match(r.stderr, /worker reply invalid-stage/);
+    }
     if (mode === "model" || mode === "failed") assert.deepEqual(JSON.parse(readFileSync(at("openai-result.json"), "utf8")),
       mode === "model" ? { isError: true, errorKind: "model", errorStage: "exec" }
-        : { isError: true, errorKind: "worker", errorStage: "verify" });
+        : { isError: true, errorKind: "worker", errorStage: "verify", errorCode: "command-failed" });
   });
 }

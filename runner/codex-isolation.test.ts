@@ -270,6 +270,8 @@ test("Reste nach einem Runner-Abbruch räumt der nächste Start auf, Fremdes und
   const marker = readdirSync(s.at("arbeit", rest)).find((n) => n !== "checkout")!;
   writeFileSync(s.at("arbeit", rest, marker), rest);
   writeFileSync(s.at(`home/.factory-codex-probe-${id}`), "Rest");
+  mkdirSync(s.at("home/.codex-factory"));
+  writeFileSync(s.at(`home/.codex-factory/.factory-codex-probe-${id}`), "Rest");
   // Fremdes: anderer Name, passender Name ohne Kennzeichen, Link
   const alien = rest.replace(/0000$/, "1111"), link = rest.replace(/0000$/, "2222");
   for (const d of ["eigenes", alien]) { mkdirSync(s.at("arbeit", d)); writeFileSync(s.at("arbeit", d, "wichtig"), "x"); }
@@ -277,6 +279,7 @@ test("Reste nach einem Runner-Abbruch räumt der nächste Start auf, Fremdes und
   await cleanupCodexRuns(s.config);
   assert.deepEqual(readdirSync(s.at("arbeit")).sort(), [active, "eigenes", alien, link].sort());
   assert.equal(existsSync(s.at(`home/.factory-codex-probe-${id}`)), false);
+  assert.equal(existsSync(s.at(`home/.codex-factory/.factory-codex-probe-${id}`)), false);
   assert.ok(existsSync(s.at("remote/a.txt")));
   // Dasselbe beim nächsten Start einer Prüfung
   renameSync(s.at("arbeit", alien), s.at("fremd"));
@@ -387,7 +390,7 @@ test("Station aus: hart beendeter Runner, Aufräumen nur mit Konto und Arbeitsor
   s.assertClean();
 });
 
-import { reserveExtra } from "./codex-isolation.ts";
+import { JobProfileError, reserveExtra } from "./codex-isolation.ts";
 
 test("Baupatch mit ungültigem UTF-8 wird vor der Übergabe abgewiesen", { skip }, async t => {
   const s = setup(t, 'fs.writeFileSync("new.txt", Buffer.from([0x41, 0xe9, 0x0a]));' + print('{"stage":"built","summary":"ok"}'));
@@ -395,7 +398,7 @@ test("Baupatch mit ungültigem UTF-8 wird vor der Übergabe abgewiesen", { skip 
   const slot = await reserveExtra(s.config, signal);
   try {
     assert.deepEqual(await slot.execute(s.input, "build", "auftrag", signal, async () => true),
-      { errorKind: "output", errorStage: "patch" });
+      { errorKind: "output", errorStage: "patch", errorCode: "patch-encoding" });
   } finally { await slot.release(); }
   s.assertClean();
 });
@@ -485,6 +488,58 @@ test("Parallelplätze trennen die Prüfung vom einzelnen Standardplatz und prüf
     assert.doesNotMatch(JSON.stringify(result), new RegExp(AUTH + "|" + TOKEN));
   } finally { await slot.release(); }
   s.assertClean();
+});
+
+test("Zusatzstufe verweigert Profile mit globalen Anweisungen vor dem Modellstart", { skip }, async t => {
+  const s = setup(t, print("unerwartet"));
+  symlinkSync(s.at("remote/AGENTS.md"), s.at("home/.codex/AGENTS.override.md"));
+  await assert.rejects(reserveExtra(s.config, AbortSignal.timeout(10_000)), /Profil/);
+  assert.equal(s.ran(), false);
+});
+
+test("Zusatzstufe mit getrenntem Profil sperrt fehlende, ungeschützte und ungültige Anmeldungen", { skip }, async t => {
+  const s = setup(t, print("unerwartet"), { login: "Not logged in", loginCode: 1 }, { dedicatedProfile: true });
+  mkdirSync(s.at("home/.codex-factory"), { mode: 0o700 });
+  const file = s.at("home/.codex-factory/auth.json");
+  for (const mode of [0, 0o644, 0o600]) {
+    if (mode) {
+      writeFileSync(file, AUTH);
+      chmodSync(file, mode);
+    }
+    await assert.rejects(reserveExtra(s.config, AbortSignal.timeout(10_000)), JobProfileError);
+    assert.deepEqual(readdirSync(s.at("arbeit")), []);
+    assert.equal(s.ran(), false);
+  }
+});
+
+test("Zusatzstufe mit getrenntem Profil erkennt eine abgelaufene Anmeldung trotz Limithinweis", { skip }, async t => {
+  const s = setup(t, 'console.error("401 Unauthorized, usage limit"); process.exit(1)', {}, { dedicatedProfile: true });
+  mkdirSync(s.at("home/.codex-factory"), { mode: 0o700 });
+  writeFileSync(s.at("home/.codex-factory/auth.json"), AUTH, { mode: 0o600 });
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    assert.deepEqual(await slot.execute(s.input, "check", "test", signal, async () => true),
+      { errorKind: "access", errorStage: "login" });
+  } finally { await slot.release(); }
+});
+
+test("Zusatzstufe bindet Abnahme an die richtige Runde und trennt das persönliche Profil", { skip }, async t => {
+  const s = setup(t, print('{"stage":"unresolved","summary":"ok","body":"Befund"}'), {}, { dedicatedProfile: true });
+  writeFileSync(s.at("home/.codex/AGENTS.md"), "Persönliche Pflichtlektüre");
+  mkdirSync(s.at("home/.codex-factory"), { mode: 0o700 });
+  writeFileSync(s.at("home/.codex-factory/auth.json"), AUTH, { mode: 0o600 });
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    await slot.execute({ ...s.input, last: true }, "accept", "auftrag", signal, async () => true);
+    const seen = s.seen();
+    assert.equal(seen.env.CODEX_HOME, s.at("home/.codex-factory"));
+    assert.ok(seen.args.includes("--output-schema"));
+    const schema = JSON.parse(readFileSync(seen.args[seen.args.indexOf("--output-schema") + 1], "utf8"));
+    assert.deepEqual(schema.properties.stage.enum, ["accepted", "unresolved", "question"]);
+    assert.equal(schema.additionalProperties, false);
+  } finally { await slot.release(); }
 });
 
 test("Modellablehnung liefert die Fehlerklasse ohne Rohtext und ohne zweiten Aufruf", { skip }, async t => {

@@ -43,9 +43,9 @@ const args = (build: boolean): readonly string[] => [
   "-",
 ];
 export const CODEX_ARGS = args(false);
-export function jobArgs(build: boolean, model: string) {
+export function jobArgs(build: boolean, model: string, schema?: string) {
   if (!isModelName(model)) throw new Error("Ungültiges Modell.");
-  return ["exec", "-m", model, ...args(build).slice(1)];
+  return ["exec", "-m", model, ...(schema ? ["--output-schema", schema] : []), ...args(build).slice(1)];
 }
 
 /** Führt `command` ohne Modell unter genau dem Profil aus, das auch die Prüfung nutzt (Sperrprobe). */
@@ -57,11 +57,11 @@ const FORBIDDEN = /^(-s|--sandbox|--add-dir|--trust|--approve-for-me|--yolo|--da
  * Letzte Prüfung vor dem Start, unabhängig von der Startvorbereitung: Der Befehl endet unverändert mit CODEX_ARGS (zwischen `exec` und
  * dem Rest sind Zusätze wie `-C <ordner>` erlaubt), davor steht nichts Lockerndes, und als root geht es nur über sudo in ein anderes Konto.
  */
-export function isLocked(cmd: string[], runnerUid: number, job?: { build: boolean; model: string }): boolean {
+export function isLocked(cmd: string[], runnerUid: number, job?: { build: boolean; model: string; schema?: string }): boolean {
   if (job && !isModelName(job.model)) return false;
-  const tail = (job ? jobArgs(job.build, job.model) : CODEX_ARGS).slice(1), at = cmd.length - tail.length;
+  const tail = (job ? jobArgs(job.build, job.model, job.schema) : CODEX_ARGS).slice(1), at = cmd.length - tail.length;
   const head = cmd.slice(0, Math.max(at, 0));
-  if (head.some(a => /^(-m|--model(?:=|$))/.test(a))) return false;
+  if (head.some(a => /^(-m|--(?:model|output-schema)(?:=|$))/.test(a))) return false;
   if (at < 2 || !tail.every((a, i) => cmd[at + i] === a) || !head.includes("exec") || head.some((a) => FORBIDDEN.test(a))) return false;
   if (runnerUid !== 0) return true;
   return cmd.slice(1, 4).join(" ") === "-n -H -u" && isAccountName(cmd[4]) && cmd[5] === "--";
