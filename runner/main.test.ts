@@ -8111,7 +8111,7 @@ test("Zusatzstufe überträgt nur freigegebene private Quellen der Karte und sto
   }
 });
 
-for (const kind of ["bekannter Zugang", "korrigiert", "erneuter Treffer"] as const)
+for (const kind of ["bekannter Zugang", "korrigiert", "erneuter Treffer", "Abbruch"] as const)
 test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t => {
   const { conf } = cascadeWorld();
   conf.access!.extra = { enabled: true, repos: ["a/b"] };
@@ -8124,40 +8124,55 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
     : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
   writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
   const known = kind === "bekannter Zugang";
-  const value = known ? credential : "Beispieltext1234";
-  const patch = (line: string) => "diff --git a/info.md b/info.md\n--- a/info.md\n+++ b/info.md\n@@ -8 +8,2 @@\n Kontext\n+" + line + "\n";
-  const first = patch(known ? value : "token " + value);
-  const corrected = patch("<PLATZHALTER>");
-  let hint: string | undefined;
+  const value = known ? credential : "A".repeat(16);
+  const infoDiff = (line: string) => "diff --git a/info.md b/info.md\n--- a/info.md\n+++ b/info.md\n@@ -8 +8,2 @@\n Kontext\n+" + line + "\n";
+  const first = infoDiff(known ? value : "token " + value);
+  const corrected = infoDiff("<PLATZHALTER>");
+  let hint: string | undefined, recorded = false;
   await serveExtra(conf, "a/b", 7, "build", {
     started: true, async release() {},
-    async execute(_source, _phase, _prompt, _signal, _allowed, correction) {
+    async execute({ correction }) {
       hint = correction?.(first);
-      return { text: '{"stage":"built","summary":"ok"}', patch: hint && kind === "korrigiert" ? corrected : first, usage: null };
+      if (hint) recorded = readdirSync(join(conf.dataDir, "state")).some(f => f.endsWith(".patch-filter"));
+      if (kind === "Abbruch") throw Error();
+      const reader = codexOutputReader();
+      reader.line(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 17, output_tokens: 5 } }));
+      return { text: JSON.stringify({ stage: "built", summary: value }), patch: hint && kind === "korrigiert" ? corrected : first,
+        usage: reader.result().usage, usageComplete: !hint };
     },
   }, ticket, "Auftrag\nEnde", { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" }, "selected");
   const raw = readFileSync(join(dir, "reply-" + ticket), "utf8"), reply = JSON.parse(raw);
-  assert.ok(!(raw + hint).includes(value));
+  assert.ok(!(raw + (hint ?? "")).includes(value));
   if (known) assert.equal(hint, undefined);
   else {
     assert.match(hint ?? "", /info\.md.*9.*TOKEN/i);
+    assert.ok(recorded);
     assert.ok(hint!.includes("<PLATZHALTER>") && hint!.includes("${NAME}"));
   }
   if (kind === "korrigiert") assert.equal(reply.patch, corrected);
+  else if (kind === "Abbruch") assert.equal(reply.errorKind, "runner");
   else assert.deepEqual(reply, { errorKind: "output", errorStage: "patch", errorCode: "patch-filter" });
 
   // Ein Job darf dem Runner keine erfundenen Fundstellen unterschieben.
   const { failedComment, metric } = await finishRun("build", {
-    "openai-result.json": oaiResult({ ...reply, isError: !!reply.errorKind, patchFilter: [{ file: value }] }),
-    ...(reply.errorKind ? {} : { "status.json": '{"status":"question"}' }),
+    "openai-result.json": oaiResult({ errorKind: reply.errorKind, errorStage: reply.errorStage, errorCode: reply.errorCode,
+      isError: !!reply.errorKind, patchFilter: [{ file: value }] }),
+    ...(reply.errorKind ? {} : { "status.json": builtStatus,
+      "verify.json": JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] }) }),
   }, reply.errorKind ? 1 : 0, undefined, { config: conf, container: { ...oai.container, ticket, accessId: EXTRA_ID } });
   const runs = join(conf.dataDir, "runs");
   const report = JSON.parse(readFileSync(join(runs, readdirSync(runs).find(f => f.endsWith(".json"))!), "utf8"));
   assert.ok(!JSON.stringify([report, metric, failedComment]).includes(value));
   assert.ok(!JSON.stringify([metric, failedComment]).includes("info.md"));
+  assert.equal(report.status, kind === "korrigiert" ? "accepting" : "failed");
+  if (kind !== "Abbruch") {
+    assert.equal(report.usage.inputTokens, 17);
+    assert.equal(metric.usageComplete, !hint);
+  }
   if (reply.errorKind) assert.equal(report.errTail, "");
+  assert.ok(!readdirSync(join(conf.dataDir, "state")).some(f => f.endsWith(".patch-filter")));
   const hit = { file: "info.md", line: 9, pattern: known ? "KNOWN_SECRET" : "TOKEN" };
-  assert.deepEqual(report.patchFilter, [ { attempt: 1, ...hit }, ...(kind === "erneuter Treffer" ? [{ attempt: 2, ...hit }] : []) ]);
+  assert.deepEqual(report.patchFilter, [{ attempt: 1, ...hit }, ...(kind === "erneuter Treffer" ? [{ attempt: 2, ...hit }] : [])]);
 });
 
 test("Zusatzstufe meldet eine unlesbare Antwort als output ohne Rohtext", async t => {

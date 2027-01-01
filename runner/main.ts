@@ -31,13 +31,14 @@ import { checkSelection, confirmationBody, decideSelection, extraSelection, PROV
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { EXTRA_ID, assertPrivateSource, eligibleAccess, extraSources, isExtra, preferredAccess } from "./extra.ts";
 import { JobProfileError, reviewBusy, reserveExtra } from "./codex-isolation.ts";
-import { estimateCost, type Pricing } from "./usage.ts";
+import { estimateCost, type Pricing, type Usage } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
 import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
-import { isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
+import { createPrivate, isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
+import { buildPatchFilter } from "./patch-filter.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
@@ -1017,6 +1018,10 @@ function countExtraJobs(running: RunningIssue[]) {
   for (const job of serving) if (!running.some(r => jobKey(r) === jobKey(job))) running.push(job);
 }
 
+// Außerhalb des Job-Verzeichnisses: Nur der Runner darf Fundstellen für genau diesen Lauf hinterlegen.
+const patchReport = (cfg: Config, name: string, ticket: string) =>
+  join(cfg.dataDir, "state", hashText(name + "/" + ticket) + ".patch-filter");
+
 // Der Job meldet seinen Stand. Nur der Runner bestimmt Quelle, Kopf, Phase und Rechte.
 async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase, slot: Slot, ticket: string,
   prompt: string, guard: GuardStart, model: string, acceptHead?: string, last = false) {
@@ -1066,7 +1071,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       return respond({ errorKind: "access", errorStage: "eligibility" });
     const api = async (path: string) => JSON.parse(await run(["gh", "api", path], { timeoutMs: 30_000 }));
     const sources = await extraSources(cfg.access?.extra, repo, issue, api);
-    const secrets = await knownSecrets(cfg);
+    const secrets = [...await knownSecrets(cfg), cfg.preview?.password ?? ""];
     const clean = (s: string) => redactProtocol(s, secrets);
     const task = [
       "Arbeite ausschließlich im lokalen Checkout. Playbook und Workflow beschreiben den gesamten Job. Nur der Job hat die Containerwerkzeuge und übernimmt Berichte, Checks, Commit und Veröffentlichung. Keine externen Aktionen.",
@@ -1089,17 +1094,37 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       return await allowed() && !accessMarks(cfg).has(EXTRA_ID);
     };
     errorStage = "exec";
-    const result = await slot.execute({ headSha, baseSha, model, last, remote: `https://github.com/${repo}.git` }, phase, clean(task), signal, mayStart);
+    const filter = buildPatchFilter(task, secrets);
+    const file = patchReport(cfg, containerName(repo, issue), ticket);
+    let recorded = false;
+    const record = (usage?: Usage | null, usageComplete?: boolean) => {
+      if (!filter.findings.length || (recorded && !existsSync(file))) return;
+      mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+      const target = recorded ? file + ".tmp" : file;
+      if (!createPrivate(target, JSON.stringify({ findings: filter.findings, usage, usageComplete }))) throw Error();
+      if (recorded) renameSync(target, file);
+      recorded = true;
+    };
+    const correction = (patch: string, usage?: Usage | null) => {
+      const hint = filter.correction(patch);
+      if (hint) record(usage, false); // Auch bei Abbruch der Korrektur steht der erste Befund schon fest.
+      return hint;
+    };
+    const result = await slot.execute({ headSha, baseSha, model, last, remote: `https://github.com/${repo}.git`,
+      correction: phase === "build" ? correction : undefined }, phase, clean(task), signal, mayStart);
+    errorStage = "patch";
+    // Unabhängig von der Diagnose immer den vollständigen letzten Patch vor der Übergabe prüfen.
+    const blocked = !result.errorKind && filter.blocked(result.patch);
+    record(result.usage, result.usageComplete);
     if (result.errorKind === "limit") markAccess(cfg, EXTRA_ID, "limit", Date.now(), result.resetAt, ticket);
     if (signal.aborted) return;
+    if (!result.errorKind && !await allowed()) return respond({ errorKind: "access", errorStage: "eligibility" });
     if (result.errorKind) return respond(result);
-    if (!await allowed()) return respond({ errorKind: "access", errorStage: "eligibility" });
-    errorStage = "patch";
-    if (clean(result.patch) !== result.patch) return respond({ errorKind: "output", errorStage, errorCode: "patch-filter" });
+    if (blocked) return respond({ errorKind: "output", errorStage, errorCode: "patch-filter" });
     errorStage = "decode";
     const parsed = JSON.parse(result.text);
     const fields = Object.fromEntries(["stage", "summary", "body", "question", "scenarios"].map(k =>
-      [k, typeof parsed[k] === "string" ? clean(parsed[k]).trim() : ""]));
+      [k, typeof parsed[k] === "string" ? filter.cleanField(parsed[k]).trim() : ""]));
     respond({ headSha, ...fields, patch: result.patch, usage: result.usage });
   } catch {
     const errorKind = errorStage === "decode" || errorStage === "patch" ? "output" : "runner";
@@ -1480,6 +1505,7 @@ async function stopExtra(cfg: Config, c: Container, reason: StopReason) {
   } else {
     await saveJobLog(c.name, join(runs, randomUUID() + ".job.log"), "stopped");
     await docker(["rm", c.name]);
+    if (c.ticket) rmSync(patchReport(cfg, c.name, c.ticket), { force: true });
   }
   pendingStops.delete(marker);
   rmSync(marker);
@@ -1497,6 +1523,13 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const entry = cascade?.find((e) => e.id === c.accessId && e.provider === provider.id);
   const result = provider.readResult(dir, c.exitCode, !!entry);
   const extraJob = c.accessId === EXTRA_ID;
+  const patchFile = extraJob && c.phase === "build" && c.ticket ? patchReport(cfg, c.name, c.ticket) : undefined;
+  const patchState = patchFile && readJobJson(patchFile);
+  // Bei Abbruch und bei Teilsummen kennt nur der Runner den Verbrauch der Modellaufrufe.
+  if (patchState?.usage) {
+    result.usage = patchState.usage;
+    result.usageComplete = patchState.usageComplete !== false;
+  }
   let errorStage: string | undefined;
   let errorCode: string | undefined;
   if (extraJob && result.isError) {
@@ -1629,10 +1662,12 @@ async function finish(cfg: Config, c: Container, reason?: string) {
       status: metricStatus, problem, reported: extraFailed ? {} : status, ...runBasis,
       result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
       turns: result.turns, costUsd: result.costUsd, errTail,
+      ...(patchState ? { patchFilter: patchState.findings } : {}),
       cliDurationMs: result.durationMs, wallSeconds, cliComplete, ...usageReport,
       // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
       ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
     }, null, 2));
+    if (patchFile && patchState) rmSync(patchFile);
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Claude-Protokoll neben dem Laufbericht aufbewahren (geschwärzt, 0600, begrenzt). Fehler hier ändern die Auswertung nicht.
   // Wie die Fehlertexte bleibt das Protokoll eines gescheiterten Kaskadenlaufs nur im Job (kann fremde Zugangswerte spiegeln).

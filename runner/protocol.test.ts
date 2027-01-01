@@ -33,6 +33,83 @@ test("Patchfilter: Klassen und Quellzeilen über mehrere Dateien, Kontext, Lösc
   assert.deepEqual(patchFindings("+token " + "A".repeat(15), []), []);
 });
 
+test("Patchfilter: auch ein im Dateinamen wiederholter Treffer bleibt geheim", async () => {
+  const { patchFindings, correctionHint } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  for (const n of [0, 50]) {
+    const patch = "+++ b/" + value + ".md\n@@ -0,0 +1,51 @@\n" + ("+token " + "x".repeat(16) + "\n").repeat(n) + "+token " + value;
+    const hits = patchFindings(patch, []);
+    assert.ok(hits.length && !JSON.stringify(hits).includes(value));
+    assert.ok(!correctionHint(hits).includes(value));
+  }
+});
+
+test("Patchfilter: keine Werte aus Auftrag oder anderem Versuch in den Pfaden", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const [task, first, last] = Array.from({ length: 3 }, () => crypto.randomUUID());
+  const diff = (file: string, value: string) => "+++ b/" + file + ".md\n@@ -0,0 +1 @@\n+token " + value;
+  const filter = buildPatchFilter("token " + task, []);
+  const hint = filter.correction(diff(task, first) + "\ndiff --git a/x b/x\n" + diff(last, first));
+  assert.ok(hint && !hint.includes(task) && !hint.includes(first));
+  assert.ok(filter.blocked(diff(first, last)));
+  assert.equal(filter.findings.length, 3);
+  for (const value of [task, first, last]) assert.ok(!JSON.stringify(filter.findings).includes(value));
+});
+
+test("Patchfilter: kein PEM-Inhalt oder Token ohne Satzpunkt als Dateiname", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID().replaceAll("-", "");
+  const pem = "-----BEGIN " + "PRIVATE KEY-----\n+" + value + "\n+-----END " + "PRIVATE KEY-----";
+  for (const body of [pem, "token " + value + "."]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    const hint = filter.correction("+++ b/" + value + "\n@@ -0,0 +1,3 @@\n+" + body);
+    assert.ok(hint && !hint.includes(value));
+    assert.ok(!JSON.stringify(filter.findings).includes(value));
+  }
+});
+
+test("Patchfilter: Zugangspfad eines Webhooks und sein Endteil bleiben verborgen", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const id = crypto.randomUUID(), path = ["TEST", "TEST", id].join("/");
+  for (const route of ["services", "triggers", "workflows"]) for (const [file, suffix] of [[path, ""], [id, ""], [path, "/"], [id, "//"]]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    const hint = filter.correction("+++ b/" + file + "\n@@ -0,0 +1 @@\n+https://hooks.slack.com/" + route + "/" + path + suffix);
+    assert.ok(hint && !hint.includes(id) && !JSON.stringify(filter.findings).includes(id));
+  }
+});
+
+test("Patchfilter: bloßes Entfernen des Schlüsselworts genügt nicht", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const header = "+++ b/info.md\n@@ -0,0 +1 @@\n+";
+  const filter = buildPatchFilter("Auftrag", []);
+  assert.ok(filter.correction(header + "token " + value));
+  assert.ok(filter.blocked(header + value));
+  assert.deepEqual(filter.findings[1], { attempt: 2, file: "info.md", line: 1, pattern: "TOKEN" });
+});
+
+test("Patchfilter: die Ausgabegrenze gilt nicht für die Sperre", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const header = "+++ b/info.md\n@@ -0,0 +1,51 @@\n";
+  const filter = buildPatchFilter("Auftrag", []), last = crypto.randomUUID();
+  assert.ok(filter.correction(header + ("+token " + "x".repeat(16) + "\n").repeat(50) + "+token " + last));
+  assert.equal(filter.findings.length, 50);
+  assert.ok(!filter.cleanField(last).includes(last));
+  assert.ok(filter.blocked(header + "+" + last));
+  const many = buildPatchFilter("Auftrag", []);
+  const patch = header + Array.from({ length: 51 }, () => "+token " + crypto.randomUUID()).join("\n");
+  assert.equal(many.correction(patch), undefined);
+  assert.ok(many.blocked(patch));
+  assert.equal(many.findings.length, 50);
+});
+
+test("Patchfilter: bereits maskierte Zuweisungen verdrängen keine echten Treffer", async () => {
+  const { patchFindings } = await import("./patch-filter.ts");
+  const prefix = "+++ b/info.md\n@@ -0,0 +1,51 @@\n" + ("+GH_TOKEN=" + "[entfernt]\n").repeat(50);
+  assert.equal(redactProtocol(prefix, []), prefix);
+  assert.deepEqual(patchFindings(prefix + "+token " + "x".repeat(16), []), [{ file: "info.md", line: 51, pattern: "TOKEN" }]);
+});
+
 test("Patchfilter: mehrzeilige Treffer und vertrauliche Pfade bleiben wertfrei", async () => {
   const { patchFindings } = await import("./patch-filter.ts");
   const secret = crypto.randomUUID();

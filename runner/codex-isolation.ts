@@ -12,6 +12,7 @@ import { CODEX_VERSION, isAccountName, isLocked, jobArgs, LOGIN_STORE, SAFE_LANG
 import { otherProcessAlive, ownProcess, runProcess, stopProcessesWith, type ProcessId } from "./codex-process.ts";
 import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type CodexReviewResult, type LaunchedCommand } from "./codex-review.ts";
 import { extraFailure, codexOutputReader } from "./codex-output.ts";
+import { sumUsage, type Usage } from "./usage.ts";
 import { extraParallelism, extraReset } from "./extra.ts";
 import { readJobFile } from "./jobfile.ts";
 
@@ -500,8 +501,9 @@ class PatchFailure extends Error {}
 export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSignal, maxParallel?: number) {
   const { sys, account, run, release } = await reserve(cfg, signal, "extra", extraParallelism(maxParallel));
   let used = false;
-  return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha"> & { model: string; last?: boolean },
-    phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {
+  return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha"> & {
+    model: string; last?: boolean; correction?: (patch: string, usage?: Usage | null) => string | undefined;
+  }, phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {
     if (used || !active.has(run.dir)) throw refuse("Keine Reservierung.");
     used = true;
     const build = phase === "build";
@@ -521,30 +523,46 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
     chmodSync(schema, 0o444);
     const cmd = command(["exec", "-C", run.checkout, ...jobArgs(build, source.model, schema).slice(1)]);
     if (!isLocked(cmd, sys.runnerUid, { build, model: source.model, schema })) throw refuse("Ungültiges Profil.");
-    if (!await allowed() || signal.aborted) return { errorKind: "access", errorStage: "eligibility" } as const;
-    checkJobProfile(account);
-    const reader = codexOutputReader();
-    const end = await runProcess({ cmd, cwd: run.checkout, env: BASE_ENV },
-      { input: prompt, signal, graceMs: 2000, onLine: reader.line });
-    const out = reader.result();
-    if (!end.stopped || signal.aborted) throw refuse("Abgebrochen.");
-    if (end.code !== 0 || !out.completed || !out.finalText) {
-      const error = out.errorText + "\n" + end.stderrTail;
-      const kind = extraFailure(end.code, error, account.dedicatedProfile);
-      if (kind === "access" && account.dedicatedProfile) return { errorKind: kind, errorStage: "login" } as const;
-      if (kind === "limit") {
-        return { errorKind: "limit", errorStage: "exec", resetAt: extraReset(error, Date.now()) } as const;
+    const attempt = async (input: string, retry = false) => {
+      if (!await allowed() || signal.aborted) return { errorKind: "access", errorStage: "eligibility" } as const;
+      checkJobProfile(account);
+      const reader = codexOutputReader();
+      const end = await runProcess({ cmd, cwd: run.checkout, env: BASE_ENV },
+        { input, signal, graceMs: 2000, onLine: reader.line });
+      const out = reader.result();
+      const measured = retry ? { usage: out.usage } : {};
+      if (!end.stopped || signal.aborted) throw refuse("Abgebrochen.");
+      if (end.code !== 0 || !out.completed || !out.finalText) {
+        const error = out.errorText + "\n" + end.stderrTail;
+        const kind = extraFailure(end.code, error, account.dedicatedProfile);
+        if (kind === "access" && account.dedicatedProfile) return { errorKind: kind, errorStage: "login", ...measured } as const;
+        if (kind === "limit") {
+          return { errorKind: "limit", errorStage: "exec", resetAt: extraReset(error, Date.now()), ...measured } as const;
+        }
+        return { errorKind: kind, errorStage: "exec", ...measured } as const;
       }
-      return { errorKind: kind, errorStage: "exec" } as const;
-    }
-    let patch = "";
-    if (build) {
-      try {
-        patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), run.checkout, signal);
-      } catch (e) {
-        return { errorKind: "output", errorStage: "patch", errorCode: e instanceof PatchFailure ? e.message : "patch-command" } as const;
+      let patch = "";
+      if (build) {
+        // Eine Rückfrage darf weder einen Patch transportieren noch die Nachbesserung starten.
+        let stage: unknown;
+        try { stage = JSON.parse(out.finalText)?.stage; } catch { /* serveExtra meldet den Dekodierfehler */ }
+        if (source.correction && stage !== "built") return { text: out.finalText, patch, usage: out.usage };
+        try {
+          patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), run.checkout, signal);
+        } catch (e) {
+          return { errorKind: "output", errorStage: "patch", errorCode: e instanceof PatchFailure ? e.message : "patch-command", ...measured } as const;
+        }
       }
-    }
-    return { text: out.finalText, patch, usage: out.usage };
+      return { text: out.finalText, patch, usage: out.usage };
+    };
+
+    // Die Reservierung bleibt einmalig. Nur der Bau darf denselben Arbeitsstand im selben Zeitfenster korrigieren.
+    const first = await attempt(prompt);
+    if (!build || first.errorKind || !first.patch || signal.aborted) return first;
+    const hint = source.correction?.(first.patch, first.usage);
+    if (!hint) return first;
+    const second = await attempt(prompt + "\n\n" + hint, true);
+    const total = sumUsage([first.usage, second.usage]);
+    return { ...second, usage: total.usage, usageComplete: total.complete };
   } };
 }

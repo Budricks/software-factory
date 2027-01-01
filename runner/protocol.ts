@@ -123,6 +123,7 @@ export function redactPatterns(text: string): string {
 export const secretAssignment = (value: string): RegExp =>
   new RegExp(`(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=${value}`, "g");
 const PROTOCOL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])[^\s"\\]+`);
+const AUTHORIZATION = /\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi;
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Formen, in denen ein Zugangswert in einer JSON-Zeilen-Datei stehen kann: roh, JSON-maskiert, mit \u-Maskierung. */
@@ -132,18 +133,81 @@ function forms(value: string): string[] {
   return [...new Set([json, ascii, ascii.replace(/\\u([0-9a-f]{4})/g, (_, h) => "\\u" + h.toUpperCase()), value])];
 }
 
-/**
- * Schwärzt bekannte Zugangswerte (in allen Formen aus `forms`), die gemeinsamen Muster (`redactPatterns`),
- * bekannte `NAME=Wert`-Zuweisungen und `Bearer …`/`token …`.
- * Ersetzt wird nur innerhalb von Zeichenketten-Inhalten, damit JSON-Zeilen gültig bleiben.
- */
-export function redactProtocol(text: string, secrets: string[]): string {
+function knownValues(secrets: string[]) {
   const values = [...new Set(secrets.map((s) => s.trim()).filter((s) => s.length >= 8))].flatMap(forms)
     .sort((a, b) => b.length - a.length);
-  let out = text;
-  if (values.length) out = out.replace(new RegExp(values.map(escapeRe).join("|"), "g"), MASK);
-  return redactPatterns(out.replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]"))
-    .replace(/\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi, `$1 ${MASK}`);
+  return values.length ? new RegExp(values.map(escapeRe).join("|"), "g") : null;
+}
+
+/** Schwärzt bekannte Werte und Muster. Der Vergleich mit diesem Ergebnis bleibt die verbindliche Patch-Sperre. */
+export function redactProtocol(text: string, secrets: string[]): string {
+  const known = knownValues(secrets);
+  const out = known ? text.replace(known, MASK) : text;
+  return redactPatterns(out.replace(PROTOCOL_ASSIGNMENT, "$1=[entfernt]")).replace(AUTHORIZATION, "$1 " + MASK);
+}
+
+/** Diagnose auf dem Original, damit frühere Ersetzungen (auch mehrzeiliges PEM) keine Positionen verschieben.
+ * Bekannte Werte zuerst, damit sie auch bei begrenzter Ausgabe immer die Nachbesserung sperren. */
+function* protocolMatches(text: string, secrets: string[]) {
+  const known = knownValues(secrets);
+  if (known) for (const m of text.matchAll(known)) yield { index: m.index, pattern: "KNOWN_SECRET", value: m[0] };
+  for (const m of text.matchAll(PROTOCOL_ASSIGNMENT)) {
+    const value = m[0].slice(m[1].length + 1);
+    if (value !== "[entfernt]") yield { index: m.index, pattern: "PROTOCOL_ASSIGNMENT", value };
+  }
+  for (const [name, re] of Object.entries(TOKEN_PATTERNS)) {
+    for (const m of text.matchAll(re)) yield { index: m.index, pattern: "TOKEN_PATTERNS." + name, value: m[0] };
+  }
+  for (const m of text.matchAll(URL_PASSWORD)) yield { index: m.index, pattern: "URL_PASSWORD", value: m[0].slice(m[1].length) };
+  for (const m of text.matchAll(KEYED_VALUE)) {
+    if (keyedValue(m[0], m[1], m[2], m[3], m[4], m[5]) !== m[0]) {
+      yield { index: m.index, pattern: "KEYED_VALUE", value: m[4] ?? m[5] };
+    }
+  }
+  for (const m of text.matchAll(AUTHORIZATION)) {
+    yield { index: m.index, pattern: m[1].toUpperCase(), value: m[0].slice(m[1].length + 1) };
+  }
+}
+
+/** Nur Positionen und Klassen verlassen die Schwärzung. Ein an anderer Stelle erkannter Wert kann auch
+ * im Dateinamen stehen, dort ohne Schlüsselwort. Bei zu vielen Treffern alle Namen vorsorglich verbergen. */
+export function protocolLocations(text: string, secrets: string[], limit: number) {
+  const matches: { index: number; pattern: string }[] = [];
+  const values = new Map<string, string>();
+  let overflow = false;
+  for (const { index, pattern, value } of protocolMatches(text, secrets)) {
+    if (matches.length < limit) matches.push({ index, pattern });
+    // Ein PEM-Block kann über viele Diffzeilen verteilt sein. Keine seiner Zeilen als Dateinamen ausgeben.
+    if (pattern === "TOKEN_PATTERNS.pem") {
+      for (const row of value.split(/\r?\n|\\{1,8}[nrt]/)) {
+        const part = row.replace(/^[+ -]/, "").trim();
+        if (part) values.set(part, pattern);
+        if (values.size > limit) break;
+      }
+    } else {
+      values.set(value, pattern);
+      if (pattern === "TOKEN_PATTERNS.slackWebhook") {
+        let end = value.length;
+        while (end && value[end - 1] === "/") end--;
+        const tail = value.slice(value.lastIndexOf("/", end - 1) + 1, end);
+        if (tail) values.set(tail, pattern);
+      }
+      let end = value.length;
+      while (end && ".,;:!?".includes(value[end - 1])) end--;
+      if (end && end < value.length) values.set(value.slice(0, end), pattern);
+    }
+    // Die Zahl der Vergleiche mit dem bis zu 4 MB großen Folgepatch bleibt begrenzt.
+    if (values.size > limit) { overflow = true; break; }
+  }
+  // Auch ohne das ursprüngliche Schlüsselwort darf derselbe Wert nicht wieder ausgegeben werden.
+  const repeated = (candidate: string) => {
+    for (const [value, pattern] of values) {
+      const index = candidate.indexOf(value);
+      if (index >= 0) return { index, pattern };
+    }
+  };
+  const safe = (file: string) => !overflow && !repeated(file) && redactProtocol(file, secrets) === file;
+  return { matches, safe, repeated, overflow };
 }
 
 /**
