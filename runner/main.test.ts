@@ -8111,7 +8111,7 @@ test("Zusatzstufe überträgt nur freigegebene private Quellen der Karte und sto
   }
 });
 
-for (const kind of ["bekannter Zugang", "korrigiert", "formatiert", "erneuter Treffer", "Abbruch"] as const)
+for (const kind of ["bekannter Zugang", "korrigiert", "formatiert", "Pipe", "erneuter Treffer", "Abbruch"] as const)
 test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t => {
   const { conf } = cascadeWorld();
   conf.access!.extra = { enabled: true, repos: ["a/b"] };
@@ -8124,11 +8124,12 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
     : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
   writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
   const known = kind === "bekannter Zugang";
-  const formatted = kind === "formatiert";
-  const correctedBuild = kind === "korrigiert" || formatted;
+  const hiddenFile = kind === "formatiert" || kind === "Pipe";
+  const correctedBuild = kind === "korrigiert" || hiddenFile;
   const value = known ? credential : crypto.randomUUID();
   const infoDiff = (line: string) => "diff --git a/info.md b/info.md\n--- a/info.md\n+++ b/info.md\n@@ -8 +8,2 @@\n Kontext\n+" + line + "\n";
-  const first = formatted ? infoDiff("**KEY=" + value + "**").replaceAll("info.md", value)
+  const assignment = kind === "Pipe" ? "API_KEY=" + value + "|cat" : "**KEY=" + value + "**";
+  const first = hiddenFile ? infoDiff(assignment).replaceAll("info.md", value)
     : infoDiff(known ? value : "token " + value);
   const corrected = infoDiff("<PLATZHALTER>");
   let hint: string | undefined, recorded = false;
@@ -8148,7 +8149,7 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
   assert.ok(!(raw + (hint ?? "")).includes(value));
   if (known) assert.equal(hint, undefined);
   else {
-    assert.match(hint ?? "", formatted ? /Datei ausgeblendet.*9.*KEYED_VALUE/ : /info\.md.*9.*TOKEN/i);
+    assert.match(hint ?? "", hiddenFile ? /Datei ausgeblendet.*9.*KEYED_VALUE/ : /info\.md.*9.*TOKEN/i);
     assert.ok(recorded);
     assert.ok(hint!.includes("<PLATZHALTER>") && hint!.includes("${NAME}"));
   }
@@ -8174,7 +8175,7 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
   }
   if (reply.errorKind) assert.equal(report.errTail, "");
   assert.ok(!readdirSync(join(conf.dataDir, "state")).some(f => f.endsWith(".patch-filter")));
-  const hit = formatted ? { file: "[Datei ausgeblendet]", line: 9, pattern: "KEYED_VALUE" }
+  const hit = hiddenFile ? { file: "[Datei ausgeblendet]", line: 9, pattern: "KEYED_VALUE" }
     : { file: "info.md", line: 9, pattern: known ? "KNOWN_SECRET" : "TOKEN" };
   assert.deepEqual(report.patchFilter, [{ attempt: 1, ...hit }, ...(kind === "erneuter Treffer" ? [{ attempt: 2, ...hit }] : [])]);
 });

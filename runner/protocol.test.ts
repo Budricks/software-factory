@@ -100,6 +100,12 @@ for (const [name, before, after] of [
   ["Shell-Umleitung", "GH_TOKEN=", ">>"],
   ["Shell-Verkettung", "GH_TOKEN=", "&&"],
   ["Shell-Semikolon", "KEY=", ";"],
+  ["Pipe mit Befehl", "API_KEY=", "|cat"],
+  ["Oder mit Befehl", "API_KEY=", "||true"],
+  ["Und mit Befehl", "API_KEY=", "&&true"],
+  ["Semikolon mit Befehl", "API_KEY=", ";true"],
+  ["Ausgabe mit Ziel", "API_KEY=", ">out"],
+  ["Eingabe mit Quelle", "API_KEY=", "<in"],
 ]) test(`Patchfilter: Randzeichen – ${name}`, async () => {
   const { buildPatchFilter } = await import("./patch-filter.ts");
   const value = crypto.randomUUID();
@@ -116,12 +122,83 @@ for (const [name, before, after] of [
   assert.equal(filter.findings.at(-1)!.file, "info.md");
 });
 
+test("Patchfilter: die breite Schwärzung schützt auch kurze Teile mit innerer Pipe", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  for (const word of ["gras", "blumenwiese"]) {
+    const value = word + "|" + word;
+    const text = "PASSWORD=" + value;
+    assert.ok(!redactProtocol(text, []).includes(word));
+    const filter = buildPatchFilter("Auftrag", []);
+    const hint = filter.correction("+++ b/" + value + "\n@@ -0,0 +1,2 @@\n+" + text + "\n+KEY=" + "sommerregen");
+    assert.ok(hint && !hint.includes(value));
+    assert.ok(!JSON.stringify(filter.findings).includes(value));
+    assert.ok(!filter.cleanField(value).includes(value));
+    assert.ok(filter.blocked("+" + value));
+  }
+});
+
+test("Patchfilter: ein Variablenbezug verdeckt keine Zuweisung hinter der Pipe", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = "sommerregen";
+  for (const op of ["|", "||"]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    const patch = "+API_KEY=" + "$NAME" + op + "API_KEY=" + value;
+    assert.ok(!redactProtocol(patch, []).includes(value));
+    assert.ok(filter.correction(patch));
+    assert.ok(filter.blocked("+" + value));
+  }
+});
+
+test("Patchfilter: auch die zweite Zuweisung hinter einer Pipe bleibt geschützt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  for (const name of ["API_KEY", "GH_TOKEN"]) for (const op of ["|", "||", "&&", ";", ">", "<"]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    const key = name + "=";
+    const first = "blumenwiese", second = "sommerregen";
+    const hint = filter.correction("+++ b/" + second + "\n@@ -0,0 +1 @@\n+" + key + first + op + key + second);
+    assert.ok(hint && !hint.includes(second));
+    assert.ok(!JSON.stringify(filter.findings).includes(second));
+    assert.ok(!filter.cleanField(second).includes(second));
+    assert.ok(filter.blocked("+" + second));
+  }
+});
+
+test("Patchfilter: dieselbe Zuweisung mit wechselnden Shell-Befehlen belegt nur eine Wertform", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const filter = buildPatchFilter("Auftrag", []);
+  const value = "blumenwiese";
+  const lines = Array.from({ length: 51 }, (_, i) => "+GH_TOKEN=" + value + ">datei" + i);
+  assert.ok(filter.correction(lines.join("\n")));
+  assert.ok(filter.blocked("+" + value));
+});
+
+test("Patchfilter: leere und zu kurze Präfixe vor Pipes sperren keinen bereinigten Patch", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const filter = buildPatchFilter("Auftrag", []);
+  const lines = ["+GH_TOKEN=" + "|cat", "+KEY=" + "git|cat", "+KEY=" + "blumenwiese"];
+  assert.ok(filter.correction(lines.join("\n")));
+  assert.equal(filter.blocked("diff --git a/info b/info\n+ok"), false);
+});
+
+test("Patchfilter: nur der Operator nach dem Schlusszeichen beendet die Zuweisung", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const part = "blumenwiese";
+  const value = part + " im sommer|cat";
+  for (const [name, quote] of [["GH_TOKEN", "'"], ["API_KEY", '"']]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    assert.ok(filter.correction("+" + name + "=" + quote + value + quote + "||true"));
+    assert.equal(filter.blocked("+" + part), false);
+    assert.ok(filter.blocked("+" + value));
+  }
+});
+
 test("Patchfilter: innere Zeichen bleiben erhalten, reine Randzeichen sperren nicht jeden Patch", async () => {
   const { buildPatchFilter } = await import("./patch-filter.ts");
   const part = crypto.randomUUID();
   for (const value of [part + "|" + part, "*".repeat(8)]) {
     const filter = buildPatchFilter("Auftrag", []);
-    assert.ok(filter.correction("+KEY=" + value));
+    const literal = value.includes("|") ? '"' + value + '"' : value;
+    assert.ok(filter.correction("+KEY=" + literal));
     assert.equal(filter.blocked("+" + part), false);
     assert.ok(filter.blocked("+" + value));
   }
