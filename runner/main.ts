@@ -305,7 +305,7 @@ const PUBLIC_ASSIGNMENT = secretAssignment(String.raw`\S+`);
 export function redact(text: string): string {
   // Bekannte Zugangsvariablen zuerst, danach die gemeinsamen Muster (Anbieterformate, auch vom Server in Fehlermeldungen
   // zurückgespiegelte OpenAI-Schlüssel, JWT, PEM, URL-Passwörter, Werte hinter Schlüsselnamen)
-  return redactPatterns(text.replace(PUBLIC_ASSIGNMENT, "$1=[entfernt]"));
+  return redactPatterns(text, PUBLIC_ASSIGNMENT);
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------

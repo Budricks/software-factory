@@ -34,9 +34,10 @@ test("Patchfilter: Klassen und Quellzeilen über mehrere Dateien, Kontext, Lösc
 });
 
 // Jede zulässige Groß-/Kleinschreibung bekommt einen eigenen Testfall.
-for (const prefix of ["r", "R", "u", "U", "b", "B", "f", "F", "t", "T",
+const literalPrefixes = ["r", "R", "u", "U", "b", "B", "f", "F", "t", "T",
   ...["br", "rb", "fr", "rf", "tr", "rt"].flatMap(([a, b]) =>
-    [a + b, a.toUpperCase() + b, a + b.toUpperCase(), (a + b).toUpperCase()])]) {
+    [a + b, a.toUpperCase() + b, a + b.toUpperCase(), (a + b).toUpperCase()])];
+for (const prefix of literalPrefixes) {
   test(`Python-Präfix ${prefix}: Patch sperren, Literal im Protokoll vollständig maskieren`, async () => {
     const { buildPatchFilter } = await import("./patch-filter.ts");
     for (const quote of ["'", '"']) {
@@ -58,6 +59,49 @@ for (const prefix of ["r", "R", "u", "U", "b", "B", "f", "F", "t", "T",
     }
   });
 }
+
+for (const [form, quote, middle] of [
+  ["dreifach einfach", "'".repeat(3), ""], ["dreifach doppelt", '"'.repeat(3), ""],
+  ["dreifach mehrzeilig", '"'.repeat(3), "\n"], ["Apostroph", '"', "'"],
+  ["Backslash", "'", "\\\\"], ["maskiertes Anführungszeichen", '"', '\\"'],
+]) test("Python-Literal #202: " + form, async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const left = crypto.randomUUID(), right = crypto.randomUUID();
+  for (const prefix of ["", ...literalPrefixes]) {
+    const source = `api_key = ${prefix}${quote}${left}${middle}${right}${quote}`;
+    const rows = source.split("\n");
+    const patch = ["+++ b/demo.py", `@@ -0,0 +1,${rows.length} @@`, ...rows.map(row => "+" + row)].join("\n");
+    const filter = buildPatchFilter("", []);
+    assert.ok(filter.blocked(patch), form + "/" + prefix);
+    assert.ok(filter.findings.some(hit => hit.line === 1 && hit.pattern === "KEYED_VALUE"));
+    const json = JSON.parse(redactProtocol(JSON.stringify({ source, event: "ok" }), []));
+    assert.equal(json.event, "ok");
+    for (const out of [redactProtocol(source, []), json.source, JSON.stringify(filter.findings)]) {
+      assert.ok(!out.includes(left) && !out.includes(right), form + "/" + prefix);
+    }
+  }
+});
+
+test("Python-Literal #202: mehrzeilige Werte bleiben auch in Fundstellen und Folgepatch geschützt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const part = crypto.randomUUID(), quote = '"'.repeat(3);
+  const patch = ["+++ b/" + part + ".py", "@@ -0,0 +1,3 @@", "+password = " + quote,
+    "+" + part, "+" + quote].join("\n");
+  const filter = buildPatchFilter("", []);
+  const hint = filter.correction(patch);
+  assert.ok(hint && !hint.includes(part));
+  assert.ok(filter.blocked("+" + part));
+  assert.ok(!JSON.stringify(filter.findings).includes(part));
+});
+
+test("Python-Literal #202: eine kurze Teilzeile sperrt keinen bereinigten Folgepatch", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const filter = buildPatchFilter("", []);
+  const quote = '"'.repeat(3);
+  assert.ok(filter.correction(["+++ b/app.py", "@@ -0,0 +1,3 @@", "+password = " + quote + crypto.randomUUID(),
+    "+.", "+" + quote].join("\n")));
+  assert.equal(filter.blocked("+++ b/app.py\n@@ -0,0 +1 @@\n+count = 1"), false);
+});
 
 test("Python-Präfix: Schlüsselname und Fundposition ändern die Maskierung nicht", async () => {
   const { buildPatchFilter } = await import("./patch-filter.ts");
@@ -713,6 +757,7 @@ test("Werte in Anführungszeichen enden am Zeilenende: kein Schwärzen über Zei
 test("Werte mit Leerzeichen: Quelltext und Hinweistexte bleiben stehen, kein Schwärzen über zwei Zeichenketten hinweg", () => {
   const harmless = [
     'console.log("token: ", value, "more text here")',
+    `console.log("token: ", labels.get('name'), "fertig")`,
     "x='token: ' + y + ' end of text'",
     'const tokenMessage = "Please enter your token";',
     'passwordHint: "Mindestens acht Zeichen"',
