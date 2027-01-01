@@ -43,7 +43,7 @@ ${script}
     cmd("gh", `case "$2" in
       list) if [ "${mode}" = moved ] && [ -f verified ]; then echo '${pr.replace(head, "8".repeat(40))}';
             elif [ "${accept}" = true ] || [ -f created ]; then echo '${pr}'; else echo '[]'; fi ;;
-      create) touch created; echo pr ;;
+      create) cat > created && echo pr ;;
     esac`);
     cmd("factory-verify", mode === "failed" ? "exit 1" : 'test -z "$GH_TOKEN" && test "$1" = "$PWD" && touch verified');
     cmd("factory-report", "exit 0");
@@ -64,6 +64,7 @@ ${script}
     if (mode === "build") {
       assert.match(calls, /git apply[\s\S]+git commit[\s\S]+factory-verify[\s\S]+git push origin \w+:refs\/heads\/factory\/7[\s\S]+gh pr create[\s\S]+factory-report built/);
       assert.equal(readFileSync(at("patch"), "utf8"), "test");
+      assert.equal(readFileSync(at("created"), "utf8"), "ok");
     } else assert.doesNotMatch(calls, /git push|gh pr create/);
     if (mode === "accept") assert.match(calls, /factory-verify[\s\S]+factory-report accepted/);
     if (mode === "invalid-document") assert.match(r.stderr, /worker request invalid-document/);
