@@ -608,11 +608,23 @@ den Schritt (`errorStage`). Beispielsweise bedeutet `model` bei `exec`, dass der
 Modellaufruf die Auswahl abgelehnt hat. Freie Fehlertexte bleiben ausgeblendet.
 
 Wenn der Schutzfilter den Baupatch verändern würde, bleibt der gesamte Patch gesperrt.
-Im lokalen Laufbericht enthält `patchFilter` je Versuch bis zu 50 Fundstellen mit
+Der Runner schreibt die Fundstellen dauerhaft in den lokalen Laufbericht unter
+`data/runs/` und veröffentlicht sie als eigenen Hinweis auf der zugehörigen Karte.
+Das gilt auch bei erfolgreicher Korrektur, Abbruch oder Stopp. Der Hinweis ändert
+weder den Status noch die Gültigkeit menschlicher Antworten. Nur die vom Runner
+für diesen Lauf gespeicherten Fundstellen zählen. Angaben aus der Jobantwort
+werden nicht als Befund übernommen.
+
+Im JSON-Laufbericht enthält `patchFilter` je Versuch bis zu 50 Fundstellen mit
 `attempt`, `file`, `line` und `pattern`. Die Zeile zählt ab 1 im neuen Stand,
 bei Löschungen im alten Stand (`side: old`). Für Metadaten ohne Quellzeile
-gilt die Zeile im Patch (`side: patch`). Unsichere Dateinamen werden ausgeblendet.
-Werte und Quellzeilen gehören weder in die Diagnose noch in den Korrekturhinweis.
+gilt die Zeile im Patch (`side: patch`). Unsichere Dateinamen und Pfade aus
+älteren Zwischendateien ohne Prüfung für die Veröffentlichung werden ausgeblendet.
+Der Hinweis nennt Versuch, Datei, Zeile und Regel. Werte und Quellzeilen gehören
+weder in die Diagnose noch in den Korrekturhinweis. Bei einem Treffer entfallen auch
+freie Jobtexte im Bericht. Die Zwischendatei in `data/state/` bleibt bei einem
+Schreib- oder Übermittlungsfehler für den nächsten Poll erhalten. Der Runner prüft
+dann, ob der eigene Hinweis für diesen Lauf bereits auf der Karte steht.
 
 Erkennt der Filter einen dem Runner bekannten Zugangswert (ab acht Zeichen), endet der Bau sofort.
 Dasselbe gilt, wenn mehr als 50 unterschiedliche Wertformen für die Folgeprüfung nötig wären.

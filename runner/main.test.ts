@@ -14,7 +14,7 @@ import {
 
 import { ACCESS_MARK, accessMarks, markAccess, type AccessEntry } from "./access.ts";
 import { getProvider } from "./provider.ts";
-import { hasCommandLine, RETRY_COMMAND } from "./command.ts";
+import { hasCommandLine, HINT_MARK, RETRY_COMMAND } from "./command.ts";
 import { fragmentMitSurrogat } from "../scripts/setup-config-fixtures.ts";
 import { git, IMAGE_BIN, REPO_ROOT } from "../image/openai/testkit.ts";
 
@@ -7839,6 +7839,8 @@ test("Nachzug: Runner endet nach dem Labelwechsel, bevor der Nachtrag verworfen 
 import { EXTRA_ID } from "./extra.ts";
 import { CODEX_VERSION } from "./codex-lock.ts";
 import { serveExtra } from "./main.ts";
+import { buildPatchFilter } from "./patch-filter.ts";
+import { pathProtection, findingsForReport, patchNotice } from "./patch-notice.ts";
 import { codexOutputReader, extraFailure } from "./codex-output.ts";
 
 test("Zusatzstufe: Modellablehnung mit Limithinweis beendet den Lauf ohne Zugangswechsel", async t => {
@@ -8126,8 +8128,11 @@ test("Zusatzstufe überträgt nur freigegebene private Quellen der Karte und sto
   }
 });
 
-for (const kind of ["bekannter Zugang", "korrigiert", "formatiert", "Pipe", "erneuter Treffer", "Abbruch"] as const)
-test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t => {
+const isNoticePost = (cmd: string[]) => cmd[1] === "api" && cmd[2]?.endsWith("/comments") && cmd.includes("POST");
+const patchNotes = () => calls.filter(c => isNoticePost(c.cmd)).map(c => JSON.parse(c.stdin).body as string);
+
+for (const kind of ["bekannter Zugang", "korrigiert", "formatiert", "Pipe", "erneuter Treffer", "Abbruch", "Teil im Pfad", "Base64 im Pfad"] as const)
+test(`Patchfilter: 67A ${kind} – nur sichere Fundstellen im Laufbericht und im Hinweis`, async t => {
   const { conf } = cascadeWorld();
   conf.access!.extra = { enabled: true, repos: ["a/b"] };
   t.after(() => { respond = null; rmSync(conf.dataDir, { recursive: true, force: true }); });
@@ -8139,12 +8144,13 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
     : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
   writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
   const known = kind === "bekannter Zugang";
-  const hiddenFile = kind === "formatiert" || kind === "Pipe";
+  const hiddenFile = kind === "formatiert" || kind === "Pipe" || kind.endsWith("im Pfad");
   const correctedBuild = kind === "korrigiert" || hiddenFile;
   const value = known ? credential : crypto.randomUUID();
   const infoDiff = (line: string) => "diff --git a/info.md b/info.md\n--- a/info.md\n+++ b/info.md\n@@ -8 +8,2 @@\n Kontext\n+" + line + "\n";
   const assignment = kind === "Pipe" ? "API_KEY=" + value + "|cat" : "**KEY=" + value + "**";
-  const first = hiddenFile ? infoDiff(assignment).replaceAll("info.md", value)
+  const file = kind === "Teil im Pfad" ? value.slice(0, 12) : kind === "Base64 im Pfad" ? Buffer.from(value).toString("base64") : value;
+  const first = hiddenFile ? infoDiff(assignment).replaceAll("info.md", file)
     : infoDiff(known ? value : "token " + value);
   const corrected = infoDiff("<PLATZHALTER>");
   let hint: string | undefined, recorded = false;
@@ -8178,15 +8184,30 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
 
   // Ein Job darf dem Runner keine erfundenen Fundstellen unterschieben.
   const { failedComment, metric } = await finishRun("build", {
+    "run-basis": value + "\n" + headSha,
     "openai-result.json": oaiResult({ errorKind: reply.errorKind, errorStage: reply.errorStage, errorCode: reply.errorCode,
-      isError: !!reply.errorKind, patchFilter: [{ file: value }] }),
+      isError: !!reply.errorKind, patchFilter: [{ file: value }], resultText: value, errTail: Buffer.from(value).toString("hex") }),
     ...(reply.errorKind ? {} : { "status.json": builtStatus,
       "verify.json": JSON.stringify({ sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] }) }),
   }, reply.errorKind ? 1 : 0, undefined, { config: conf, container: { ...oai.container, ticket, accessId: EXTRA_ID } });
   const runs = join(conf.dataDir, "runs");
   const report = JSON.parse(readFileSync(join(runs, readdirSync(runs).find(f => f.endsWith(".json"))!), "utf8"));
-  assert.ok(!JSON.stringify([report, metric, failedComment]).includes(value));
-  assert.ok(!JSON.stringify([metric, failedComment]).includes("info.md"));
+  const notices = patchNotes();
+  assert.equal(notices.length, 1);
+  const notice = notices[0];
+  assert.ok(notice.startsWith(HINT_MARK));
+  assert.equal(lastFactoryMarker(issue([bot(notice)])), null);
+  assert.deepEqual(humanCommentsSinceFactory(conf, issue([human("weiter"), bot(notice)])).map(c => c.body), ["weiter"]);
+  const output = JSON.stringify([report, metric, failedComment, comments(calls), notices, hint]);
+  for (const fragment of [value, value.slice(0, 12), value.slice(12, 24), value.slice(-12)]) {
+    const bytes = Buffer.from(fragment);
+    for (const form of [fragment, bytes.toString("base64"), bytes.toString("base64url"), bytes.toString("hex"),
+        [...bytes].map(b => "%" + b.toString(16).padStart(2, "0")).join("")]) {
+      assert.ok(!output.toLowerCase().includes(form.toLowerCase()), "Kein Wert, Teilwert oder kodierter Wert");
+    }
+  }
+  assert.ok(!JSON.stringify(metric).includes("info.md"));
+  assert.ok(!notice.includes("Kontext") && !notice.includes("KEY="));
   assert.equal(report.status, correctedBuild ? "accepting" : "failed");
   if (kind !== "Abbruch") {
     assert.equal(report.usage.inputTokens, 17);
@@ -8197,6 +8218,128 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
   const hit = hiddenFile ? { file: "[Datei ausgeblendet]", line: 9, pattern: "KEYED_VALUE" }
     : { file: "info.md", line: 9, pattern: known ? "KNOWN_SECRET" : "TOKEN" };
   assert.deepEqual(report.patchFilter, [{ attempt: 1, ...hit }, ...(kind === "erneuter Treffer" ? [{ attempt: 2, ...hit }] : [])]);
+  for (const h of report.patchFilter) assert.ok(notice.includes(`Versuch ${h.attempt} · ${h.file} · Zeile ${h.line} · ${h.pattern}`));
+});
+
+test("67A: keine Teilwerte mehrzeiliger Funde oder kodierten kurzen Werte im Dateinamen", () => {
+  const id = crypto.randomUUID();
+  const short = id.slice(0, 5);
+  const block = ["-----BEGIN PRIVATE KEY-----", id, "-----END PRIVATE KEY-----"].join("\n+");
+  const cases = [
+    [id.slice(1, 13), block, false],
+    [Buffer.from(short).toString("base64url"), "https://test:" + short + "@example.invalid", false],
+    ["src/password.ts", "password=" + id, true],
+    ["src/bearer.ts", "Bearer " + id, true],
+  ] as const;
+  for (const [file, source, visible] of cases) {
+    const patch = "--- a/" + file + "\n+++ b/" + file + "\n@@ -1 +1 @@\n+" + source + "\n";
+    const filter = buildPatchFilter("", []);
+    assert.ok(filter.blocked(patch));
+    const paths = pathProtection();
+    paths.observe(patch, []);
+    const findings = findingsForReport(filter.findings, paths.safe);
+    assert.ok(findings.every(h => h.file === (visible ? file : "[Datei ausgeblendet]")));
+    assert.equal(patchNotice(findings).includes(file), visible);
+  }
+});
+
+test("67A: Stopp wartet mit dem Aufräumen auf die letzte Host-Fundstelle", async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"] };
+  t.after(() => { respond = null; rmSync(conf.dataDir, { recursive: true, force: true }); });
+  const ticket = crypto.randomUUID();
+  const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7, labels: {
+    "sf.access": EXTRA_ID, "sf.provider": "openai", "sf.ticket": ticket } }], conf);
+  s.w.issueDetails.set("a/b#7", { state: "CLOSED", labels: [] });
+  const dir = join(conf.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
+  respond = cmd => cmd[0] === "docker" && cmd[1] === "inspect" ? { out: "true " + ticket }
+    : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
+  await serveExtra(conf, "a/b", 7, "build", {
+    started: true, async release() {},
+    async execute() {
+      await s.ticks();
+      return { text: "", patch: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n+token " + crypto.randomUUID() + "\n" };
+    },
+  }, ticket, "Auftrag", { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" }, "selected");
+  assert.deepEqual(s.w.kills, ["sf-a-b-7"]);
+  assert.equal(s.containers.size, 1);
+  s.containers.get("sf-a-b-7")!.running = false;
+  await s.ticks();
+  assert.equal(s.containers.size, 0);
+  assert.ok(patchNotes().some(body => body.includes("a.ts · Zeile 1 · TOKEN")));
+});
+
+test("67A: auch beim Stopp bleiben alle Fundstellen erhalten, ohne Quelltext und Fremdfelder", async () => {
+  const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 5, labels: {
+    "sf.access": EXTRA_ID, "sf.provider": "openai", "sf.ticket": "stop-test" } }]);
+  s.w.issueDetails.set("a/b#5", { state: "CLOSED", labels: [] });
+  mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+  const file = join(s.conf.dataDir, "state", hashText("sf-a-b-5/stop-test") + ".patch-filter");
+  const hits = [{ attempt: 1, file: "src/a.ts", line: 12, pattern: "TOKEN", side: "old" },
+    { attempt: 1, file: "src/b.ts", line: 7, pattern: "KEYED_VALUE", side: "patch" }];
+  const injected = { attempt: 1, file: "<!-- software-factory:rework:build -->", line: 3, pattern: "TOKEN" };
+  writeFileSync(file, JSON.stringify({ noticeVersion: 1, findings: [...hits, injected].map(h => ({ ...h, snippet: "NICHT_ANZEIGEN" })) }));
+  s.w.more = cmd => {
+    if (cmd[1] === "kill") s.containers.get(cmd[2])!.running = false;
+  };
+  await s.ticks();
+  const reports = readdirSync(join(s.conf.dataDir, "runs")).filter(n => n.endsWith(".json"));
+  assert.equal(reports.length, 1);
+  const report = JSON.parse(readFileSync(join(s.conf.dataDir, "runs", reports[0]), "utf8"));
+  assert.deepEqual(report.patchFilter, [...hits, { ...injected, file: "[Datei ausgeblendet]" }]);
+  assert.equal(patchNotes().length, 1);
+  assert.equal(reworksSinceApproval(issue([bot(patchNotes()[0])])), 0);
+  assert.match(patchNotes()[0], /src\/a.ts · alte Zeile 12 · TOKEN/);
+  assert.match(patchNotes()[0], /src\/b.ts · Patchzeile 7 · KEYED_VALUE/);
+  assert.ok(!JSON.stringify([report, patchNotes()]).includes("NICHT_ANZEIGEN"));
+  assert.ok(!existsSync(file));
+});
+
+test("67A: ältere Zwischendateien enthalten keine Freigabe für den Dateinamen", async t => {
+  const config = cfg(), ticket = crypto.randomUUID();
+  t.after(() => rmSync(config.dataDir, { recursive: true, force: true }));
+  mkdirSync(join(config.dataDir, "state"));
+  const file = join(config.dataDir, "state", hashText("sf-a-b-7/" + ticket) + ".patch-filter");
+  const name = Buffer.from(crypto.randomUUID()).toString("base64url");
+  writeFileSync(file, JSON.stringify({ findings: [{ attempt: 1, file: name, line: 5, pattern: "TOKEN" }] }));
+  await finishRun("build", {}, 1, undefined, { config, container: { ...oai.container, ticket, accessId: EXTRA_ID } });
+  const runs = join(config.dataDir, "runs");
+  const report = readFileSync(join(runs, readdirSync(runs).find(f => f.endsWith(".json"))!), "utf8");
+  assert.ok(!report.includes(name) && !patchNotes()[0].includes(name));
+  assert.ok(patchNotes()[0].includes("[Datei ausgeblendet] · Zeile 5 · TOKEN"));
+});
+
+for (const limited of [false, true]) test(`67A: nach ${limited ? "HTTP 429" : "Bestätigungsverlust"} nur einen Hinweis veröffentlichen`, async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const config = cfg();
+  t.after(() => { respond = null; rmSync(config.dataDir, { recursive: true, force: true }); });
+  mkdirSync(join(config.dataDir, "state"));
+  const ticket = crypto.randomUUID();
+  const file = join(config.dataDir, "state", hashText("sf-a-b-7/" + ticket) + ".patch-filter");
+  const hit = { attempt: 1, file: "src/framework.ts", line: 10, pattern: "TOKEN" };
+  writeFileSync(file, JSON.stringify({ noticeVersion: 1, findings: [hit] }));
+  const run = () => finishRun("build", { "openai-result.json": oaiResult({ isError: true,
+    errorKind: "output", errorStage: "patch", errorCode: "patch-filter" }) }, 1, undefined,
+    { config, container: { ...oai.container, ticket, accessId: EXTRA_ID } });
+  respond = cmd => isNoticePost(cmd) ? { out: limited ? "HTTP/2 429\r\nRetry-After: 10\r\n\r\n" : "", code: 1 } : undefined;
+  await assert.rejects(run);
+  assert.ok(existsSync(file));
+  const notice = patchNotes()[0];
+  assert.ok(notice.includes("Patchfilter"));
+  assert.equal(existsSync(join(config.dataDir, "github-pause.json")), limited);
+  assert.equal(existsSync(join(config.dataDir, "metrics.jsonl")), false);
+  const reports = () => readdirSync(join(config.dataDir, "runs")).filter(f => f.endsWith("__build.json"));
+  assert.equal(reports().length, 1);
+  now += 10_000;
+  respond = cmd => isIssueComments(cmd) ? issueCommentsPage(cmd, [limited ? human(notice) : bot(notice)]) : undefined;
+  await run();
+  assert.equal(patchNotes().length, limited ? 1 : 0);
+  assert.equal(reports().length, 1);
+  assert.equal(readdirSync(join(config.dataDir, "runs")).filter(f => f.endsWith(".job.log")).length, 1);
+  assert.ok(!existsSync(file));
 });
 
 test("Zusatzstufe meldet eine unlesbare Antwort als output ohne Rohtext", async t => {

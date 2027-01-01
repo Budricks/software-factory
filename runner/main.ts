@@ -7,7 +7,7 @@ import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
   lstatSync, rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { discover } from "./github-discovery.ts";
@@ -41,7 +41,8 @@ import { prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
 import { createPrivate, isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
-import { buildPatchFilter } from "./patch-filter.ts";
+import { buildPatchFilter, correctionHint } from "./patch-filter.ts";
+import { findingsForReport, patchNotice, pathProtection } from "./patch-notice.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
   type PreviewRecord, type PreviewState,
@@ -1046,6 +1047,42 @@ function countExtraJobs(running: RunningIssue[]) {
 const patchReport = (cfg: Config, name: string, ticket: string) =>
   join(cfg.dataDir, "state", hashText(name + "/" + ticket) + ".patch-filter");
 
+function patchEvidence(cfg: Config, c: Container) {
+  if (c.accessId !== EXTRA_ID || c.phase !== "build" || !c.ticket) return;
+  const file = patchReport(cfg, c.name, c.ticket);
+  if (!existsSync(file)) return;
+  const state = readJobJson(file);
+  const id = hashText(c.name + "/" + c.ticket);
+  const base = join(cfg.dataDir, "runs", `${id}__${c.repo.replace("/", "__")}__${c.issue}__build`);
+  // Vor 67A wurden Pfade nur für den lokalen Bericht geprüft.
+  const findings = findingsForReport(state?.findings, () => state.noticeVersion === 1);
+  return { file, id, base, findings, usage: state.usage, usageComplete: state.usageComplete };
+}
+
+// Der Container bleibt bei einem Schreib- oder Sendefehler für den nächsten Poll erhalten.
+// Der stabile Dateiname und die eigene Markierung decken auch verlorene GitHub-Antworten ab.
+async function publishFindings(c: Container, evidence: NonNullable<ReturnType<typeof patchEvidence>>, report: object) {
+  const file = evidence.base + ".json";
+  const retry = existsSync(file);
+  const tmp = join(dirname(file), randomUUID() + ".tmp");
+  if (!createPrivate(tmp, JSON.stringify({ ...report, patchFilter: evidence.findings }, null, 2))) throw Error("Laufbericht nicht gesichert");
+  renameSync(tmp, file);
+  const mark = `${HINT_MARK}\n<!-- patch-filter:${evidence.id} -->`;
+  try {
+    if (retry) {
+      const [owner, repo] = c.repo.split("/");
+      const list = await allComments(owner, repo, c.issue, await readCommentPage(owner, repo, c.issue));
+      if (list.some(n => isFactoryComment(n) && n.body.startsWith(mark))) return;
+    }
+    // gh api liefert dem zentralen Ratenlimit-Schutz die HTTP-Header.
+    const body = mark + "\n" + patchNotice(evidence.findings);
+    await gh(["api", `repos/${c.repo}/issues/${c.issue}/comments`, "--method", "POST", "--input", "-"], JSON.stringify({ body }));
+  } catch (e) {
+    if (e instanceof GitHubPaused) throw e;
+    throw Error("Patchfilter-Hinweis ausstehend. Erneuter Versuch im nächsten Poll.");
+  }
+}
+
 // Der Job meldet seinen Stand. Nur der Runner bestimmt Quelle, Kopf, Phase und Rechte.
 async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase, slot: Slot, ticket: string,
   prompt: string, guard: GuardStart, model: string, acceptHead?: string, last = false) {
@@ -1119,19 +1156,26 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     };
     errorStage = "exec";
     const filter = buildPatchFilter(task, secrets);
+    const paths = pathProtection();
     const file = patchReport(cfg, containerName(repo, issue), ticket);
     let recorded = false;
     const record = (usage?: Usage | null, usageComplete?: boolean) => {
       if (!filter.findings.length || (recorded && !existsSync(file))) return;
       mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
       const target = recorded ? file + ".tmp" : file;
-      if (!createPrivate(target, JSON.stringify({ findings: filter.findings, usage, usageComplete }))) throw Error();
+      const findings = findingsForReport(filter.findings, paths.safe);
+      if (!createPrivate(target, JSON.stringify({ noticeVersion: 1, findings, usage, usageComplete }))) throw Error();
       if (recorded) renameSync(target, file);
       recorded = true;
+      return findings;
     };
     const correction = (patch: string, usage?: Usage | null) => {
       const hint = filter.correction(patch);
-      if (hint) record(usage, false); // Auch bei Abbruch der Korrektur steht der erste Befund schon fest.
+      if (hint) {
+        paths.observe(patch, secrets);
+        const saved = record(usage, false);
+        if (saved) return correctionHint(saved.map(({ attempt, ...hit }) => hit));
+      }
       return hint;
     };
     const result = await slot.execute({ headSha, baseSha, model, last, remote: `https://github.com/${repo}.git`,
@@ -1139,6 +1183,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     errorStage = "patch";
     // Unabhängig von der Diagnose immer den vollständigen letzten Patch vor der Übergabe prüfen.
     const blocked = !result.errorKind && filter.blocked(result.patch);
+    if (blocked) paths.observe(result.patch, secrets);
     record(result.usage, result.usageComplete);
     if (result.errorKind === "limit") markAccess(cfg, EXTRA_ID, "limit", Date.now(), result.resetAt, ticket);
     if (signal.aborted) return;
@@ -1484,7 +1529,9 @@ const EXTRA_CODES = new Set(["invalid-document", "invalid-workflow", "context-si
   "invalid-state", "command-failed", "io", "patch-timeout", "patch-size", "patch-command", "patch-encoding", "patch-filter"]);
 
 // Beide Docker-Kanäle sind fremde Eingaben. Nur bekannte Ereignisse archivieren, nie Argumente oder Modelltexte.
-async function saveJobLog(name: string, file: string, diagnostic: string) {
+async function saveJobLog(name: string, base: string, diagnostic: string, evidence?: ReturnType<typeof patchEvidence>) {
+  const file = (evidence?.base ?? base) + ".job.log";
+  if (evidence && existsSync(file) && lstatSync(file).isFile()) return;
   const proc = spawnCommand(["docker", "logs", "--tail", "200", name]);
   const timer = setTimeout(() => proc.kill(), 10_000);
   const collect = async (stream: ReadableStream<Uint8Array>) => {
@@ -1507,7 +1554,9 @@ async function saveJobLog(name: string, file: string, diagnostic: string) {
   try {
     const [out, err, code] = await Promise.all([collect(proc.stdout), collect(proc.stderr), proc.exited]);
     if (code !== 0) throw Error();
-    writeFileSync(file, ["stdout", ...clean(out), "stderr", ...clean(err), diagnostic, ""].join("\n"), { flag: "wx", mode: 0o600 });
+    const target = evidence ? join(dirname(file), randomUUID() + ".tmp") : file;
+    if (!createPrivate(target, ["stdout", ...clean(out), "stderr", ...clean(err), diagnostic, ""].join("\n"))) throw Error("Jobprotokoll belegt");
+    if (evidence) renameSync(target, file);
   } finally { clearTimeout(timer); }
 }
 
@@ -1531,12 +1580,18 @@ async function stopExtra(cfg: Config, c: Container, reason: StopReason) {
     // Ein voller Datenträger darf den Abbruch nicht verhindern.
     if (c.running) await docker(["kill", c.name]);
   }
+  // Nach dem Kill kann die laufende Host-Korrektur noch einen Befund hinterlegen.
+  if ([...serving].some(job => jobKey(job) === jobKey(c))) return;
   if (reason === "timeout") {
     await finish(cfg, c.running ? { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() } : c, "timeout");
   } else {
-    await saveJobLog(c.name, join(runs, randomUUID() + ".job.log"), "stopped");
+    const evidence = patchEvidence(cfg, c);
+    await saveJobLog(c.name, join(runs, randomUUID()), "stopped", evidence);
+    if (evidence) await publishFindings(c, evidence, {
+      repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, status: "stopped", runId: `${c.name}@${c.startedAt}`,
+    });
     await docker(["rm", c.name]);
-    if (c.ticket) rmSync(patchReport(cfg, c.name, c.ticket), { force: true });
+    if (evidence) rmSync(evidence.file, { force: true });
   }
   pendingStops.delete(marker);
   rmSync(marker);
@@ -1544,14 +1599,17 @@ async function stopExtra(cfg: Config, c: Container, reason: StopReason) {
 
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
+  if (c.accessId === EXTRA_ID && [...serving].some(job => jobKey(job) === jobKey(c))) return;
   const limit = limitFor(cfg);
   if (!limit.paused) await github.run(limit, () => finishJob(cfg, c, reason));
 }
 
 async function finishJob(cfg: Config, c: Container, reason?: string) {
   const runId = `${c.name}@${c.startedAt}`;
+  const patchState = patchEvidence(cfg, c);
   const removeFinished = async () => {
     await docker(["rm", "-f", c.name]);
+    if (patchState) rmSync(patchState.file, { force: true });
     rmSync(guardFile(cfg, c.repo, c.issue), { force: true });
   };
   const previous = getState(cfg, c.repo, c.issue);
@@ -1561,7 +1619,8 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   }
   const dir = jobDir(cfg, c.repo, c.issue);
   const [baseBranch, baseSha] = readJobFile(join(dir, "run-basis"), 512)?.trim().split("\n") ?? [];
-  const runBasis = /^[a-zA-Z0-9._/-]+$/.test(baseBranch ?? "") && isSha(baseSha) ? { baseBranch, baseSha } : {};
+  // Auch der Branchname stammt aus dem Job und kann Teile eines Befunds spiegeln.
+  const runBasis = !patchState && /^[a-zA-Z0-9._/-]+$/.test(baseBranch ?? "") && isSha(baseSha) ? { baseBranch, baseSha } : {};
   const status: { status?: string; summary?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   const provider = getProvider(c.provider);
   const cascade = accessCascade(cfg);
@@ -1569,8 +1628,6 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   const entry = cascade?.find((e) => e.id === c.accessId && e.provider === provider.id);
   const result = provider.readResult(dir, c.exitCode, !!entry);
   const extraJob = c.accessId === EXTRA_ID;
-  const patchFile = extraJob && c.phase === "build" && c.ticket ? patchReport(cfg, c.name, c.ticket) : undefined;
-  const patchState = patchFile && readJobJson(patchFile);
   // Bei Abbruch und bei Teilsummen kennt nur der Runner den Verbrauch der Modellaufrufe.
   if (patchState?.usage) {
     result.usage = patchState.usage;
@@ -1632,7 +1689,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   if (extraJob) {
     try {
       mkdirSync(runsDir, { recursive: true });
-      await saveJobLog(c.name, join(runsDir, runBase + ".job.log"), diagnostic);
+      await saveJobLog(c.name, join(runsDir, runBase), diagnostic, patchState);
     } catch { throw Error("Jobprotokoll nicht gesichert. Container bleibt für den nächsten Versuch erhalten."); }
   }
   // Nur der Runner kann außerhalb des Containers eine Unterbrechung für dieses Ticket belegen.
@@ -1672,7 +1729,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   const estimate = c.accessId === EXTRA_ID ? null : estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
   const usageReport = {
     ...(waiting ? { githubPause: waiting } : {}),
-    provider: provider.id, requestedModel, reportedModel: extraFailed ? null : result.reportedModel,
+    provider: provider.id, requestedModel, reportedModel: extraFailed || patchState ? null : result.reportedModel,
     job: `${c.repo}#${c.issue}`, runId,
     usage: result.usage, usageComplete: result.usage !== null && result.usageComplete !== false,
     // false: costUsd ist nur eine Untergrenze (#89) bzw. unbekannt
@@ -1705,8 +1762,18 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   if (!waiting) checkPause();
   // Fehlertexte von Kaskadenläufen bleiben im Job. Auch gewöhnliche Anbieterfehler können Zugangswerte spiegeln;
   // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
-  const privateFailure = !!waiting || extraFailed || (!!c.accessId && !ended);
+  const privateFailure = !!waiting || !!patchState || extraFailed || (!!c.accessId && !ended);
   const errTail = extraFailed && result.errorKind === "worker" ? diagnostic : privateFailure ? "" : redact(result.errTail);
+  const report = {
+    repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
+    status: metricStatus, problem, reported: waiting || extraFailed || patchState ? {} : status, ...runBasis,
+    result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
+    turns: result.turns, costUsd: result.costUsd, errTail,
+    cliDurationMs: result.durationMs, wallSeconds, cliComplete, ...usageReport,
+    // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
+    ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
+  };
+  if (patchState) await publishFindings(c, patchState, report);
   if ((!ended || exhausted) && !switching && !waiting) {
     let detail = !privateFailure && result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail && !privateFailure) detail = errTail.slice(-800);
@@ -1734,17 +1801,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   });
   try {
     mkdirSync(runsDir, { recursive: true });
-    writeFileSync(join(runsDir, `${runBase}.json`), JSON.stringify({
-      repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
-      status: metricStatus, problem, reported: waiting || extraFailed ? {} : status, ...runBasis,
-      result: !privateFailure && result.resultText !== null ? redact(result.resultText.slice(0, 4000)) : null,
-      turns: result.turns, costUsd: result.costUsd, errTail,
-      ...(patchState ? { patchFilter: patchState.findings } : {}),
-      cliDurationMs: result.durationMs, wallSeconds, cliComplete, ...usageReport,
-      // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
-      ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
-    }, null, 2));
-    if (patchFile && patchState) rmSync(patchFile);
+    if (!patchState) writeFileSync(join(runsDir, `${runBase}.json`), JSON.stringify(report, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Claude-Protokoll neben dem Laufbericht aufbewahren (geschwärzt, 0600, begrenzt). Fehler hier ändern die Auswertung nicht.
   // Wie die Fehlertexte bleibt das Protokoll eines gescheiterten Kaskadenlaufs nur im Job (kann fremde Zugangswerte spiegeln).
