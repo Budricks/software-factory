@@ -13,6 +13,7 @@
         "access.test.ts",
         "entrypoint.test.ts",
         "errors.test.ts",
+        "extra.test.ts",
         "main.test.ts",
         "worker.test.ts"
       ],
