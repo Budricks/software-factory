@@ -121,6 +121,29 @@ test("Patchfilter: mehrzeilige Treffer und vertrauliche Pfade bleiben wertfrei",
   assert.ok(!JSON.stringify(hits).includes(secret));
 });
 
+test("Patchfilter: gewöhnlicher Python-Sortierschlüssel und Doku-Beispiel lassen sich zusammen korrigieren", async () => {
+  const example = "sk-" + "Beispieltext";
+  const diff = (code: string, doc: string) => [
+    "diff --git a/sort.py b/sort.py", "--- a/sort.py", "+++ b/sort.py",
+    "@@ -7 +7,2 @@", " def order(names):", "+    return " + code,
+    "diff --git a/info.md b/info.md", "--- /dev/null", "+++ b/info.md",
+    "@@ -0,0 +1 @@", "+Format: " + doc, "",
+  ].join("\n");
+  const first = diff("sorted(names, key=" + "lambda name: name)", example);
+  assert.notEqual(redactProtocol(first, []), first);
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const filter = buildPatchFilter("Auftrag", []);
+  const hint = filter.correction(first);
+  assert.ok(hint && !hint.includes("lambda") && !hint.includes(example));
+  const expected = [
+    { file: "sort.py", line: 8, pattern: "KEYED_VALUE" },
+    { file: "info.md", line: 1, pattern: "TOKEN_PATTERNS.openai" },
+  ];
+  assert.deepEqual(JSON.parse(hint.split("\n").at(-1)!), expected);
+  assert.equal(filter.blocked(diff("sorted(names)", "<PLATZHALTER>")), false);
+  assert.deepEqual(filter.findings, expected.map(hit => ({ attempt: 1, ...hit })));
+});
+
 test("Zwei Läufe desselben Issues ergeben zwei getrennte Kopien, die erste bleibt unverändert", () => {
   const { jobDir, runsDir } = setup(line({ type: "result", result: "erster Lauf" }));
   const first = keepProtocol({ jobDir, runsDir, base: "2026-12-11T10-00-00-000Z__a__b__7__check", secrets: [] });
