@@ -66,6 +66,11 @@ const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]
 // Python-Literalpräfixe. Die Schreibung ist auch bei kombinierten Präfixen je Buchstabe frei.
 const PYTHON_PREFIX = "(?:[bBfFtT][rR]|[rR][bBfFtT]|[bBfFrRtTuU])";
 
+// Derselbe Literalinhalt für alle Zuweisungen; close verweist auf das öffnende Anführungszeichen.
+function quotedValue(close: string) {
+  return String.raw`(\\?["'])([^\s"'\\]{6,}(?=${close})|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=${close}(?:[\s,;|&<>)}\]"\\]|$)))${close}`;
+}
+
 /**
  * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
  * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
@@ -80,7 +85,7 @@ const PYTHON_PREFIX = "(?:[bBfFtT][rR]|[rR][bBfFtT]|[bBfFrRtTuU])";
  */
 function keyedValuePattern(mode: "protocol" | "shell" | "python") {
   const key = String.raw`((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)`;
-  const quoted = String.raw`(\\?["'])([^\s"'\\]{6,}(?=\3)|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=\3(?:[\s,;|&<>)}\]"\\]|$)))\3`;
+  const quoted = quotedValue(String.raw`\3`);
   if (mode === "python") return new RegExp(`${key}${PYTHON_PREFIX}${quoted}`, "gi");
   const pipe = mode === "shell" ? "|" : "";
   const bare = String.raw`([^\s"'\\,;(){}<>\[\]&${pipe}\x60]{6,})(?=[\s"'\\,;)}<>\[\]&${pipe}\x60]|$)`;
@@ -140,7 +145,7 @@ export function redactPatterns(text: string): string {
 
 // Bei diesen Namen greift die spezielle Schwärzung zuerst. Ein Präfix vor dem
 // öffnenden Anführungszeichen gehört zum Literal und ist kein eigener Wert.
-const PYTHON_ASSIGNMENT = String.raw`${PYTHON_PREFIX}(\\?["'])(?:(?!\2)[^\r\n])*\2`;
+const PYTHON_ASSIGNMENT = PYTHON_PREFIX + quotedValue(String.raw`\2`);
 
 /** Zuweisungen bekannter Zugangsvariablen. Hinter einem Literal auch den bislang maskierten Tokenrest erfassen. */
 export const secretAssignment = (value: string, tail = value): RegExp =>

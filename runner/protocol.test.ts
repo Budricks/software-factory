@@ -69,6 +69,15 @@ test("Python-Präfix: Schlüsselname und Fundposition ändern die Maskierung nic
   }
 });
 
+test("Ein unvollständiges Literal in einem JSON-Protokollfeld lässt die übrigen Felder intakt", () => {
+  for (const quote of ["", "'", '"']) {
+    const source = JSON.stringify({ first: "GH_TOKEN=f" + quote, event: "Schritt beendet", last: quote });
+    const record = JSON.parse(redactProtocol(source, []));
+    assert.equal(record.event, "Schritt beendet");
+    assert.equal(record.last, quote);
+  }
+});
+
 test("Kompakte Zugangszuweisungen behalten den bisherigen Maskierungsumfang", async () => {
   const { redact } = await import("./main.ts");
   const first = crypto.randomUUID(), second = crypto.randomUUID();
