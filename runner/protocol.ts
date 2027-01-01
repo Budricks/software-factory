@@ -63,6 +63,10 @@ export const TOKEN_PATTERNS = {
  */
 const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]+(?=@)/gi;
 
+// Vor einem zitierten Folgewert muss der Schlüssel für den nächsten Treffer stehen
+// bleiben. Sonst kann die breite Schwärzung z. B. beide Seiten einer Pipe erfassen.
+const quotedAssignmentAhead = String.raw`[|&;<>][|&]?(?:\\?["'])?[A-Za-z0-9_.-]+(?:\\?["'])?[ \t]*[:=][ \t]*\\?["']`;
+
 /**
  * Werte hinter Schlüsselnamen mit PASS, SECRET, TOKEN, KEY oder CREDENTIAL (Groß-/Kleinschreibung egal):
  * `NAME=Wert`, `NAME: Wert`, `"NAME": "Wert"`, auch JSON-maskiert (`\"NAME\": \"Wert\"`).
@@ -78,7 +82,10 @@ const URL_PASSWORD = /\b([a-z][a-z0-9+.-]{0,31}:\/\/[^\s:\/@"'\\]*:)[^\s\/@"'\\]
 function keyedValuePattern(pipe: "" | "|") {
   const key = String.raw`((?<![A-Za-z0-9_.-])(\\?["']?)[A-Za-z0-9_.-]{0,64}(?:pass|secret|token|key|credential)[A-Za-z0-9_.-]{0,64}\2[ \t]*[:=][ \t]*)`;
   const quoted = String.raw`(\\?["'])([^\s"'\\]{6,}(?=\3)|[^\s"'\\,+)](?:[^"'\\\r\n]|\\t){4,}[^\s"'\\](?=\3(?:[\s,;|&<>)}\]"\\]|$)))\3`;
-  const bare = String.raw`([^\s"'\\,;(){}<>\[\]&${pipe}\x60]{6,})(?=[\s"'\\,;)}<>\[\]&${pipe}\x60]|$)`;
+  // Mindestlänge am ursprünglichen Treffer prüfen. Würde der Verbrauch mit
+  // sechs Zeichen beginnen, ginge nach einem kurzen Präfix der Folgeschlüssel verloren.
+  const char = String.raw`[^\s"'\\,;(){}<>\[\]&${pipe}\x60]`;
+  const bare = String.raw`(?=${char}{6})(?!${quotedAssignmentAhead})(${char}+?)(?=${quotedAssignmentAhead}|[\s"'\\,;)}<>\[\]&${pipe}\x60]|$)`;
   return new RegExp(`${key}(?:${quoted}|${bare})`, "gi");
 }
 // In Protokollen kann eine Pipe zum Wert gehören. Dort immer den ganzen Treffer
@@ -129,11 +136,23 @@ export function redactPatterns(text: string): string {
   return out.includes("|") ? out.replace(SHELL_KEYED_VALUE, keyedValue) : out;
 }
 
-/** Zuweisungen bekannter Zugangsvariablen (NAME=Wert); `value` ist das Muster für den Wert. Ersatz: `$1=[entfernt]`. */
-export const secretAssignment = (value: string): RegExp =>
-  new RegExp(`(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=${value}`, "g");
-const PROTOCOL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])[^\s"\\]+`);
-const SHELL_ASSIGNMENT = secretAssignment(String.raw`(?![$%])(?:'[^'\r\n]+'|[^\s"\\|&;<>]+)`);
+/** Bekannte Zugangsvariablen. Ein einfach zitiertes Wort kann Leerzeichen
+ * und Operatoren enthalten. Ein direkt angehängter Rest gehört noch zum Wort. */
+export function secretAssignment(mode: "public" | "protocol" | "shell"): RegExp {
+  const key = "(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|GH_TOKEN|GITHUB_TOKEN)=";
+  const single = String.raw`'[^'"\r\n]*(?:"(?![ \t]*[:,}\]])[^'"\r\n]*)*'`;
+  const suffix = mode === "public" ? String.raw`[^\s|&;<>]*` : String.raw`[^\s"\\|&;<>]*`;
+  // Doppelte Anführungszeichen sind in JSON auch Feldgrenzen. Im Protokoll
+  // behandelt KEYED_VALUE diese Form einschließlich leerer Werte und Variablen.
+  const quoted = mode === "public" ? String.raw`(?:${single}|"[^"\r\n]*")` : single;
+  const bare = mode === "public" ? String.raw`\S+?(?=\s|${quotedAssignmentAhead}|$)`
+    : mode === "shell" ? String.raw`[^\s"\\|&;<>]+`
+    : String.raw`[^\s"\\]+?(?=[\s"\\]|${quotedAssignmentAhead}|$)`;
+  const guard = mode === "public" ? "" : "(?![$%])";
+  return new RegExp(`${key}${guard}(?!${quotedAssignmentAhead})(?:${quoted}${suffix}|${bare})`, "g");
+}
+const PROTOCOL_ASSIGNMENT = secretAssignment("protocol");
+const SHELL_ASSIGNMENT = secretAssignment("shell");
 const AUTHORIZATION = /\b(Bearer|token) [A-Za-z0-9._~+/=-]{16,}/gi;
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -159,6 +178,9 @@ export function redactProtocol(text: string, secrets: string[]): string {
 
 function* keyedMatches(text: string, pattern: RegExp) {
   for (const m of text.matchAll(pattern)) {
+    // Nach der Trennung ist ein kurzer Präfix kein eigenständiger Treffer.
+    // Sonst könnte schon „git“ im Kopf jeden bereinigten Folgepatch sperren.
+    if (m[5] !== undefined && m[5].length < 6) continue;
     if (keyedValue(m[0], m[1], m[2], m[3], m[4], m[5]) !== m[0]) {
       yield { index: m.index, pattern: "KEYED_VALUE", value: m[4] ?? m[5] };
     }

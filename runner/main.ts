@@ -275,7 +275,7 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
   try { return JSON.parse(readJobFile(path, maxBytes) ?? ""); } catch { return null; }
 };
 
-const PUBLIC_ASSIGNMENT = secretAssignment(String.raw`\S+`);
+const PUBLIC_ASSIGNMENT = secretAssignment("public");
 
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
 export function redact(text: string): string {

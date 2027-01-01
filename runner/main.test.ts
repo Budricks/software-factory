@@ -72,6 +72,7 @@ test("redact #192: öffentliche Texte enthalten keinen Rest eines zitierten Wert
   const out = redact("GH_TOKEN='" + crypto.randomUUID() + " im Sommer|" + tail + "' fertig");
   assert.ok(!out.includes("Sommer") && !out.includes(tail));
   assert.ok(out.endsWith(" fertig"));
+  assert.ok(!redact("GH_TOKEN='anfang'" + '"' + tail + '"').includes(tail));
 });
 
 test("redact nutzt die gemeinsamen Muster: URL-Passwort, JWT, PEM, Anbieterformate, Werte hinter Schlüsselnamen", () => {

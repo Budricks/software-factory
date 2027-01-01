@@ -195,6 +195,52 @@ for (const op of ["|", "||", "&&", ";", ">", "<"]) {
   });
 }
 
+test("Patchfilter #192: ein leerer Wert am JSON-Feldende verschluckt kein Nachbarfeld", () => {
+  const row = { text: "GH_TOKEN=", "GH_TOKEN=": "leer", type: "log" };
+  assert.deepEqual(JSON.parse(redactProtocol(JSON.stringify(row), [])), row);
+  for (const ref of ["", "$NAME", "${NAME}"]) {
+    const text = 'GH_TOKEN="' + ref + '"';
+    assert.equal(redactProtocol(text, []), text);
+    assert.equal(redactProtocol(JSON.stringify({ text }), []), JSON.stringify({ text }));
+  }
+});
+
+test("Patchfilter #192: auch leere und kurze Präfixe verdecken keine zitierte Zuweisung", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const second = crypto.randomUUID();
+  for (const prefix of ["", "a", "git", "kurz", "fuenf"]) {
+    for (const op of ["|", "||"]) {
+      const text = "API_KEY=" + prefix + op + 'API_KEY="' + second + '"';
+      assert.ok(!redactProtocol(text, []).includes(second));
+      const filter = buildPatchFilter("Auftrag", []);
+      assert.ok(filter.correction("+" + text));
+      assert.equal(filter.blocked("diff --git a/info b/info\n+ok"), false);
+      assert.ok(filter.blocked("+" + second));
+    }
+  }
+});
+
+test("Patchfilter #192: innere Pipe und Satzzeichen im Wert bleiben geschützt", () => {
+  const tail = crypto.randomUUID();
+  for (const value of ["gras|" + tail + "=", "gras|abc=" + tail, "gras|abc:" + tail, "gras|key=gras"]) {
+    for (const key of ["PASSWORD=", "GH_TOKEN="]) {
+      const out = redactProtocol(key + value, []);
+      assert.ok(!out.includes("gras") && !out.includes(tail));
+    }
+  }
+  const text = "GH_TOKEN='" + tail + ' im "Sommer"|' + tail + "'";
+  assert.ok(!redactProtocol(text, []).includes(tail));
+  assert.ok(!JSON.parse(redactProtocol(JSON.stringify({ text }), [])).text.includes(tail));
+  assert.ok(!redactProtocol("GH_TOKEN='anfang'" + tail, []).includes(tail));
+});
+
+test("Patchfilter #192: lange Einzelwerte bleiben vollständig geschützt", () => {
+  const value = "x".repeat(12_000_000);
+  for (const quote of ["", "'"]) {
+    assert.ok(!redactProtocol("GH_TOKEN=" + quote + value + quote, []).includes("xxx"));
+  }
+});
+
 test("Patchfilter: dieselbe Zuweisung mit wechselnden Shell-Befehlen belegt nur eine Wertform", async () => {
   const { buildPatchFilter } = await import("./patch-filter.ts");
   const filter = buildPatchFilter("Auftrag", []);
