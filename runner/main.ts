@@ -1060,12 +1060,12 @@ async function inspectJob(cfg: Config, name: string): Promise<Container | undefi
       typeof info.Id !== "string" || !info.Id || !ownsWorkMount(info.Mounts, jobDir(cfg, repo, issue))) return;
   return {
     name, repo, issue, id: info.Id,
-    phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
-    mode: info.Config.Labels["sf.mode"] ?? "new",
-    provider: providerOf(info.Config.Labels), stack: info.Config.Labels["sf.stack"] === "1", accessId: info.Config.Labels["sf.access"],
+    phase: (labels["sf.phase"] ?? "build") as Phase,
+    mode: labels["sf.mode"] ?? "new",
+    provider: providerOf(labels), stack: labels["sf.stack"] === "1", accessId: labels["sf.access"],
     ticket: labels["sf.ticket"],
     hostOwner: labels["sf.host-owner"],
-    acceptHead: info.Config.Labels["sf.accept-head"], codexFix: info.Config.Labels["sf.codex-fix"],
+    acceptHead: labels["sf.accept-head"], codexFix: labels["sf.codex-fix"],
     model: modelOf(info.Config.Env),
     finishedAt: info.State.FinishedAt,
     running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
@@ -1688,8 +1688,8 @@ const EXTRA_CODES = new Set(["invalid-document", "invalid-workflow", "context-si
   "invalid-state", "command-failed", "io", "patch-timeout", "patch-size", "patch-command", "patch-encoding", "patch-filter"]);
 
 // Beide Docker-Kanäle sind fremde Eingaben. Nur bekannte Ereignisse archivieren, nie Argumente oder Modelltexte.
-async function saveJobLog(name: string, file: string, diagnostic: string) {
-  const proc = spawnCommand(["docker", "logs", "--tail", "200", name]);
+async function saveJobLog(id: string, file: string, diagnostic: string) {
+  const proc = spawnCommand(["docker", "logs", "--tail", "200", id]);
   const timer = setTimeout(() => proc.kill(), 10_000);
   const collect = async (stream: ReadableStream<Uint8Array>) => {
     const reader = stream.getReader(), decoder = new TextDecoder();
@@ -2321,15 +2321,19 @@ async function improveRunning(cfg: Config): Promise<boolean> {
   const lines = (await docker(["ps", "-a", "--filter", "label=sf.improve=1", "--format", "{{.Names}}|{{.State}}|{{.RunningFor}}"])).trim().split("\n").filter(Boolean);
   let running = false;
   for (const line of lines) {
-    const [name] = line.split("|");
-    if (name !== "sf-improve" || !cfg.factoryRepo) continue;
+    const [name, state] = line.split("|");
+    if (name !== "sf-improve" || !cfg.factoryRepo) { running ||= state === "running"; continue; }
     const info = JSON.parse(await docker(["inspect", name]))[0];
     if (!info?.Id || info.Config?.Labels?.["sf.improve"] !== "1" ||
-        !info.Config.Env?.includes(`REPO=${cfg.factoryRepo}`) || !ownsWorkMount(info.Mounts, join(cfg.dataDir, "improve-work"))) continue;
+        !info.Config.Env?.includes(`REPO=${cfg.factoryRepo}`) || !ownsWorkMount(info.Mounts, join(cfg.dataDir, "improve-work"))) {
+      running ||= state === "running";
+      continue;
+    }
     if (info.State.Running) {
       if ((Date.now() - Date.parse(info.State.StartedAt)) / 60000 <= cfg.jobTimeoutMinutes) { running = true; continue; }
       log("improve:timeout", { container: name });
-      await docker(["kill", info.Id]);
+      try { await docker(["kill", info.Id]); }
+      catch { running = true; continue; }
     }
     const out = await docker(["logs", "--tail", "5", info.Id]).catch(() => "");
     log("improve:finished", { container: name, tail: redact(out.trim().slice(-600)) });

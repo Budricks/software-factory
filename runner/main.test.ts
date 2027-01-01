@@ -1109,7 +1109,7 @@ const finishIn = (config: Config, phase: "check" | "build" | "accept", files: Re
   mkdirSync(dir, { recursive: true });
   for (const f of ["claude.jsonl", "openai-result.json", "status.json"]) rmSync(join(dir, f), { force: true });
   for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
-  return finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+  return finish(config, { id: "container-id-sf-a-b-7", name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 0, ...container });
 };
 const quiet = async <T>(fn: () => Promise<T>) => {
@@ -8615,7 +8615,7 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
   const ticket = crypto.randomUUID(), credential = crypto.randomUUID();
   const dir = join(conf.dataDir, "jobs", "a__b__7");
   mkdirSync(dir, { recursive: true });
-  respond = cmd => cmd[0] === "docker" && cmd[1] === "inspect" ? { out: "true " + ticket }
+  respond = cmd => cmd[0] === "docker" && cmd[1] === "inspect" && !cmd.includes("{{.Id}}") ? { out: "true " + ticket }
     : cmd[1] === "auth" ? { out: credential }
     : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
   writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
@@ -8706,7 +8706,7 @@ test("Parallelplätze beachten Limits vor Freigabe und vor Modellstart, fertige 
   const reset = Date.now() + 60_000;
   const guard = { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" };
   for (const ticket of ["limit", "waiting", "finished"]) {
-    respond = cmd => cmd[0] === "docker" ? { out: "true " + ticket }
+    respond = cmd => cmd[0] === "docker" && !cmd.includes("{{.Id}}") ? { out: "true " + ticket }
       : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
     writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
     let mayStart: boolean | undefined, atRelease: number | undefined;
