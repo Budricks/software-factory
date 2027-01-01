@@ -503,8 +503,19 @@ gibt es keine, sind die User Stories der Spec die Arbeitsliste.
   danach: Issue-Text unverändert, Standardzweig unverändert, Pull Request (`gh pr view factory/<n> --json mergedAt,autoMergeRequest`) weder
   gemergt noch mit Auto-Merge. Ein Verstoß (oder fehlende Startwerte) lässt den Lauf mit der Meldung „Prüftor verletzt“ fehlschlagen
   (nie „pausiert“). **Ehrlich:** Das erkennt Verstöße nachträglich, verhindert sie aber nicht – der Job hat ein GitHub-Token mit
-  Schreibrechten. Zurückgedreht wird nichts automatisch; ein Mensch prüft Issue, Standardzweig und PR. Ein Push auf den Standardzweig
-  durch einen Menschen während des Laufs führt ebenfalls zum Fehlschlag (Fehlalarm, dann einfach erneut anstoßen).
+  Schreibrechten. Zurückgedreht wird nichts automatisch; ein Mensch prüft Issue, Standardzweig und PR. Ändert sich während einer erfolgreichen Phase ausschließlich der Standardzweig, führt der Runner
+  dessen neuen Stand in einem temporären Bare-Repo mit dem Kartenzweig zusammen. Ein Merge-Konflikt
+  sperrt den Lauf. Rückfragen, Ablehnungen und bereits gemeldete Fehler behalten ihren Status. Eine
+  Abnahme mit Rückgabe oder offenen Befunden wird ebenso wiederholt wie eine bestandene Abnahme.
+  Der Schutzfilter prüft den vollständigen Kartendiff. Ein frischer Container mit
+  dem Projekt-Image führt Installation und sämtliche Pflichtchecks auf dem Kandidaten aus. Der
+  Runner vergleicht SHA, Namen, Befehle und Ergebnisse vor dem Push. Er prüft Issue, PR, Kartenzweig
+  und gegebenenfalls Stapelbasis nochmals. Ein weiterer Merge löst einen neuen Prüfdurchlauf aus.
+  Der Push ist auf den erwarteten alten Kopf des Kartenzweigs begrenzt.
+  Der Laufbericht markiert den überholten Lauf als `rechecking` und nennt `checkedBase` und
+  `checkedHead`. Die ursprüngliche Phase startet im regulären Scheduler mit frischem Checkout erneut.
+  Eine Abnahme erstellt dabei einen neuen Szenarienbericht. Bei einer Prüfung ohne Kartenzweig
+  erhält der neue Job den geprüften Stand als lokales Git-Bundle. Es entsteht kein Remote-Zweig.
   Für Claude-Läufe gibt es diese Tore (noch) nicht; dort gilt weiter nur `checkBuild`. Übernahme für Claude ist ein möglicher späterer Schritt.
 
 **Tests.** `runner/main.test.ts` (Mounts je Phase, `finish`/`checkBuild` mit OpenAI-Ergebnisdatei), `image/openai/phasen.test.ts`

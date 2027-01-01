@@ -161,6 +161,9 @@ cd "$WORK_DIR"
 rm -f -- stack-prep-question
 # Unveröffentlichte Änderungen eines früheren Laufs bleiben unberührt.
 if [ "${FACTORY_EXTRA:-}" = 1 ]; then cd "$(mktemp -d)"; fi
+if [ -n "${FACTORY_VERIFIED_HEAD:-}" ] && [ -e repo ]; then
+  mv -- repo "$(mktemp -d "$WORK_DIR/prior-checkout.XXXXXXXX")/repo"
+fi
 if [ ! -d repo/.git ]; then
   log "Klone $REPO"
   gh repo clone "$REPO" repo -- --quiet
@@ -190,6 +193,20 @@ elif [ "$BASE_BRANCH" = "$DEFAULT_BRANCH" ]; then
   git checkout --quiet -B "$BRANCH" "origin/$DEFAULT_BRANCH"
 else
   git checkout --quiet -B "$BRANCH" "$BASE_SHA"
+fi
+if [ -n "${FACTORY_VERIFIED_BASE:-}" ]; then
+  [ "$PHASE" = check ] && [ -n "${FACTORY_VERIFIED_HEAD:-}" ] || exit 1
+  git fetch --quiet /verified.bundle refs/heads/candidate
+  git checkout --quiet --detach FETCH_HEAD
+  BASE_SHA=$FACTORY_VERIFIED_BASE
+  printf '%s\n%s\n' "$BASE_BRANCH" "$BASE_SHA" > "$WORK_DIR/run-basis"
+fi
+if [ -n "${FACTORY_VERIFIED_HEAD:-}" ]; then
+  if [ "$(git rev-parse HEAD)" != "$FACTORY_VERIFIED_HEAD" ] || [ -n "$(git status --porcelain)" ]; then
+    log "Kartenkopf vor der Wiederholungsprüfung geändert."
+    exit 1
+  fi
+  git rev-parse HEAD > "$WORK_DIR/run-verified-head"
 fi
 export FACTORY_BASE_BRANCH="$BASE_BRANCH" FACTORY_BASE_SHA="$BASE_SHA"
 
