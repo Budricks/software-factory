@@ -1084,9 +1084,19 @@ async function listContainers(cfg: Config): Promise<Container[]> {
   return result;
 }
 
-// Liegt nur zwischen dauerhafter Ergebnisauswertung und erfolgreichem Docker-Aufräumen.
+// Freigabe zum Aufräumen genau dieser Instanz nach Auswertung oder belegtem Startfehler.
 const finishReceipt = (cfg: Config, c: Container) =>
   join(cfg.dataDir, "state", hashText(c.id + "@" + c.startedAt) + ".finished");
+
+function markForRemoval(cfg: Config, c: Container) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  writeFileSync(finishReceipt(cfg, c), "");
+}
+
+async function removeUnstarted(cfg: Config, c: Container) {
+  await docker(["rm", c.id]);
+  rmSync(finishReceipt(cfg, c), { force: true });
+}
 
 export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, codexFindings?: string): string {
   const modeText: Record<Mode, string> = {
@@ -1398,7 +1408,8 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     // ungestarteten Container dieses Startversuchs darf launch selbst entfernen.
     const created = await inspectJob(cfg, name).catch(() => undefined);
     if (created?.unstartedLaunch === ticket && created.repo === repo && created.issue === issue.number) {
-      await docker(["rm", created.id]).catch(() => {});
+      markForRemoval(cfg, created);
+      await removeUnstarted(cfg, created).catch(() => {});
     }
     if (entry) throw new Error(isExtra(entry) ? "Lauf konnte nicht starten." : `Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
     throw e;
@@ -1798,10 +1809,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   }
   const receipt = finishReceipt(cfg, c);
   const removeFinished = async () => {
-    if (!existsSync(receipt)) {
-      mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
-      writeFileSync(receipt, "");
-    }
+    if (!existsSync(receipt)) markForRemoval(cfg, c);
     await docker(recovery ? ["rm", c.id] : ["rm", "-f", c.id]);
     // Abo-Starts ersetzen ihre Prüftore vor docker run. Ein alter Abschluss
     // darf die gleichnamige Guard-Datei eines Folgecontainers nicht löschen.
@@ -3695,6 +3703,10 @@ async function tickOnce(cfg: Config) {
   for (const c of containers) {
     checkPause();
     try {
+      if (c.unstartedLaunch && existsSync(finishReceipt(cfg, c))) {
+        await removeUnstarted(cfg, c);
+        continue;
+      }
       // Der Runner endete zwischen Docker-Start und Merken: Das Label belegt den Start. Vor finish(), das den Container entfernt.
       // Ein kaputter Zustand hält die Auswertung nicht auf (daraus startet ohnehin kein Nachtrag), ein Schreibfehler schon.
       if (c.codexFix && Date.parse(c.startedAt) > 0) {
