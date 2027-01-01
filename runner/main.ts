@@ -1422,7 +1422,7 @@ async function branchState(repo: string, issue: number): Promise<BranchState> {
 }
 
 // Jobdateien sind fremde Eingaben. Nur bekannte Schritte dürfen dauerhaft in den Bericht.
-const EXTRA_STAGES = new Set(["start", "checkout", "request", "head", "sources", "probe", "eligibility", "exec",
+const EXTRA_STAGES = new Set(["start", "checkout", "request", "head", "sources", "probe", "eligibility", "login", "exec",
   "patch", "decode", "reply", "apply", "verify", "publish", "report"]);
 const EXTRA_CODES = new Set(["invalid-document", "invalid-workflow", "context-size", "invalid-json", "head-changed",
   "invalid-stage", "invalid-summary", "invalid-question", "invalid-scenarios", "empty-patch", "missing-report",
@@ -1558,7 +1558,9 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const exhaustion = !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
     ? result.errorKind : undefined;
   let switching = false;
-  const unavailableNow = !reason && !violation && !ended && isExtra(entry) && result.errorKind === "access";
+  // Das Job-Ergebnis gilt auch nach einem Konfigurationswechsel. Ältere Jobs melden nur exec.
+  const unavailableNow = !reason && !violation && !ended && isExtra(entry) && result.errorKind === "access"
+    && errorStage !== "login" && (!cfg.access?.extra?.dedicatedProfile || errorStage === "eligibility");
   if (entry && (exhaustion || unavailableNow) && cascade) {
     if (unavailableNow) await unavailable(c.repo, c.issue);
     const finishedAt = Date.parse(c.finishedAt);

@@ -615,7 +615,10 @@ Die Prüfstation hat unabhängig davon einen eigenen Platz. Die Gesamtgrenze `ma
 und die Projektgrenze `maxParallelPerRepo` gelten weiterhin für beide. Zwei Läufe der
 Zusatzstufe und eine Prüfung gleichzeitig benötigen also mindestens drei freie Gesamtplätze.
 Jeder Lauf belegt seinen Platz von der Vorbereitung bis zum Aufräumen. Bei voller Belegung
-oder fehlender Anmeldung überspringt die Kaskade die Zusatzstufe mit einer Meldung.
+oder fehlender Anmeldung im Standardprofil überspringt die Kaskade die Zusatzstufe mit einer Meldung.
+Beim getrennten Profil hält eine fehlende, ungültige oder nicht prüfbare Anmeldung
+den Auftrag an. Die Kaskade wechselt auch dann nicht zum nächsten Zugang, wenn
+die Anmeldung erst während des Modellaufrufs abläuft.
 
 Jeder Lauf durchläuft die Sperrprüfungen in seiner eigenen Arbeitskopie. Ein Nutzungslimit
 sperrt neue Starts der Zusatzstufe bis zur gemeldeten Ortszeit, bei unklarem Zeitpunkt für 24 Stunden.

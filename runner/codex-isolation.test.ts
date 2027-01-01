@@ -390,7 +390,7 @@ test("Station aus: hart beendeter Runner, Aufräumen nur mit Konto und Arbeitsor
   s.assertClean();
 });
 
-import { reserveExtra } from "./codex-isolation.ts";
+import { JobProfileError, reserveExtra } from "./codex-isolation.ts";
 
 test("Baupatch mit ungültigem UTF-8 wird vor der Übergabe abgewiesen", { skip }, async t => {
   const s = setup(t, 'fs.writeFileSync("new.txt", Buffer.from([0x41, 0xe9, 0x0a]));' + print('{"stage":"built","summary":"ok"}'));
@@ -495,6 +495,33 @@ test("Zusatzstufe verweigert Profile mit globalen Anweisungen vor dem Modellstar
   symlinkSync(s.at("remote/AGENTS.md"), s.at("home/.codex/AGENTS.override.md"));
   await assert.rejects(reserveExtra(s.config, AbortSignal.timeout(10_000)), /Profil/);
   assert.equal(s.ran(), false);
+});
+
+test("Zusatzstufe mit getrenntem Profil sperrt fehlende, ungeschützte und ungültige Anmeldungen", { skip }, async t => {
+  const s = setup(t, print("unerwartet"), { login: "Not logged in", loginCode: 1 }, { dedicatedProfile: true });
+  mkdirSync(s.at("home/.codex-factory"), { mode: 0o700 });
+  const file = s.at("home/.codex-factory/auth.json");
+  for (const mode of [0, 0o644, 0o600]) {
+    if (mode) {
+      writeFileSync(file, AUTH);
+      chmodSync(file, mode);
+    }
+    await assert.rejects(reserveExtra(s.config, AbortSignal.timeout(10_000)), JobProfileError);
+    assert.deepEqual(readdirSync(s.at("arbeit")), []);
+    assert.equal(s.ran(), false);
+  }
+});
+
+test("Zusatzstufe mit getrenntem Profil erkennt eine abgelaufene Anmeldung trotz Limithinweis", { skip }, async t => {
+  const s = setup(t, 'console.error("401 Unauthorized, usage limit"); process.exit(1)', {}, { dedicatedProfile: true });
+  mkdirSync(s.at("home/.codex-factory"), { mode: 0o700 });
+  writeFileSync(s.at("home/.codex-factory/auth.json"), AUTH, { mode: 0o600 });
+  const signal = AbortSignal.timeout(30_000);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    assert.deepEqual(await slot.execute(s.input, "check", "test", signal, async () => true),
+      { errorKind: "access", errorStage: "login" });
+  } finally { await slot.release(); }
 });
 
 test("Zusatzstufe bindet Abnahme an die richtige Runde und trennt das persönliche Profil", { skip }, async t => {

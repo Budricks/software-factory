@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
@@ -7822,6 +7822,7 @@ test("Nachzug: Runner endet nach dem Labelwechsel, bevor der Nachtrag verworfen 
 });
 
 import { EXTRA_ID } from "./extra.ts";
+import { CODEX_VERSION } from "./codex-lock.ts";
 import { serveExtra } from "./main.ts";
 import { codexOutputReader, extraFailure } from "./codex-output.ts";
 
@@ -8167,7 +8168,59 @@ test("Parallelplätze beachten Limits vor Freigabe und vor Modellstart, fertige 
   }
 });
 
-test("Zusatzstufe setzt bei Limit eine ablaufende Marke und wechselt bei ungültiger Anmeldung ohne Marke", async () => {
+test("Zusatzstufe mit getrenntem Profil startet bei Anmeldefehlern keine verfügbare API", {
+  skip: process.getuid?.() === 0 || /^\/(?:private\/)?(?:var\/)?tmp\//.test(process.cwd()),
+}, async t => {
+  const home = tmp(), workRoot = mkdtempSync(join(process.cwd(), ".profile-test-"));
+  const saved = process.env.HOME;
+  t.after(() => {
+    if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(workRoot, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  assert.equal(homedir(), home);
+  const profile = join(home, ".codex-factory"), codexBin = join(home, "codex");
+  mkdirSync(profile, { mode: 0o700 });
+  writeFileSync(codexBin, `#!/bin/sh
+case "$1" in
+  --version) echo "codex-cli ${CODEX_VERSION}" ;;
+  login) touch "$HOME/login-checked"; exit 1 ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  for (const missing of [true, false]) {
+    const h = cascadeWorld();
+    t.after(() => rmSync(h.conf.dataDir, { recursive: true, force: true }));
+    h.conf.access!.cascade = [h.cascade[0], h.cascade[2]];
+    h.conf.access!.extra = { enabled: true, repos: ["a/b"], dedicatedProfile: true };
+    h.conf.codexStation = { account: execFileSync("id", ["-un"], { encoding: "utf8" }).trim(),
+      codexBin, workRoot };
+    h.w.more = cmd => cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
+    markAccess(h.conf, h.cascade[0].id, "limit");
+    if (!missing) writeFileSync(join(profile, "auth.json"), "{}", { mode: 0o600 });
+    await h.ticks();
+    assert.deepEqual([h.labels()?.["sf.access"], h.w.starts, h.i.status], [undefined, [], "failed"]);
+    assert.ok(comments(h.w.calls).some(msg => msg.includes("Profil für die Zusatzstufe")));
+    assert.equal(existsSync(join(home, "login-checked")), !missing);
+    assert.deepEqual(readdirSync(workRoot), []);
+    assert.equal(accessMarks(h.conf).has(EXTRA_ID), false);
+  }
+});
+
+for (const [errorStage, dedicatedProfile] of [["exec", true], ["login", true], ["login", false]] as const)
+test(`Zusatzstufe mit getrenntem Profil stoppt bei abgelaufener Anmeldung (${errorStage}, jetzt getrennt=${dedicatedProfile})`, async t => {
+  const { conf } = cascadeWorld();
+  conf.access!.extra = { enabled: true, repos: ["a/b"], dedicatedProfile };
+  t.after(() => rmSync(conf.dataDir, { recursive: true, force: true }));
+  const { metric, failedComment } = await finishRun("build", {
+    "openai-result.json": oaiResult({ isError: true, errorKind: "access", errorStage }),
+  }, 1, undefined, { config: conf, container: { ...oai.container, accessId: EXTRA_ID } });
+  assert.deepEqual([metric.errorKind, metric.errorStage, metric.status, accessMarks(conf).has(EXTRA_ID)], ["access", errorStage, "failed", false]);
+  assert.doesNotMatch(failedComment, /übersprungen/);
+});
+
+test("Zusatzstufe setzt bei Limit eine ablaufende Marke und wechselt bei ungültiger Anmeldung im Standardprofil ohne Marke", async () => {
   for (const errorKind of ["limit", "access", "other"]) {
     const { conf } = cascadeWorld();
     conf.access!.extra = { enabled: true, repos: ["a/b"] };

@@ -437,6 +437,7 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal, kind: key
   if (probing || slots.size >= limit) throw refuse("Belegt.");
   const ticket = Symbol();
   slots.add(ticket);
+  let checkingDedicatedLogin = false;
   try {
     if (!isAbsolute(cfg.codexBin)) throw refuse("Programm fehlt.");
     const sys = system(cfg);
@@ -456,11 +457,14 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal, kind: key
       markRun(run);
       if (leftovers(root).length) throw refuse("Belegt.");
       await checkVersion(cfg, sys, account, signal);
+      checkingDedicatedLogin = account.dedicatedProfile === true;
       await checkLogin(cfg, sys, account, signal);
       return { sys, account, run, release };
     } catch (e) { await release(); throw e; }
   } catch (e) {
     slots.delete(ticket);
+    // Auch ein Abbruch der Statusprüfung oder ein zusätzlicher Aufräumfehler darf keinen Wechsel auslösen.
+    if (checkingDedicatedLogin) throw new JobProfileError("Anmeldung des getrennten Profils nicht bestätigt.");
     throw e;
   }
 }
@@ -526,7 +530,8 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
     if (!end.stopped || signal.aborted) throw refuse("Abgebrochen.");
     if (end.code !== 0 || !out.completed || !out.finalText) {
       const error = out.errorText + "\n" + end.stderrTail;
-      const kind = extraFailure(end.code, error);
+      const kind = extraFailure(end.code, error, account.dedicatedProfile);
+      if (kind === "access" && account.dedicatedProfile) return { errorKind: kind, errorStage: "login" } as const;
       if (kind === "limit") {
         return { errorKind: "limit", errorStage: "exec", resetAt: extraReset(error, Date.now()) } as const;
       }
