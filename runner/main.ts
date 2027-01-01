@@ -1884,9 +1884,9 @@ async function finishJob(cfg: Config, c: Container, reason?: string, onRefresh?:
   let checked: CheckedBase | undefined;
   let refreshFindings: ReturnType<typeof buildPatchFilter>["findings"] | undefined;
   const reported = status.status ?? "";
-  const positive = (c.phase === "build" && reported === "accepting") || (c.phase === "accept" && reported === "review" && !status.unresolved) ||
+  const needsReplay = (c.phase === "build" && reported === "accepting") || (c.phase === "accept" && ["review", "working"].includes(reported)) ||
     (c.phase === "check" && reported === "approved");
-  const canRefresh = !problem && positive && !previous.patchBlocked && errorCode !== "patch-filter";
+  const canRefresh = !problem && needsReplay && !previous.patchBlocked && errorCode !== "patch-filter";
   const update = async (start: GuardStart, sha: string, verifyOnly = false) => {
     onRefresh?.();
     try {
@@ -1904,12 +1904,14 @@ async function finishJob(cfg: Config, c: Container, reason?: string, onRefresh?:
       return `Prüftor für den Standardzweig \`${start.defaultBranch}\` nicht auswertbar. Kartenkopf, Freigabe oder Git-Stand nicht eindeutig.`;
     }
   };
-  let violation = await checkGuardsAfterRun(cfg, c, c.provider !== "openai" && !repeat, canRefresh ? update : undefined);
-  if (repeat && positive && !violation && !problem && !checked &&
+  // Eine Rückfrage, Ablehnung oder Fehlermeldung gibt keinen Stand frei und bleibt für den Menschen erhalten.
+  const onDrift = canRefresh ? update : ["question", "rejected", "failed"].includes(reported) ? async () => null : undefined;
+  let violation = await checkGuardsAfterRun(cfg, c, c.provider !== "openai" && !repeat, onDrift);
+  if (repeat && needsReplay && !violation && !problem && !checked &&
       readJobFile(join(dir, "run-verified-head"), 64, true)?.trim() !== repeat.head) {
     violation = "Prüftor: Checkout des verifizierten Kopfes für die Phasenwiederholung fehlt.";
   }
-  if (repeat && positive && !violation && !problem && !checked) {
+  if (repeat && needsReplay && !violation && !problem && !checked) {
     // Der neue Phasenlauf muss tatsächlich auf dem geprüften Commit begonnen haben.
     const guard = readJobJson(guardFile(cfg, c.repo, c.issue)) as GuardStart | null;
     if (!guard) violation = "Prüftor: Startnachweis der Wiederholungsprüfung fehlt.";

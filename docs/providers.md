@@ -505,7 +505,9 @@ gibt es keine, sind die User Stories der Spec die Arbeitsliste.
   (nie „pausiert“). **Ehrlich:** Das erkennt Verstöße nachträglich, verhindert sie aber nicht – der Job hat ein GitHub-Token mit
   Schreibrechten. Zurückgedreht wird nichts automatisch; ein Mensch prüft Issue, Standardzweig und PR. Ändert sich während einer erfolgreichen Phase ausschließlich der Standardzweig, führt der Runner
   dessen neuen Stand in einem temporären Bare-Repo mit dem Kartenzweig zusammen. Ein Merge-Konflikt
-  sperrt den Lauf. Der Schutzfilter prüft den vollständigen Kartendiff. Ein frischer Container mit
+  sperrt den Lauf. Rückfragen, Ablehnungen und bereits gemeldete Fehler behalten ihren Status. Eine
+  Abnahme mit Rückgabe oder offenen Befunden wird ebenso wiederholt wie eine bestandene Abnahme.
+  Der Schutzfilter prüft den vollständigen Kartendiff. Ein frischer Container mit
   dem Projekt-Image führt Installation und sämtliche Pflichtchecks auf dem Kandidaten aus. Der
   Runner vergleicht SHA, Namen, Befehle und Ergebnisse vor dem Push. Er prüft Issue, PR, Kartenzweig
   und gegebenenfalls Stapelbasis nochmals. Ein weiterer Merge löst einen neuen Prüfdurchlauf aus.

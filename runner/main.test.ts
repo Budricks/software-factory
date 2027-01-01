@@ -9091,7 +9091,7 @@ test("GitHub-Pause: Abschlussfehler 502 hält den Container fest, andere Karten 
 });
 
 for (const variant of ["erfolgreicher Nachzug", "Konflikt", "alter Nachweis", "fehlender Pflichtcheck", "rote Prüfung",
-  "Schutzfilter", "PR unlesbar", "Merge beim Fetch", "zweiter Merge", "Prüfung ohne Zweig", "Stapelprüfung ohne Zweig", "Bau"] as const)
+  "Schutzfilter", "PR unlesbar", "Merge beim Fetch", "zweiter Merge", "Prüfung ohne Zweig", "Stapelprüfung ohne Zweig", "Bau", "Rückfrage", "Offene Befunde"] as const)
 test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
   const root = tmp(), repo = join(root, "repo");
   mkdirSync(repo);
@@ -9113,7 +9113,8 @@ test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
   const noBranch = variant === "Prüfung ohne Zweig" || variant === "Stapelprüfung ohne Zweig";
   if (noBranch) g("branch", "-m", "factory/7", "factory/1");
   const phase = noBranch ? "check" : variant === "Bau" ? "build" : "accept";
-  const reported = noBranch ? "approved" : phase === "build" ? "accepting" : "review";
+  const reported = variant === "Rückfrage" ? "question" : noBranch ? "approved" : phase === "build" ? "accepting" : "review";
+  const status = JSON.stringify({ status: reported, unresolved: variant === "Offene Befunde" });
   let basis = g("rev-parse", "HEAD");
   let checks = 0, fetchMoved = false;
   const oldMockSha = headSha;
@@ -9146,7 +9147,7 @@ test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
       headRefOid: g("rev-parse", "factory/7"), headRefName: "factory/7", baseRefName: "main", isCrossRepository: false }]) };
     if (cmd.includes("repos/a/b/issues/7")) return { out: JSON.stringify({ ...issue([]), state: "open", labels: [{name:"factory"}, { name: "factory:" + reported }] }) };
   };
-  const finishPhase = () => finishRun(phase, { "status.json": JSON.stringify({ status: reported }), "openai-result.json": oaiResult(),
+  const finishPhase = () => finishRun(phase, { "status.json": status, "openai-result.json": oaiResult(),
     "verify.json": JSON.stringify({ ok: true, sha: cardHead, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] }) }, 0, undefined, {
     ...oai, config: { dataDir: root }, container: { ...oai.container, acceptHead: phase === "accept" ? cardHead : undefined },
     guard: { issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: old, ...(variant === "Stapelprüfung ohne Zweig" ? { baseBranch: "factory/1", baseSha: cardHead } : {}) },
@@ -9163,6 +9164,12 @@ test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
     assert.ok(!existsSync(join(root, "metrics.jsonl")));
   }
   const r = await finishPhase();
+  if (variant === "Rückfrage") {
+    assert.equal(r.metric.status, "question");
+    assert.equal(checks, 0);
+    assert.equal(g("rev-parse", "factory/7"), cardHead);
+    return;
+  }
   if (noBranch) {
     assert.equal(r.metric.status, "rechecking");
     const bundle = join(root, "state", "a__b__7.base.bundle");
@@ -9173,7 +9180,7 @@ test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
     assert.equal(g("branch", "--list", "factory/7"), "");
     return;
   }
-  if (variant !== "erfolgreicher Nachzug" && variant !== "zweiter Merge" && variant !== "Merge beim Fetch" && variant !== "Bau") {
+  if (!["erfolgreicher Nachzug", "zweiter Merge", "Merge beim Fetch", "Bau", "Offene Befunde"].includes(variant)) {
     assert.equal(r.metric.status, "failed");
     assert.equal(g("rev-parse", "factory/7"), cardHead);
     if (variant === "Konflikt") assert.match(r.failedComment, /Konflikt/);
