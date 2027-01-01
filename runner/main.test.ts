@@ -896,12 +896,12 @@ async function finishRun(phase: "check" | "build" | "accept", files: Record<stri
   calls.length = 0;
   const vorher = respond;
   const standardSetup = setupApi({ "setup.json": '{"checks":{"t":"true"}}' });
-  respond = (cmd) => vorher?.(cmd) ?? standardSetup(cmd);
+  respond = (cmd, cwd) => vorher?.(cmd, cwd) ?? standardSetup(cmd);
   try {
     await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
       startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
   } finally { respond = vorher; }
-  const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
+  const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim().split("\n").at(-1)!);
   const failedComment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
   return { metric, failedComment, dir };
 }
@@ -9088,4 +9088,101 @@ test("GitHub-Pause: Abschlussfehler 502 hält den Container fest, andere Karten 
   assert.ok(!existsSync(join(s.conf.dataDir, "jobs/a__b__7")));
   assert.ok(existsSync(join(s.conf.dataDir, "jobs/a__b__9")));
   assert.ok(!s.w.logs.some(l => l.event === "github:paused"));
+});
+
+for (const variant of ["erfolgreicher Nachzug", "Konflikt", "alter Nachweis", "fehlender Pflichtcheck", "rote Prüfung",
+  "Schutzfilter", "PR unlesbar", "zweiter Merge", "Prüfung ohne Zweig", "Stapelprüfung ohne Zweig", "Bau"] as const)
+test(`#206 Merge auf main während des Laufs: ${variant}`, async t => {
+  const root = tmp(), repo = join(root, "repo");
+  mkdirSync(repo);
+  const g = (...args: string[]) => git(repo, ...args);
+  g("init", "-q", "-b", "main");
+  g("config", "user.name", "Test"); g("config", "user.email", "test@example.invalid");
+  writeFileSync(join(repo, "gemeinsam"), "Original\n");
+  g("add", "gemeinsam"); g("commit", "-qm", "Start");
+  const old = g("rev-parse", "HEAD");
+  g("switch", "-qc", "factory/7"); writeFileSync(join(repo, "karte"),
+    variant === "Schutzfilter" ? "token = \"sk-proj-" + "synthetisch".repeat(6) + "\"" : "Karte");
+  if (variant === "Konflikt") writeFileSync(join(repo, "gemeinsam"), "Karte\n");
+  g("add", "."); g("commit", "-qm", "Karte");
+  const cardHead = g("rev-parse", "HEAD");
+  g("switch", "-qc", "andere", "main"); writeFileSync(join(repo, "basis"), "Neue Basis");
+  if (variant === "Konflikt") writeFileSync(join(repo, "gemeinsam"), "Andere Karte\n");
+  g("add", "."); g("commit", "-qm", "Andere Karte");
+  g("switch", "-q", "main"); g("merge", "--no-ff", "-qm", "Merge", "andere");
+  const noBranch = variant === "Prüfung ohne Zweig" || variant === "Stapelprüfung ohne Zweig";
+  if (noBranch) g("branch", "-m", "factory/7", "factory/1");
+  const phase = noBranch ? "check" : variant === "Bau" ? "build" : "accept";
+  const reported = noBranch ? "approved" : phase === "build" ? "accepting" : "review";
+  let basis = g("rev-parse", "HEAD");
+  let checks = 0;
+  const oldMockSha = headSha;
+  t.after(() => { headSha = oldMockSha; respond = null; rmSync(root, { recursive: true, force: true }); });
+  headSha = cardHead;
+  respond = (cmd, cwd) => {
+    if (cmd[0] === "git") {
+      const r = spawnSync("git", cmd.slice(1).map(a => a === "https://github.com/a/b.git" ? repo : a), { cwd, encoding: "utf8" });
+      return { code: r.status ?? 1, out: r.stdout };
+    }
+    if (cmd[0] === "docker" && cmd[1] === "run") {
+      checks++;
+      if (variant === "rote Prüfung") return { out: "", code: 1 };
+      if (variant === "zweiter Merge" && checks === 1) { g("commit", "--allow-empty", "-qm", "Weiterer Merge"); basis = g("rev-parse", "HEAD"); }
+      const sha = variant === "alter Nachweis" ? cardHead : cmd.at(-1)!;
+      headSha = sha;
+      return { out: JSON.stringify(variant === "fehlender Pflichtcheck" ? [["t","true"],["neu","true"]] : [["t","true"]]) + "\n" + JSON.stringify({ sha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] }) };
+    }
+    if (cmd.includes("repos/a/b/git/ref/heads/main")) return { out: basis };
+    if (cmd.includes("repos/a/b/git/ref/heads/factory/7")) return noBranch ? { code: 1, out: "(HTTP 404)" } : { out: g("rev-parse", "factory/7") };
+    if (cmd.includes("repos/a/b/git/ref/heads/factory/1")) return { out: cardHead };
+    if (noBranch && cmd[1] === "pr" && cmd[2] === "list") return { out: "[]" };
+    if (variant === "PR unlesbar" && cmd[1] === "pr") return { code: 1, out: "503" };
+    if (cmd[1] === "pr" && cmd[2] === "list") return { out: JSON.stringify([{ mergedAt: null, autoMergeRequest: null, state: "OPEN",
+      headRefOid: g("rev-parse", "factory/7"), headRefName: "factory/7", baseRefName: "main", isCrossRepository: false }]) };
+    if (cmd.includes("repos/a/b/issues/7")) return { out: JSON.stringify({ ...issue([]), state: "open", labels: [{name:"factory"}, { name: "factory:" + reported }] }) };
+  };
+  const finishPhase = () => finishRun(phase, { "status.json": JSON.stringify({ status: reported }), "openai-result.json": oaiResult(),
+    "verify.json": JSON.stringify({ ok: true, sha: cardHead, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] }) }, 0, undefined, {
+    ...oai, config: { dataDir: root }, container: { ...oai.container, acceptHead: phase === "accept" ? cardHead : undefined },
+    guard: { issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: old, ...(variant === "Stapelprüfung ohne Zweig" ? { baseBranch: "factory/1", baseSha: cardHead } : {}) },
+  });
+  if (variant === "PR unlesbar") {
+    await assert.rejects(finishPhase(), /PR-Abruf/);
+    assert.equal(g("rev-parse", "factory/7"), cardHead);
+    assert.ok(!existsSync(join(root, "metrics.jsonl")));
+    return;
+  }
+  if (variant === "zweiter Merge") {
+    await assert.rejects(finishPhase());
+    assert.equal(g("rev-parse", "factory/7"), cardHead);
+    assert.ok(!existsSync(join(root, "metrics.jsonl")));
+  }
+  const r = await finishPhase();
+  if (noBranch) {
+    assert.equal(r.metric.status, "rechecking");
+    const bundle = join(root, "state", "a__b__7.base.bundle");
+    g("fetch", bundle, "refs/heads/candidate");
+    assert.equal(g("rev-parse", "FETCH_HEAD"), r.metric.checkedHead);
+    g("merge-base", "--is-ancestor", basis, "FETCH_HEAD");
+    if (variant === "Stapelprüfung ohne Zweig") g("merge-base", "--is-ancestor", cardHead, "FETCH_HEAD");
+    assert.equal(g("branch", "--list", "factory/7"), "");
+    return;
+  }
+  if (variant !== "erfolgreicher Nachzug" && variant !== "zweiter Merge" && variant !== "Bau") {
+    assert.equal(r.metric.status, "failed");
+    assert.equal(g("rev-parse", "factory/7"), cardHead);
+    if (variant === "Konflikt") assert.match(r.failedComment, /Konflikt/);
+    if (variant === "Schutzfilter") assert.match(r.failedComment, /patch-filter/);
+    return;
+  }
+  assert.equal(r.metric.status, "rechecking");
+  assert.equal(checks, variant === "zweiter Merge" ? 2 : 1);
+  assert.equal(g("rev-parse", "factory/7^2"), basis);
+  assert.ok(calls.some(({ cmd }) => cmd.includes(phase === "build" ? "factory:approved" : "factory:accepting")));
+  const state = JSON.parse(readFileSync(join(root, "state/a__b__7.json"), "utf8"));
+  const head = g("rev-parse", "factory/7");
+  const repeated = await finishRun(phase, { "run-verified-head": head, "status.json": JSON.stringify({ status: reported }), "openai-result.json": oaiResult(),
+    "verify.json": JSON.stringify({ sha: head, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }] }) }, 0, undefined,
+    { ...oai, config: { dataDir: root }, container: { ...oai.container, startedAt: "2026-11-11T10:05:01Z", acceptHead: head }, guard: state.repeatBase.guard });
+  assert.equal(repeated.metric.status, reported);
 });

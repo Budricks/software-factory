@@ -80,4 +80,4 @@ Wird B erst nach A ins alte Zwischenziel gemergt, genügt As früherer Merge nic
 
 ## Prüftore
 
-Zusätzlich zum Standardzweig prüft die Factory bei Stapelläufen den Kopf des Basiszweigs. Ein gemeinsamer GitHub-Login und ein gemergter PR belegen nicht, dass der Merge von einem Menschen stammt. Ohne eindeutigen Nachweis lässt ein SHA-Wechsel am Standardzweig daher auch einen Stapellauf scheitern. Ein Merge in einen Zwischenzweig ändert den Standardzweig nicht.
+Zusätzlich zum Standardzweig prüft die Factory bei Stapelläufen den Kopf des Basiszweigs. Ein gemeinsamer GitHub-Login und ein gemergter PR belegen nicht, dass der Merge von einem Menschen stammt. Bei einem alleinigen SHA-Wechsel am Standardzweig zieht der Runner den Lauf nach und wiederholt alle Prüfungen wie unter [Anbieter und Prüftore](providers.md) beschrieben. Der Vorgängerzweig muss dabei seinen festgehaltenen Stand behalten. Ein Merge in einen Zwischenzweig ändert den Standardzweig nicht.

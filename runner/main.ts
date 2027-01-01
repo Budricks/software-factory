@@ -4,7 +4,7 @@
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
 import {
-  appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
+  appendFileSync, closeSync, constants, copyFileSync, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
   lstatSync, rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -38,7 +38,8 @@ import { JobProfileError, reviewBusy, reserveExtra } from "./codex-isolation.ts"
 import { estimateCost, type Pricing, type Usage } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
-import { prepareStackPush } from "./stack-git.ts";
+import { verifyCandidate } from "./refresh-base.ts";
+import { MergeConflict, prepareBranchPush, prepareStackPush } from "./stack-git.ts";
 import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } from "./stack-github.ts";
 import type { OpenaiLimits } from "./limits.ts";
 import { createPrivate, isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
@@ -278,7 +279,7 @@ async function run(cmd: string[], opts: RunOptions = {}): Promise<string> {
   if (response?.hint !== undefined) {
     throw new GitHubPaused(github.getStore()?.pause(response.hint));
   }
-  if (code !== 0) throw new Error(`${cmd.slice(0, 3).join(" ")}: ${err.trim() || (response?.body ?? out).trim()}`);
+  if (code !== 0) throw Object.assign(new Error(`${cmd.slice(0, 3).join(" ")}: ${err.trim() || (response?.body ?? out).trim()}`), { exitCode: code });
   return include ? response!.body : out;
 }
 const gh = (args: string[], input?: string) => run(["gh", ...args], { input });
@@ -311,6 +312,8 @@ export function redact(text: string): string {
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
 type IssueState = {
+  baseUpdate?: { runId: string; head: string; base: string; done?: boolean };
+  repeatBase?: CheckedBase & { phase: Phase };
   lastStart?: { stage: string; through?: string; commentId?: string; event?: string; report?: string };
   attempts?: Attempts;
   autoFailure?: { phase: Phase; reason: "rate_limit" | "missing-result" };
@@ -1126,7 +1129,7 @@ const imageFor = (cfg: Config, repo: string) => projectImage(cfg, repo, { gh: (a
  */
 export async function preflight(cfg: Config, repo: string, issue: Issue, sel: ProviderSelection, entry?: AccessEntry, basis?: Basis): Promise<{ error: string } | { guard?: GuardStart }> {
   try { getProvider(sel.provider).containerEnv(cfg, sel, process.env, entry); } catch (e) { return { error: (e as Error).message }; }
-  if (sel.provider !== "openai" && !basis) return {};
+  if (sel.provider !== "openai" && !basis && !getState(cfg, repo, issue.number).repeatBase) return {};
   let defaultBranch = "", defaultSha = "";
   try {
     defaultBranch = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
@@ -1158,7 +1161,9 @@ async function unavailable(repo: string, issue: number) {
 
 // Der Container kann vor der Arbeit auf dem Host enden. Bis zum Aufräumen zählt die Karte weiter.
 const serving = new Set<RunningIssue>();
+const baseChecks = new Map<string, Container>();
 function countExtraJobs(running: RunningIssue[]) {
+  for (const c of baseChecks.values()) if (!running.some(r => jobKey(r) === jobKey(c))) running.push(c);
   for (const job of serving) if (!running.some(r => jobKey(r) === jobKey(job))) running.push(job);
 }
 
@@ -1202,9 +1207,11 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     await monitor();
     if (signal.aborted) return;
     errorStage = "head";
-    const baseSha = guard.baseSha ?? guard.defaultSha;
+    const repeat = getState(cfg, repo, issue).repeatBase;
+    const bundled = phase === "check" && repeat?.phase === phase && repeat.noBranch ? repeat : undefined;
+    const baseSha = bundled ? bundled.guard.baseSha ?? bundled.base : guard.baseSha ?? guard.defaultSha;
     const branch = await stackRef(gh, repo, factoryBranch(issue));
-    const headSha = branch ?? baseSha;
+    const headSha = branch ?? bundled?.head ?? baseSha;
     if (!isSha(baseSha) || !isSha(headSha) || headSha !== message.head || message.base !== baseSha ||
         (phase === "accept" && (!branch || headSha !== acceptHead))) throw Error();
     const scenarios = phase === "accept" ? readJobFile(join(scenarioDir(cfg, repo, issue), "scenarios.md"), 200_000, true, true) : "";
@@ -1254,7 +1261,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       if (hint) record(usage, false); // Auch bei Abbruch der Korrektur steht der erste Befund schon fest.
       return hint;
     };
-    const result = await slot.execute({ headSha, baseSha, model, last, remote: `https://github.com/${repo}.git`,
+    const result = await slot.execute({ headSha, baseSha, model, last, remote: bundled ? repeatBundle(cfg, repo, issue) : `https://github.com/${repo}.git`,
       correction: phase === "build" ? correction : undefined }, phase, clean(task), signal, mayStart);
     errorStage = "patch";
     // Unabhängig von der Diagnose immer den vollständigen letzten Patch vor der Übergabe prüfen.
@@ -1291,7 +1298,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  for (const f of ["status.json", "verify.json", "verify.md", "run-basis", ...(entry ? ["claude.jsonl", "claude.err", "openai-result.json", "openai.err"] : [])]) {
+  for (const f of ["status.json", "verify.json", "verify.md", "run-basis", "run-verified-head", ...(entry ? ["claude.jsonl", "claude.err", "openai-result.json", "openai.err"] : [])]) {
     rmSync(join(dir, f), { force: true });
   }
   const prompt = buildPrompt(cfg, repo, issue, phase, mode, prUrl, [extra,
@@ -1306,8 +1313,14 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
 
   const ghToken = (await gh(["auth", "token"])).trim();
   await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
-  recordGuard(cfg, repo, issue.number, guard);
+  const repeat = getState(cfg, repo, issue.number).repeatBase;
+  recordGuard(cfg, repo, issue.number, repeat?.phase === phase ? repeat.guard : guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis, acceptHead, codexFix: codexFix?.runId }, sel, process.env, entry);
+  if (repeat?.phase === phase) {
+    args.splice(-1, 0, "-e", `FACTORY_VERIFIED_HEAD=${repeat.head}`);
+    if (repeat.noBranch) args.splice(-1, 0, "--mount", `type=bind,source=${repeatBundle(cfg, repo, issue.number)},target=/verified.bundle,readonly`,
+      "-e", `FACTORY_VERIFIED_BASE=${repeat.guard.baseSha ?? repeat.base}`);
+  }
   const ticket = randomUUID();
   const last = phase === "accept" && reworksSinceApproval(issue) >= cfg.maxReworks;
   if (isExtra(entry)) {
@@ -1524,7 +1537,7 @@ export async function checkDraft(
 }
 
 /** Vergleicht die beim Start festgehaltenen Prüftor-Werte mit dem Stand nach dem Lauf. Fehlende Startwerte = Verstoß. */
-async function checkGuardsAfterRun(cfg: Config, c: Container, stackOnly = false): Promise<string | null> {
+async function checkGuardsAfterRun(cfg: Config, c: Container, stackOnly = false, drift?: (start: GuardStart, sha: string) => Promise<string | null>): Promise<string | null> {
   const file = guardFile(cfg, c.repo, c.issue);
   let start: GuardStart | null = null;
   try { start = JSON.parse(readFileSync(file, "utf8")); } catch {}
@@ -1540,11 +1553,111 @@ async function checkGuardsAfterRun(cfg: Config, c: Container, stackOnly = false)
     let pr: { mergedAt: string | null; autoMergeRequest: unknown } | null = null;
     try { pr = JSON.parse(await gh(["pr", "view", `factory/${c.issue}`, "-R", c.repo, "--json", "mergedAt,autoMergeRequest"])); } catch {} // kein PR
     const baseSha = start.baseBranch ? await stackRef(gh, c.repo, start.baseBranch) : undefined;
-    return checkGuards(start, { issueBody, defaultSha, pr, baseSha });
+    const now = { issueBody, defaultSha, pr, baseSha };
+    const problem = checkGuards(start, now);
+    if (problem && drift && isSha(defaultSha) && defaultSha !== start.defaultSha &&
+        !checkGuards({ ...start, defaultSha }, now)) return await drift(start, defaultSha);
+    return problem;
   } catch (e) {
+    if (e instanceof BaseMoved || e instanceof GitHubPaused) throw e;
     return `Prüftor nicht auswertbar (OpenAI-Lauf): ${String((e as Error)?.message ?? e).slice(0, 200)}. Bitte Issue, Standardzweig und Pull Request prüfen.`;
   }
 }
+
+const repeatBundle = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.base.bundle`);
+type CheckedBase = { base: string; head: string; noBranch: boolean; guard: GuardStart };
+
+/** Liest alle veränderlichen Tore neu. Nur die Abwesenheit eines PR bei einer Prüfphase ist zulässig. */
+async function refreshSnapshot(cfg: Config, c: Container, start: GuardStart, base: string, head: string | undefined,
+  stages: string[]) {
+  const branch = factoryBranch(c.issue);
+  const card = JSON.parse(await gh(["api", `repos/${c.repo}/issues/${c.issue}`])) as Issue;
+  if (card.state !== "open" || card.number !== c.issue || !Array.isArray(card.labels) ||
+      !card.labels.some(l => l.name === cfg.label) || locked(cfg.autoFill, cfg.factoryRepo, c.repo, card) ||
+      !stages.includes(stageOf(card) ?? "")) throw Error("Karte nicht mehr für den Nachzug freigegeben.");
+  const actualDefault = (await gh(["api", `repos/${c.repo}`, "--jq", ".default_branch"])).trim();
+  if (actualDefault !== start.defaultBranch || branch === actualDefault) throw Error("Standardzweig nicht eindeutig.");
+  const prs = JSON.parse(await gh(["pr", "list", "-R", c.repo, "--head", branch, "--state", "all", "--limit", "100",
+    "--json", "state,mergedAt,autoMergeRequest,headRefOid,headRefName,isCrossRepository,baseRefName"]).catch(e => {
+    if (e instanceof GitHubPaused) throw e;
+    throw new BaseMoved("PR-Abruf vorübergehend nicht möglich.");
+  }));
+  if (!Array.isArray(prs) || prs.length >= 100) throw Error("PR nicht eindeutig.");
+  const active = prs.filter(p => p.state !== "CLOSED");
+  if (active.length !== 1 && !(c.phase === "check" && !active.length)) throw Error("PR nicht eindeutig.");
+  const pr = active[0];
+  if (pr && (pr.state !== "OPEN" || pr.mergedAt !== null || pr.autoMergeRequest !== null ||
+      pr.headRefOid !== head || pr.headRefName !== branch || pr.isCrossRepository !== false ||
+      pr.baseRefName !== (start.baseBranch ?? actualDefault))) throw Error("PR-Stand hat sich geändert.");
+  const current = await stackRef(gh, c.repo, actualDefault);
+  const stack = start.baseBranch ? await stackRef(gh, c.repo, start.baseBranch) : undefined;
+  if (!current || checkGuards({ ...start, defaultSha: current }, { issueBody: card.body ?? "", defaultSha: current,
+    baseSha: stack, pr: pr ?? null })) throw Error("Prüftor beim Nachzug verletzt.");
+  if (current !== base) throw new BaseMoved();
+  if (await stackRef(gh, c.repo, branch) !== head) throw Error("Kartenzweig hat sich geändert.");
+  return card;
+}
+
+class BaseMoved extends Error {}
+
+/** Alte Nachweise sind für diesen Pfad wertlos. Push nur auf den erwarteten Kartenzweig und ausschließlich als Fast-Forward. */
+async function refreshBase(cfg: Config, c: Container, start: GuardStart, base: string, reported: string,
+  expectedHead: string | undefined, remember: (checked: CheckedBase) => void, verifyOnly: boolean): Promise<CheckedBase> {
+  const branch = factoryBranch(c.issue), head = await stackRef(gh, c.repo, branch);
+  if ((!head && c.phase !== "check") || (expectedHead && head !== expectedHead)) throw Error("Ursprünglicher Kartenkopf nicht nachweisbar.");
+  const active = c.phase === "accept" ? "accepting" : c.phase === "build" ? "working" : "checking";
+  const recovery = getState(cfg, c.repo, c.issue);
+  const queued = c.phase === "check" ? "new" : c.phase === "build" ? "approved" : "accepting";
+  const stages = recovery.baseUpdate?.runId === `${c.name}@${c.startedAt}` && recovery.repeatBase?.phase === c.phase
+    ? [reported, active, queued] : [reported, active];
+  const card = await refreshSnapshot(cfg, c, start, base, head, stages);
+  if (!verifyOnly && stageOf(card) !== active) await setStage(c.repo, card, active);
+  const auth = checkoutAuth();
+  const prepared = await prepareBranchPush(`https://github.com/${c.repo}.git`, {
+    child: c.issue, to: start.defaultBranch, head, targetSha: base, mergeSha: start.defaultSha,
+    source: !head && start.baseBranch && start.baseSha ? { branch: start.baseBranch, sha: start.baseSha } : undefined,
+  }, (args, cwd, timeoutMs) => run(["git", ...auth.args, ...args], { cwd, env: auth.env, timeoutMs }), cfg.dataDir);
+  try {
+    const filter = buildPatchFilter("", await knownSecrets(cfg));
+    const patch = await prepared.patch(start.baseSha ?? base);
+    if (filter.blocked(patch)) throw new RefreshRejected("patch-filter");
+    const bundle = await prepared.bundle(start.baseSha ?? base);
+    const seconds = Math.max(1, Math.ceil(cfg.jobTimeoutMinutes * 60));
+    let raw: string;
+    try {
+      raw = await docker(["run", "--rm", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", String(CONTAINER_UID), ...agentLimits(cfg), "--mount", `type=bind,source=${bundle},target=/candidate.bundle,readonly`,
+        "--entrypoint", "timeout", await imageFor(cfg, c.repo), "-k", "5", String(seconds), "bash", "-c",
+        verifyCandidate, "verify", prepared.sha], undefined, (seconds + 15) * 1000);
+    } catch { throw new RefreshRejected("Pflichtchecks auf der neuen Basis fehlgeschlagen."); }
+    const newline = raw.indexOf("\n");
+    if (newline < 1) throw new RefreshRejected("Prüfvorgaben für den neuen Kopf fehlen.");
+    const expectedChecks = new Map<string, string>(JSON.parse(raw.slice(0, newline)));
+    const evidence = raw.slice(newline + 1);
+    const proof = gruenerVerifyNachweis(() => Buffer.byteLength(evidence) <= 32 * 1024 * 1024 ? evidence : null);
+    if (!proof || proof.sha !== prepared.sha) throw new RefreshRejected("Frischer Prüfnachweis für den neuen Kopf fehlt.");
+    if (verifyAbweichung(expectedChecks, proof.checks)) throw new RefreshRejected("Pflichtchecks auf dem neuen Kopf unvollständig.");
+    const checked = { head: prepared.sha, base, noBranch: !head, guard: { ...start, defaultSha: base } };
+    await refreshSnapshot(cfg, c, start, base, head, stages);
+    if (verifyOnly && prepared.sha !== head) throw new RefreshRejected("Der wiederholte Bau enthält die geprüfte Basis nicht.");
+    remember(checked);
+    await prepared.push();
+    const currentHead = head ? checked.head : undefined;
+    await refreshSnapshot(cfg, c, start, base, currentHead, stages);
+    if (head) {
+      const expected = await gepushteVerifyVorgaben(c.repo, checked.head, gh);
+      if (verifyAbweichung(expected, proof.checks)) throw new RefreshRejected("Pflichtchecks auf dem neuen Kopf unvollständig.");
+    } else {
+      const file = repeatBundle(cfg, c.repo, c.issue);
+      const tmp = file + "." + randomUUID();
+      try { copyFileSync(bundle, tmp); renameSync(tmp, file); }
+      finally { rmSync(tmp, { force: true }); }
+    }
+    return checked;
+  } finally { prepared.cleanup(); }
+}
+
+class RefreshRejected extends Error {}
 
 /** Zugangswerte, die der Runner kennt (GitHub-Token, Claude-Zugang, OpenAI-Schlüssel, Kaskadenzugänge): werden in Protokollkopien geschwärzt. */
 async function knownSecrets(cfg: Config): Promise<string[]> {
@@ -1682,14 +1795,33 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!limit.paused) await github.run(limit, () => finishJob(cfg, c, reason));
 }
 
-async function finishJob(cfg: Config, c: Container, reason?: string) {
+// Ein langer Nachzug behält seinen Platz. Die übrigen Karten werden im selben Poll weiter verarbeitet.
+async function finishInPoll(cfg: Config, c: Container) {
+  const key = `${cfg.dataDir}/${c.name}`;
+  if (baseChecks.has(key)) return false;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { release = resolve; });
+  const limit = limitFor(cfg);
+  const finishing = github.run(limit, () => finishJob(cfg, c, undefined, () => {
+    baseChecks.set(key, c);
+    release();
+  }));
+  const completed = finishing.then(() => true).catch(e => {
+    if (!baseChecks.has(key)) throw e;
+    log("job:base-pending", { repo: c.repo, issue: c.issue, reason: "Nachzug wird im nächsten Poll erneut geprüft." });
+    return false;
+  }).finally(() => baseChecks.delete(key));
+  return Promise.race([completed, started.then(() => false)]);
+}
+
+async function finishJob(cfg: Config, c: Container, reason?: string, onRefresh?: () => void) {
   const runId = `${c.name}@${c.startedAt}`;
   const removeFinished = async () => {
     await docker(["rm", "-f", c.name]);
     rmSync(guardFile(cfg, c.repo, c.issue), { force: true });
   };
   const previous = getState(cfg, c.repo, c.issue);
-  if (previous.githubRetry?.runId === runId) return removeFinished();
+  if (previous.githubRetry?.runId === runId || (previous.baseUpdate?.runId === runId && previous.baseUpdate.done)) return removeFinished();
   if (!reason && previous.timeoutStart === c.startedAt) {
     reason = c.accessId === EXTRA_ID ? "timeout" : timeoutReason(cfg.jobTimeoutMinutes, c.issue, await branchState(c.repo, c.issue));
   }
@@ -1731,12 +1863,62 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   const workerFinished = !problem;
-  if (!problem && c.phase === "build" && status.status === "accepting") {
+  const saved = previous.baseUpdate?.runId === runId ? previous.baseUpdate : undefined;
+  const resumeHead = saved && (await stackRef(gh, c.repo, factoryBranch(c.issue))) === saved.head ? saved.head : undefined;
+  if (!problem && !resumeHead && c.phase === "build" && status.status === "accepting") {
     problem = await checkBuild(c.repo, c.issue, dir, status.pr);
     if (extraJob && problem) problem = "Die Prüfung des Bau-Ergebnisses ist fehlgeschlagen.";
   }
   // Prüftore von OpenAI und Stapelläufen (runner/guard.ts): erkennt nachträglich, verhindert nicht. Verstoß geht jedem anderen Befund vor.
-  const violation = await checkGuardsAfterRun(cfg, c, c.provider !== "openai");
+  const repeat = previous.repeatBase?.phase === c.phase ? previous.repeatBase : undefined;
+  let checked: CheckedBase | undefined;
+  let refreshFilter = false;
+  const reported = status.status ?? "";
+  const positive = (c.phase === "build" && reported === "accepting") || (c.phase === "accept" && reported === "review" && !status.unresolved) ||
+    (c.phase === "check" && reported === "approved");
+  const canRefresh = !problem && positive && !previous.patchBlocked && errorCode !== "patch-filter";
+  const update = async (start: GuardStart, sha: string, verifyOnly = false) => {
+    onRefresh?.();
+    try {
+      const expectedHead = resumeHead ?? (c.phase === "build"
+        ? gruenerVerifyNachweis(() => readJobFile(join(dir, "verify.json"), 32 * 1024 * 1024, true, true))?.sha : c.acceptHead);
+      checked = await refreshBase(cfg, c, start, sha, reported, expectedHead, candidate =>
+        setState(cfg, c.repo, c.issue, { ...getState(cfg, c.repo, c.issue),
+          baseUpdate: { runId, head: candidate.head, base: candidate.base } }), verifyOnly);
+      return null;
+    } catch (e) {
+      if (e instanceof BaseMoved || e instanceof GitHubPaused) throw e;
+      if (e instanceof RefreshRejected) { refreshFilter = e.message === "patch-filter"; return `Prüftor: ${e.message}`; }
+      if (e instanceof MergeConflict) return `Prüftor verletzt: Auf den Standardzweig \`${start.defaultBranch}\` wurde während des Laufs gepusht. Konflikt beim Nachziehen.`;
+      return `Prüftor für den Standardzweig \`${start.defaultBranch}\` nicht auswertbar. Kartenkopf, Freigabe oder Git-Stand nicht eindeutig.`;
+    }
+  };
+  let violation = await checkGuardsAfterRun(cfg, c, c.provider !== "openai" && !repeat, canRefresh ? update : undefined);
+  if (repeat && positive && !violation && !problem && !checked &&
+      readJobFile(join(dir, "run-verified-head"), 64, true)?.trim() !== repeat.head) {
+    violation = "Prüftor: Checkout des verifizierten Kopfes für die Phasenwiederholung fehlt.";
+  }
+  if (repeat && positive && !violation && !problem && !checked) {
+    // Der neue Phasenlauf muss tatsächlich auf dem geprüften Commit begonnen haben.
+    const guard = readJobJson(guardFile(cfg, c.repo, c.issue)) as GuardStart | null;
+    if (!guard) violation = "Prüftor: Startnachweis der Wiederholungsprüfung fehlt.";
+    else {
+      try {
+        const head = await stackRef(gh, c.repo, factoryBranch(c.issue));
+        if (c.phase === "build" && head !== repeat.head) {
+          // Der wiederholte Bau darf weitere Änderungen vornehmen. Auch dessen finaler Diff muss durch den Schutzfilter.
+          violation = await update(guard, repeat.base, true);
+          if (checked?.head === head) checked = undefined;
+        } else {
+          if (head !== (repeat.noBranch ? undefined : repeat.head)) throw Error();
+          await refreshSnapshot(cfg, c, guard, repeat.base, head, [reported]);
+        }
+      } catch (e) {
+        if (e instanceof BaseMoved || e instanceof GitHubPaused) throw e;
+        violation = "Prüftor: Stand der Wiederholungsprüfung nicht eindeutig.";
+      }
+    }
+  }
   if (!problem && !violation && (c.phase === "build" && status.status === "accepting" || c.phase === "accept" && status.status === "review")) {
     const link = readStack(cfg, c.repo, c.issue);
     if (link) {
@@ -1770,7 +1952,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     } catch { throw Error("Jobprotokoll nicht gesichert. Container bleibt für den nächsten Versuch erhalten."); }
   }
   // Nur der Runner kann außerhalb des Containers eine Unterbrechung für dieses Ticket belegen.
-  const patchBlocked = errorCode === "patch-filter" || (extraFailed && (!!patchState?.findings?.length || previous.patchBlocked));
+  const patchBlocked = refreshFilter || errorCode === "patch-filter" || (extraFailed && (!!patchState?.findings?.length || previous.patchBlocked));
   if (cfg.autoFill && patchBlocked) setState(cfg, c.repo, c.issue, { ...previous, patchBlocked: true });
   const interrupted = !reason && !violation && !patchBlocked && (!ended || status.status === "failed")
     && c.ticket && previous.githubInterruption?.ticket === hashText(c.ticket) ? previous.githubInterruption : undefined;
@@ -1800,7 +1982,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   }
   const failStage = violation || exhausted ? "failed" : entry && (exhaustion || unavailableNow) ? "paused"
     : provider.id === "openai" ? failureStage(result, reason) : "failed";
-  const metricStatus = waiting ? "waiting" : ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status)
+  const metricStatus = checked && !problem ? "rechecking" : waiting ? "waiting" : ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status)
     : switching ? "access-retry" : failStage;
   // Ausschließlich strukturierte Befunde des aktuellen Laufs, keine Auswertung von Kommentaren oder Fehlermeldungen.
   // Nur ein Abbruch per Signal (INT, KILL, TERM) belegt den Verlust. Ein beliebiger CLI-Fehler genügt nicht.
@@ -1815,6 +1997,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
   const estimate = c.accessId === EXTRA_ID ? null : estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
   const usageReport = {
+    ...(checked ? { checkedBase: checked.base, checkedHead: checked.head } : {}),
     ...(retryReason ? { retryReason } : {}),
     ...(waiting ? { githubPause: waiting } : {}),
     provider: provider.id, requestedModel, reportedModel: extraFailed ? null : result.reportedModel,
@@ -1852,6 +2035,19 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   // die am Container festgehaltene Zugangs-ID gilt selbst dann, wenn die Konfiguration inzwischen geändert wurde.
   const privateFailure = !!waiting || extraFailed || (!!c.accessId && !ended);
   const errTail = extraFailed && result.errorKind === "worker" ? diagnostic : privateFailure ? "" : redact(result.errTail);
+  if (checked && ended) {
+    const stage = c.phase === "accept" ? "accepting" : c.phase === "check" ? "new" : "approved";
+    const card = JSON.parse(await gh(["api", `repos/${c.repo}/issues/${c.issue}`]));
+    const current = stageOf(card);
+    if (card.state !== "open" || locked(cfg.autoFill, cfg.factoryRepo, c.repo, card) ||
+        !card.labels.some((l: {name: string}) => l.name === cfg.label) ||
+        ![reported, stage, c.phase === "check" ? "checking" : c.phase === "accept" ? "accepting" : "working"].includes(current ?? "")) throw Error("Nachzug wartet auf den Kartenstatus.");
+    setState(cfg, c.repo, c.issue, { ...getState(cfg, c.repo, c.issue), acceptRunning: false, buildAwaitingWorking: false, lastStart: undefined,
+      repeatBase: { phase: c.phase, ...checked } });
+    await setStage(c.repo, card, stage);
+    await syncBoard(cfg, card.url, stage);
+    log("job:base-updated", { repo: c.repo, issue: c.issue, phase: c.phase, base: checked.base, head: checked.head });
+  }
   if ((!ended || exhausted) && !switching && !waiting) {
     let detail = !privateFailure && result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail && !privateFailure) detail = errTail.slice(-800);
@@ -1919,8 +2115,8 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   // Einzige Quelle für „Abnahme bestanden“: Label und Marker sehen nach `unresolved` genauso aus. Wiederholbar über die Kennung des Laufs.
   try {
     noteRunEnd({ dataDir: cfg.dataDir, repo: c.repo, issue: c.issue, runId: usageReport.runId, head: isSha(c.acceptHead) ? c.acceptHead : null,
-      reviewed: ended && c.phase === "accept" && status.status === "review",
-      accepted: !!codexStation(cfg) && ended && c.phase === "accept" && status.status === "review" && status.unresolved === false });
+      reviewed: !checked && ended && c.phase === "accept" && status.status === "review",
+      accepted: !checked && !!codexStation(cfg) && ended && c.phase === "accept" && status.status === "review" && status.unresolved === false });
   } catch (e) { log("codex:state-error", { repo: c.repo, issue: c.issue, error: redact(String(e)) }); }
 
   // Nach einem ausgewerteten Lauf (auch Fehler, Pause, Zugangswechsel) bedeutet kein Container keinen Verlust.
@@ -1935,6 +2131,13 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     await removeFinished();
     return; // Der Planer startet dieselbe Phase mit dem nächsten Zugang, ohne lostJob.
   }
+  if (checked && ended) {
+    const state = getState(cfg, c.repo, c.issue);
+    setState(cfg, c.repo, c.issue, { ...state, baseUpdate: { runId, head: checked.head, base: checked.base, done: true } });
+    await removeFinished();
+    return;
+  }
+  if (ended && repeat?.noBranch) rmSync(repeatBundle(cfg, c.repo, c.issue), { force: true });
   if (ended || cfg.autoFill) {
     const next = ended ? { githubResumes: rest.githubResumes, attempts: rest.attempts, lastStart: rest.lastStart } : rest;
     setState(cfg, c.repo, c.issue, { ...next, patchBlocked: patchBlocked || undefined,
@@ -3398,7 +3601,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
             const reworks = reworksSinceApproval(issue);
             const last = reworks >= cfg.maxReworks;
             // Vor dem Start gelesen: Ein Push danach ergibt einen anderen Kopf und gilt nie als abgenommen
-            const head = codexStation(cfg) || slot ? await remoteBranchSha(repo, factoryBranch(issue.number)).catch(() => "") : "";
+            const head = guard || codexStation(cfg) || slot ? await remoteBranchSha(repo, factoryBranch(issue.number)).catch(() => "") : "";
             await launch(cfg, repo, issue, "accept", mode, prUrl,
               `Abnahme-Runde: ${reworks + 1}${last ? " (letzte Runde: keine Rückgabe mehr. Bestanden → accepted, sonst unresolved)" : ""}`, sel, guard, entry, stacked, isSha(head) ? head : undefined, undefined, slot, githubResume);
           } else {
@@ -3541,7 +3744,10 @@ async function tickOnce(cfg: Config) {
         await stopExtra(cfg, c, "stopped");
         continue;
       }
-      if (!c.running) { await finish(cfg, c); continue; }
+      if (!c.running) {
+        if (!await finishInPoll(cfg, c)) unfinished.add(c.name);
+        continue;
+      }
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
       if (minutes > cfg.jobTimeoutMinutes) {
         log("job:timeout", { repo: c.repo, issue: c.issue, minutes: Math.round(minutes) });
