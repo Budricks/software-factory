@@ -23,6 +23,8 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
   repos: [], label: "factory", maxParallel: 1, model: "opus", workflow: "starter-kit", pollSeconds: 60,
   jobTimeoutMinutes: 90, image: "x", dataDir: tmp(), containerMemory: "3g", maxReworks: 2, ...extra,
 });
+const workMount = (dataDir: string, repo: string, issue: number) =>
+  [{ Type: "bind", Source: join(dataDir, "jobs", repo.replace("/", "__") + "__" + issue), Destination: "/work" }];
 const c = (login: string, body: string) => ({ author: { login }, body, createdAt: "2026-11-11T10:00:00Z", lastEditedAt: null as string | null });
 const issue = (comments: any[]) => ({ number: 7, title: "T", body: "B", url: "u", labels: [], comments });
 
@@ -896,9 +898,9 @@ async function finishRun(phase: "check" | "build" | "accept", files: Record<stri
   calls.length = 0;
   const vorher = respond;
   const standardSetup = setupApi({ "setup.json": '{"checks":{"t":"true"}}' });
-  respond = (cmd) => vorher?.(cmd) ?? standardSetup(cmd);
+  respond = (cmd) => vorher?.(cmd) ?? (cmd.includes("{{.Id}}") ? { out: "container-id-sf-a-b-7" } : standardSetup(cmd));
   try {
-    await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+    await finish(config, { id: "container-id-sf-a-b-7", name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
       startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
   } finally { respond = vorher; }
   const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
@@ -1090,7 +1092,7 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
   symlinkSync(secret, join(dir, "claude.err"));
   writeFileSync(join(dir, "claude.jsonl"), result({ result: "Token war sk-ant-oat01-AUCHGEHEIM" }));
   calls.length = 0;
-  await finish(config, { name: "x", repo: "a/b", issue: 7, phase: "build", mode: "new", running: false,
+  await finish(config, { id: "container-id-sf-a-b-7", name: "x", repo: "a/b", issue: 7, phase: "build", mode: "new", running: false,
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
@@ -1107,7 +1109,7 @@ const finishIn = (config: Config, phase: "check" | "build" | "accept", files: Re
   mkdirSync(dir, { recursive: true });
   for (const f of ["claude.jsonl", "openai-result.json", "status.json"]) rmSync(join(dir, f), { force: true });
   for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
-  return finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+  return finish(config, { id: "container-id-sf-a-b-7", name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 0, ...container });
 };
 const quiet = async <T>(fn: () => Promise<T>) => {
@@ -1202,7 +1204,7 @@ const isNetProbe = (cmd: string[]) => cmd[0] === "docker" && cmd[1] === "run" &&
 const netOut = (code: string) => ({ out: `api.anthropic.com=${code}\napi.github.com=${code}\n` });
 
 /** Ein Durchlauf mit einem freigegebenen Issue, das gebaut werden soll. Liefert Aufrufe und Log-Zeilen. */
-type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean; comments?: any[] };
+type TickOpts = { config?: Partial<Config>; status?: string; marker?: string; runningElsewhere?: boolean; improveBeforeRestart?: boolean; comments?: any[] };
 async function tickWithNet(net: (n: number) => { out: string; code?: number }, o: TickOpts = {}) {
   const config = cfg({ repos: ["a/b"], ...o.config });
   const approved = {
@@ -1210,11 +1212,12 @@ async function tickWithNet(net: (n: number) => { out: string; code?: number }, o
     labels: [{ name: `factory:${o.status ?? "approved"}` }],
   };
   // Optional: ein laufender Job eines anderen Repos (belegt keinen Platz von a/b, verbietet aber den VM-Neustart)
-  const other = [{ Config: { Labels: { "sf.repo": "x/y", "sf.issue": "9", "sf.phase": "build" } },
+  const other = [{ Config: { Labels: { "software-factory": "1", "sf.repo": "x/y", "sf.issue": "9", "sf.phase": "build" } },
     State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }];
   let probes = 0;
   respond = (cmd) => {
     if (isNetProbe(cmd)) return net(++probes);
+    if (o.improveBeforeRestart && cmd[1] === "ps" && cmd.includes("-q") && cmd.includes("label=sf.improve=1")) return { out: "improve-id" };
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: o.runningElsewhere && cmd.includes("label=software-factory=1") ? "sf-x-y-9\n" : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify(other) };
     if (isDiscovery(cmd)) return discoveryPage(["a/b"]);
@@ -1292,6 +1295,12 @@ test("Kein Neustart der Docker-VM, solange ein anderer Job läuft", async () => 
   assert.equal(jobStarts(r.calls).length, 0);
   assert.ok(r.logs.some((l) => l.includes('"net:down"')));
   assert.equal(r.calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill").length, 0); // fremder Job bleibt unberührt
+});
+
+test("#205 Ein inzwischen gestarteter Verbesserungsjob sperrt den Neustart der Docker-VM", async () => {
+  resetNetState();
+  const r = await tickWithNet(() => netOut("000"), { ...restart, improveBeforeRestart: true });
+  assert.equal(restarts(r.calls), 0);
 });
 
 test("Kein Netz bei einem verlorenen Lauf: kein Wiederholungsversuch wird verbraucht", async () => {
@@ -2038,10 +2047,12 @@ const envOf = (start: Call | undefined, name: string) => {
 /** Ein Durchlauf, in dem der Bau-Container für #7 das Zeitlimit (90 Minuten) überschritten hat; `branch` beantwortet die Stand-Abfragen
  * (Ref von factory/7, Standardzweig, Compare). Ohne Antwort (`undefined`) gilt der Standard-Mock (Standardzweig `main`). */
 async function tickTimedOut(branch: (cmd: string[]) => { out: string; code?: number } | undefined) {
-  return tickIssue(withIssue("working", []), { respond: (cmd) => {
+  const dataDir = tmp();
+  return tickIssue(withIssue("working", []), { config: { dataDir }, respond: (cmd) => {
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? "sf-a-b-7\n" : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify([{
-      Config: { Labels: { "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build" }, Env: [] },
+      Id: "container-id-sf-a-b-7", Mounts: workMount(dataDir, "a/b", 7),
+      Config: { Labels: { "software-factory": "1", "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build" }, Env: [] },
       State: { Running: true, StartedAt: new Date(Date.now() - 100 * 60000).toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
     if (cmd[0] === "gh" && cmd[1] === "api" && (/\/(git\/ref\/heads\/factory\/7|compare\/)/.test(String(cmd[2])) || cmd[4] === ".default_branch")) return branch(cmd);
     return undefined;
@@ -2056,7 +2067,7 @@ const fails = (out: string) => ({ out, code: 1 });
 /** Der Abbruch selbst läuft vollständig durch: Label, Aufräumen, kein finish:error. */
 function assertFinished(r: Awaited<ReturnType<typeof tickTimedOut>>) {
   assert.ok(r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:failed")), "Label wie bisher gesetzt");
-  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm" && x.cmd.includes("-f") && x.cmd.includes("sf-a-b-7")), "Container aufgeräumt");
+  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm" && x.cmd.includes("-f") && x.cmd.includes("container-id-sf-a-b-7")), "Container aufgeräumt");
   assert.ok(!r.logs.some((l) => l.includes("finish:error")));
 }
 
@@ -2064,7 +2075,7 @@ test("Zeitlimit im Durchlauf: Abbruch-Kommentar nennt Head-SHA, Commits über ma
   const r = await tickTimedOut((cmd) => isCompare(cmd)
     ? (cmd[2] === "repos/a/b/compare/main...factory/7" ? { out: "4\n" } : fails("falscher Vergleich"))
     : isRef(cmd) ? { out: "9f8e7d6c5b4a\n" } : undefined);
-  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill" && x.cmd[2] === "sf-a-b-7"));
+  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill" && x.cmd[2] === "container-id-sf-a-b-7"));
   const text = failedOf(r.calls);
   assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."));
   assert.ok(text.includes("`9f8e7d6c5b4a`"), text);
@@ -2567,7 +2578,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? running.map(name).join("\n") : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const r = running.find((x) => name(x) === cmd[2])!;
-      return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": r.repo, "sf.issue": String(r.issue), "sf.phase": "build" } },
+      return { out: JSON.stringify([{ Id: "container-id-" + name(r), Mounts: workMount(conf.dataDir, r.repo, r.issue), Config: { Labels: { "software-factory": "1", "sf.repo": r.repo, "sf.issue": String(r.issue), "sf.phase": "build" } },
         State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
     }
     if (isOpenIssues(cmd)) {
@@ -3072,7 +3083,8 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const j = containers.get(cmd[cmd.length - 1]);
       if (!j) return { out: "Error: No such object", code: 1 };
-      return { out: JSON.stringify([{ Config: { Labels: { "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build", ...j.labels }, Env: j.env },
+      if (cmd.includes("{{.Id}}")) return { out: "container-id-" + cmd.at(-1) };
+      return { out: JSON.stringify([{ Id: "container-id-" + cmd.at(-1), Mounts: workMount(conf.dataDir, j.repo, j.issue), Config: { Labels: { "software-factory": "1", "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build", ...j.labels }, Env: j.env },
         State: { Running: j.running !== false, StartedAt: j.startedAt ?? new Date().toISOString(), FinishedAt: new Date().toISOString(), ExitCode: j.exitCode ?? 0 } }]) };
     }
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d")) {
@@ -3092,7 +3104,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     }
     if (cmd[0] === "docker" && cmd[1] === "kill") { w.kills.push(cmd[2]); return w.failStop ? { out: "Stop fehlgeschlagen", code: 1 } : { out: "" }; }
     if (cmd[0] === "docker" && cmd[1] === "rm") {
-      const n = cmd[cmd.length - 1];
+      const n = cmd[cmd.length - 1].replace(/^container-id-/, "");
       if ((w.failStop || !cmd.includes("-f")) && containers.get(n)?.running) return { out: "Container läuft", code: 1 };
       containers.delete(n); return { out: "" };
     }
@@ -3121,7 +3133,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") {
       const repo = cmd[cmd.indexOf("-R") + 1];
       const i = issues[repo]?.find((x) => x.number === Number(cmd[3]));
-      if (i) return { out: JSON.stringify(materialize(repo, i)) };
+      if (i) return { out: JSON.stringify({ ...materialize(repo, i), state: "OPEN" }) };
     }
     if (isOpenIssues(cmd)) {
       const repo = `${ghField(cmd, "owner")}/${ghField(cmd, "repo")}`;
@@ -3514,7 +3526,7 @@ test("66A: während der GitHub-Pause nach einem Timeout Belegung neu messen", as
     [{ repo: "a/b", issue: 7, startedAt: new Date(now - 89 * 60_000).toISOString() }], { autoFill: fill });
   s.w.more = cmd => {
     if (isDiscovery(cmd)) return { code: 1, out: "HTTP/2 429\r\nRetry-After: 120\r\n\r\n" };
-    if (cmd[1] === "kill") s.containers.get(cmd[2])!.running = false;
+    if (cmd[1] === "kill") s.containers.get(cmd[2].replace(/^container-id-/, ""))!.running = false;
   };
   await s.ticks();
   now += 90_000;
@@ -3923,7 +3935,7 @@ test("Bestätigt geschlossenes Issue stoppt den zugehörigen Lauf auch mit Facto
   const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 5 }]);
   s.w.issueDetails.set("a/b#5", { state: "CLOSED", labels: [{ name: "factory" }] });
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-5"]);
   assert.deepEqual(s.running(), []);
 });
 
@@ -3932,7 +3944,7 @@ test("Störfall: entferntes Label stoppt den Job, der freie Platz wird genau ein
     [{ repo: "a/b", issue: 5 }, { repo: "a/b", issue: 6 }], { maxParallel: 2 }); // #5 hat sein Label verloren
   s.w.issueDetails.set("a/b#5", { state: "OPEN", labels: [{ name: "factory:working" }] });
   await s.ticks();
-  assert.deepEqual(s.w.kills, [s.name({ repo: "a/b", issue: 5 })]);
+  assert.deepEqual(s.w.kills, ["container-id-" + s.name({ repo: "a/b", issue: 5 })]);
   assert.deepEqual(s.w.starts, ["a/b#7"]); // genau ein Platz wurde frei, nicht zwei
   assert.deepEqual(s.running(), ["a/b#6", "a/b#7"]);
   assert.ok(s.w.logs.some((l) => l.event === "job:stopped" && l.issue === 5));
@@ -3945,7 +3957,7 @@ test("Störfall: fehlgeschlagener Label-Stopp gibt keinen noch belegten Platz fr
   s.w.failStop = true;
   s.w.issueDetails.set("a/b#5", { state: "OPEN", labels: [] });
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-5"]);
   assert.deepEqual(s.w.starts, []);
   assert.deepEqual(s.running(), ["a/b#5"]);
 });
@@ -3974,7 +3986,7 @@ test("Störfall: ein gestoppter Lauf (Label entfernt und wieder gesetzt) wird h�
   const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7 }], { maxParallel: 2 });
   s.w.issueDetails.set("a/b#7", { state: "OPEN", labels: [] });
   await s.ticks();
-  assert.deepEqual(s.w.kills, [s.name({ repo: "a/b", issue: 7 })]);
+  assert.deepEqual(s.w.kills, ["container-id-" + s.name({ repo: "a/b", issue: 7 })]);
   s.issues["a/b"] = [{ number: 7, status: "working" }];
   await s.ticks();
   s.containers.delete(s.name({ repo: "a/b", issue: 7 }));
@@ -6877,14 +6889,22 @@ test("Codex-Station: factory-change vor dem Start der Prüfung geht vor, die alt
   assert.equal(s.codex.reviews.length, 0);
 });
 
-test("Codex-Station: finish() läuft zweimal: trotzdem nur eine Prüfung", async (t) => {
+test("Codex-Station: wiederholtes Aufräumen ergibt einen Abschluss und eine Prüfung", async (t) => {
   const s = codexWorld(t);
-  const more = s.w.more; // docker rm scheitert, der Container wird in jedem Durchlauf erneut ausgewertet
-  s.w.more = (cmd) => cmd[0] === "docker" && cmd[1] === "rm" && cmd.includes("-f") ? { out: "Fehler", code: 1 } : more(cmd);
+  const more = s.w.more;
+  let removals = 0;
+  s.w.more = cmd => {
+    if (cmd[0] === "docker" && cmd[1] === "rm" && cmd.includes("-f")) {
+      removals++;
+      return { out: "Fehler", code: 1 };
+    }
+    return more(cmd);
+  };
   await s.accept();
   s.codex.last().end("PASS");
   await s.poll(); await s.poll();
-  assert.ok(s.w.logs.filter((l) => l.event === "job:finished").length >= 3, "wirklich mehrfach ausgewertet");
+  assert.ok(removals >= 3, "Docker-Aufräumen in mehreren Polls versucht");
+  assert.equal(s.w.logs.filter(l => l.event === "job:finished").length, 1);
   assert.deepEqual([s.codex.reviews.length, s.codexComments().length], [1, 1]);
 });
 
@@ -7041,7 +7061,8 @@ test("Codex-Station: fehlerhafte Angaben lassen sie aus und warnen einmal; ausge
     s.say("chefin", "factory-codex-retry");
     await s.poll(); await s.poll();
     assert.equal(s.codex.calls.length, 0);
-    return { warnings: s.w.logs.filter((l) => l.event === "config:warning"), cmds: s.w.calls.map((x) => x.cmd.map((a) => a.replace(/sf-test-\w+/, "").replace(/^FACTORY_DEADLINE=.*/, ""))) };
+    return { warnings: s.w.logs.filter((l) => l.event === "config:warning"), cmds: s.w.calls.map((x) => x.cmd.map((a) =>
+      a.replace(/sf-test-\w+/, "").replace(/^FACTORY_DEADLINE=.*/, "").replace(/^sf\.launch=[\da-f-]{36}$/, "sf.launch=<UUID>"))) };
   };
   const without = await run(null);
   assert.deepEqual(without.warnings, []);
@@ -8425,7 +8446,7 @@ test("Zusatzstufe behält nach Logfehler den Stopp der Karte über den nächsten
     if (cmd[1] === "logs") return { out: "", code: attempts++ ? 0 : 1 };
   };
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-5"]);
   s.containers.get("sf-a-b-5")!.running = false;
   await s.ticks();
   assert.equal(attempts, 2);
@@ -8442,7 +8463,7 @@ test("Zusatzstufe stoppt die Karte auch ohne beschreibbaren Protokollordner", as
   const dir = join(s.conf.dataDir, "runs");
   writeFileSync(dir, "belegt");
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-5"]);
   s.containers.get("sf-a-b-5")!.running = false;
   rmSync(dir);
   await s.ticks();
@@ -8610,7 +8631,7 @@ test(`Patchfilter: ${kind} – nur sichere Fundstellen im Laufbericht`, async t 
   const ticket = crypto.randomUUID(), credential = crypto.randomUUID();
   const dir = join(conf.dataDir, "jobs", "a__b__7");
   mkdirSync(dir, { recursive: true });
-  respond = cmd => cmd[0] === "docker" && cmd[1] === "inspect" ? { out: "true " + ticket }
+  respond = cmd => cmd[0] === "docker" && cmd[1] === "inspect" && !cmd.includes("{{.Id}}") ? { out: "true " + ticket }
     : cmd[1] === "auth" ? { out: credential }
     : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
   writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
@@ -8701,7 +8722,7 @@ test("Parallelplätze beachten Limits vor Freigabe und vor Modellstart, fertige 
   const reset = Date.now() + 60_000;
   const guard = { defaultBranch: "main", defaultSha: headSha, issueBodyHash: "" };
   for (const ticket of ["limit", "waiting", "finished"]) {
-    respond = cmd => cmd[0] === "docker" ? { out: "true " + ticket }
+    respond = cmd => cmd[0] === "docker" && !cmd.includes("{{.Id}}") ? { out: "true " + ticket }
       : cmd[2] === "repos/a/b" ? { out: JSON.stringify({ full_name: "a/b", private: true, visibility: "private" }) } : undefined;
     writeFileSync(join(dir, "request-" + ticket), JSON.stringify({ head: headSha, base: headSha, rules: "Test", workflow: "Test", docs: [] }));
     let mayStart: boolean | undefined, atRelease: number | undefined;
@@ -9038,7 +9059,7 @@ test("GitHub-Pause: Zeitlimit bleibt aktiv und der Grund überlebt die Pause", a
   await s.ticks();
   now += 90_000;
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-7"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-7"]);
   assert.ok(!s.w.logs.some(l => l.event === "job:finished"));
   assert.ok(calls.every(({ cmd }) => cmd[0] !== "gh"));
   s.containers.get("sf-a-b-7")!.running = false;
@@ -9055,7 +9076,7 @@ test("GitHub-Pause: Zeitlimit bleibt bei gesperrter Branch-Abfrage erhalten", as
     [{ repo: "a/b", issue: 7, startedAt: new Date(now - 91 * 60_000).toISOString() }]);
   s.w.more = cmd => cmd[2]?.includes("/git/ref/heads/") ? { code: 1, out: "HTTP/2 429\r\n\r\n" } : undefined;
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-7"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-7"]);
   assert.ok(!s.w.logs.some(l => l.event === "job:finished"));
   s.containers.get("sf-a-b-7")!.running = false;
   s.w.more = () => undefined;
@@ -9088,4 +9109,270 @@ test("GitHub-Pause: Abschlussfehler 502 hält den Container fest, andere Karten 
   assert.ok(!existsSync(join(s.conf.dataDir, "jobs/a__b__7")));
   assert.ok(existsSync(join(s.conf.dataDir, "jobs/a__b__9")));
   assert.ok(!s.w.logs.some(l => l.event === "github:paused"));
+});
+
+test("#200 Neustart: wartender Abo-Container ohne Runner-Zustand beendet sich und gibt den Platz frei", async t => {
+  const ticket = "00000000-0000-4000-8000-000000000200";
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [{
+    repo: "a/b", issue: 7, startedAt: new Date(performance.timeOrigin - 600_000).toISOString(),
+    labels: { "software-factory": "1", "sf.provider": "openai", "sf.access": EXTRA_ID, "sf.ticket": ticket },
+  }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  s.conf.codexStation = { enabled: false, workRoot: mkdtempSync(join(s.conf.dataDir, "checkout-")) };
+  mkdirSync(dir, { recursive: true });
+  const request = join(dir, "request-" + ticket), reply = join(dir, "reply-" + ticket);
+  writeFileSync(request, "{}");
+
+  await s.ticks();
+  assert.ok(existsSync(reply), "fehlende Neustartantwort: " + JSON.stringify(s.w.logs));
+  const response = JSON.parse(readFileSync(reply, "utf8"));
+  assert.equal(response.errorCode, "runner-restarted");
+  assert.deepEqual(s.w.starts, []);
+  // Der ausgelieferte Worker übernimmt Fehlerantworten und endet mit Exit 1.
+  writeFileSync(join(dir, "openai-result.json"), JSON.stringify({ isError: true, ...response }));
+  rmSync(reply);
+  rmSync(request);
+  Object.assign(s.containers.get("sf-a-b-7")!, { running: false, exitCode: 1 });
+  s.w.more = cmd => cmd[0] === "docker" && cmd[1] === "rm" ? { out: "busy", code: 1 } : undefined;
+  await s.ticks();
+  assert.equal(s.containers.size, 1, "Docker-Aufräumen fehlgeschlagen");
+  s.w.more = () => undefined;
+  await s.ticks();
+  await s.ticks();
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  const finished = s.w.logs.filter(l => l.event === "job:finished");
+  assert.equal(finished.length, 1);
+  assert.match(finished[0].problem, /Neustart/);
+  assert.match(finished[0].problem, /Prüftor/); // fehlender Ausgangsstand sperrt den Retry
+  assert.equal(s.containers.size, 0);
+  assert.deepEqual(s.w.starts, []);
+});
+
+test("#200 Neustart: während der GitHub-Pause erreicht nur die lokale Antwort den Worker", async t => {
+  const ticket = crypto.randomUUID();
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [{
+    repo: "a/b", issue: 7, startedAt: new Date(performance.timeOrigin - 600_000).toISOString(),
+    labels: { "sf.provider": "openai", "sf.access": EXTRA_ID, "sf.ticket": ticket },
+  }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  s.conf.codexStation = { enabled: false, workRoot: mkdtempSync(join(s.conf.dataDir, "checkout-")) };
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "request-" + ticket), "{}");
+  writeFileSync(join(s.conf.dataDir, "github-pause.json"), JSON.stringify({
+    status: "waiting", reason: "github-rate-limit", attempt: 1, until: new Date(Date.now() + 60_000).toISOString(),
+  }));
+  await s.ticks();
+  assert.equal(JSON.parse(readFileSync(join(dir, "reply-" + ticket), "utf8")).errorCode, "runner-restarted");
+  assert.ok(s.w.calls.every(call => call.cmd[0] !== "gh"));
+  assert.deepEqual(s.w.starts, []);
+});
+
+test("#200 Neustart: selbständiger Container wird bis zum tatsächlichen Ende übernommen", async t => {
+  const s = world({ "a/b": [{ number: 7, status: "checking" }] }, [{
+    repo: "a/b", issue: 7, labels: { "sf.phase": "check" }, startedAt: new Date(Date.now() - 120_000).toISOString(),
+  }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  await s.ticks();
+  assert.deepEqual(s.running(), ["a/b#7"]);
+  assert.deepEqual(s.w.kills, []);
+  assert.deepEqual(s.w.starts, []);
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "status.json"), JSON.stringify({ status: "rejected" }));
+  s.issues["a/b"][0].status = "rejected"; // factory-report setzt das Label noch im Container
+  s.containers.get("sf-a-b-7")!.running = false;
+  await s.ticks();
+  await s.ticks();
+  assert.deepEqual(s.w.logs.filter(l => l.event === "job:finished").map(l => l.status), ["rejected"]);
+  assert.equal(s.containers.size, 0);
+});
+
+for (const exitCode of [1, 0]) test(`#205 Übernommene Prüfung endet zwischen den Docker-Abfragen mit Exit ${exitCode}`, async t => {
+  const s = world({ "a/b": [{ number: 7, status: "checking" }] }, [{
+    repo: "a/b", issue: 7, startedAt: new Date(Date.now() - 120_000).toISOString(),
+    labels: { "sf.phase": "check", "sf.provider": "openai" },
+  }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+  writeFileSync(join(s.conf.dataDir, "state/a__b__7.guard.json"),
+    JSON.stringify({ issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: headSha }));
+  let lists = 0;
+  const previousExitsAtStart: number[][] = [];
+  s.w.more = cmd => {
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1") && ++lists === 2) {
+      writeFileSync(join(dir, "status.json"), JSON.stringify({ status: "approved" }));
+      writeFileSync(join(dir, "openai-result.json"), oaiResult());
+      s.issues["a/b"][0].status = "approved";
+      Object.assign(s.containers.get("sf-a-b-7")!, { running: false, exitCode });
+    }
+    if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d")) {
+      previousExitsAtStart.push(s.w.logs.filter(l => l.event === "job:finished").map(l => l.exitCode));
+    }
+  };
+  await s.ticks();
+  await s.ticks();
+  await s.ticks();
+  const finished = s.w.logs.filter(l => l.event === "job:finished");
+  assert.deepEqual(finished.map(l => [l.phase, l.exitCode, l.status]), [["check", exitCode, exitCode ? "failed" : "approved"]]);
+  assert.ok(s.w.calls.some(({ cmd }) => cmd.includes("repos/a/b/git/ref/heads/main")), "Startwerte mit GitHub verglichen");
+  const runs = join(s.conf.dataDir, "runs");
+  const reports = readdirSync(runs).filter(f => f.endsWith("__a__b__7__check.json"));
+  assert.equal(reports.length, 1);
+  assert.equal(JSON.parse(readFileSync(join(runs, reports[0]), "utf8")).exitCode, exitCode);
+  assert.deepEqual(s.w.starts, exitCode ? [] : ["a/b#7"]);
+  assert.deepEqual(previousExitsAtStart, exitCode ? [] : [[0]]);
+});
+
+test("#200 Neustart: vorhandene Antworten, lebende Eigentümer und fremde Container bleiben in Ruhe", async t => {
+  const ticket = crypto.randomUUID();
+  const { ownProcess } = await import("./codex-process.ts");
+  const owner = ownProcess();
+  assert.ok(owner);
+  for (const variant of ["Antwort vorhanden", "Eigentümer aktiv", "Altbesitzer aktiv", "Arbeitsordner fehlt", "anderer Name", "anderes Label"]) {
+    const labels = { "sf.ticket": ticket, "sf.access": EXTRA_ID, "sf.provider": "openai",
+      ...(variant === "Eigentümer aktiv" ? { "sf.host-owner": JSON.stringify(owner) } : {}),
+      ...(variant === "anderes Label" ? { "software-factory": "0" } : {}) };
+    const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7, labels, startedAt: new Date(Date.now() - 120_000).toISOString() }]);
+    t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+    if (variant === "Arbeitsordner fehlt") s.conf.codexStation = { enabled: false, workRoot: join(s.conf.dataDir, "fehlt") };
+    if (variant === "Altbesitzer aktiv") {
+      const workRoot = join(s.conf.dataDir, "checkout"), name = "codex-lauf-" + "a".repeat(16);
+      mkdirSync(join(workRoot, name), { recursive: true });
+      writeFileSync(join(workRoot, name, ".factory-codex-lauf"), name + "\n" + JSON.stringify(owner));
+      s.conf.codexStation = { ...s.conf.codexStation, enabled: false, workRoot };
+    }
+    if (variant === "anderer Name") {
+      s.containers.set("sf-fremd", s.containers.get("sf-a-b-7")!);
+      s.containers.delete("sf-a-b-7");
+    }
+    const dir = join(s.conf.dataDir, "jobs/a__b__7"), reply = join(dir, "reply-" + ticket);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "request-" + ticket), "{}");
+    if (variant === "Antwort vorhanden") writeFileSync(reply, "vorhanden");
+    await s.ticks();
+    assert.equal(existsSync(reply) ? readFileSync(reply, "utf8") : null, variant === "Antwort vorhanden" ? "vorhanden" : null, variant);
+    assert.deepEqual(s.w.kills, [], variant);
+    assert.equal(s.containers.size, 1, variant);
+  }
+});
+
+test("#200 Neustart mit gültigem Prüftor: Rework wird in derselben Phase erneut eingeplant", async t => {
+  const s = world({ "a/b": [{ number: 7, status: "working" }] });
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const ticket = crypto.randomUUID(), startedAt = new Date().toISOString();
+  const dir = join(s.conf.dataDir, "state");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a__b__7.json"), JSON.stringify({ restart: { runId: "sf-a-b-7@" + startedAt } }));
+  writeFileSync(join(dir, "a__b__7.guard.json"), JSON.stringify({ issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: headSha }));
+  const job = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(job, { recursive: true });
+  writeFileSync(join(job, "openai-result.json"), JSON.stringify({ isError: true, errorKind: "runner", errorStage: "reply", errorCode: "runner-restarted" }));
+  s.containers.set("sf-a-b-7", { repo: "a/b", issue: 7, running: false, exitCode: 1, startedAt,
+    labels: { "sf.phase": "build", "sf.mode": "rework", "sf.ticket": ticket, "sf.access": EXTRA_ID, "sf.provider": "openai" } });
+  await s.ticks();
+  assert.deepEqual(s.w.logs.filter(l => l.event === "job:finished").map(l => l.problem), ["Lauf durch Neustart des Runners unterbrochen."]);
+  assert.deepEqual(s.w.logs.find(l => l.event === "plan")?.start, ["a/b#7"]);
+});
+
+test("#205 Repo-Grenze: ein überfälliger Job außerhalb der konfigurierten Repos bleibt unberührt", async t => {
+  const s = world({ "a/b": [] }, [{ repo: "other/team", issue: 7, startedAt: "2026-01-01T00:00:00Z" }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  await s.ticks();
+  assert.deepEqual(s.w.kills, []);
+  assert.ok(s.containers.has("sf-other-team-7"));
+  assert.ok(!s.w.logs.some(l => l.repo === "other/team"));
+});
+
+test("#205 Namenswechsel: der Timeout adressiert ausschließlich die inspizierte ID", async t => {
+  const name = "sf-a-b-7", original = "container-id-" + name;
+  const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7, startedAt: "2026-01-01T00:00:00Z" }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const targets: string[] = [];
+  let replacementRunning = true;
+  s.w.more = cmd => {
+    if (cmd[0] === "docker" && ["kill", "rm"].includes(cmd[1])) {
+      // Seit dem Inspect bezeichnet der Name einen anderen Container. Die alte ID existiert nicht mehr.
+      const target = cmd.at(-1)!;
+      targets.push(target);
+      if (target === name) replacementRunning = false;
+      return target === original ? { code: 1, out: "No such container" } : { out: "" };
+    }
+  };
+  await s.ticks();
+  assert.ok(targets.includes(original), "Timeout muss die ursprüngliche ID verwenden");
+  assert.ok(targets.every(target => target === original));
+  assert.ok(replacementRunning);
+});
+
+test("#205 Startfehler: eine andere konfigurierte Karte mit demselben Containernamen behält ihr Ergebnis", async t => {
+  const s = world({ "a/b-c": [{ number: 7 }], "a-b/c": [] });
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const removed: string[] = [];
+  s.w.more = cmd => {
+    if (cmd[0] !== "docker") return;
+    if (cmd[1] === "inspect" && cmd.at(-1) === "sf-a-b-c-7") return { out: JSON.stringify([{
+      Id: "job-B", Mounts: workMount(s.conf.dataDir, "a-b/c", 7),
+      Config: { Labels: { "software-factory": "1", "sf.repo": "a-b/c", "sf.issue": "7" } },
+      State: { Running: false },
+    }]) };
+    if (cmd[1] === "run" && cmd.includes("-d")) return { code: 125, out: "name in use" };
+    if (cmd[1] === "rm") removed.push(cmd.at(-1)!);
+  };
+  await s.ticks();
+  assert.ok(s.w.logs.some(l => l.event === "job:start-failed"));
+  assert.deepEqual(removed, []);
+});
+
+test("#205 Startfehler: ausschließlich der nachweislich nie gestartete eigene Container wird aufgeräumt", async t => {
+  const s = world({ "a/b": [{ number: 7 }] });
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  let created = false, removals = 0;
+  let labels: Record<string, string> = {};
+  s.w.more = cmd => {
+    if (cmd[0] !== "docker") return;
+    if (cmd[1] === "run" && cmd.includes("-d") && !removals) {
+      created = true;
+      labels = Object.fromEntries(cmd.filter((_, i) => cmd[i - 1] === "--label").map(label => label.split("=")));
+      return { out: "start failed", code: 125 };
+    }
+    if (created && cmd[1] === "inspect" && cmd.at(-1) === "sf-a-b-7") return { out: JSON.stringify([{
+      Id: "created-7", Mounts: workMount(s.conf.dataDir, "a/b", 7), Config: { Labels: labels },
+      State: { Status: "created", Running: false, StartedAt: "0001-01-01T00:00:00Z" },
+    }]) };
+    if (created && cmd[1] === "ps" && cmd.includes("label=software-factory=1")) return { out: "sf-a-b-7" };
+    if (created && cmd[1] === "rm" && cmd[2] === "created-7") {
+      if (++removals === 1) return { code: 1, out: "busy" };
+      created = false;
+    }
+  };
+  await s.ticks();
+  assert.ok(s.w.logs.some(l => l.event === "job:start-failed"));
+  assert.equal(created, true);
+  await s.ticks();
+  assert.equal(removals, 2);
+  assert.equal(created, false);
+  assert.ok(!s.w.logs.some(l => l.event === "job:finished"));
+});
+
+test("#205 Eigentümernachweis: fremdes Arbeitsverzeichnis und fehlende ID sperren den Timeout", async t => {
+  const s = world({ "a/b": [] });
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  for (const [id, root] of [["fremde-id", "/andere-factory"], ["", s.conf.dataDir]]) {
+    s.w.more = cmd => {
+      if (cmd[0] !== "docker") return;
+      if (cmd[1] === "ps" && cmd.includes("label=software-factory=1")) return { out: "sf-a-b-7" };
+      if (cmd[1] === "inspect") return { out: JSON.stringify([{
+        Id: id, Mounts: workMount(root, "a/b", 7),
+        Config: { Labels: { "software-factory": "1", "sf.repo": "a/b", "sf.issue": "7" } },
+        State: { Running: true, StartedAt: "2026-01-01T00:00:00Z" },
+      }]) };
+    };
+    await s.ticks();
+    assert.deepEqual(s.w.kills, []);
+    assert.ok(!s.w.logs.some(l => l.event === "job:timeout"));
+  }
 });

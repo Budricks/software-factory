@@ -9,7 +9,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { CODEX_VERSION, isAccountName, isLocked, jobArgs, LOGIN_STORE, SAFE_LANG, SAFE_PATH, sandboxArgs } from "./codex-lock.ts";
-import { otherProcessAlive, ownProcess, runProcess, stopProcessesWith, type ProcessId } from "./codex-process.ts";
+import { otherProcessAlive, ownProcess, parseProcessId, processEnded, runProcess, stopProcessesWith } from "./codex-process.ts";
 import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type CodexReviewResult, type LaunchedCommand } from "./codex-review.ts";
 import { extraFailure, codexOutputReader } from "./codex-output.ts";
 import { sumUsage, type Usage } from "./usage.ts";
@@ -186,21 +186,30 @@ export function hasRunFolders(workRoot: string): boolean {
 }
 
 /** Lauf-Ordner im Arbeitsordner, die keine laufende Prüfung dieses Prozesses sind: nur echte Ordner des Runners mit eigenem Kennzeichen. */
-function leftovers(root: string): { run: Run; foreign: boolean }[] {
+function leftovers(root: string, foreignOwner = ownerAlive): { run: Run; foreign: boolean }[] {
   return readdirSync(root).flatMap((name) => {
     const id = RUN_NAME.exec(name)?.[1];
     if (!id) return [];
     const run = runAt(root, id), st = lstatSync(run.dir, { throwIfNoEntry: false });
     if (active.has(run.dir) || !st?.isDirectory() || st.uid !== process.getuid?.()) return [];
     const [marked, owner] = readJobFile(join(run.dir, MARKER), 300)?.split("\n") ?? [];
-    return marked === name ? [{ run, foreign: ownerAlive(owner) }] : [];
+    return marked === name ? [{ run, foreign: foreignOwner(owner) }] : [];
   });
 }
 /** Zweite Zeile des Kennzeichens: der Runner, der den Lauf angelegt hat. Fehlt sie oder läuft er nicht mehr, ist der Ordner ein Rest. */
 function ownerAlive(line: string | undefined): boolean {
-  let owner: ProcessId | null = null;
-  try { owner = JSON.parse(line ?? "null"); } catch {}
-  return Number.isSafeInteger(owner?.pid) && typeof owner?.start === "string" && otherProcessAlive(owner);
+  const owner = parseProcessId(line);
+  return !!owner && otherProcessAlive(owner);
+}
+
+/** Alte Docker-Labels nennen keinen Besitzer. Solange eine fremde Laufmarke noch aktiv sein kann, warten. */
+export function legacyHostGone(root: string): boolean {
+  try {
+    return !leftovers(root, line => {
+      const owner = parseProcessId(line);
+      return !owner || !processEnded(owner);
+    }).some(r => r.foreign);
+  } catch { return false; }
 }
 
 /** Entfernt Reste früherer Runner. Prüfungen eines anderen, noch laufenden Runners bleiben unberührt. */

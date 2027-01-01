@@ -23,6 +23,13 @@ const TRACK_MS = 1_000;
 
 /** Ein Prozess, eindeutig über Nummer und Startzeit: Nummern werden wieder vergeben, die Nummer allein genügt nicht. */
 export type ProcessId = { pid: number; start: string };
+export function parseProcessId(value?: string): ProcessId | null {
+  try {
+    const p = JSON.parse(value ?? "null");
+    return Number.isSafeInteger(p?.pid) && p.pid > 0 && typeof p.start === "string" &&
+      Number.isFinite(Date.parse(p.start + " UTC")) ? { pid: p.pid, start: p.start } : null;
+  } catch { return null; }
+}
 type Listed = ProcessId & { ppid: number; pgid: number; args: string };
 
 /** Aufruf der Prozessliste. Feste Sprache und Zeitzone, damit Startzeiten über Runner-Neustarts vergleichbar bleiben. */
@@ -167,6 +174,12 @@ export function ownProcess(): ProcessId | null {
 }
 /** Läuft ein anderer Prozess mit genau dieser Kennung? Der eigene zählt nicht. */
 export const otherProcessAlive = (id: ProcessId): boolean => id.pid !== process.pid && listAll().some((p) => sameProcess(p, id));
+
+/** Eine unlesbare Prozessliste beweist keinen Verlust des Host-Workers. */
+export function processEnded(id: ProcessId): boolean {
+  const processes = listAll();
+  return processes.length > 0 && !processes.some(p => sameProcess(p, id));
+}
 
 /**
  * Beendet Prozesse, deren Argumente eine der Angaben aus `needles` als ganze Argumente enthalten, samt Nachfahren und Prozessgruppe. Die

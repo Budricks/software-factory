@@ -5,7 +5,7 @@
 
 import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
-  lstatSync, rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
+  fchmodSync, linkSync, lstatSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -14,7 +14,7 @@ import { discover } from "./github-discovery.ts";
 import { capacityReport, halt, locked, nextAttempt, validateAutoFill, type Attempts, type AutoFill } from "./auto-fill.ts";
 import { GitHubLimit, GitHubPaused, githubResponse, type Pause } from "./github-limit.ts";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
-import { readJobFile } from "./jobfile.ts";
+import { readJobFile, scanJobFileLines } from "./jobfile.ts";
 import { gruenerVerifyNachweis, istCommitSha, verifyAbweichung } from "./verify.ts";
 import { gepushteVerifyVorgaben } from "./verify-setup.ts";
 import { mergeSetup } from "../image/setup-config.mjs";
@@ -34,7 +34,8 @@ import { CHANGE_COMMAND, CODEX_FIX_COMMAND, CODEX_MARK, CODEX_RETRY_COMMAND, has
 import { checkSelection, confirmationBody, decideSelection, extraSelection, PROVIDER_ERROR_MARK, type Decision } from "./selection.ts";
 import { ACCESS_MARK, accessCascade, accessMarks, chooseAccess, exhaustionText, markAccess, type AccessConfig, type AccessEntry, type Exhaustion } from "./access.ts";
 import { EXTRA_ID, assertPrivateSource, eligibleAccess, extraSources, isExtra, preferredAccess } from "./extra.ts";
-import { JobProfileError, reviewBusy, reserveExtra } from "./codex-isolation.ts";
+import { JobProfileError, legacyHostGone, reviewBusy, reserveExtra } from "./codex-isolation.ts";
+import { ownProcess, parseProcessId, processEnded } from "./codex-process.ts";
 import { estimateCost, type Pricing, type Usage } from "./usage.ts";
 import { checkGuards, hashText, type GuardStart } from "./guard.ts";
 import { explicitDependencies, factoryBranch, isSha, mergeIncluded, moveStack, nextTarget, selectBase, StackReadError, stoppedPredecessor, type Basis, type Card, type Move, type SelectedBasis, type StackRules } from "./stack.ts";
@@ -131,7 +132,7 @@ type Issue = {
   parent?: { number: number } | null; author?: { login: string } | null;
 };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; stack?: boolean; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string;
-  ticket?: string;
+  id: string; ticket?: string; hostOwner?: string; unstartedLaunch?: string;
   /** Kopf von `factory/<n>` unmittelbar vor dem Start der Abnahme (nur mit Codex-Prüfstation) */ acceptHead?: string;
   /** Kennung des Änderungswunsches mit Codex-Befunden, den dieser Lauf umsetzt */ codexFix?: string };
 type Phase = "check" | "build" | "accept";
@@ -313,7 +314,8 @@ export function redact(text: string): string {
 type IssueState = {
   lastStart?: { stage: string; through?: string; commentId?: string; event?: string; report?: string };
   attempts?: Attempts;
-  autoFailure?: { phase: Phase; reason: "rate_limit" | "missing-result" };
+  autoFailure?: { phase: Phase; mode?: Mode; reason: "rate_limit" | "missing-result" | "runner-restart" };
+  restart?: { runId: string; finished?: boolean };
   patchBlocked?: boolean;
   githubRetry?: { source: "runner"; runId: string; phase: Phase; mode: Mode; finishedAt: string };
   timeoutStart?: string;
@@ -1044,24 +1046,56 @@ const modelOf = (env: unknown): string | undefined => {
   return e ? e.slice("MODEL=".length) || undefined : undefined;
 };
 
-async function listContainers(): Promise<Container[]> {
+type DockerMount = { Type?: string; Source?: string; Destination?: string };
+function ownsWorkMount(mounts: DockerMount[] | undefined, dir: string): boolean {
+  return Array.isArray(mounts) && mounts.some(m => m.Type === "bind" && m.Destination === "/work" && m.Source === resolve(dir));
+}
+
+async function inspectJob(cfg: Config, name: string): Promise<Container | undefined> {
+  const info = JSON.parse(await docker(["inspect", name]))[0];
+  const labels = info?.Config?.Labels;
+  const repo = labels?.["sf.repo"], issue = Number(labels?.["sf.issue"]);
+  if (labels?.["software-factory"] !== "1" || !cfg.repos.includes(repo) || !/^[\w.-]+\/[\w.-]+$/.test(repo) ||
+      !Number.isSafeInteger(issue) || issue <= 0 || labels["sf.issue"] !== String(issue) || name !== containerName(repo, issue) ||
+      typeof info.Id !== "string" || !info.Id || !ownsWorkMount(info.Mounts, jobDir(cfg, repo, issue))) return;
+  return {
+    name, repo, issue, id: info.Id,
+    unstartedLaunch: info.State.Status === "created" && info.State.Running === false &&
+      info.State.StartedAt === "0001-01-01T00:00:00Z" ? labels["sf.launch"] : undefined,
+    phase: (labels["sf.phase"] ?? "build") as Phase,
+    mode: labels["sf.mode"] ?? "new",
+    provider: providerOf(labels), stack: labels["sf.stack"] === "1", accessId: labels["sf.access"],
+    ticket: labels["sf.ticket"],
+    hostOwner: labels["sf.host-owner"],
+    acceptHead: labels["sf.accept-head"], codexFix: labels["sf.codex-fix"],
+    model: modelOf(info.Config.Env),
+    finishedAt: info.State.FinishedAt,
+    running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
+  };
+}
+
+async function listContainers(cfg: Config): Promise<Container[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Container[] = [];
   for (const name of names) {
-    const info = JSON.parse(await docker(["inspect", name]))[0];
-    result.push({
-      name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
-      phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
-      mode: info.Config.Labels["sf.mode"] ?? "new",
-      provider: providerOf(info.Config.Labels), stack: info.Config.Labels["sf.stack"] === "1", accessId: info.Config.Labels["sf.access"],
-      ticket: info.Config.Labels["sf.ticket"],
-      acceptHead: info.Config.Labels["sf.accept-head"], codexFix: info.Config.Labels["sf.codex-fix"],
-      model: modelOf(info.Config.Env),
-      finishedAt: info.State.FinishedAt,
-      running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
-    });
+    const job = await inspectJob(cfg, name);
+    if (job) result.push(job);
   }
   return result;
+}
+
+// Freigabe zum Aufräumen genau dieser Instanz nach Auswertung oder belegtem Startfehler.
+const finishReceipt = (cfg: Config, c: Container) =>
+  join(cfg.dataDir, "state", hashText(c.id + "@" + c.startedAt) + ".finished");
+
+function markForRemoval(cfg: Config, c: Container) {
+  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
+  writeFileSync(finishReceipt(cfg, c), "");
+}
+
+async function removeUnstarted(cfg: Config, c: Container) {
+  await docker(["rm", c.id]);
+  rmSync(finishReceipt(cfg, c), { force: true });
 }
 
 export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, codexFindings?: string): string {
@@ -1160,6 +1194,51 @@ async function unavailable(repo: string, issue: number) {
 const serving = new Set<RunningIssue>();
 function countExtraJobs(running: RunningIssue[]) {
   for (const job of serving) if (!running.some(r => jobKey(r) === jobKey(job))) running.push(job);
+}
+
+const runnerStartedAt = Date.now() - process.uptime() * 1000;
+const restartProblem = "Lauf durch Neustart des Runners unterbrochen.";
+
+function metricRecorded(file: string, runId: string): boolean {
+  if (!existsSync(file)) return false;
+  let found = false;
+  const key = Buffer.from(JSON.stringify(runId));
+  const scan = scanJobFileLines(file, { maxBytes: Number.MAX_SAFE_INTEGER }, line => {
+    if (!found && line?.includes(key)) found = JSON.parse(line.toString()).runId === runId;
+  });
+  if (!scan) throw Error("Laufmetriken nicht lesbar");
+  return found;
+}
+
+function answerOrphan(cfg: Config, c: Container) {
+  if (c.accessId !== EXTRA_ID || !c.ticket ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(c.ticket) ||
+      !cfg.repos.some(r => r.toLowerCase() === c.repo.toLowerCase())) return;
+  const dir = jobDir(cfg, c.repo, c.issue);
+  const reply = join(dir, `reply-${c.ticket}`);
+  if (!existsSync(join(dir, `request-${c.ticket}`)) || existsSync(reply)) return;
+  if (c.hostOwner) {
+    const owner = parseProcessId(c.hostOwner);
+    const self = ownProcess();
+    if (!owner || (self && self.pid === owner.pid && self.start === owner.start) || !processEnded(owner)) return;
+  } else if (!(Date.parse(c.startedAt) < runnerStartedAt) || !cfg.codexStation?.workRoot ||
+      !legacyHostGone(cfg.codexStation.workRoot)) return;
+
+  // Der Worker verarbeitet diese Fehlerantwort im bestehenden Ticketprotokoll.
+  // Ein atomarer Hardlink veröffentlicht nur eine vollständige Antwort und ersetzt keine vorhandene.
+  const runId = `${c.name}@${c.startedAt}`;
+  const state = getState(cfg, c.repo, c.issue);
+  if (state.restart?.runId !== runId) setState(cfg, c.repo, c.issue, { ...state, restart: { runId } });
+  const tmp = join(dir, `restart-${randomUUID()}.tmp`);
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify({ errorKind: "runner", errorStage: "reply", errorCode: "runner-restarted" }));
+    fchmodSync(fd, 0o644); // feste Meldung, auch für den unprivilegierten Worker lesbar
+    linkSync(tmp, reply);
+    log("job:restart-interrupted", { repo: c.repo, issue: c.issue, phase: c.phase });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  } finally { closeSync(fd); rmSync(tmp, { force: true }); }
 }
 
 // Außerhalb des Job-Verzeichnisses: Nur der Runner darf Fundstellen für genau diesen Lauf hinterlegen.
@@ -1288,6 +1367,9 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
 async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string,
   sel: ProviderSelection = DEFAULT_SELECTION, guard?: GuardStart, entry?: AccessEntry, basis?: Basis, acceptHead?: string, codexFix?: { runId: string; prompt: string }, slot?: Slot, githubResume = false) {
   const name = containerName(repo, issue.number);
+  // Auch ein gerade beendeter Vorgänger braucht seine Ergebnisdateien noch.
+  const present = await docker(["ps", "-a", "--filter", `name=^/${name}$`, "--format", "{{.Names}}"]);
+  if (present.split("\n").includes(name)) throw new StartBlocked();
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
@@ -1305,14 +1387,16 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
   recordGuard(cfg, repo, issue.number, guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis, acceptHead, codexFix: codexFix?.runId }, sel, process.env, entry);
   const ticket = randomUUID();
+  args.splice(-1, 0, "--label", `sf.launch=${ticket}`);
   const last = phase === "accept" && reworksSinceApproval(issue) >= cfg.maxReworks;
   if (isExtra(entry)) {
     if (!slot || !guard) throw Error("Reservierung fehlt.");
-    args.splice(-1, 0, "--label", `sf.ticket=${ticket}`, "-e", `FACTORY_TICKET=${ticket}`,
+    const owner = ownProcess();
+    args.splice(-1, 0, ...(owner ? ["--label", `sf.host-owner=${JSON.stringify(owner)}`] : []),
+      "--label", `sf.ticket=${ticket}`, "-e", `FACTORY_TICKET=${ticket}`,
       "-e", `FACTORY_DRAFT=${draftRequired(issue.labels, issue.body ?? "") ? 1 : 0}`,
       "-e", `FACTORY_LAST=${last ? 1 : 0}`);
   }
@@ -1320,10 +1404,17 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   checkPause();
   try { await docker(args, { ...processEnv, GH_TOKEN: ghToken }); }
   catch (e) {
+    // Docker kann nach dem Anlegen vor dem Prozessstart scheitern. Nur den
+    // ungestarteten Container dieses Startversuchs darf launch selbst entfernen.
+    const created = await inspectJob(cfg, name).catch(() => undefined);
+    if (created?.unstartedLaunch === ticket && created.repo === repo && created.issue === issue.number) {
+      markForRemoval(cfg, created);
+      await removeUnstarted(cfg, created).catch(() => {});
+    }
     if (entry) throw new Error(isExtra(entry) ? "Lauf konnte nicht starten." : `Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
     throw e;
   }
-  const { githubRetry, githubInterruption, timeoutStart, autoFailure, patchBlocked, ...rest } = getState(cfg, repo, issue.number);
+  const { githubRetry, githubInterruption, timeoutStart, autoFailure, patchBlocked, restart, ...rest } = getState(cfg, repo, issue.number);
   if (githubResume) rest.githubResumes = (rest.githubResumes ?? 0) + 1;
   if (cfg.autoFill) {
     // Auch wenn die anschließende Labeländerung fehlschlägt, ist der Start bereits erfolgt.
@@ -1332,7 +1423,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
     rest.lastStart = { stage: stageOf(issue)!, through: lastReply?.createdAt ?? rest.lastStart?.through,
       commentId: lastReply?.id, event: issue.statusHistory?.event, report: issue.statusHistory?.report };
   }
-  if (cfg.autoFill || githubRetry || githubInterruption || timeoutStart || autoFailure || patchBlocked) setState(cfg, repo, issue.number, rest);
+  if (cfg.autoFill || githubRetry || githubInterruption || timeoutStart || autoFailure || patchBlocked || restart) setState(cfg, repo, issue.number, rest);
   if (slot && guard) {
     slot.started = true;
     void serveExtra(cfg, repo, issue.number, phase, slot, ticket, prompt, guard, sel.model!, acceptHead, last)
@@ -1618,8 +1709,8 @@ const EXTRA_CODES = new Set(["invalid-document", "invalid-workflow", "context-si
   "invalid-state", "command-failed", "io", "patch-timeout", "patch-size", "patch-command", "patch-encoding", "patch-filter"]);
 
 // Beide Docker-Kanäle sind fremde Eingaben. Nur bekannte Ereignisse archivieren, nie Argumente oder Modelltexte.
-async function saveJobLog(name: string, file: string, diagnostic: string) {
-  const proc = spawnCommand(["docker", "logs", "--tail", "200", name]);
+async function saveJobLog(id: string, file: string, diagnostic: string) {
+  const proc = spawnCommand(["docker", "logs", "--tail", "200", id]);
   const timer = setTimeout(() => proc.kill(), 10_000);
   const collect = async (stream: ReadableStream<Uint8Array>) => {
     const reader = stream.getReader(), decoder = new TextDecoder();
@@ -1663,13 +1754,13 @@ async function stopExtra(cfg: Config, c: Container, reason: StopReason) {
     if (!existsSync(marker)) writeFileSync(marker, reason, { flag: "wx", mode: 0o600 });
   } finally {
     // Ein voller Datenträger darf den Abbruch nicht verhindern.
-    if (c.running) await docker(["kill", c.name]);
+    if (c.running) await docker(["kill", c.id]);
   }
   if (reason === "timeout") {
     await finish(cfg, c.running ? { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() } : c, "timeout");
   } else {
-    await saveJobLog(c.name, join(runs, randomUUID() + ".job.log"), "stopped");
-    await docker(["rm", c.name]);
+    await saveJobLog(c.id, join(runs, randomUUID() + ".job.log"), "stopped");
+    await docker(["rm", c.id]);
     if (c.ticket) rmSync(patchReport(cfg, c.name, c.ticket), { force: true });
   }
   pendingStops.delete(marker);
@@ -1682,14 +1773,52 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!limit.paused) await github.run(limit, () => finishJob(cfg, c, reason));
 }
 
+// Der Link enthält die vollständige Besitzerkennung ab der atomaren Anlage. Nach
+// einem Absturz konkurrieren alle Nachfolger um denselben nächsten Link. Niemand
+// entfernt oder überschreibt die Reservierung eines inzwischen lebenden Nachfolgers.
+function claimRestartFinish(dir: string): boolean {
+  const owner = ownProcess();
+  if (!owner) return false;
+  mkdirSync(dir, { recursive: true });
+  const self = JSON.stringify(owner);
+  let name = "owner";
+  for (;;) {
+    const path = join(dir, name);
+    try { symlinkSync(self, path); return true; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+    const value = readlinkSync(path);
+    if (value === self) return true;
+    const prior = parseProcessId(value);
+    if (!prior || !processEnded(prior)) return false;
+    name = hashText(name + value);
+  }
+}
+
 async function finishJob(cfg: Config, c: Container, reason?: string) {
   const runId = `${c.name}@${c.startedAt}`;
-  const removeFinished = async () => {
-    await docker(["rm", "-f", c.name]);
-    rmSync(guardFile(cfg, c.repo, c.issue), { force: true });
-  };
   const previous = getState(cfg, c.repo, c.issue);
-  if (previous.githubRetry?.runId === runId) return removeFinished();
+  const lease = join(cfg.dataDir, "state", hashText(runId) + ".restart-finish");
+  const recovery = previous.restart?.runId === runId;
+  if (recovery && !claimRestartFinish(lease)) return;
+  // Ein späterer Poll kann zwischen Auflisten und Abschluss bereits einen
+  // gleichnamigen Folgecontainer gestartet und dessen Kartenstand geschrieben haben.
+  if (c.accessId === EXTRA_ID &&
+      (await docker(["inspect", "--format", "{{.Id}}", c.name])).trim() !== c.id) {
+    if (recovery) rmSync(lease, { recursive: true, force: true });
+    return;
+  }
+  const receipt = finishReceipt(cfg, c);
+  const removeFinished = async () => {
+    if (!existsSync(receipt)) markForRemoval(cfg, c);
+    await docker(recovery ? ["rm", c.id] : ["rm", "-f", c.id]);
+    // Abo-Starts ersetzen ihre Prüftore vor docker run. Ein alter Abschluss
+    // darf die gleichnamige Guard-Datei eines Folgecontainers nicht löschen.
+    if (c.accessId !== EXTRA_ID) rmSync(guardFile(cfg, c.repo, c.issue), { force: true });
+    if (recovery) rmSync(lease, { recursive: true, force: true });
+    rmSync(receipt, { force: true });
+  };
+  if (existsSync(receipt)) return removeFinished();
+  if (previous.githubRetry?.runId === runId || previous.restart?.runId === runId && previous.restart.finished) return removeFinished();
   if (!reason && previous.timeoutStart === c.startedAt) {
     reason = c.accessId === EXTRA_ID ? "timeout" : timeoutReason(cfg.jobTimeoutMinutes, c.issue, await branchState(c.repo, c.issue));
   }
@@ -1710,12 +1839,18 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     result.usage = patchState.usage;
     result.usageComplete = patchState.usageComplete !== false;
   }
+  let restarted = false;
   let errorStage: string | undefined;
   let errorCode: string | undefined;
   if (extraJob && result.isError) {
     const failure = readJobJson(join(dir, "openai-result.json"));
     if (EXTRA_STAGES.has(failure?.errorStage)) errorStage = failure.errorStage;
     if (EXTRA_CODES.has(failure?.errorCode)) errorCode = failure.errorCode;
+    if (previous.restart?.runId === runId && failure?.errorCode === "runner-restarted" &&
+        failure.errorKind === "runner" && failure.errorStage === "reply") {
+      restarted = true;
+      errorCode = "runner-restarted";
+    }
     if (isExtra(entry) && failure?.errorKind === "limit") {
       result.errorKind = "limit";
       if (Number.isSafeInteger(failure.resetAt) && failure.resetAt > 0) result.resetAt = failure.resetAt;
@@ -1728,6 +1863,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
   let problem = reason && extraJob ? "Das Zeitlimit des Laufs wurde überschritten." : reason ?? null;
+  if (!problem && restarted) problem = restartProblem;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = "Der Lauf hat kein Ergebnis gemeldet.";
   if (!problem && (c.exitCode !== 0 || result.isError)) problem = `${provider.label} wurde mit einem Fehler beendet (Exit-Code ${c.exitCode}).`;
   const workerFinished = !problem;
@@ -1750,6 +1886,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     }
   }
   if (violation) problem = extraJob ? "Prüftor verletzt oder nicht auswertbar. Bitte Issue, Zweige und Pull Request prüfen." : violation;
+  if (violation && restarted) problem = restartProblem + " " + problem;
   checkPause(); // Auch wenn ein Prüftor den Abruffehler in einen Befund übersetzt hat.
   const ended = !problem;
   const extraFailed = extraJob && (!ended || status.status === "failed");
@@ -1762,11 +1899,17 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   const diagnostic = extraFailed ? [result.errorKind, errorStage, errorCode].filter(Boolean).join(" ") : "";
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   const runsDir = join(cfg.dataDir, "runs");
-  const runBase = `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}`;
+  const reportTime = restarted ? new Date(c.finishedAt) : new Date();
+  const runBase = `${reportTime.toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}`;
   if (extraJob) {
     try {
       mkdirSync(runsDir, { recursive: true });
-      await saveJobLog(c.name, join(runsDir, runBase + ".job.log"), diagnostic);
+      const file = join(runsDir, runBase + ".job.log");
+      if (restarted) {
+        const tmp = file + "." + randomUUID();
+        try { await saveJobLog(c.id, tmp, diagnostic); renameSync(tmp, file); }
+        finally { rmSync(tmp, { force: true }); }
+      } else await saveJobLog(c.id, file, diagnostic);
     } catch { throw Error("Jobprotokoll nicht gesichert. Container bleibt für den nächsten Versuch erhalten."); }
   }
   // Nur der Runner kann außerhalb des Containers eine Unterbrechung für dieses Ticket belegen.
@@ -1807,6 +1950,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   const aborted = [130, 137, 143].includes(c.exitCode) && !status.status && !result.resultText &&
     (!result.errorKind || errorCode === "missing-result");
   const retryReason = metricStatus !== "failed" || reason || violation || interrupted || patchBlocked ? undefined
+    : restarted ? "runner-restart"
     : result.errorKind === "rate_limit" ? "rate_limit"
     : aborted ? "missing-result" : undefined;
   let keepStage = false;
@@ -1856,8 +2000,12 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     let detail = !privateFailure && result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail && !privateFailure) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
-    const issue: Issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    if (cfg.autoFill && (issue.labels.length >= 100 || issue.labels.some(l => {
+    const fields = "number,title,body,url,labels,comments";
+    const issue: Issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", restarted ? fields + ",state" : fields]));
+    const activeStage = { check: "checking", build: "working", accept: "accepting" }[c.phase];
+    const withdrawn = restarted && (issue.state !== "OPEN" || !issue.labels.some(l => l.name === cfg.label) ||
+      locked(cfg.autoFill, cfg.factoryRepo, c.repo, issue) || ![activeStage, "failed"].includes(stageOf(issue) ?? ""));
+    if (withdrawn || cfg.autoFill && (issue.labels.length >= 100 || issue.labels.some(l => {
       if (!/^factory:/i.test(l.name)) return false;
       const stage = l.name.slice("factory:".length).toLowerCase();
       if (stage === "approved") return c.phase !== "check" && !(c.phase === "build" && previous.buildAwaitingWorking);
@@ -1874,13 +2022,19 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     } else {
       await setStage(c.repo, issue, "failed");
       await syncBoard(cfg, issue.url, "failed");
-      await comment(c.repo, c.issue, `failed:${c.phase}`,
+      const restartMark = restarted ? `<!-- sf-restart:${hashText(runId)} -->` : "";
+      if (!restartMark || !issue.comments.some(c => isFactoryComment(c) && c.body.includes(restartMark))) {
+        await comment(c.repo, c.issue, `failed:${c.phase}`,
         `### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet\n\n**Grund:** ${problem}\n\n` +
         (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
-        retryFooter("Für einen neuen Versuch schreib einen Kommentar mit einem Hinweis und dieser eigenen Zeile:"));
+        retryFooter("Für einen neuen Versuch schreib einen Kommentar mit einem Hinweis und dieser eigenen Zeile:") +
+        (restartMark ? "\n" + restartMark : ""));
+      }
     }
   }
-  log("job:finished", {
+  const metricsFile = join(cfg.dataDir, "metrics.jsonl");
+  const alreadyRecorded = restarted && metricRecorded(metricsFile, runId);
+  if (!alreadyRecorded) log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem, ...runBasis,
     cliDurationMinutes: minutes(result.durationMs),
     wallMinutes: wallSeconds === null ? null : Math.round(wallSeconds / 60),
@@ -1898,8 +2052,8 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
       // Welcher Bau-Schritt welche Verbrauchsfelder nicht geliefert hat (#53); nur Schritt- und Feldnamen
       ...(result.usageGaps?.length ? { usageGaps: result.usageGaps } : {}),
     }, null, 2));
-    if (patchFile && patchState) rmSync(patchFile);
-  } catch (e) { log("runs:error", { error: String(e) }); }
+    if (patchFile && patchState && !restarted) rmSync(patchFile);
+  } catch (e) { log("runs:error", { error: String(e) }); if (restarted) throw e; }
   // Claude-Protokoll neben dem Laufbericht aufbewahren (geschwärzt, 0600, begrenzt). Fehler hier ändern die Auswertung nicht.
   // Wie die Fehlertexte bleibt das Protokoll eines gescheiterten Kaskadenlaufs nur im Job (kann fremde Zugangswerte spiegeln).
   if (provider.id === "claude" && !privateFailure) {
@@ -1909,7 +2063,7 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     } catch (e) { log("protocol:error", { error: redact(String(e)) }); }
   }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
-  appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
+  if (!alreadyRecorded) appendFileSync(metricsFile, JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: wallSeconds,
     // model: das Modell, mit dem der Lauf gestartet wurde (bei Claude festgehalten bzw. bei Altaufträgen das Config-Modell)
@@ -1935,11 +2089,12 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     await removeFinished();
     return; // Der Planer startet dieselbe Phase mit dem nächsten Zugang, ohne lostJob.
   }
-  if (ended || cfg.autoFill) {
+  if (ended || cfg.autoFill || restarted) {
     const next = ended ? { githubResumes: rest.githubResumes, attempts: rest.attempts, lastStart: rest.lastStart } : rest;
-    setState(cfg, c.repo, c.issue, { ...next, patchBlocked: patchBlocked || undefined,
-      autoFailure: !keepStage && retryReason ? { phase: c.phase, reason: retryReason } : undefined });
+    setState(cfg, c.repo, c.issue, { ...next, ...(restarted ? { restart: { runId, finished: true } } : {}), patchBlocked: patchBlocked || undefined,
+      autoFailure: !keepStage && retryReason ? { phase: c.phase, reason: retryReason, ...(restarted ? { mode: c.mode } : {}) } : undefined });
   }
+  if (restarted && patchFile) rmSync(patchFile, { force: true });
   await removeFinished().catch(() => {});
 }
 
@@ -2192,15 +2347,22 @@ async function improveRunning(cfg: Config): Promise<boolean> {
   let running = false;
   for (const line of lines) {
     const [name, state] = line.split("|");
-    if (state === "running") {
-      const started = JSON.parse(await docker(["inspect", name]))[0].State.StartedAt;
-      if ((Date.now() - Date.parse(started)) / 60000 <= cfg.jobTimeoutMinutes) { running = true; continue; }
-      log("improve:timeout", { container: name });
-      await docker(["kill", name]).catch(() => {});
+    if (name !== "sf-improve" || !cfg.factoryRepo) { running ||= state === "running"; continue; }
+    const info = JSON.parse(await docker(["inspect", name]))[0];
+    if (!info?.Id || info.Config?.Labels?.["sf.improve"] !== "1" ||
+        !info.Config.Env?.includes(`REPO=${cfg.factoryRepo}`) || !ownsWorkMount(info.Mounts, join(cfg.dataDir, "improve-work"))) {
+      running ||= info?.State?.Running ?? state === "running";
+      continue;
     }
-    const out = await docker(["logs", "--tail", "5", name]).catch(() => "");
+    if (info.State.Running) {
+      if ((Date.now() - Date.parse(info.State.StartedAt)) / 60000 <= cfg.jobTimeoutMinutes) { running = true; continue; }
+      log("improve:timeout", { container: name });
+      try { await docker(["kill", info.Id]); }
+      catch { running = true; continue; }
+    }
+    const out = await docker(["logs", "--tail", "5", info.Id]).catch(() => "");
     log("improve:finished", { container: name, tail: redact(out.trim().slice(-600)) });
-    await docker(["rm", "-f", name]).catch(() => {});
+    await docker(["rm", "-f", info.Id]).catch(() => {});
   }
   return running;
 }
@@ -2267,7 +2429,9 @@ async function ensureNetwork(cfg: Config, canRestart: boolean): Promise<boolean>
   let r = await probeContainerNetwork(cfg);
   if (r.ok) { netRestartTried = false; return true; }
   const cmd = cfg.netCheck?.restartCommand;
-  if (cmd?.length && canRestart && !netRestartTried) {
+  if (cmd?.length && canRestart && !netRestartTried &&
+      !(await docker(["ps", "-q", "--filter", "label=software-factory=1"])).trim() &&
+      !(await docker(["ps", "-q", "--filter", "label=sf.improve=1"])).trim()) {
     netRestartTried = true;
     log("net:restarting", { command: cmd.join(" "), detail: r.detail });
     try { await run(cmd, { timeoutMs: 10 * 60_000 }); }
@@ -2876,8 +3040,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
       catch { log("job:stop-pending", { repo, issue: c.issue }); }
       continue;
     }
-    await docker(["kill", c.name]).catch(() => {});
-    await docker(["rm", "-f", c.name]).catch(() => {});
+    await docker(["kill", c.id]).catch(() => {});
+    await docker(["rm", "-f", c.id]).catch(() => {});
   }
 
   // Alte Labels aus der ersten Version umstellen
@@ -2901,6 +3065,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
   const reviewKey = (n: number) => `${cfg.dataDir}:${repo}#${n}`;
   for (const [key, saved] of quietReviews) if (saved.until <= Date.now()) quietReviews.delete(key);
   for (const issue of [...closedReviews, ...issues.filter((i) => stageOf(i) === "review" || stageOf(i) === "question" && withAsk.has(i.number))]) {
+    // Der Merge-Abschluss entfernt den Arbeitsordner. Zuerst das Containerergebnis sichern.
+    if (containers.some(c => c.repo === repo && c.issue === issue.number)) continue;
     const revision = reviewRevision(issue);
     const key = reviewKey(issue.number);
     if (revision && quietReviews.get(key)?.revision === revision) { idle.add(issue.number); continue; }
@@ -2944,6 +3110,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     writeStack(cfg, repo, issue.number);
     rmSync(selectionFile(cfg, repo, issue.number), { force: true });
     rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
+    rmSync(guardFile(cfg, repo, issue.number), { force: true });
     rmSync(previewStateFile(cfg, repo, issue.number), { force: true });
     forgetCard(cfg.dataDir, { repo, issue: issue.number });
     log("job:done", { repo, issue: issue.number });
@@ -3139,15 +3306,18 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     const oldFailure = state.patchBlocked && started?.stage === "failed" && started.report &&
       started.event === issue.statusHistory?.event && started.report === issue.statusHistory?.report;
     const manualRetry = current === "failed" && !oldFailure && humanSince.some(c => hasCommandLine(c.body, RETRY_COMMAND));
-    const autoFailure = cfg.autoFill && current === "failed" && !manualRetry ? state.autoFailure : undefined;
+    const autoFailure = current === "failed" && !manualRetry && (cfg.autoFill || state.autoFailure?.reason === "runner-restart")
+      ? state.autoFailure : undefined;
     if (cfg.autoFill && state.patchBlocked && !manualRetry) { await block("Patch abgelehnt"); continue; }
     if (githubResume) {
       ({ phase, mode } = retry);
       if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
-    else if (autoFailure && ["rate_limit", "missing-result"].includes(autoFailure.reason)) {
+    else if (autoFailure && ["rate_limit", "missing-result", "runner-restart"].includes(autoFailure.reason)) {
       phase = autoFailure.phase;
-      mode = "retry";
+      mode = autoFailure.mode ?? "retry";
+      lost = autoFailure.reason === "runner-restart";
+      if (mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
     else if (askFix) { phase = "build"; mode = "change-request"; }
     // Nachbessern gestartet, aber das Label blieb stehen und der Container ist weg: verlorener Lauf, keine Antwort auf eine Rückfrage
@@ -3474,7 +3644,7 @@ async function stopTimedOut(cfg: Config, c: Container) {
   try {
     setState(cfg, c.repo, c.issue, { ...getState(cfg, c.repo, c.issue), timeoutStart: c.startedAt });
   } finally {
-    await docker(["kill", c.name]).catch(() => log("job:stop-pending", { repo: c.repo, issue: c.issue }));
+    await docker(["kill", c.id]);
   }
 }
 
@@ -3496,14 +3666,17 @@ async function tick(cfg: Config, initialize?: () => Promise<void>) {
     const limit = limitFor(cfg);
     if (limit.paused) {
       // Lokale Laufzeitgrenze bleibt aktiv. Auswertung und GitHub warten.
-      const containers = await listContainers();
+      const containers = await listContainers(cfg);
       for (const c of containers) {
         if (c.running && Date.now() - Date.parse(c.startedAt) > cfg.jobTimeoutMinutes * 60_000) {
           log("job:timeout", { repo: c.repo, issue: c.issue });
-          await stopTimedOut(cfg, c);
+          await stopTimedOut(cfg, c).catch(() => log("job:stop-pending", { repo: c.repo, issue: c.issue }));
+        } else if (c.running) {
+          try { answerOrphan(cfg, c); }
+          catch (e) { log("job:recovery-error", { repo: c.repo, issue: c.issue, error: redact(String(e)) }); }
         }
       }
-      if (cfg.autoFill) await pausedCapacity(cfg, await listContainers());
+      if (cfg.autoFill) await pausedCapacity(cfg, await listContainers(cfg));
       return;
     }
     await github.run(limit, async () => {
@@ -3514,7 +3687,7 @@ async function tick(cfg: Config, initialize?: () => Promise<void>) {
         limit.completedPoll();
       } catch (e) {
         if (!limit.paused) throw e;
-        if (cfg.autoFill) await pausedCapacity(cfg, await listContainers());
+        if (cfg.autoFill) await pausedCapacity(cfg, await listContainers(cfg));
       }
     });
   } finally { ticking = false; }
@@ -3524,13 +3697,16 @@ async function tickOnce(cfg: Config) {
   const codex = codexStation(cfg);
   if (codex) await settleReviews(codex); else await shutDownStation(codexOff(cfg));
   checkPause();
-  let containers = await listContainers();
-  const unfinished = new Set<string>();
+  let containers = await listContainers(cfg);
 
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
   for (const c of containers) {
     checkPause();
     try {
+      if (c.unstartedLaunch && existsSync(finishReceipt(cfg, c))) {
+        await removeUnstarted(cfg, c);
+        continue;
+      }
       // Der Runner endete zwischen Docker-Start und Merken: Das Label belegt den Start. Vor finish(), das den Container entfernt.
       // Ein kaputter Zustand hält die Auswertung nicht auf (daraus startet ohnehin kein Nachtrag), ein Schreibfehler schon.
       if (c.codexFix && Date.parse(c.startedAt) > 0) {
@@ -3549,17 +3725,16 @@ async function tickOnce(cfg: Config) {
         await stopTimedOut(cfg, c);
         await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
           timeoutReason(cfg.jobTimeoutMinutes, c.issue, await branchState(c.repo, c.issue)));
-      }
+      } else answerOrphan(cfg, c);
     } catch (e) {
       checkPause();
-      unfinished.add(c.name);
       log("finish:error", { repo: c.repo, issue: c.issue, error: String(e) });
     }
   }
   checkPause();
-  // Ein gescheiterter Abschluss sperrt die Karte gegen Ersetzen. Eine bereits
-  // abgeschlossene Abnahme darf trotz Docker-Aufräumfehler zur Prüfung weiter.
-  containers = (await listContainers()).filter(c => c.running || unfinished.has(c.name) || c.accessId === EXTRA_ID);
+  // Ein Exit nach der ersten Abfrage wird im nächsten Poll ausgewertet. Bis dahin
+  // belegt auch ein beendeter Job seine Karte. Nur belegte Abschlüsse dürfen weiter.
+  containers = (await listContainers(cfg)).filter(c => c.running || c.accessId === EXTRA_ID || !existsSync(finishReceipt(cfg, c)));
   const improving = await improveRunning(cfg);
   // Ein Neustart der Docker-VM würde laufende Jobs abbrechen, deshalb nur, wenn keiner läuft
   const net = networkGate(cfg, containers.length === 0 && !improving);
@@ -3609,7 +3784,7 @@ async function tickOnce(cfg: Config) {
   // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
   // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
   // Eine Codex-Prüfung läuft auf dem Host und belegt ebenfalls einen Platz.
-  const running: RunningIssue[] = (await listContainers()).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
+  const running: RunningIssue[] = (await listContainers(cfg)).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
   countExtraJobs(running);
   running.push(...runningReviews(cfg.dataDir));
   const lastStarted = readStateJson<Record<string, string>>(cfg, LAST_STARTED_FILE);
@@ -3663,11 +3838,9 @@ async function tickOnce(cfg: Config) {
       if (await jobRunning(c.repo, c.issue)) {
         running.push(c);
       } else {
-        // Ohne -f: auch bei einem unklaren Inspect-Ergebnis niemals einen laufenden Job löschen.
-        await docker(["rm", containerName(c.repo, c.issue)]).catch(() => {});
         // Docker muss die freie Kapazität bestätigen, bevor ein weiterer Start versucht wird.
         // Erfolgreiche Starts in diesem Durchlauf bleiben aber bis zum nächsten Poll reserviert.
-        for (const live of (await listContainers()).filter((j) => j.running)) {
+        for (const live of (await listContainers(cfg)).filter((j) => j.running)) {
           if (!running.some((j) => jobKey(j) === jobKey(live))) running.push(live);
         }
         countExtraJobs(running);

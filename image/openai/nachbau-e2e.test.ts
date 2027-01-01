@@ -116,7 +116,7 @@ test("Nachbau-E2E: OpenAI-Auftrag durchläuft Prüfung → Bau → Abnahme mit d
     return { out: r.out, api, toolOutputs: outputsOf(api.requests[api.requests.length - 1]) };
   }
   async function evaluate(p: Phase) {
-    await finish(cfg, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: p, mode: "new", provider: "openai", model: "gpt-test", running: false,
+    await finish(cfg, { id: "container-id-sf-a-b-7", name: "sf-a-b-7", repo: "a/b", issue: 7, phase: p, mode: "new", provider: "openai", model: "gpt-test", running: false,
       startedAt: "2026-12-06T10:00:00Z", finishedAt: "2026-12-06T10:05:00Z", exitCode: 0 } as any);
     const lines = readFileSync(join(dataDir, "metrics.jsonl"), "utf8").trim().split("\n");
     return JSON.parse(lines[lines.length - 1]);

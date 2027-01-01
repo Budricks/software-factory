@@ -14,7 +14,7 @@ if (process.getuid?.() === 0) {
   process.setuid!(65534);
   assert.notEqual(process.getuid(), 0);
 }
-for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "model", "accept", "moved", "dirty", "invalid-document"]) {
+for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "model", "restart", "accept", "moved", "dirty", "invalid-document"]) {
   test(`Job mit Attrappen: ${mode}`, t => {
     const dir = mkdtempSync(join(tmpdir(), "job-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -48,6 +48,7 @@ ${script}
     cmd("factory-verify", mode === "failed" ? "exit 1" : 'test -z "$GH_TOKEN" && test "$1" = "$PWD" && touch verified');
     cmd("factory-report", "exit 0");
     const response = mode === "model" ? { errorKind: "model", errorStage: "exec", raw: "synthetisch" }
+      : mode === "restart" ? { errorKind: "runner", errorStage: "reply", errorCode: "runner-restarted" }
       : mode === "limit" ? { errorKind: "limit", resetAt: 123 } : {
       headSha: mode === "wrong-head" ? "a".repeat(40) : head, patch: "test", summary: "ok", body: "ok",
       stage: accept || mode === "wrong-stage" ? "accepted" : "built",
@@ -69,7 +70,7 @@ ${script}
     if (mode === "accept") assert.match(calls, /factory-verify[\s\S]+factory-report accepted/);
     if (mode === "invalid-document") assert.match(r.stderr, /worker request invalid-document/);
     if (mode === "dirty" || mode === "moved") assert.doesNotMatch(calls, /factory-report/);
-    if (mode === "limit") assert.deepEqual(JSON.parse(readFileSync(at("openai-result.json"), "utf8")), { isError: true, ...response });
+    if (mode === "limit" || mode === "restart") assert.deepEqual(JSON.parse(readFileSync(at("openai-result.json"), "utf8")), { isError: true, ...response });
     if (mode === "wrong-stage") {
       assert.equal(JSON.parse(readFileSync(at("openai-result.json"), "utf8")).errorCode, "invalid-stage");
       assert.match(r.stderr, /worker reply invalid-stage/);
