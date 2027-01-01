@@ -132,7 +132,7 @@ type Issue = {
   parent?: { number: number } | null; author?: { login: string } | null;
 };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; stack?: boolean; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string;
-  id?: string; ticket?: string; hostOwner?: string;
+  id: string; ticket?: string; hostOwner?: string;
   /** Kopf von `factory/<n>` unmittelbar vor dem Start der Abnahme (nur mit Codex-Prüfstation) */ acceptHead?: string;
   /** Kennung des Änderungswunsches mit Codex-Befunden, den dieser Lauf umsetzt */ codexFix?: string };
 type Phase = "check" | "build" | "accept";
@@ -1046,29 +1046,45 @@ const modelOf = (env: unknown): string | undefined => {
   return e ? e.slice("MODEL=".length) || undefined : undefined;
 };
 
-async function listContainers(): Promise<Container[]> {
+type DockerMount = { Type?: string; Source?: string; Destination?: string };
+function ownsWorkMount(mounts: DockerMount[] | undefined, dir: string): boolean {
+  return Array.isArray(mounts) && mounts.some(m => m.Type === "bind" && m.Destination === "/work" && m.Source === resolve(dir));
+}
+
+async function inspectJob(cfg: Config, name: string): Promise<Container | undefined> {
+  const info = JSON.parse(await docker(["inspect", name]))[0];
+  const labels = info?.Config?.Labels;
+  const repo = labels?.["sf.repo"], issue = Number(labels?.["sf.issue"]);
+  if (labels?.["software-factory"] !== "1" || !cfg.repos.includes(repo) || !/^[\w.-]+\/[\w.-]+$/.test(repo) ||
+      !Number.isSafeInteger(issue) || issue <= 0 || labels["sf.issue"] !== String(issue) || name !== containerName(repo, issue) ||
+      typeof info.Id !== "string" || !info.Id || !ownsWorkMount(info.Mounts, jobDir(cfg, repo, issue))) return;
+  return {
+    name, repo, issue, id: info.Id,
+    phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
+    mode: info.Config.Labels["sf.mode"] ?? "new",
+    provider: providerOf(info.Config.Labels), stack: info.Config.Labels["sf.stack"] === "1", accessId: info.Config.Labels["sf.access"],
+    ticket: labels["sf.ticket"],
+    hostOwner: labels["sf.host-owner"],
+    acceptHead: info.Config.Labels["sf.accept-head"], codexFix: info.Config.Labels["sf.codex-fix"],
+    model: modelOf(info.Config.Env),
+    finishedAt: info.State.FinishedAt,
+    running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
+  };
+}
+
+async function listContainers(cfg: Config): Promise<Container[]> {
   const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
   const result: Container[] = [];
   for (const name of names) {
-    const info = JSON.parse(await docker(["inspect", name]))[0];
-    const labels = info.Config.Labels;
-    const repo = labels?.["sf.repo"], issue = Number(labels?.["sf.issue"]);
-    if (labels?.["software-factory"] !== "1" || typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo) ||
-        !Number.isSafeInteger(issue) || issue <= 0 || name !== containerName(repo, issue)) continue;
-    result.push({
-      name, repo, issue, id: info.Id,
-      phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
-      mode: info.Config.Labels["sf.mode"] ?? "new",
-      provider: providerOf(info.Config.Labels), stack: info.Config.Labels["sf.stack"] === "1", accessId: info.Config.Labels["sf.access"],
-      ticket: labels["sf.ticket"],
-      hostOwner: labels["sf.host-owner"],
-      acceptHead: info.Config.Labels["sf.accept-head"], codexFix: info.Config.Labels["sf.codex-fix"],
-      model: modelOf(info.Config.Env),
-      finishedAt: info.State.FinishedAt,
-      running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
-    });
+    const job = await inspectJob(cfg, name);
+    if (job) result.push(job);
   }
   return result;
+}
+
+async function removeStoppedJob(cfg: Config, name: string) {
+  const job = await inspectJob(cfg, name).catch(() => undefined);
+  if (job && !job.running && job.accessId !== EXTRA_ID) await docker(["rm", job.id]).catch(() => {});
 }
 
 export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, codexFindings?: string): string {
@@ -1357,7 +1373,7 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
 
   const ghToken = (await gh(["auth", "token"])).trim();
-  await docker(["rm", name]).catch(() => {}); // nie einen laufenden Branch-Schreiber ersetzen
+  await removeStoppedJob(cfg, name);
   recordGuard(cfg, repo, issue.number, guard);
   const { args, processEnv } = dockerRunArgs(cfg, { name, repo, issue: issue.number, phase, mode, dir, scen, image: await imageFor(cfg, repo), basis, acceptHead, codexFix: codexFix?.runId }, sel, process.env, entry);
   const ticket = randomUUID();
@@ -1717,13 +1733,13 @@ async function stopExtra(cfg: Config, c: Container, reason: StopReason) {
     if (!existsSync(marker)) writeFileSync(marker, reason, { flag: "wx", mode: 0o600 });
   } finally {
     // Ein voller Datenträger darf den Abbruch nicht verhindern.
-    if (c.running) await docker(["kill", c.name]);
+    if (c.running) await docker(["kill", c.id]);
   }
   if (reason === "timeout") {
     await finish(cfg, c.running ? { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() } : c, "timeout");
   } else {
-    await saveJobLog(c.name, join(runs, randomUUID() + ".job.log"), "stopped");
-    await docker(["rm", c.name]);
+    await saveJobLog(c.id, join(runs, randomUUID() + ".job.log"), "stopped");
+    await docker(["rm", c.id]);
     if (c.ticket) rmSync(patchReport(cfg, c.name, c.ticket), { force: true });
   }
   pendingStops.delete(marker);
@@ -1765,14 +1781,13 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
   if (recovery && !claimRestartFinish(lease)) return;
   // Ein späterer Poll kann zwischen Auflisten und Abschluss bereits einen
   // gleichnamigen Folgecontainer gestartet und dessen Kartenstand geschrieben haben.
-  if (c.accessId === EXTRA_ID && c.id &&
+  if (c.accessId === EXTRA_ID &&
       (await docker(["inspect", "--format", "{{.Id}}", c.name])).trim() !== c.id) {
     if (recovery) rmSync(lease, { recursive: true, force: true });
     return;
   }
   const removeFinished = async () => {
-    if (recovery && !c.id) throw Error("Container-ID für den Neustartabschluss fehlt.");
-    await docker(recovery ? ["rm", c.id!] : ["rm", "-f", c.id ?? c.name]);
+    await docker(recovery ? ["rm", c.id] : ["rm", "-f", c.id]);
     // Abo-Starts ersetzen ihre Prüftore vor docker run. Ein alter Abschluss
     // darf die gleichnamige Guard-Datei eines Folgecontainers nicht löschen.
     if (c.accessId !== EXTRA_ID) rmSync(guardFile(cfg, c.repo, c.issue), { force: true });
@@ -1867,9 +1882,9 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
       const file = join(runsDir, runBase + ".job.log");
       if (restarted) {
         const tmp = file + "." + randomUUID();
-        try { await saveJobLog(c.name, tmp, diagnostic); renameSync(tmp, file); }
+        try { await saveJobLog(c.id, tmp, diagnostic); renameSync(tmp, file); }
         finally { rmSync(tmp, { force: true }); }
-      } else await saveJobLog(c.name, file, diagnostic);
+      } else await saveJobLog(c.id, file, diagnostic);
     } catch { throw Error("Jobprotokoll nicht gesichert. Container bleibt für den nächsten Versuch erhalten."); }
   }
   // Nur der Runner kann außerhalb des Containers eine Unterbrechung für dieses Ticket belegen.
@@ -2306,16 +2321,19 @@ async function improveRunning(cfg: Config): Promise<boolean> {
   const lines = (await docker(["ps", "-a", "--filter", "label=sf.improve=1", "--format", "{{.Names}}|{{.State}}|{{.RunningFor}}"])).trim().split("\n").filter(Boolean);
   let running = false;
   for (const line of lines) {
-    const [name, state] = line.split("|");
-    if (state === "running") {
-      const started = JSON.parse(await docker(["inspect", name]))[0].State.StartedAt;
-      if ((Date.now() - Date.parse(started)) / 60000 <= cfg.jobTimeoutMinutes) { running = true; continue; }
+    const [name] = line.split("|");
+    if (name !== "sf-improve" || !cfg.factoryRepo) continue;
+    const info = JSON.parse(await docker(["inspect", name]))[0];
+    if (!info?.Id || info.Config?.Labels?.["sf.improve"] !== "1" ||
+        !info.Config.Env?.includes(`REPO=${cfg.factoryRepo}`) || !ownsWorkMount(info.Mounts, join(cfg.dataDir, "improve-work"))) continue;
+    if (info.State.Running) {
+      if ((Date.now() - Date.parse(info.State.StartedAt)) / 60000 <= cfg.jobTimeoutMinutes) { running = true; continue; }
       log("improve:timeout", { container: name });
-      await docker(["kill", name]).catch(() => {});
+      await docker(["kill", info.Id]);
     }
-    const out = await docker(["logs", "--tail", "5", name]).catch(() => "");
+    const out = await docker(["logs", "--tail", "5", info.Id]).catch(() => "");
     log("improve:finished", { container: name, tail: redact(out.trim().slice(-600)) });
-    await docker(["rm", "-f", name]).catch(() => {});
+    await docker(["rm", "-f", info.Id]).catch(() => {});
   }
   return running;
 }
@@ -2382,7 +2400,8 @@ async function ensureNetwork(cfg: Config, canRestart: boolean): Promise<boolean>
   let r = await probeContainerNetwork(cfg);
   if (r.ok) { netRestartTried = false; return true; }
   const cmd = cfg.netCheck?.restartCommand;
-  if (cmd?.length && canRestart && !netRestartTried) {
+  if (cmd?.length && canRestart && !netRestartTried &&
+      !(await docker(["ps", "-q", "--filter", "label=software-factory=1"])).trim()) {
     netRestartTried = true;
     log("net:restarting", { command: cmd.join(" "), detail: r.detail });
     try { await run(cmd, { timeoutMs: 10 * 60_000 }); }
@@ -2991,8 +3010,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
       catch { log("job:stop-pending", { repo, issue: c.issue }); }
       continue;
     }
-    await docker(["kill", c.name]).catch(() => {});
-    await docker(["rm", "-f", c.name]).catch(() => {});
+    await docker(["kill", c.id]).catch(() => {});
+    await docker(["rm", "-f", c.id]).catch(() => {});
   }
 
   // Alte Labels aus der ersten Version umstellen
@@ -3593,7 +3612,7 @@ async function stopTimedOut(cfg: Config, c: Container) {
   try {
     setState(cfg, c.repo, c.issue, { ...getState(cfg, c.repo, c.issue), timeoutStart: c.startedAt });
   } finally {
-    await docker(["kill", c.name]).catch(() => log("job:stop-pending", { repo: c.repo, issue: c.issue }));
+    await docker(["kill", c.id]);
   }
 }
 
@@ -3615,17 +3634,17 @@ async function tick(cfg: Config, initialize?: () => Promise<void>) {
     const limit = limitFor(cfg);
     if (limit.paused) {
       // Lokale Laufzeitgrenze bleibt aktiv. Auswertung und GitHub warten.
-      const containers = await listContainers();
+      const containers = await listContainers(cfg);
       for (const c of containers) {
         if (c.running && Date.now() - Date.parse(c.startedAt) > cfg.jobTimeoutMinutes * 60_000) {
           log("job:timeout", { repo: c.repo, issue: c.issue });
-          await stopTimedOut(cfg, c);
+          await stopTimedOut(cfg, c).catch(() => log("job:stop-pending", { repo: c.repo, issue: c.issue }));
         } else if (c.running) {
           try { answerOrphan(cfg, c); }
           catch (e) { log("job:recovery-error", { repo: c.repo, issue: c.issue, error: redact(String(e)) }); }
         }
       }
-      if (cfg.autoFill) await pausedCapacity(cfg, await listContainers());
+      if (cfg.autoFill) await pausedCapacity(cfg, await listContainers(cfg));
       return;
     }
     await github.run(limit, async () => {
@@ -3636,7 +3655,7 @@ async function tick(cfg: Config, initialize?: () => Promise<void>) {
         limit.completedPoll();
       } catch (e) {
         if (!limit.paused) throw e;
-        if (cfg.autoFill) await pausedCapacity(cfg, await listContainers());
+        if (cfg.autoFill) await pausedCapacity(cfg, await listContainers(cfg));
       }
     });
   } finally { ticking = false; }
@@ -3646,7 +3665,7 @@ async function tickOnce(cfg: Config) {
   const codex = codexStation(cfg);
   if (codex) await settleReviews(codex); else await shutDownStation(codexOff(cfg));
   checkPause();
-  let containers = await listContainers();
+  let containers = await listContainers(cfg);
   const unfinished = new Set<string>();
 
   // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
@@ -3681,7 +3700,7 @@ async function tickOnce(cfg: Config) {
   checkPause();
   // Ein gescheiterter Abschluss sperrt die Karte gegen Ersetzen. Eine bereits
   // abgeschlossene Abnahme darf trotz Docker-Aufräumfehler zur Prüfung weiter.
-  containers = (await listContainers()).filter(c => c.running || unfinished.has(c.name) || c.accessId === EXTRA_ID);
+  containers = (await listContainers(cfg)).filter(c => c.running || unfinished.has(c.name) || c.accessId === EXTRA_ID);
   const improving = await improveRunning(cfg);
   // Ein Neustart der Docker-VM würde laufende Jobs abbrechen, deshalb nur, wenn keiner läuft
   const net = networkGate(cfg, containers.length === 0 && !improving);
@@ -3731,7 +3750,7 @@ async function tickOnce(cfg: Config) {
   // Gestartet wird einzeln: Nach jedem Versuch wird neu geplant, so geht der Platz eines fehlgeschlagenen
   // Starts noch im selben Durchlauf an den nächsten Kandidaten (siehe docs/scheduler.md).
   // Eine Codex-Prüfung läuft auf dem Host und belegt ebenfalls einen Platz.
-  const running: RunningIssue[] = (await listContainers()).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
+  const running: RunningIssue[] = (await listContainers(cfg)).filter((c) => c.running).map(({ repo, issue }) => ({ repo, issue }));
   countExtraJobs(running);
   running.push(...runningReviews(cfg.dataDir));
   const lastStarted = readStateJson<Record<string, string>>(cfg, LAST_STARTED_FILE);
@@ -3786,10 +3805,10 @@ async function tickOnce(cfg: Config) {
         running.push(c);
       } else {
         // Ohne -f: auch bei einem unklaren Inspect-Ergebnis niemals einen laufenden Job löschen.
-        await docker(["rm", containerName(c.repo, c.issue)]).catch(() => {});
+        await removeStoppedJob(cfg, containerName(c.repo, c.issue));
         // Docker muss die freie Kapazität bestätigen, bevor ein weiterer Start versucht wird.
         // Erfolgreiche Starts in diesem Durchlauf bleiben aber bis zum nächsten Poll reserviert.
-        for (const live of (await listContainers()).filter((j) => j.running)) {
+        for (const live of (await listContainers(cfg)).filter((j) => j.running)) {
           if (!running.some((j) => jobKey(j) === jobKey(live))) running.push(live);
         }
         countExtraJobs(running);

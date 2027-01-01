@@ -23,6 +23,8 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
   repos: [], label: "factory", maxParallel: 1, model: "opus", workflow: "starter-kit", pollSeconds: 60,
   jobTimeoutMinutes: 90, image: "x", dataDir: tmp(), containerMemory: "3g", maxReworks: 2, ...extra,
 });
+const workMount = (dataDir: string, repo: string, issue: number) =>
+  [{ Type: "bind", Source: join(dataDir, "jobs", repo.replace("/", "__") + "__" + issue), Destination: "/work" }];
 const c = (login: string, body: string) => ({ author: { login }, body, createdAt: "2026-11-11T10:00:00Z", lastEditedAt: null as string | null });
 const issue = (comments: any[]) => ({ number: 7, title: "T", body: "B", url: "u", labels: [], comments });
 
@@ -896,9 +898,9 @@ async function finishRun(phase: "check" | "build" | "accept", files: Record<stri
   calls.length = 0;
   const vorher = respond;
   const standardSetup = setupApi({ "setup.json": '{"checks":{"t":"true"}}' });
-  respond = (cmd) => vorher?.(cmd) ?? standardSetup(cmd);
+  respond = (cmd) => vorher?.(cmd) ?? (cmd.includes("{{.Id}}") ? { out: "container-id-sf-a-b-7" } : standardSetup(cmd));
   try {
-    await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
+    await finish(config, { id: "container-id-sf-a-b-7", name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode: "new", running: false,
       startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode, ...extra.container }, reason);
   } finally { respond = vorher; }
   const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
@@ -1090,7 +1092,7 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
   symlinkSync(secret, join(dir, "claude.err"));
   writeFileSync(join(dir, "claude.jsonl"), result({ result: "Token war sk-ant-oat01-AUCHGEHEIM" }));
   calls.length = 0;
-  await finish(config, { name: "x", repo: "a/b", issue: 7, phase: "build", mode: "new", running: false,
+  await finish(config, { id: "container-id-sf-a-b-7", name: "x", repo: "a/b", issue: 7, phase: "build", mode: "new", running: false,
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
@@ -2038,9 +2040,11 @@ const envOf = (start: Call | undefined, name: string) => {
 /** Ein Durchlauf, in dem der Bau-Container für #7 das Zeitlimit (90 Minuten) überschritten hat; `branch` beantwortet die Stand-Abfragen
  * (Ref von factory/7, Standardzweig, Compare). Ohne Antwort (`undefined`) gilt der Standard-Mock (Standardzweig `main`). */
 async function tickTimedOut(branch: (cmd: string[]) => { out: string; code?: number } | undefined) {
-  return tickIssue(withIssue("working", []), { respond: (cmd) => {
+  const dataDir = tmp();
+  return tickIssue(withIssue("working", []), { config: { dataDir }, respond: (cmd) => {
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? "sf-a-b-7\n" : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") return { out: JSON.stringify([{
+      Id: "container-id-sf-a-b-7", Mounts: workMount(dataDir, "a/b", 7),
       Config: { Labels: { "software-factory": "1", "sf.repo": "a/b", "sf.issue": "7", "sf.phase": "build" }, Env: [] },
       State: { Running: true, StartedAt: new Date(Date.now() - 100 * 60000).toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
     if (cmd[0] === "gh" && cmd[1] === "api" && (/\/(git\/ref\/heads\/factory\/7|compare\/)/.test(String(cmd[2])) || cmd[4] === ".default_branch")) return branch(cmd);
@@ -2056,7 +2060,7 @@ const fails = (out: string) => ({ out, code: 1 });
 /** Der Abbruch selbst läuft vollständig durch: Label, Aufräumen, kein finish:error. */
 function assertFinished(r: Awaited<ReturnType<typeof tickTimedOut>>) {
   assert.ok(r.calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:failed")), "Label wie bisher gesetzt");
-  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm" && x.cmd.includes("-f") && x.cmd.includes("sf-a-b-7")), "Container aufgeräumt");
+  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "rm" && x.cmd.includes("-f") && x.cmd.includes("container-id-sf-a-b-7")), "Container aufgeräumt");
   assert.ok(!r.logs.some((l) => l.includes("finish:error")));
 }
 
@@ -2064,7 +2068,7 @@ test("Zeitlimit im Durchlauf: Abbruch-Kommentar nennt Head-SHA, Commits über ma
   const r = await tickTimedOut((cmd) => isCompare(cmd)
     ? (cmd[2] === "repos/a/b/compare/main...factory/7" ? { out: "4\n" } : fails("falscher Vergleich"))
     : isRef(cmd) ? { out: "9f8e7d6c5b4a\n" } : undefined);
-  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill" && x.cmd[2] === "sf-a-b-7"));
+  assert.ok(r.calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill" && x.cmd[2] === "container-id-sf-a-b-7"));
   const text = failedOf(r.calls);
   assert.ok(text.includes("Zeitlimit von 90 Minuten überschritten."));
   assert.ok(text.includes("`9f8e7d6c5b4a`"), text);
@@ -2567,7 +2571,7 @@ async function tickRepos(issues: Record<string, FakeIssue[]>, running: { repo: s
     if (cmd[0] === "docker" && cmd[1] === "ps") return { out: cmd.includes("label=software-factory=1") ? running.map(name).join("\n") : "" };
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const r = running.find((x) => name(x) === cmd[2])!;
-      return { out: JSON.stringify([{ Config: { Labels: { "software-factory": "1", "sf.repo": r.repo, "sf.issue": String(r.issue), "sf.phase": "build" } },
+      return { out: JSON.stringify([{ Id: "container-id-" + name(r), Mounts: workMount(conf.dataDir, r.repo, r.issue), Config: { Labels: { "software-factory": "1", "sf.repo": r.repo, "sf.issue": String(r.issue), "sf.phase": "build" } },
         State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]) };
     }
     if (isOpenIssues(cmd)) {
@@ -3073,7 +3077,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
       const j = containers.get(cmd[cmd.length - 1]);
       if (!j) return { out: "Error: No such object", code: 1 };
       if (cmd.includes("{{.Id}}")) return { out: "container-id-" + cmd.at(-1) };
-      return { out: JSON.stringify([{ Id: "container-id-" + cmd.at(-1), Config: { Labels: { "software-factory": "1", "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build", ...j.labels }, Env: j.env },
+      return { out: JSON.stringify([{ Id: "container-id-" + cmd.at(-1), Mounts: workMount(conf.dataDir, j.repo, j.issue), Config: { Labels: { "software-factory": "1", "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build", ...j.labels }, Env: j.env },
         State: { Running: j.running !== false, StartedAt: j.startedAt ?? new Date().toISOString(), FinishedAt: new Date().toISOString(), ExitCode: j.exitCode ?? 0 } }]) };
     }
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d")) {
@@ -3515,7 +3519,7 @@ test("66A: während der GitHub-Pause nach einem Timeout Belegung neu messen", as
     [{ repo: "a/b", issue: 7, startedAt: new Date(now - 89 * 60_000).toISOString() }], { autoFill: fill });
   s.w.more = cmd => {
     if (isDiscovery(cmd)) return { code: 1, out: "HTTP/2 429\r\nRetry-After: 120\r\n\r\n" };
-    if (cmd[1] === "kill") s.containers.get(cmd[2])!.running = false;
+    if (cmd[1] === "kill") s.containers.get(cmd[2].replace(/^container-id-/, ""))!.running = false;
   };
   await s.ticks();
   now += 90_000;
@@ -3924,7 +3928,7 @@ test("Bestätigt geschlossenes Issue stoppt den zugehörigen Lauf auch mit Facto
   const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 5 }]);
   s.w.issueDetails.set("a/b#5", { state: "CLOSED", labels: [{ name: "factory" }] });
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-5"]);
   assert.deepEqual(s.running(), []);
 });
 
@@ -3933,7 +3937,7 @@ test("Störfall: entferntes Label stoppt den Job, der freie Platz wird genau ein
     [{ repo: "a/b", issue: 5 }, { repo: "a/b", issue: 6 }], { maxParallel: 2 }); // #5 hat sein Label verloren
   s.w.issueDetails.set("a/b#5", { state: "OPEN", labels: [{ name: "factory:working" }] });
   await s.ticks();
-  assert.deepEqual(s.w.kills, [s.name({ repo: "a/b", issue: 5 })]);
+  assert.deepEqual(s.w.kills, ["container-id-" + s.name({ repo: "a/b", issue: 5 })]);
   assert.deepEqual(s.w.starts, ["a/b#7"]); // genau ein Platz wurde frei, nicht zwei
   assert.deepEqual(s.running(), ["a/b#6", "a/b#7"]);
   assert.ok(s.w.logs.some((l) => l.event === "job:stopped" && l.issue === 5));
@@ -3946,7 +3950,7 @@ test("Störfall: fehlgeschlagener Label-Stopp gibt keinen noch belegten Platz fr
   s.w.failStop = true;
   s.w.issueDetails.set("a/b#5", { state: "OPEN", labels: [] });
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-5"]);
   assert.deepEqual(s.w.starts, []);
   assert.deepEqual(s.running(), ["a/b#5"]);
 });
@@ -3975,7 +3979,7 @@ test("Störfall: ein gestoppter Lauf (Label entfernt und wieder gesetzt) wird h�
   const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7 }], { maxParallel: 2 });
   s.w.issueDetails.set("a/b#7", { state: "OPEN", labels: [] });
   await s.ticks();
-  assert.deepEqual(s.w.kills, [s.name({ repo: "a/b", issue: 7 })]);
+  assert.deepEqual(s.w.kills, ["container-id-" + s.name({ repo: "a/b", issue: 7 })]);
   s.issues["a/b"] = [{ number: 7, status: "working" }];
   await s.ticks();
   s.containers.delete(s.name({ repo: "a/b", issue: 7 }));
@@ -8426,7 +8430,7 @@ test("Zusatzstufe behält nach Logfehler den Stopp der Karte über den nächsten
     if (cmd[1] === "logs") return { out: "", code: attempts++ ? 0 : 1 };
   };
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-5"]);
   s.containers.get("sf-a-b-5")!.running = false;
   await s.ticks();
   assert.equal(attempts, 2);
@@ -8443,7 +8447,7 @@ test("Zusatzstufe stoppt die Karte auch ohne beschreibbaren Protokollordner", as
   const dir = join(s.conf.dataDir, "runs");
   writeFileSync(dir, "belegt");
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-5"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-5"]);
   s.containers.get("sf-a-b-5")!.running = false;
   rmSync(dir);
   await s.ticks();
@@ -9039,7 +9043,7 @@ test("GitHub-Pause: Zeitlimit bleibt aktiv und der Grund überlebt die Pause", a
   await s.ticks();
   now += 90_000;
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-7"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-7"]);
   assert.ok(!s.w.logs.some(l => l.event === "job:finished"));
   assert.ok(calls.every(({ cmd }) => cmd[0] !== "gh"));
   s.containers.get("sf-a-b-7")!.running = false;
@@ -9056,7 +9060,7 @@ test("GitHub-Pause: Zeitlimit bleibt bei gesperrter Branch-Abfrage erhalten", as
     [{ repo: "a/b", issue: 7, startedAt: new Date(now - 91 * 60_000).toISOString() }]);
   s.w.more = cmd => cmd[2]?.includes("/git/ref/heads/") ? { code: 1, out: "HTTP/2 429\r\n\r\n" } : undefined;
   await s.ticks();
-  assert.deepEqual(s.w.kills, ["sf-a-b-7"]);
+  assert.deepEqual(s.w.kills, ["container-id-sf-a-b-7"]);
   assert.ok(!s.w.logs.some(l => l.event === "job:finished"));
   s.containers.get("sf-a-b-7")!.running = false;
   s.w.more = () => undefined;
@@ -9218,4 +9222,53 @@ test("#200 Neustart mit gültigem Prüftor: Rework wird in derselben Phase erneu
   await s.ticks();
   assert.deepEqual(s.w.logs.filter(l => l.event === "job:finished").map(l => l.problem), ["Lauf durch Neustart des Runners unterbrochen."]);
   assert.deepEqual(s.w.logs.find(l => l.event === "plan")?.start, ["a/b#7"]);
+});
+
+test("#205 Repo-Grenze: ein überfälliger Job außerhalb der konfigurierten Repos bleibt unberührt", async t => {
+  const s = world({ "a/b": [] }, [{ repo: "other/team", issue: 7, startedAt: "2026-01-01T00:00:00Z" }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  await s.ticks();
+  assert.deepEqual(s.w.kills, []);
+  assert.ok(s.containers.has("sf-other-team-7"));
+  assert.ok(!s.w.logs.some(l => l.repo === "other/team"));
+});
+
+test("#205 Namenswechsel: der Timeout adressiert ausschließlich die inspizierte ID", async t => {
+  const name = "sf-a-b-7", original = "container-id-" + name;
+  const s = world({ "a/b": [] }, [{ repo: "a/b", issue: 7, startedAt: "2026-01-01T00:00:00Z" }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const targets: string[] = [];
+  let replacementRunning = true;
+  s.w.more = cmd => {
+    if (cmd[0] === "docker" && ["kill", "rm"].includes(cmd[1])) {
+      // Seit dem Inspect bezeichnet der Name einen anderen Container. Die alte ID existiert nicht mehr.
+      const target = cmd.at(-1)!;
+      targets.push(target);
+      if (target === name) replacementRunning = false;
+      return target === original ? { code: 1, out: "No such container" } : { out: "" };
+    }
+  };
+  await s.ticks();
+  assert.ok(targets.includes(original), "Timeout muss die ursprüngliche ID verwenden");
+  assert.ok(targets.every(target => target === original));
+  assert.ok(replacementRunning);
+});
+
+test("#205 Eigentümernachweis: fremdes Arbeitsverzeichnis und fehlende ID sperren den Timeout", async t => {
+  const s = world({ "a/b": [] });
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  for (const [id, root] of [["fremde-id", "/andere-factory"], ["", s.conf.dataDir]]) {
+    s.w.more = cmd => {
+      if (cmd[0] !== "docker") return;
+      if (cmd[1] === "ps" && cmd.includes("label=software-factory=1")) return { out: "sf-a-b-7" };
+      if (cmd[1] === "inspect") return { out: JSON.stringify([{
+        Id: id, Mounts: workMount(root, "a/b", 7),
+        Config: { Labels: { "software-factory": "1", "sf.repo": "a/b", "sf.issue": "7" } },
+        State: { Running: true, StartedAt: "2026-01-01T00:00:00Z" },
+      }]) };
+    };
+    await s.ticks();
+    assert.deepEqual(s.w.kills, []);
+    assert.ok(!s.w.logs.some(l => l.event === "job:timeout"));
+  }
 });
