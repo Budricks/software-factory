@@ -6889,14 +6889,22 @@ test("Codex-Station: factory-change vor dem Start der Prüfung geht vor, die alt
   assert.equal(s.codex.reviews.length, 0);
 });
 
-test("Codex-Station: finish() läuft zweimal: trotzdem nur eine Prüfung", async (t) => {
+test("Codex-Station: wiederholtes Aufräumen ergibt einen Abschluss und eine Prüfung", async (t) => {
   const s = codexWorld(t);
-  const more = s.w.more; // docker rm scheitert, der Container wird in jedem Durchlauf erneut ausgewertet
-  s.w.more = (cmd) => cmd[0] === "docker" && cmd[1] === "rm" && cmd.includes("-f") ? { out: "Fehler", code: 1 } : more(cmd);
+  const more = s.w.more;
+  let removals = 0;
+  s.w.more = cmd => {
+    if (cmd[0] === "docker" && cmd[1] === "rm" && cmd.includes("-f")) {
+      removals++;
+      return { out: "Fehler", code: 1 };
+    }
+    return more(cmd);
+  };
   await s.accept();
   s.codex.last().end("PASS");
   await s.poll(); await s.poll();
-  assert.ok(s.w.logs.filter((l) => l.event === "job:finished").length >= 3, "wirklich mehrfach ausgewertet");
+  assert.ok(removals >= 3, "Docker-Aufräumen in mehreren Polls versucht");
+  assert.equal(s.w.logs.filter(l => l.event === "job:finished").length, 1);
   assert.deepEqual([s.codex.reviews.length, s.codexComments().length], [1, 1]);
 });
 
@@ -9178,6 +9186,44 @@ test("#200 Neustart: selbständiger Container wird bis zum tatsächlichen Ende �
   await s.ticks();
   assert.deepEqual(s.w.logs.filter(l => l.event === "job:finished").map(l => l.status), ["rejected"]);
   assert.equal(s.containers.size, 0);
+});
+
+for (const exitCode of [1, 0]) test(`#205 Übernommene Prüfung endet zwischen den Docker-Abfragen mit Exit ${exitCode}`, async t => {
+  const s = world({ "a/b": [{ number: 7, status: "checking" }] }, [{
+    repo: "a/b", issue: 7, startedAt: new Date(Date.now() - 120_000).toISOString(),
+    labels: { "sf.phase": "check", "sf.provider": "openai" },
+  }]);
+  t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+  writeFileSync(join(s.conf.dataDir, "state/a__b__7.guard.json"),
+    JSON.stringify({ issueBodyHash: hashText("B"), defaultBranch: "main", defaultSha: headSha }));
+  let lists = 0;
+  const previousExitsAtStart: number[][] = [];
+  s.w.more = cmd => {
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1") && ++lists === 2) {
+      writeFileSync(join(dir, "status.json"), JSON.stringify({ status: "approved" }));
+      writeFileSync(join(dir, "openai-result.json"), oaiResult());
+      s.issues["a/b"][0].status = "approved";
+      Object.assign(s.containers.get("sf-a-b-7")!, { running: false, exitCode });
+    }
+    if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d")) {
+      previousExitsAtStart.push(s.w.logs.filter(l => l.event === "job:finished").map(l => l.exitCode));
+    }
+  };
+  await s.ticks();
+  await s.ticks();
+  await s.ticks();
+  const finished = s.w.logs.filter(l => l.event === "job:finished");
+  assert.deepEqual(finished.map(l => [l.phase, l.exitCode, l.status]), [["check", exitCode, exitCode ? "failed" : "approved"]]);
+  assert.ok(s.w.calls.some(({ cmd }) => cmd.includes("repos/a/b/git/ref/heads/main")), "Startwerte mit GitHub verglichen");
+  const runs = join(s.conf.dataDir, "runs");
+  const reports = readdirSync(runs).filter(f => f.endsWith("__a__b__7__check.json"));
+  assert.equal(reports.length, 1);
+  assert.equal(JSON.parse(readFileSync(join(runs, reports[0]), "utf8")).exitCode, exitCode);
+  assert.deepEqual(s.w.starts, exitCode ? [] : ["a/b#7"]);
+  assert.deepEqual(previousExitsAtStart, exitCode ? [] : [[0]]);
 });
 
 test("#200 Neustart: vorhandene Antworten, lebende Eigentümer und fremde Container bleiben in Ruhe", async t => {
