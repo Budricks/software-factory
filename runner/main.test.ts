@@ -3122,6 +3122,41 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
 const fill = { version: 1 as const, priority: ["a/b", "c/d"], blocked: ["a/b#560"], factoryAllow: [] as number[] };
 const capacity = (s: ReturnType<typeof world>) => JSON.parse(readFileSync(join(s.conf.dataDir, "capacity.json"), "utf8"));
 
+test("66A Phasenübergang: approved startet im nächsten Poll genau einen Bau", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "approved" }] }, [], { autoFill: fill });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+  assert.equal(s.containers.get("sf-a-b-7")?.labels?.["sf.phase"], "build");
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+});
+
+for (const verified of [true, false]) test(`66A Phasenübergang: gemeldeter Bau mit Prüfnachweis ${verified}`, async () => {
+  const s = world({ "a/b": [{ number: 7, status: "accepting", comments: acceptReady() }] },
+    [{ repo: "a/b", issue: 7, running: false, labels: { "sf.phase": "build" } }], { autoFill: fill });
+  s.w.more = setupApi({ "setup.json": '{"checks":{"t":"true"}}' });
+  const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "claude.jsonl"), result());
+  writeFileSync(join(dir, "status.json"), builtStatus);
+  if (verified) writeFileSync(join(dir, "verify.json"), JSON.stringify({
+    sha: headSha, ok: true, results: [{ name: "t", cmd: "true", exit: 0, tail: "" }],
+  }));
+  await s.ticks();
+  assert.deepEqual(s.w.starts, verified ? ["a/b#7"] : []);
+  if (verified) assert.equal(s.containers.get("sf-a-b-7")?.labels?.["sf.phase"], "accept");
+  else assert.equal(s.issues["a/b"][0].status, "failed");
+});
+
+test("66A Phasenübergang: gespeicherter Patchfilter-Befund sperrt Bau und Abnahme", async () => {
+  for (const status of ["approved", "accepting"]) {
+    const s = world({ "a/b": [{ number: 7, status }] }, [], { autoFill: fill });
+    seedState(s.conf.dataDir, { patchBlocked: true });
+    await s.ticks();
+    assert.deepEqual(s.w.starts, [], status);
+  }
+});
+
 test("66A: frei gewordener Platz wird im selben Poll aufgefüllt", async () => {
   const s = world({ "a/b": [{ number: 1, status: "checking" }, { number: 2, status: "new" }] },
     [{ repo: "a/b", issue: 1, labels: { "sf.phase": "check" } }], { autoFill: fill });
@@ -3129,10 +3164,10 @@ test("66A: frei gewordener Platz wird im selben Poll aufgefüllt", async () => {
   assert.deepEqual(s.w.starts, []);
   assert.equal(capacity(s).text, "1 von 1 belegt, Vorrat 1");
   s.containers.get("sf-a-b-1")!.running = false;
-  s.issues["a/b"][0].status = "approved";
+  s.issues["a/b"][0].status = "rejected";
   const dir = join(s.conf.dataDir, "jobs/a__b__1");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "status.json"), '{"status":"approved"}');
+  writeFileSync(join(dir, "status.json"), '{"status":"rejected"}');
   await s.ticks();
   assert.deepEqual(s.w.starts, ["a/b#2"]);
   assert.equal(capacity(s).text, "1 von 1 belegt, Vorrat 0");
@@ -3140,9 +3175,9 @@ test("66A: frei gewordener Platz wird im selben Poll aufgefüllt", async () => {
 
 test("66A: Halt, Sperrliste, geschützte Phasen, unbekannte Fehler und Factory ohne Einzelzulassung bleiben gesperrt", async () => {
   const s = world({ "a/b": [
-    { number: 560, status: "new" }, { number: 1, status: "new", labels: ["factory:halt"] },
+    { number: 560, status: "approved" }, { number: 1, status: "accepting", labels: ["factory:halt"] },
     { number: 2, status: "new", labels: ["factory:approved"] },
-    ...["approved", "accepting", "review", "question", "done", "rejected", "failed"].map((status, i) => ({ number: i + 3, status })),
+    ...["review", "question", "done", "rejected", "failed"].map((status, i) => ({ number: i + 3, status })),
   ], "a/software-factory": [{ number: 10, status: "new" }, { number: 11, status: "new" }] }, [],
     { autoFill: { ...fill, factoryAllow: [11] }, factoryRepo: "a/software-factory", maxParallel: 6 });
   await s.ticks();
@@ -3161,7 +3196,7 @@ test("66A: Repo-Vorrang vor Reihum, dann tatsächliches Alter vor Nummer", async
 });
 
 test("66A: Schutz gilt vor Altlabel-Migration und auch beim Abschluss verlorener Läufe", async () => {
-  const phases = ["review", "approved", "accepting", "question", "done", "rejected"];
+  const phases = ["review", "question", "done", "rejected"];
   const s = world({ "a/b": [
     ...phases.map((status, number) => ({ status, number: number + 1 })),
     { number: 7, status: "queued", labels: ["factory:approved"] },

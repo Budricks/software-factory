@@ -20,8 +20,10 @@ Das Projektlimit `maxParallelPerRepo` und Abhängigkeiten gelten weiter.
   `#566`. `factoryAllow` enthält einzeln zugelassene Nummern des Factory-Repos und ist anfangs leer.
   `factory:halt` und die Sperrliste haben Vorrang. Vor dem Containerstart prüft der Runner nochmals
   den offenen Zustand, das Auftragslabel und die Statuslabels.
-- Kein automatischer Start aus `question`, `review`, `accepting`, `approved`, `done` oder `rejected`.
-  Damit pausieren auch der automatische Übergang von der Freigabe zum Bau und der Start der Abnahme.
+- Eine freigegebene Karte (`approved`) ist beim nächsten Poll für den Bau (`build`) startbereit.
+  Nach erfolgreichem Bau ist die Karte in `accepting` für die Abnahme (`accept`) startbereit.
+  Beide Übergänge nutzen die normale Platzvergabe und brauchen keinen zusätzlichen Kommentar.
+- Kein automatischer Start aus `question`, `rejected`, `review` oder `done`.
   Berechtigte Antworten auf Rückfragen und Ablehnungen sowie ein ausdrückliches `factory-change`
   bleiben möglich. Für `paused` gilt weiter `factory-resume`. Merge, Deploy und Freigaben bleiben beim Menschen.
   Für eine Antwort oder einen manuellen Retry muss GitHub die Reihenfolge belegen: Das aktuelle

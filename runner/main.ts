@@ -401,7 +401,7 @@ const stageOf = (issue: { labels: { name: string }[] }) =>
   issue.labels.map((l) => l.name).find((n) => n.startsWith("factory:") && !halt(n))?.slice("factory:".length);
 
 const protectedStage = (stage?: string) =>
-  !!stage && ["question", "review", "accepting", "approved", "done", "rejected"].includes(stage);
+  !!stage && ["question", "review", "done", "rejected"].includes(stage);
 
 class StartBlocked extends Error {
   constructor() { super("Karte vor dem Start gesperrt oder geändert"); }
