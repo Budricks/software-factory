@@ -3072,6 +3072,7 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     if (cmd[0] === "docker" && cmd[1] === "inspect") {
       const j = containers.get(cmd[cmd.length - 1]);
       if (!j) return { out: "Error: No such object", code: 1 };
+      if (cmd.includes("{{.Id}}")) return { out: "container-id-" + cmd.at(-1) };
       return { out: JSON.stringify([{ Id: "container-id-" + cmd.at(-1), Config: { Labels: { "software-factory": "1", "sf.repo": j.repo, "sf.issue": String(j.issue), "sf.phase": "build", ...j.labels }, Env: j.env },
         State: { Running: j.running !== false, StartedAt: j.startedAt ?? new Date().toISOString(), FinishedAt: new Date().toISOString(), ExitCode: j.exitCode ?? 0 } }]) };
     }
@@ -9093,17 +9094,18 @@ test("GitHub-Pause: Abschlussfehler 502 hält den Container fest, andere Karten 
 test("#200 Neustart: wartender Abo-Container ohne Runner-Zustand beendet sich und gibt den Platz frei", async t => {
   const ticket = "00000000-0000-4000-8000-000000000200";
   const s = world({ "a/b": [{ number: 7, status: "working" }] }, [{
-    repo: "a/b", issue: 7, startedAt: new Date(Date.now() - 60_000).toISOString(),
+    repo: "a/b", issue: 7, startedAt: new Date(performance.timeOrigin - 600_000).toISOString(),
     labels: { "software-factory": "1", "sf.provider": "openai", "sf.access": EXTRA_ID, "sf.ticket": ticket },
   }]);
   t.after(() => rmSync(s.conf.dataDir, { recursive: true, force: true }));
   const dir = join(s.conf.dataDir, "jobs/a__b__7");
+  s.conf.codexStation = { enabled: false, workRoot: join(s.conf.dataDir, "checkout") };
   mkdirSync(dir, { recursive: true });
   const request = join(dir, "request-" + ticket), reply = join(dir, "reply-" + ticket);
   writeFileSync(request, "{}");
 
   await s.ticks();
-  assert.ok(existsSync(reply), "der neu gestartete Runner muss den wartenden Job erreichen");
+  assert.ok(existsSync(reply), "fehlende Neustartantwort: " + JSON.stringify(s.w.logs));
   const response = JSON.parse(readFileSync(reply, "utf8"));
   assert.equal(response.errorCode, "runner-restarted");
   assert.deepEqual(s.w.starts, []);

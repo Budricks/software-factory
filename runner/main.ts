@@ -5,7 +5,7 @@
 
 import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, mkdirSync, openSync, readFileSync,
-  fchmodSync, linkSync, lstatSync, rmSync, statSync, writeFileSync, writeSync, chownSync, renameSync,
+  fchmodSync, linkSync, lstatSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync, chownSync, renameSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -1195,8 +1195,8 @@ function answerOrphan(cfg: Config, c: Container) {
     const self = ownProcess();
     if (self && self.pid === owner?.pid && self.start === owner.start) return;
     if (!Number.isSafeInteger(owner?.pid) || typeof owner?.start !== "string" || !processEnded(owner)) return;
-  } else if (!(Date.parse(c.startedAt) < runnerStartedAt) ||
-      (cfg.codexStation?.workRoot && !legacyHostGone(cfg.codexStation.workRoot))) return;
+  } else if (!(Date.parse(c.startedAt) < runnerStartedAt) || !cfg.codexStation?.workRoot ||
+      !legacyHostGone(cfg.codexStation.workRoot)) return;
 
   // Der Worker verarbeitet diese Fehlerantwort im bestehenden Ticketprotokoll.
   // Ein atomarer Hardlink veröffentlicht nur eine vollständige Antwort und ersetzt keine vorhandene.
@@ -1737,19 +1737,47 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (!limit.paused) await github.run(limit, () => finishJob(cfg, c, reason));
 }
 
+// Der Link enthält die vollständige Besitzerkennung ab der atomaren Anlage. Nach
+// einem Absturz konkurrieren alle Nachfolger um denselben nächsten Link. Niemand
+// entfernt oder überschreibt die Reservierung eines inzwischen lebenden Nachfolgers.
+function claimRestartFinish(dir: string): boolean {
+  const owner = ownProcess();
+  if (!owner) return false;
+  mkdirSync(dir, { recursive: true });
+  const self = JSON.stringify(owner);
+  let name = "owner";
+  for (;;) {
+    const path = join(dir, name);
+    try { symlinkSync(self, path); return true; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+    const value = readlinkSync(path);
+    if (value === self) return true;
+    const prior: ProcessId = JSON.parse(value);
+    if (!Number.isSafeInteger(prior?.pid) || !Number.isFinite(Date.parse(prior.start + " UTC")) || !processEnded(prior)) return false;
+    name = hashText(name + value);
+  }
+}
+
 async function finishJob(cfg: Config, c: Container, reason?: string) {
   const runId = `${c.name}@${c.startedAt}`;
   const previous = getState(cfg, c.repo, c.issue);
+  const lease = join(cfg.dataDir, "state", hashText(runId) + ".restart-finish");
+  const recovery = previous.restart?.runId === runId;
+  if (recovery && !claimRestartFinish(lease)) return;
+  // Ein späterer Poll kann zwischen Auflisten und Abschluss bereits einen
+  // gleichnamigen Folgecontainer gestartet und dessen Kartenstand geschrieben haben.
+  if (c.accessId === EXTRA_ID && c.id &&
+      (await docker(["inspect", "--format", "{{.Id}}", c.name])).trim() !== c.id) {
+    if (recovery) rmSync(lease, { recursive: true, force: true });
+    return;
+  }
   const removeFinished = async () => {
-    if (previous.restart?.runId === runId) {
-      // Ein anderer Poll könnte den Namen schon für den Folgelauf verwenden.
-      // Dessen Prüftore liegen am selben Pfad; launch() ersetzt sie vor jedem Start.
-      if (!c.id) throw Error("Container-ID für den Neustartabschluss fehlt.");
-      await docker(["rm", c.id]);
-      return;
-    }
-    await docker(["rm", "-f", c.name]);
-    rmSync(guardFile(cfg, c.repo, c.issue), { force: true });
+    if (recovery && !c.id) throw Error("Container-ID für den Neustartabschluss fehlt.");
+    await docker(recovery ? ["rm", c.id!] : ["rm", "-f", c.id ?? c.name]);
+    // Abo-Starts ersetzen ihre Prüftore vor docker run. Ein alter Abschluss
+    // darf die gleichnamige Guard-Datei eines Folgecontainers nicht löschen.
+    if (c.accessId !== EXTRA_ID) rmSync(guardFile(cfg, c.repo, c.issue), { force: true });
+    if (recovery) rmSync(lease, { recursive: true, force: true });
   };
   if (previous.githubRetry?.runId === runId || previous.restart?.runId === runId && previous.restart.finished) return removeFinished();
   if (!reason && previous.timeoutStart === c.startedAt) {
@@ -3032,6 +3060,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     writeStack(cfg, repo, issue.number);
     rmSync(selectionFile(cfg, repo, issue.number), { force: true });
     rmSync(issueAccessFile(cfg, repo, issue.number), { force: true });
+    rmSync(guardFile(cfg, repo, issue.number), { force: true });
     rmSync(previewStateFile(cfg, repo, issue.number), { force: true });
     forgetCard(cfg.dataDir, { repo, issue: issue.number });
     log("job:done", { repo, issue: issue.number });
