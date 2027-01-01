@@ -105,6 +105,15 @@ def main():
     for t in data["targets"]:
         targets.setdefault(t["line"], []).append((t["column"], t["index"]))
     sections = [i for i, line in enumerate(rows) if line.startswith("diff --git ")]
+    # Eine zitierte oder umbenannte Datei kann denselben Pfad ein zweites Mal
+    # bezeichnen. Ohne eindeutige Zuordnung des gesamten Diffs nichts einordnen.
+    for i in sections:
+        header = rows[i]
+        pair = re.fullmatch(r'diff --git a/([^"\\\t\r]+) b/\1', header)
+        if (not pair or header.count(" b/") != 1
+                or any(part in ("", ".", "..") for part in pair[1].split("/"))):
+            print("[]")
+            return
     headers = Counter(rows[i] for i in sections)
     found = []
     for first, last in zip(sections, sections[1:] + [len(rows)]):

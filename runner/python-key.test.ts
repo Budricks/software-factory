@@ -51,7 +51,9 @@ test("Einzelnes CR, doppelte Sektionen und nur scheinbar gültiger Python-Code b
     'sorted(xs, key=lambda x: x, key=lambda y: y)\n']) {
     assert.deepEqual(pythonKeyCandidates(added(code), [], new Map([[file, {old:null,next:code}]])), []);
   }
-  assert.deepEqual(pythonKeyCandidates(patch + patch, [], new Map([[file,{old:null,next:source}]])), []);
+  for (const duplicate of [patch, patch.replace("a/modul.py b/modul.py", '"a/modul.py" "b/modul.py"')]) {
+    assert.deepEqual(pythonKeyCandidates(patch + duplicate, [], new Map([[file,{old:null,next:source}]])), []);
+  }
 });
 test("Weiterer Treffer im Lambda-Ausdruck bleibt separat gesperrt", () => {
   const source = 'sorted(xs, key=lambda x: dict(token="' + synthetic + '"))\n', patch = added(source);
