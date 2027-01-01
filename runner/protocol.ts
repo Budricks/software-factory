@@ -338,6 +338,7 @@ function* repeatedValues(value: string) {
 export function protocolLocations(text: string, secrets: string[], limit: number) {
   const matches: { index: number; pattern: string }[] = [];
   const values = new Map<string, string>();
+  const shortPathParts = new Set<string>();
   let overflow = false;
   for (const { index, pattern, value } of protocolMatches(text, secrets)) {
     if (matches.length < limit && !matches.some(hit => hit.index === index && hit.pattern === pattern)) {
@@ -358,8 +359,9 @@ export function protocolLocations(text: string, secrets: string[], limit: number
       if (pattern === "KEYED_VALUE" && /[\r\n]/.test(value)) {
         for (const row of value.split(/\r?\n/)) {
           const part = row.replace(/^[+ -]/, "").trim();
-          if (part) values.set(part, pattern);
-          if (values.size > limit) break;
+          if (part.length >= 6) values.set(part, pattern);
+          else if (part) shortPathParts.add(part);
+          if (values.size + shortPathParts.size > limit) break;
         }
       }
       if (pattern === "TOKEN_PATTERNS.slackWebhook") {
@@ -370,7 +372,7 @@ export function protocolLocations(text: string, secrets: string[], limit: number
       }
     }
     // Die Zahl der Vergleiche mit dem bis zu 4 MB großen Folgepatch bleibt begrenzt.
-    if (values.size > limit) { overflow = true; break; }
+    if (values.size + shortPathParts.size > limit) { overflow = true; break; }
   }
   // Auch ohne das ursprüngliche Schlüsselwort darf derselbe Wert nicht wieder ausgegeben werden.
   const repeated = (candidate: string) => {
@@ -379,7 +381,8 @@ export function protocolLocations(text: string, secrets: string[], limit: number
       if (index >= 0) return { index, pattern };
     }
   };
-  const safe = (file: string) => !overflow && !repeated(file) && redactProtocol(file, secrets) === file;
+  const safe = (file: string) => !overflow && !repeated(file) &&
+    ![...shortPathParts].some(part => file.includes(part)) && redactProtocol(file, secrets) === file;
   return { matches, safe, repeated, overflow };
 }
 

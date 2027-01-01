@@ -94,6 +94,15 @@ test("Python-Literal #202: mehrzeilige Werte bleiben auch in Fundstellen und Fol
   assert.ok(!JSON.stringify(filter.findings).includes(part));
 });
 
+test("Python-Literal #202: eine kurze Teilzeile sperrt keinen bereinigten Folgepatch", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const filter = buildPatchFilter("", []);
+  const quote = '"'.repeat(3);
+  assert.ok(filter.correction(["+++ b/app.py", "@@ -0,0 +1,3 @@", "+password = " + quote + crypto.randomUUID(),
+    "+.", "+" + quote].join("\n")));
+  assert.equal(filter.blocked("+++ b/app.py\n@@ -0,0 +1 @@\n+count = 1"), false);
+});
+
 test("Python-Präfix: Schlüsselname und Fundposition ändern die Maskierung nicht", async () => {
   const { buildPatchFilter } = await import("./patch-filter.ts");
   const value = crypto.randomUUID();
