@@ -169,6 +169,30 @@ function* protocolMatches(text: string, secrets: string[]) {
   }
 }
 
+// Markdown, Anführungszeichen und Shell-Trenner können im Treffer stecken, im Folgepatch aber fehlen.
+// Nur die Ränder abschneiden, auch bei langen Zeichenfolgen linear. Nie nach dem leeren Text suchen.
+function* repeatedValues(value: string) {
+  const edges = " \t.,;:!?*_`~'\"„“”‚‘’«»‹›|&<>()[]{}";
+  let start = 0, end = value.length;
+  while (start < end && edges.includes(value[start])) start++;
+  while (end > start && edges.includes(value[end - 1])) end--;
+  const min = 6; // Mindestlänge aus KEYED_VALUE
+  if (end - start >= min) {
+    yield value.slice(start, end);
+    return;
+  }
+  // Kürzere Reste wie „git“ würden jeden Diffkopf sperren. Randzeichen können aber
+  // zum Wert gehören. Jede mögliche Mindestform muss den gesamten Kern enthalten.
+  if (start === end) end = 0; // Nur Sonderzeichen: kein fester Kern.
+  for (let i = Math.max(0, end - min); i <= start && i + min <= value.length; i++) {
+    yield value.slice(i, i + min);
+  }
+  // Auch bisher erfasste kurze Werte ohne abschließende Satzzeichen schützen.
+  let stop = value.length;
+  while (stop && ".,;:!?".includes(value[stop - 1])) stop--;
+  if (value.length < min || (stop && stop < min)) yield value.slice(0, stop) || value;
+}
+
 /** Nur Positionen und Klassen verlassen die Schwärzung. Ein an anderer Stelle erkannter Wert kann auch
  * im Dateinamen stehen, dort ohne Schlüsselwort. Bei zu vielen Treffern alle Namen vorsorglich verbergen. */
 export function protocolLocations(text: string, secrets: string[], limit: number) {
@@ -185,16 +209,16 @@ export function protocolLocations(text: string, secrets: string[], limit: number
         if (values.size > limit) break;
       }
     } else {
-      values.set(value, pattern);
+      for (const form of repeatedValues(value)) {
+        values.set(form, pattern);
+        if (values.size > limit) break;
+      }
       if (pattern === "TOKEN_PATTERNS.slackWebhook") {
         let end = value.length;
         while (end && value[end - 1] === "/") end--;
         const tail = value.slice(value.lastIndexOf("/", end - 1) + 1, end);
         if (tail) values.set(tail, pattern);
       }
-      let end = value.length;
-      while (end && ".,;:!?".includes(value[end - 1])) end--;
-      if (end && end < value.length) values.set(value.slice(0, end), pattern);
     }
     // Die Zahl der Vergleiche mit dem bis zu 4 MB großen Folgepatch bleibt begrenzt.
     if (values.size > limit) { overflow = true; break; }

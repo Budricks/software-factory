@@ -88,6 +88,82 @@ test("Patchfilter: bloßes Entfernen des Schlüsselworts genügt nicht", async (
   assert.deepEqual(filter.findings[1], { attempt: 2, file: "info.md", line: 1, pattern: "TOKEN" });
 });
 
+for (const [name, before, after] of [
+  ["Markdown", "**KEY=", "**."],
+  ["Sternchen am Wert", "KEY=**", "**"],
+  ["Backticks", "GH_TOKEN=" + "`", "`"],
+  ["Anführungszeichen", 'KEY="', '"'],
+  ["einfache Anführungszeichen", "KEY='", "'"],
+  ["typografische Anführungszeichen", "KEY=„", "“"],
+  ["Guillemets", "KEY=‹", "›"],
+  ["Shell-Pipe", "KEY=", "|"],
+  ["Shell-Umleitung", "GH_TOKEN=", ">>"],
+  ["Shell-Verkettung", "GH_TOKEN=", "&&"],
+  ["Shell-Semikolon", "KEY=", ";"],
+]) test(`Patchfilter: Randzeichen – ${name}`, async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const patch = (file: string, line: string) => "+++ b/" + file + "\n@@ -0,0 +1 @@\n+" + line;
+  const filter = buildPatchFilter("Auftrag", []);
+  const hint = filter.correction(patch(value, before + value + after));
+  assert.ok(hint);
+  assert.deepEqual({
+    hint: hint.includes(value),
+    report: JSON.stringify(filter.findings).includes(value),
+    summary: filter.cleanField("Text " + value).includes(value),
+    blocked: filter.blocked(patch("info.md", value)),
+  }, { hint: false, report: false, summary: false, blocked: true });
+  assert.equal(filter.findings.at(-1)!.file, "info.md");
+});
+
+test("Patchfilter: innere Zeichen bleiben erhalten, reine Randzeichen sperren nicht jeden Patch", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const part = crypto.randomUUID();
+  for (const value of [part + "|" + part, "*".repeat(8)]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    assert.ok(filter.correction("+KEY=" + value));
+    assert.equal(filter.blocked("+" + part), false);
+    assert.ok(filter.blocked("+" + value));
+  }
+});
+
+test("Patchfilter: sechs Zeichen bleiben auch mit eigenen Randzeichen geschützt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const part = crypto.randomUUID().slice(0, 5);
+  for (const value of ["_" + part, part + "_", "*".repeat(6)]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    const hint = filter.correction("+++ b/" + value + "\n@@ -0,0 +1 @@\n+**KEY=" + value + "**|");
+    assert.ok(hint && !hint.includes(value));
+    assert.ok(!JSON.stringify(filter.findings).includes(value));
+    assert.ok(!filter.cleanField(value).includes(value));
+    assert.ok(filter.blocked("+" + value));
+  }
+});
+
+test("Patchfilter: Maskierungen dürfen nicht den Diffkopf sperren", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  for (const middle of [" ", "-", "--", "---", "git"]) {
+    const filter = buildPatchFilter("Auftrag", []);
+    const stars = "*".repeat(4);
+    const value = stars + middle + stars;
+    assert.ok(filter.correction('+KEY="' + value + '"'));
+    assert.equal(filter.blocked("diff --git a/info b/info\n--- a/info\n+++ b/info\n@@ -0,0 +1 @@\n+ok"), false);
+    assert.ok(filter.blocked("+" + value));
+  }
+  const filter = buildPatchFilter("Auftrag", []);
+  const stars = "*".repeat(4);
+  assert.ok(filter.correction("+GH_TOKEN=" + stars + "git" + stars));
+  assert.equal(filter.blocked("diff --git a/info b/info\n@@ -0,0 +1 @@\n+ok"), false);
+});
+
+test("Patchfilter: reine Sonderzeichen bleiben auch ohne Satzpunkt gesperrt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const filter = buildPatchFilter("Auftrag", []);
+  const value = "*".repeat(8);
+  assert.ok(filter.correction("+KEY=" + value + "."));
+  assert.ok(filter.blocked("+" + value));
+});
+
 test("Patchfilter: die Ausgabegrenze gilt nicht für die Sperre", async () => {
   const { buildPatchFilter } = await import("./patch-filter.ts");
   const header = "+++ b/info.md\n@@ -0,0 +1,51 @@\n";
