@@ -8,8 +8,8 @@ type Versions = { old: string | null; next: string | null };
 const limit = 4 * 1024 * 1024;
 export function pythonKeyCandidates(patch: string, secrets: string[], files: ReadonlyMap<string, Versions>): number[] {
   if (Buffer.byteLength(patch) > limit || !files.size || files.size > 100) return [];
-  const { matches, overflow } = protocolLocations(patch, secrets, 50);
-  if (overflow || matches.some(m => m.pattern === "KNOWN_SECRET")) return [];
+  const { matches, overflow } = protocolLocations(patch, secrets, 51);
+  if (overflow || matches.length > 50 || matches.some(m => m.pattern === "KNOWN_SECRET")) return [];
   const keys = matches.filter(m => m.pattern === "KEYED_VALUE").sort((a, b) => a.index - b.index);
   if (!keys.length) return [];
   const targets = [];

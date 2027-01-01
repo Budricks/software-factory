@@ -61,3 +61,8 @@ test("Weiterer Treffer im Lambda-Ausdruck bleibt separat gesperrt", () => {
   assert.ok(buildPatchFilter("", []).blocked(patch));
   assert.ok(!redactProtocol(patch, []).includes(synthetic));
 });
+test("Über 50 Treffer bleiben auch bei identischen Mustern ungeklärt", () => {
+  const source = "sorted(xs, key=lambda x: x)\n".repeat(51);
+  assert.deepEqual(pythonKeyCandidates(added(source), [], new Map([[file, {old:null,next:source}]])), []);
+  assert.ok(buildPatchFilter("", []).blocked(added(source)));
+});
