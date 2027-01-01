@@ -8,6 +8,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeApi, respond, functionCall, message, usage } from "./fake-api.ts";
 
+// Diese CLI-Fälle prüfen den direkten Aufruf als normaler Benutzer.
+// Node führt die Datei in einem eigenen Testprozess aus.
+if (process.getuid?.() === 0) {
+  process.setgroups!([]);
+  process.setgid!(65534);
+  process.setuid!(65534);
+}
+
 const MAIN = join(import.meta.dirname, "main.ts");
 const KEY = "sk-proj-SYNTHETISCH-cli-000000000000";
 

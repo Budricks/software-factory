@@ -4,6 +4,17 @@
   ],
   "label": "factory",
   "maxParallel": 2,
+  "_autoFill": {
+    "version": 1,
+    "priority": ["Budricks/openclaw-betrieb", "Budricks/hausverwaltung"],
+    "blocked": [
+      "Budricks/openclaw-betrieb#560", "Budricks/openclaw-betrieb#561",
+      "Budricks/openclaw-betrieb#562", "Budricks/openclaw-betrieb#563",
+      "Budricks/openclaw-betrieb#564", "Budricks/openclaw-betrieb#565",
+      "Budricks/openclaw-betrieb#566"
+    ],
+    "factoryAllow": []
+  },
   "model": "opus",
   "workflow": "starter-kit",
   "pollSeconds": 60,
