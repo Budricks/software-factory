@@ -67,6 +67,13 @@ test("redact entfernt Zugangsdaten aus öffentlichen Texten", () => {
   assert.ok(!out.includes("geheim"));
 });
 
+test("redact #192: öffentliche Texte enthalten keinen Rest eines zitierten Werts", () => {
+  const tail = crypto.randomUUID();
+  const out = redact("GH_TOKEN='" + crypto.randomUUID() + " im Sommer|" + tail + "' fertig");
+  assert.ok(!out.includes("Sommer") && !out.includes(tail));
+  assert.ok(out.endsWith(" fertig"));
+});
+
 test("redact nutzt die gemeinsamen Muster: URL-Passwort, JWT, PEM, Anbieterformate, Werte hinter Schlüsselnamen", () => {
   // Erfundene Werte, zur Laufzeit zusammengesetzt (kein Scanner soll sie für echt halten)
   const j = (...p: string[]) => p.join("");

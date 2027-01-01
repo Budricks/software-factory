@@ -163,6 +163,38 @@ test("Patchfilter: auch die zweite Zuweisung hinter einer Pipe bleibt geschützt
   }
 });
 
+for (const op of ["|", "||", "&&", ";", ">", "<"]) {
+  test(`Patchfilter #192: zweite zitierte Zuweisung nach ${op}`, async () => {
+    const { buildPatchFilter } = await import("./patch-filter.ts");
+    const first = crypto.randomUUID(), second = crypto.randomUUID();
+    for (const key of ["API_KEY=", "GH_TOKEN="]) {
+      const text = key + first + op + 'API_KEY="' + second + '"';
+      for (const input of [text, JSON.stringify({ text })]) {
+        const out = redactProtocol(input, []);
+        assert.ok(!out.includes(first) && !out.includes(second));
+        if (input !== text) JSON.parse(out);
+      }
+      const filter = buildPatchFilter("Auftrag", []);
+      assert.ok(filter.correction("+" + text));
+      assert.ok(filter.blocked("+" + second));
+    }
+  });
+
+  test(`Patchfilter #192: ${op} im zitierten Wert nach Leerzeichen`, async () => {
+    const { buildPatchFilter } = await import("./patch-filter.ts");
+    const first = crypto.randomUUID(), last = crypto.randomUUID();
+    const value = first + " im Sommer" + op + last;
+    const text = "GH_TOKEN='" + value + "' && echo fertig";
+    for (const out of [redactProtocol(text, []), JSON.parse(redactProtocol(JSON.stringify({ text }), [])).text]) {
+      assert.ok(!out.includes(first) && !out.includes("Sommer") && !out.includes(last));
+      assert.ok(out.endsWith(" && echo fertig"));
+    }
+    const filter = buildPatchFilter("Auftrag", []);
+    assert.ok(filter.correction("+" + text));
+    assert.ok(filter.blocked("+" + value));
+  });
+}
+
 test("Patchfilter: dieselbe Zuweisung mit wechselnden Shell-Befehlen belegt nur eine Wertform", async () => {
   const { buildPatchFilter } = await import("./patch-filter.ts");
   const filter = buildPatchFilter("Auftrag", []);
