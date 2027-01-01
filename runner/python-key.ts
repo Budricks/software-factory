@@ -25,9 +25,9 @@ export function pythonKeyCandidates(patch: string, secrets: string[], files: Rea
     if (size > limit) return [];
   }
   const script = fileURLToPath(new URL("./python_key.py", import.meta.url));
-  const run = spawnSync("python3", ["-I", "-S", "-B", script], {
+  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", script], {
     input: JSON.stringify({ patch, files: Object.fromEntries(files), targets }), timeout: 3000, killSignal: "SIGKILL",
-    maxBuffer: 4096, stdio: ["pipe", "pipe", "ignore"], encoding: "utf8", env: { PATH: process.env.PATH },
+    maxBuffer: 4096, stdio: ["pipe", "pipe", "ignore"], encoding: "utf8", env: {}, cwd: "/",
   });
   if (run.status !== 0 || run.error) return [];
   try {

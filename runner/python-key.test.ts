@@ -44,3 +44,18 @@ test("Git-Kontext, Löschung und neuer Stand erhalten getrennte Trefferpositione
   assert.deepEqual(pythonKeyCandidates(patch, [], new Map([[file,{old,next}]])), [...patch.matchAll(/key=lambda/g)].map(m=>m.index));
   assert.deepEqual(pythonKeyCandidates(patch, [], new Map([[file,{old,next:next.replace("ü", "ö")}]])), []);
 });
+test("Einzelnes CR, doppelte Sektionen und nur scheinbar gültiger Python-Code bleiben ungeklärt", () => {
+  const source = 'sorted(xs, key=lambda x: x)\n', patch = added(source);
+  for (const code of ['ret = 0\rsorted(xs, key=lambda x: x)\n#          key=lambda x: x\n',
+    'return sorted(xs, key=lambda x: x)\n',
+    'sorted(xs, key=lambda x: x, key=lambda y: y)\n']) {
+    assert.deepEqual(pythonKeyCandidates(added(code), [], new Map([[file, {old:null,next:code}]])), []);
+  }
+  assert.deepEqual(pythonKeyCandidates(patch + patch, [], new Map([[file,{old:null,next:source}]])), []);
+});
+test("Weiterer Treffer im Lambda-Ausdruck bleibt separat gesperrt", () => {
+  const source = 'sorted(xs, key=lambda x: dict(token="' + synthetic + '"))\n', patch = added(source);
+  assert.deepEqual(pythonKeyCandidates(patch, [], new Map([[file,{old:null,next:source}]])), [patch.indexOf("key=lambda")]);
+  assert.ok(buildPatchFilter("", []).blocked(patch));
+  assert.ok(!redactProtocol(patch, []).includes(synthetic));
+});

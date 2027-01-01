@@ -1,5 +1,6 @@
 """Isolierter AST-Vergleich. Ausgabe enthält ausschließlich Positionen im Patch."""
 import ast
+from collections import Counter
 import json
 import re
 import resource
@@ -15,10 +16,11 @@ def lines(source):
 
 
 def candidates(source):
-    if source is None or len(source.encode()) > 256 * 1024:
+    if source is None or len(source.encode()) > 256 * 1024 or re.search(r"\r(?!\n)", source):
         return set()
     try:
         tree = ast.parse(source)
+        compile(tree, "<syntax>", "exec", dont_inherit=True)
     except (SyntaxError, ValueError, RecursionError):
         return set()
     result = set()
@@ -103,8 +105,11 @@ def main():
     for t in data["targets"]:
         targets.setdefault(t["line"], []).append((t["column"], t["index"]))
     sections = [i for i, line in enumerate(rows) if line.startswith("diff --git ")]
+    headers = Counter(rows[i] for i in sections)
     found = []
     for first, last in zip(sections, sections[1:] + [len(rows)]):
+        if headers[rows[first]] != 1:
+            continue
         found.extend(inspect(rows, first, last, data["files"], targets))
     print(json.dumps(found))
 
