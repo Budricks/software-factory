@@ -2,7 +2,44 @@
 
 Code: `runner/scheduler.ts` (reiner Planer, Tests in `runner/scheduler.test.ts`), angebunden in `tick()` in `runner/main.ts`.
 
-## Priorität und Alterung
+## Selbstauffüller (66A)
+
+Zur Aktivierung den Block `_autoFill` aus [der Konfigurationsvorlage](../factory.config.example.json)
+als `autoFill` in die Runner-Konfiguration übernehmen. Die überwachten Projekte stehen weiterhin in
+`repos`, die Platzanzahl in `maxParallel` (bei Thomas 6). Ohne aktivierten Block bleibt die bisherige
+Vergabe erhalten. Neue Repos bekommen das Label `factory:halt` beim Einrichten. Bei bestehenden Repos
+das Label vor der ersten Verwendung ergänzen. Der Runner hält die Sperre bei Statuswechseln aufrecht.
+
+**Version 1** vergibt freie Plätze in jedem Poll, auch nach dem Abschluss eines Containers im selben Poll.
+Es ist kein Startsignal einer KI-Sitzung nötig. Zuerst kommt `Budricks/openclaw-betrieb`, dann
+`Budricks/hausverwaltung`, danach die übrigen Projekte in der Reihenfolge von `repos`.
+Innerhalb eines Projekts zählt das Erstellungsdatum der Karte, bei Gleichstand die kleinere Nummer.
+Das Projektlimit `maxParallelPerRepo` und Abhängigkeiten gelten weiter.
+
+- `blocked` enthält vollständige Kartenkennungen, anfangs `Budricks/openclaw-betrieb#560` bis
+  `#566`. `factoryAllow` enthält einzeln zugelassene Nummern des Factory-Repos und ist anfangs leer.
+  `factory:halt` und die Sperrliste haben Vorrang. Vor dem Containerstart prüft der Runner nochmals
+  den offenen Zustand, das Auftragslabel und die Statuslabels.
+- Kein automatischer Start aus `question`, `review`, `accepting`, `approved`, `done` oder `rejected`.
+  Damit pausieren auch der automatische Übergang von der Freigabe zum Bau und der Start der Abnahme.
+  Berechtigte Antworten auf Rückfragen und Ablehnungen sowie ein ausdrückliches `factory-change`
+  bleiben möglich. Für `paused` gilt weiter `factory-resume`. Merge, Deploy und Freigaben bleiben beim Menschen.
+- Für `failed` zählt nur die beim Abschluss gespeicherte Fehlerklasse. Automatisch wiederholbar sind
+  ein strukturiertes Anbieterlimit und ein Abbruch ohne Ergebnis (Exit 130, 137 oder 143).
+  Nach einem Neustart erkennt der Runner verlorene Läufe an `checking` oder `working` ohne Container.
+  Unbekannte Fehler, ein gescheiterter Patchfilter und unlesbarer Kartenzustand sperren automatische Starts.
+  Alte Fehlermeldungen ohne eindeutigen Befund bleiben zur manuellen Prüfung stehen.
+- Höchstens zwei automatische Wiederholungen je Karte und Kalendertag in `Europe/Berlin`.
+  Zugangswechsel und GitHub-Wiederaufnahmen zählen mit. Für GitHub gilt zusätzlich die dauerhafte
+  Grenze von drei Wiederaufnahmen je Karte. Eine aktive GitHub-Pause stoppt jede weitere Vergabe.
+
+Nach jedem Poll steht im Runner-Log unter `capacity` und im lokalen Laufbericht `<dataDir>/capacity.json`
+beispielsweise **4 von 6 belegt, Vorrat 3**. Der Vorrat zählt verbleibende startfähige Karten.
+Ab zehn Minuten durchgehend freier Kapazität nennt `reason` den Grund `Vorrat leer` oder `Sperre`.
+Bei `Ratenlimit-Pause` misst der Runner die Belegung lokal und kennzeichnet den zuletzt bekannten
+Vorrat mit `stockAsOf` (vor der ersten Erhebung `null`). Die Datei enthält nur Betriebsdaten.
+
+## Priorität und Alterung ohne Selbstauffüller
 
 Gilt für die Reihenfolge **innerhalb eines Repositories**. Welches Repository als Nächstes einen Platz bekommt,
 entscheidet weiter die Reihum-Regel (wenigste laufende Jobs, dann am längsten nicht bedient, dann Config-Reihenfolge);

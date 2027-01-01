@@ -49,7 +49,7 @@ case "$STAGE" in built|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$
 PHASE="${PHASE:-build}"
 
 # Status-Label tauschen
-CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
+CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' | grep -ivx 'factory:halt' || true)
 ARGS=(--add-label "factory:$STATUS")
 for L in $CURRENT; do [ "$L" != "factory:$STATUS" ] && ARGS+=(--remove-label "$L"); done
 gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null

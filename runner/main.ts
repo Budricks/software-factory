@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { discover } from "./github-discovery.ts";
+import { capacityReport, halt, locked, nextAttempt, validateAutoFill, type Attempts, type AutoFill } from "./auto-fill.ts";
 import { GitHubLimit, GitHubPaused, githubResponse, type Pause } from "./github-limit.ts";
 import { jobKey, jobKind, plan, repoOfKey, trackWaiting, type JobKind, type WaitReason, type WaitingState } from "./scheduler.ts";
 import { readJobFile } from "./jobfile.ts";
@@ -50,6 +51,7 @@ import {
 export { readJobFile };
 
 export type Config = {
+  autoFill?: AutoFill;
   repos: string[];
   label: string;
   /** Wie viele Agent-Läufe gleichzeitig, über alle Phasen und Repos (Prüfung, Bau, Abnahme, Verbesserung) */
@@ -124,7 +126,7 @@ type Comment = { author: { login: string } | null; body: string; createdAt: stri
 type Issue = {
   number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[];
   blockedBy?: { nodes: { state: string; number?: number; repository?: { nameWithOwner: string }; url?: string }[]; totalCount: number };
-  state?: string; updatedAt?: string;
+  state?: string; updatedAt?: string; createdAt?: string;
   parent?: { number: number } | null; author?: { login: string } | null;
 };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: Mode; running: boolean; startedAt: string; finishedAt: string; exitCode: number; provider?: ProviderId; stack?: boolean; /** Angefordertes Modell (MODEL des Containers) */ model?: string; accessId?: string;
@@ -177,6 +179,7 @@ export function loadConfig(path = CONFIG_PATH): Config {
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
   };
+  validateAutoFill(cfg.autoFill);
   accessCascade(cfg);
   for (const { warning } of [runCostLimit(cfg), cpuLimit(cfg)]) if (warning) log("config:warning", { message: warning });
   return cfg;
@@ -307,6 +310,10 @@ export function redact(text: string): string {
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
 type IssueState = {
+  lastStart?: { stage: string; through?: string };
+  attempts?: Attempts;
+  autoFailure?: { phase: Phase; reason: "rate_limit" | "missing-result" };
+  patchBlocked?: boolean;
   githubRetry?: { source: "runner"; runId: string; phase: Phase; mode: Mode; finishedAt: string };
   timeoutStart?: string;
   githubInterruption?: { ticket: string; pause: Pause };
@@ -320,7 +327,17 @@ type IssueState = {
 };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
-  try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
+  try {
+    const s = JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8"));
+    if (!s || typeof s !== "object" || Array.isArray(s) || (s.attempts !== undefined &&
+        (!/^\d{4}-\d{2}-\d{2}$/.test(s.attempts?.day) || !Number.isSafeInteger(s.attempts.count) || s.attempts.count < 0))) {
+      throw Error("Ungültiger Kartenzustand");
+    }
+    return s;
+  } catch (e) {
+    if (cfg.autoFill && (e as NodeJS.ErrnoException).code !== "ENOENT") throw Error("Kartenzustand nicht lesbar");
+    return {};
+  }
 }
 function setState(cfg: Config, repo: string, n: number, s: IssueState) {
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
@@ -380,13 +397,30 @@ function setSelection(cfg: Config, repo: string, n: number, sel: ProviderSelecti
 // ---------- GitHub ----------
 
 const stageOf = (issue: { labels: { name: string }[] }) =>
-  issue.labels.map((l) => l.name).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
+  issue.labels.map((l) => l.name).find((n) => n.startsWith("factory:") && !halt(n))?.slice("factory:".length);
+
+const protectedStage = (stage?: string) =>
+  !!stage && ["question", "review", "accepting", "approved", "done", "rejected"].includes(stage);
+
+class StartBlocked extends Error {
+  constructor() { super("Karte vor dem Start gesperrt oder geändert"); }
+}
+
+async function confirmStart(cfg: Config, repo: string, issue: Issue) {
+  const fresh = JSON.parse(await gh(["api", `repos/${repo}/issues/${issue.number}`]));
+  if (fresh?.number !== issue.number || fresh.state !== "open" || !Array.isArray(fresh.labels) ||
+      !fresh.labels.every((l: { name: string }) => typeof l?.name === "string") ||
+      !fresh.labels.some((l: { name: string }) => l.name.toLowerCase() === cfg.label.toLowerCase()) ||
+      locked(cfg.autoFill, cfg.factoryRepo, repo, fresh) || stageOf(fresh) !== stageOf(issue)) {
+    throw new StartBlocked();
+  }
+}
 
 async function setStage(repo: string, issue: Issue, stage: string) {
   const args = ["issue", "edit", String(issue.number), "-R", repo, "--add-label", `factory:${stage}`];
-  for (const l of issue.labels) if (l.name.startsWith("factory:") && l.name !== `factory:${stage}`) args.push("--remove-label", l.name);
+  for (const l of issue.labels) if (l.name.startsWith("factory:") && !halt(l.name) && l.name !== `factory:${stage}`) args.push("--remove-label", l.name);
   await gh(args);
-  issue.labels = issue.labels.filter((l) => !l.name.startsWith("factory:")).concat({ name: `factory:${stage}` });
+  issue.labels = issue.labels.filter((l) => !l.name.startsWith("factory:") || halt(l.name)).concat({ name: `factory:${stage}` });
 }
 
 async function comment(repo: string, n: number, stage: string, text: string) {
@@ -441,7 +475,7 @@ const OPEN_ISSUES_QUERY = `query FactoryOpenIssues($owner: String!, $repo: Strin
     issues(first: 100, after: $endCursor, states: OPEN, labels: [$label], orderBy: {field: CREATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title body url updatedAt author { login } parent { number }
+        number title body url createdAt updatedAt author { login } parent { number }
         labels(first: 100) { nodes { name } }
         comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { author { login } body createdAt lastEditedAt } }
         blockedBy(first: 50) { totalCount nodes { number state repository { nameWithOwner } } }
@@ -1196,14 +1230,20 @@ async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mod
       "-e", `FACTORY_DRAFT=${draftRequired(issue.labels, issue.body ?? "") ? 1 : 0}`,
       "-e", `FACTORY_LAST=${last ? 1 : 0}`);
   }
+  if (cfg.autoFill) await confirmStart(cfg, repo, issue);
+  checkPause();
   try { await docker(args, { ...processEnv, GH_TOKEN: ghToken }); }
   catch (e) {
     if (entry) throw new Error(isExtra(entry) ? "Lauf konnte nicht starten." : `Docker konnte den Lauf mit Zugang ${entry.id} nicht starten.`);
     throw e;
   }
-  const { githubRetry, githubInterruption, timeoutStart, ...rest } = getState(cfg, repo, issue.number);
+  const { githubRetry, githubInterruption, timeoutStart, autoFailure, patchBlocked, ...rest } = getState(cfg, repo, issue.number);
   if (githubResume) rest.githubResumes = (rest.githubResumes ?? 0) + 1;
-  if (githubRetry || githubInterruption || timeoutStart) setState(cfg, repo, issue.number, rest);
+  if (cfg.autoFill) {
+    // Auch wenn die anschließende Labeländerung fehlschlägt, ist der Start bereits erfolgt.
+    rest.lastStart = { stage: stageOf(issue)!, through: humanCommentsSinceFactory(cfg, issue).at(-1)?.createdAt ?? rest.lastStart?.through };
+  }
+  if (cfg.autoFill || githubRetry || githubInterruption || timeoutStart || autoFailure || patchBlocked) setState(cfg, repo, issue.number, rest);
   if (slot && guard) {
     slot.started = true;
     void serveExtra(cfg, repo, issue.number, phase, slot, ticket, prompt, guard, sel.model!, acceptHead, last)
@@ -1636,17 +1676,19 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     } catch { throw Error("Jobprotokoll nicht gesichert. Container bleibt für den nächsten Versuch erhalten."); }
   }
   // Nur der Runner kann außerhalb des Containers eine Unterbrechung für dieses Ticket belegen.
-  const interrupted = !reason && !violation && errorCode !== "patch-filter" && (!ended || status.status === "failed")
+  const patchBlocked = errorCode === "patch-filter" || (extraFailed && (!!patchState?.findings?.length || previous.patchBlocked));
+  if (cfg.autoFill && patchBlocked) setState(cfg, c.repo, c.issue, { ...previous, patchBlocked: true });
+  const interrupted = !reason && !violation && !patchBlocked && (!ended || status.status === "failed")
     && c.ticket && previous.githubInterruption?.ticket === hashText(c.ticket) ? previous.githubInterruption : undefined;
   const exhausted = !!interrupted && (previous.githubResumes ?? 0) >= 3;
   const waiting = exhausted ? undefined : interrupted?.pause;
   if (waiting) problem = "GitHub-Ratenlimit – Karte wartet auf automatische Wiederaufnahme.";
   if (exhausted) problem = "GitHub-Ratenlimit – Obergrenze von 3 Wiederaufnahmen für diese Karte erreicht.";
-  const exhaustion = !interrupted && !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
+  const exhaustion = !patchBlocked && !interrupted && !reason && !violation && !ended && (result.errorKind === "budget" || result.errorKind === "limit")
     ? result.errorKind : undefined;
   let switching = false;
   // Das Job-Ergebnis gilt auch nach einem Konfigurationswechsel. Ältere Jobs melden nur exec.
-  const unavailableNow = !interrupted && !reason && !violation && !ended && isExtra(entry) && result.errorKind === "access"
+  const unavailableNow = !patchBlocked && !interrupted && !reason && !violation && !ended && isExtra(entry) && result.errorKind === "access"
     && errorStage !== "login" && (!cfg.access?.extra?.dedicatedProfile || errorStage === "eligibility");
   if (entry && (exhaustion || unavailableNow) && cascade) {
     if (unavailableNow) await unavailable(c.repo, c.issue);
@@ -1666,11 +1708,20 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     : provider.id === "openai" ? failureStage(result, reason) : "failed";
   const metricStatus = waiting ? "waiting" : ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status)
     : switching ? "access-retry" : failStage;
+  // Ausschließlich strukturierte Befunde des aktuellen Laufs, keine Auswertung von Kommentaren oder Fehlermeldungen.
+  // Nur ein Abbruch per Signal (INT, KILL, TERM) belegt den Verlust. Ein beliebiger CLI-Fehler genügt nicht.
+  const aborted = [130, 137, 143].includes(c.exitCode) && !status.status && !result.resultText &&
+    (!result.errorKind || errorCode === "missing-result");
+  const retryReason = metricStatus !== "failed" || reason || violation || interrupted || patchBlocked ? undefined
+    : result.errorKind === "rate_limit" ? "rate_limit"
+    : aborted ? "missing-result" : undefined;
+  let keepStage = false;
   // Verbrauchsausweis (#10): Anbieter, Modelle, Lauf, Verbrauch. Unbekannt bleibt null.
   const requestedModel = c.model ?? getSelection(cfg, c.repo, c.issue)?.model
     ?? (provider.id === "claude" ? cfg.model : cfg.openai?.defaultModel) ?? null;
   const estimate = c.accessId === EXTRA_ID ? null : estimateCost(result.usage, [result.reportedModel, requestedModel], cfg.pricing);
   const usageReport = {
+    ...(retryReason ? { retryReason } : {}),
     ...(waiting ? { githubPause: waiting } : {}),
     provider: provider.id, requestedModel, reportedModel: extraFailed ? null : result.reportedModel,
     job: `${c.repo}#${c.issue}`, runId,
@@ -1711,8 +1762,12 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     let detail = !privateFailure && result.resultText !== null ? result.resultText.slice(-1500) : "";
     if (!detail && !privateFailure) detail = errTail.slice(-800);
     detail = redact(detail).replace(/```/g, "'''").trim();
-    const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    if (failStage === "paused") {
+    const issue: Issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
+    if (cfg.autoFill && (issue.labels.length >= 100 || issue.labels.some(l =>
+      /^factory:/i.test(l.name) && protectedStage(l.name.slice("factory:".length).toLowerCase())))) {
+      // Der aktuelle Kartenstatus geht vor dem Ergebnis eines älteren Containers.
+      keepStage = true;
+    } else if (failStage === "paused") {
       await setStage(c.repo, issue, "paused");
       await syncBoard(cfg, issue.url, "paused");
       await comment(c.repo, c.issue, `paused:${c.phase}`, entry && (exhaustion || unavailableNow)
@@ -1781,8 +1836,10 @@ async function finishJob(cfg: Config, c: Container, reason?: string) {
     await removeFinished();
     return; // Der Planer startet dieselbe Phase mit dem nächsten Zugang, ohne lostJob.
   }
-  if (ended) {
-    setState(cfg, c.repo, c.issue, { githubResumes: rest.githubResumes });
+  if (ended || cfg.autoFill) {
+    const next = ended ? { githubResumes: rest.githubResumes, attempts: rest.attempts, lastStart: rest.lastStart } : rest;
+    setState(cfg, c.repo, c.issue, { ...next, patchBlocked: patchBlocked || undefined,
+      autoFailure: !keepStage && retryReason ? { phase: c.phase, reason: retryReason } : undefined });
   }
   await removeFinished().catch(() => {});
 }
@@ -2075,6 +2132,7 @@ async function maybeImprove(cfg: Config, freeSlots: number, net: NetGate) {
     "-v", `${work}:/work`, "-v", `${runs}:/data/runs:ro`, "-v", `${metrics}:/data/metrics.jsonl:ro`,
     "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: ghToken });
   log("improve:started", { repo: cfg.factoryRepo });
+  return true;
 }
 
 // ---------- Netz-Vorabprüfung ----------
@@ -2346,13 +2404,13 @@ export async function lostJob(cfg: Config, repo: string, issue: Issue, phase: Ph
   await comment(repo, issue.number, `failed:${phase}`,
     `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n` +
     retryFooter("Für einen neuen Versuch schreib einen Kommentar mit dieser eigenen Zeile:"));
-  setState(cfg, repo, issue.number, { githubResumes: s.githubResumes });
+  setState(cfg, repo, issue.number, { githubResumes: s.githubResumes, attempts: s.attempts });
   return false;
 }
 
 /** Startfähiger Auftrag eines Repos. `start` startet ihn (false: verlorener Lauf wird nicht noch einmal gestartet). */
 type RunningIssue = Pick<Container, "repo" | "issue"> & { /** Codex-Prüfung auf dem Host statt Container */ codex?: true };
-type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; url: string; status: string; detail?: string;
+type StartCandidate = { repo: string; issue: number; kind: JobKind; waitingSince?: string; createdAt?: string; url: string; status: string; detail?: string;
   openPredecessors?: number[]; start: (running: RunningIssue[]) => Promise<boolean> };
 
 type StackLink = { predecessor: number; branch: string; sha: string; deps: number[]; pending?: Move };
@@ -2709,6 +2767,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
 
   // Alte Labels aus der ersten Version umstellen
   for (const issue of issues) {
+    if (locked(cfg.autoFill, cfg.factoryRepo, repo, issue)) continue;
     const legacy = LEGACY[stageOf(issue) ?? ""];
     if (legacy) await setStage(repo, issue, legacy);
   }
@@ -2764,8 +2823,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     await syncBoard(cfg, issue.url, "done");
     rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
     rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
-    const { githubResumes } = getState(cfg, repo, issue.number);
-    if (githubResumes) setState(cfg, repo, issue.number, { githubResumes });
+    const { githubResumes, attempts } = getState(cfg, repo, issue.number);
+    if (githubResumes || attempts) setState(cfg, repo, issue.number, { githubResumes, attempts });
     else rmSync(stateFile(cfg, repo, issue.number), { force: true });
     writeStack(cfg, repo, issue.number);
     rmSync(selectionFile(cfg, repo, issue.number), { force: true });
@@ -2859,6 +2918,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
       blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: "question", start: async () => false });
       continue;
     }
+    if (locked(cfg.autoFill, cfg.factoryRepo, repo, issue)) {
+      blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: status ?? "new",
+        detail: "Startsperre", start: async () => false });
+      continue;
+    }
     if (!status) { await setStage(repo, issue, "new"); }
     const current = stageOf(issue)!;
     if (current === "done") { await syncBoard(cfg, issue.url, current); continue; }
@@ -2871,6 +2935,18 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
       blocked.push({ repo, issue: issue.number, kind: "resume", url: issue.url, status: current, detail, start: async () => false });
       if (question) await stackQuestion(cfg, repo, issue, detail);
     };
+    let state: IssueState;
+    try { state = getState(cfg, repo, issue.number); }
+    catch { await block("Kartenzustand nicht lesbar"); continue; }
+    const protectedCard = !!cfg.autoFill && protectedStage(current);
+    const started = cfg.autoFill && state.lastStart;
+    const replies = humanCommentsSinceFactory(cfg, issue).filter(c => !started?.through || c.createdAt > started.through);
+    const requested = protectedCard && current === "review" ? unansweredChange(cfg, repo, issue, replies) :
+      (current === "question" || current === "rejected") && (replies.length || codexAsks.get(issue.number) === "fix");
+    if (protectedCard && !requested) {
+      await block("Kein automatischer Start in dieser Phase");
+      continue;
+    }
     let context: ReturnType<typeof stackContext>;
     let basis: SelectedBasis | undefined;
     try {
@@ -2920,23 +2996,29 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     let resume: PausedDecision | null = null;
     const marker = lastFactoryMarker(issue);
     // Ein Neustart der Codex-Prüfung ist oben schon verarbeitet und kein Kommentar, der einen Hinweis auf `factory-change` braucht
-    const humanSince = humanCommentsSinceFactory(cfg, issue).filter((c) => !(current === "review" && (codex && isCodexRetry(c) || codexHandled.get(issue.number)?.includes(commentKey(c)))));
+    const humanSince = replies.filter((c) => !(current === "review" && (codex && isCodexRetry(c) || codexHandled.get(issue.number)?.includes(commentKey(c)))));
     const answered = humanSince.length > 0;
     const askFix = codexAsks.get(issue.number) === "fix";
     // factory-report tauscht zuerst das Label. Scheitert erst der Kommentar,
     // kann z. B. schon "failed" stehen. Neuere manuelle Änderungen haben Vorrang.
-    const state = getState(cfg, repo, issue.number);
     const retry = state.githubRetry;
-    const githubResume = retry?.source === "runner" && current !== "paused" &&
+    const githubResume = !protectedCard && retry?.source === "runner" && current !== "paused" &&
       !(Date.parse(issue.updatedAt ?? "") > Date.parse(retry.finishedAt));
+    const manualRetry = current === "failed" && humanSince.some(c => hasCommandLine(c.body, RETRY_COMMAND));
+    const autoFailure = cfg.autoFill && current === "failed" && !manualRetry ? state.autoFailure : undefined;
+    if (cfg.autoFill && state.patchBlocked && !manualRetry) { await block("Patch abgelehnt"); continue; }
     if (githubResume) {
       ({ phase, mode } = retry);
       if (phase === "accept" || mode === "rework" || mode === "change-request") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
+    else if (autoFailure && ["rate_limit", "missing-result"].includes(autoFailure.reason)) {
+      phase = autoFailure.phase;
+      mode = "retry";
+    }
     else if (askFix) { phase = "build"; mode = "change-request"; }
     // Nachbessern gestartet, aber das Label blieb stehen und der Container ist weg: verlorener Lauf, keine Antwort auf eine Rückfrage
-    else if (current === "question" && codexFix?.by && codexFix.startedAt && marker?.status === "review") { phase = "build"; mode = "retry"; lost = true; }
-    else if (current === "new") phase = "check";
+    else if (!protectedCard && current === "question" && codexFix?.by && codexFix.startedAt && marker?.status === "review") { phase = "build"; mode = "retry"; lost = true; }
+    else if (current === "new") { phase = "check"; lost = started?.stage === "new"; }
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
     else if (current === "working") {
@@ -2958,7 +3040,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     }
     else if (current === "paused") {
       // Nur ein ausdrückliches `factory-resume` einer berechtigten Person setzt fort (runner/pause.ts)
-      const d = decidePaused(humanSince, marker);
+      const alreadyStarted = started?.stage === "paused" && marker?.status === "resumed";
+      const d = decidePaused(humanSince, alreadyStarted ? { phase: marker.phase } : marker);
       if (d.action === "resume") { phase = d.phase; mode = "retry"; resume = d; }
     }
     else if (answered && current === "review") {
@@ -2977,10 +3060,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     }
     // Nachbessern auf Befehl: Ein früheres `factory-change` hat während der Rückfrage nichts ausgelöst und zählt auch hier nicht
     const humanChange = isPlanned(codexFix) && codexFix.by ? false : current === "review" ? !!phase : changeSinceReview(cfg, issue);
-    if (current === "review" && fixPlanned && !phase) { phase = "build"; mode = "change-request"; }
+    if (!protectedCard && current === "review" && fixPlanned && !phase) { phase = "build"; mode = "change-request"; }
     const cascade = accessCascade(cfg);
     const progress = cascade ? getAccessProgress(cfg, repo, issue.number) : {};
-    const pending = askFix ? undefined : progress.pending; // Ein liegen gebliebener Wechsel gehört nicht zum Nachbessern
+    const pending = askFix || protectedCard ? undefined : progress.pending;
     // Ein anstehender Zugangswechsel setzt fort, aber nie von selbst aus `review` und aus `failed` nur nach `factory-retry`
     // (sonst startet z. B. ein nach factory-resume abgelehntes Dockerfile ohne Befehl in jedem Durchlauf neu).
     // Ausnahme: Ein gestarteter Nachtrag, dessen Label sich nicht setzen ließ, steht noch auf `review`.
@@ -3012,7 +3095,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
     // Ob und wann der Auftrag einen Platz bekommt, entscheidet der Planer in tick(). Bis dahin bleibt das Issue in seinem Status.
     // Die Anbieterwahl (#3) läuft erst beim tatsächlichen Start, nach der Netzprüfung in tick() und vor lostJob.
     const nextPhase = phase;
-    candidates.push({ repo, issue: issue.number, kind: jobKind(nextPhase, mode), url: issue.url, status: current,
+    const automaticRetry = !!cfg.autoFill && !manualRetry && !resume &&
+      (githubResume || !!autoFailure || lost || !!pending || current === "working");
+    if (automaticRetry && !nextAttempt(state.attempts)) { await block("Zwei automatische Versuche heute"); continue; }
+    candidates.push({ repo, issue: issue.number, createdAt: issue.createdAt, kind: jobKind(nextPhase, mode), url: issue.url, status: current,
       openPredecessors: basis?.openPredecessors, start: async (runningNow) => {
       const stacked = basis?.predecessor ? basis : undefined;
       if (basis && deps) {
@@ -3041,6 +3127,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
       // Start endgültig abgelehnt (Anbieterwahl oder Projekt-Dockerfile): einmal failed melden, kein Lauf.
       // Der Platz geht noch in diesem Durchlauf an den nächsten Kandidaten.
       const rejectStart = async (heading: string, details: string): Promise<false> => {
+        if (automaticRetry) {
+          const { autoFailure, githubRetry, ...rest } = getState(cfg, repo, issue.number);
+          setState(cfg, repo, issue.number, rest);
+        }
         await setStage(repo, issue, "failed");
         await syncBoard(cfg, issue.url, "failed");
         await comment(repo, issue.number, `failed:${nextPhase}`, `${heading} abgelehnt, kein Lauf gestartet\n\n` + details);
@@ -3149,11 +3239,18 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
         }
         checkPause();
         const retriesBefore = getState(cfg, repo, issue.number).lostRetries;
-        if (lost && !(await lostJob(cfg, repo, issue, lostPhase(current, issue)))) return false;
+        if (lost && !cfg.autoFill && !(await lostJob(cfg, repo, issue, lostPhase(current, issue)))) return false;
         const guard = "guard" in pre ? pre.guard : undefined;
         await pinOriginal();
         if (resume?.action === "resume" && !resume.logged) await comment(repo, issue.number, `resumed:${nextPhase}`, resumeNotice({ ...resume, phase: nextPhase }, !!cascade));
 
+        // Vor dem Docker-Start reservieren. Auch nach einem Runner-Absturz kann kein dritter Versuch durchrutschen.
+        if (automaticRetry) {
+          const latest = getState(cfg, repo, issue.number);
+          const attempts = nextAttempt(latest.attempts);
+          if (!attempts) return false;
+          setState(cfg, repo, issue.number, { ...latest, attempts });
+        }
         try {
           if (stacked?.predecessor && stacked.sha && deps && !stack && nextPhase === "build") {
             writeStack(cfg, repo, issue.number, { predecessor: stacked.predecessor, sha: stacked.sha, branch: stacked.branch, deps: deps.numbers });
@@ -3171,11 +3268,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
           }
         } catch (e) {
           // Startfehler verbraucht keinen Wiederholungsversuch eines verlorenen Laufs
-          if (lost && !(await jobRunning(repo, issue.number))) {
-            setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore });
+          if ((lost || automaticRetry) && !(await jobRunning(repo, issue.number))) {
+            setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), lostRetries: retriesBefore, attempts: state.attempts });
           }
           // Dauerhaft abgelehntes Projekt-Dockerfile: ohne Änderung an der Datei gelingt der Start nie. Einmal als failed
           // melden (wie die abgelehnte Anbieterwahl); erst `factory-retry` einer berechtigten Person macht das Ticket wieder zum Kandidaten.
+          if (e instanceof StartBlocked) return false;
           if (e instanceof DockerfileRejected) {
             log("image:rejected", { repo, issue: issue.number, error: redact(e.message) });
             return rejectStart("### ⚠️ Projekt-Dockerfile",
@@ -3214,7 +3312,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], read
   // Ein startfähiger Job derselben Karte (z. B. `factory-change`) geht der Codex-Prüfung vor; er bringt ohnehin eine neue Abnahme
   if (codex) for (const issue of issues) {
     const n = issue.number;
-    if (!codexDue.has(n) || startable.has(n)) continue;
+    if (cfg.autoFill || locked(cfg.autoFill, cfg.factoryRepo, repo, issue) || !codexDue.has(n) || startable.has(n)) continue;
     for (let i = blocked.length - 1; i >= 0; i--) if (blocked[i].issue === n) blocked.splice(i, 1);
     ready.push({ repo, issue: n, kind: "codex", url: issue.url, status: "review",
       start: async () => !reviewBusy() && await startDueReview(codex, { repo, issue: n, title: issue.title, body: issue.body ?? "" }) });
@@ -3242,6 +3340,15 @@ async function stopTimedOut(cfg: Config, c: Container) {
   }
 }
 
+async function pausedCapacity(cfg: Config, containers: Container[]) {
+  if (!cfg.autoFill) return;
+  const running: RunningIssue[] = containers.filter(c => c.running);
+  countExtraJobs(running);
+  const improve = (await docker(["ps", "--filter", "label=sf.improve=1", "--format", "{{.Names}}"])).trim();
+  const occupied = running.length + runningReviews(cfg.dataDir).length + (improve ? 1 : 0);
+  log("capacity", capacityReport(cfg.dataDir, cfg.maxParallel, occupied, 0, false, true));
+}
+
 // Höchstens ein Durchlauf gleichzeitig: Ein überlappender Durchlauf würde dieselben Container nicht sehen und doppelt starten
 let ticking = false;
 async function tick(cfg: Config, initialize?: () => Promise<void>) {
@@ -3251,12 +3358,14 @@ async function tick(cfg: Config, initialize?: () => Promise<void>) {
     const limit = limitFor(cfg);
     if (limit.paused) {
       // Lokale Laufzeitgrenze bleibt aktiv. Auswertung und GitHub warten.
-      for (const c of await listContainers()) {
+      const containers = await listContainers();
+      for (const c of containers) {
         if (c.running && Date.now() - Date.parse(c.startedAt) > cfg.jobTimeoutMinutes * 60_000) {
           log("job:timeout", { repo: c.repo, issue: c.issue });
           await stopTimedOut(cfg, c);
         }
       }
+      if (cfg.autoFill) await pausedCapacity(cfg, await listContainers());
       return;
     }
     await github.run(limit, async () => {
@@ -3267,6 +3376,7 @@ async function tick(cfg: Config, initialize?: () => Promise<void>) {
         limit.completedPoll();
       } catch (e) {
         if (!limit.paused) throw e;
+        if (cfg.autoFill) await pausedCapacity(cfg, await listContainers());
       }
     });
   } finally { ticking = false; }
@@ -3379,7 +3489,7 @@ async function tickOnce(cfg: Config) {
   const hadFree = running.length + otherBusy < cfg.maxParallel;
   for (let first = true; ; first = false) {
     checkPause();
-    const planned = plan({ repos: cfg.repos, candidates: candidates.filter(mayStart), running, otherBusy,
+    const planned = plan({ repos: cfg.repos, priority: cfg.autoFill?.priority, candidates: candidates.filter(mayStart), running, otherBusy,
       maxParallel: cfg.maxParallel, maxParallelPerRepo: cfg.maxParallelPerRepo, lastStarted, now });
     if (first && (candidates.length || blocked.length)) log("plan", { start: planned.start.map(jobKey) });
     const c = planned.start[0];
@@ -3454,7 +3564,14 @@ async function tickOnce(cfg: Config) {
   checkPause();
 
   // Improve belegt keinen Platz, den ein regulärer Auftrag im nächsten Durchlauf brauchen könnte.
-  await maybeImprove(cfg, improving || startFailed || regularWaiting ? 0 : free, net).catch((e) => log("improve:error", { error: String(e) }));
+  const startedImprove = await maybeImprove(cfg, improving || startFailed || regularWaiting ? 0 : free, net)
+    .catch((e) => { log("improve:error", { error: String(e) }); return false; });
+  checkPause();
+  if (cfg.autoFill) {
+    const stock = waiting.filter(w => w.reason !== "dependency" && w.reason !== "repo-limit").length;
+    const restricted = waiting.length > stock || resolved.size > 0 || netDown || startFailed || seenRepos.length < cfg.repos.length;
+    log("capacity", capacityReport(cfg.dataDir, cfg.maxParallel, running.length + otherBusy + (startedImprove ? 1 : 0), stock, restricted));
+  }
 }
 
 // Kleine JSON-Zustandsdateien im Datenordner (Wartebeginn, Wartegründe, letzter Start je Repo). Fehlt oder kaputt: leer.

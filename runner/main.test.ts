@@ -2518,7 +2518,7 @@ test("OpenAI-Lauf mit Budgetfehler in der Ergebnisdatei → pausiert statt fehlg
 
 const issueUrl = (repo: string, n: number) => `https://github.com/${repo}/issues/${n}`;
 const prUrl = (repo: string, n: number) => `https://github.com/${repo}/pull/${n}`;
-type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[]; blockers?: (string | number)[]; body?: string; updatedAt?: string };
+type FakeIssue = { number: number; status?: string; parent?: number; comments?: any[]; blockers?: (string | number)[]; body?: string; updatedAt?: string; createdAt?: string; labels?: string[] };
 const blockersOf = (i: FakeIssue, repo: string) => ({ totalCount: i.blockers?.length ?? 0,
   nodes: (i.blockers ?? []).map((blocker) => typeof blocker === "string" ? { state: blocker } :
     { state: "OPEN", number: blocker, repository: { nameWithOwner: repo } }) });
@@ -3068,8 +3068,14 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
     const materialize = (repo: string, i: FakeIssue) => ({
       ...issue(i.comments ?? [c("alex", "<!-- software-factory:approved:check -->\nok")]), number: i.number,
       author: { login: "chefin" }, body: i.body ?? "B", url: issueUrl(repo, i.number),
-      labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }], parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i, repo),
+      labels: [{ name: "factory" }, { name: `factory:${i.status ?? "approved"}` }, ...(i.labels ?? []).map(name => ({ name }))],
+      createdAt: i.createdAt, updatedAt: i.updatedAt, parent: i.parent ? { number: i.parent } : null, blockedBy: blockersOf(i, repo),
     });
+    const fresh = cmd[0] === "gh" && cmd[1] === "api" && cmd[2]?.match(/^repos\/(.+)\/issues\/(\d+)$/);
+    if (fresh) {
+      const i = issues[fresh[1]]?.find(i => i.number === Number(fresh[2]));
+      if (i) return { out: JSON.stringify({ ...materialize(fresh[1], i), state: "open" }) };
+    }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") {
       const repo = cmd[cmd.indexOf("-R") + 1];
       const i = issues[repo]?.find((x) => x.number === Number(cmd[3]));
@@ -3100,6 +3106,269 @@ function world(issues: Record<string, FakeIssue[]>, jobs: WorldJob[] = [], confi
   const running = () => [...containers.values()].filter((j) => j.running !== false).map((j) => `${j.repo}#${j.issue}`).sort();
   return { conf, containers, issues, name, w, ticks, running };
 }
+
+const fill = { version: 1 as const, priority: ["a/b", "c/d"], blocked: ["a/b#560"], factoryAllow: [] as number[] };
+const capacity = (s: ReturnType<typeof world>) => JSON.parse(readFileSync(join(s.conf.dataDir, "capacity.json"), "utf8"));
+
+test("66A: frei gewordener Platz wird im selben Poll aufgefüllt", async () => {
+  const s = world({ "a/b": [{ number: 1, status: "checking" }, { number: 2, status: "new" }] },
+    [{ repo: "a/b", issue: 1, labels: { "sf.phase": "check" } }], { autoFill: fill });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, []);
+  assert.equal(capacity(s).text, "1 von 1 belegt, Vorrat 1");
+  s.containers.get("sf-a-b-1")!.running = false;
+  s.issues["a/b"][0].status = "approved";
+  const dir = join(s.conf.dataDir, "jobs/a__b__1");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "status.json"), '{"status":"approved"}');
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#2"]);
+  assert.equal(capacity(s).text, "1 von 1 belegt, Vorrat 0");
+});
+
+test("66A: Halt, Sperrliste, geschützte Phasen, unbekannte Fehler und Factory ohne Einzelzulassung bleiben gesperrt", async () => {
+  const s = world({ "a/b": [
+    { number: 560, status: "new" }, { number: 1, status: "new", labels: ["factory:halt"] },
+    { number: 2, status: "new", labels: ["factory:approved"] },
+    ...["approved", "accepting", "review", "question", "done", "rejected", "failed"].map((status, i) => ({ number: i + 3, status })),
+  ], "a/software-factory": [{ number: 10, status: "new" }, { number: 11, status: "new" }] }, [],
+    { autoFill: { ...fill, factoryAllow: [11] }, factoryRepo: "a/software-factory", maxParallel: 6 });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/software-factory#11"]);
+  assert.equal(capacity(s).text, "1 von 6 belegt, Vorrat 0");
+});
+
+test("66A: Repo-Vorrang vor Reihum, dann tatsächliches Alter vor Nummer", async () => {
+  const s = world({ "c/d": [{ number: 1, status: "new" }], "a/b": [
+    { number: 2, status: "new", createdAt: "2026-12-02T00:00:00Z" },
+    { number: 3, status: "new", createdAt: "2026-12-01T00:00:00Z" },
+  ] }, [], { autoFill: fill, maxParallel: 2 });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#3", "a/b#2"]);
+  assert.equal(capacity(s).stock, 1);
+});
+
+test("66A: Schutz gilt vor Altlabel-Migration und auch beim Abschluss verlorener Läufe", async () => {
+  const phases = ["review", "approved", "accepting", "question", "done", "rejected"];
+  const s = world({ "a/b": [
+    ...phases.map((status, number) => ({ status, number: number + 1 })),
+    { number: 7, status: "queued", labels: ["factory:approved"] },
+    { number: 8, status: "new", labels: ["Factory:Approved"] },
+  ] }, phases.map((_, i) => ({ repo: "a/b", issue: i + 1, running: false, exitCode: 137 })), { autoFill: fill });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, []);
+  assert.deepEqual(s.issues["a/b"].map(i => i.status), [...phases, "queued", "new"]);
+});
+
+test("66A: frische Startsperre und unlesbarer Zustand lassen den Platz der nächsten Karte", async () => {
+  const s = world({ "a/b": [1, 2, 3].map(number => ({ number, status: "working" })) }, [], { autoFill: fill });
+  mkdirSync(join(s.conf.dataDir, "state"), { recursive: true });
+  writeFileSync(join(s.conf.dataDir, "state/a__b__1.json"), "{");
+  s.w.more = cmd => cmd.includes("repos/a/b/issues/2") ? { out: JSON.stringify({ number: 2, state: "open",
+    labels: ["factory", "factory:working", "factory:halt"].map(name => ({ name })) }) } : undefined;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#3"]);
+});
+
+test("66A: 429 bei letzter Labelprüfung stoppt alle geplanten Starts", async () => {
+  const s = world({ "a/b": [1, 2].map(number => ({ number, status: "new" })) }, [], { autoFill: fill });
+  s.w.more = cmd => cmd.includes("repos/a/b/issues/1") ? { code: 1, out: "HTTP/2 429\r\nRetry-After: 120\r\n\r\n" } : undefined;
+  await s.ticks();
+  assert.deepEqual(s.w.starts, []);
+  assert.equal(capacity(s).reason, "Ratenlimit-Pause");
+});
+
+test("66A: Wiederanlauf mit altem Rückgabemarker zählt gegen das Tageslimit", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "working", comments: [bot("<!-- software-factory:rework:accept -->")] }] },
+    [], { autoFill: fill });
+  for (let i = 0; i < 4; i++) { await s.ticks(); s.containers.clear(); }
+  assert.equal(s.w.starts.length, 2);
+});
+
+test("66A: Zugangswechsel zählen ebenfalls gegen das Tageslimit", async () => {
+  const s = cascadeWorld();
+  s.conf.autoFill = fill;
+  s.cascade[2] = { ...s.cascade[2], provider: "claude" };
+  await s.ticks();
+  for (let i = 0; i < 3; i++) {
+    s.stop("claude.err", readFileSync(join(import.meta.dirname, "fixtures/claude-usage-limit.err"), "utf8"));
+    await s.ticks();
+  }
+  assert.equal(s.w.starts.length, 3);
+});
+
+test("66A: gewöhnliche Fehler ohne Ergebnis sind kein nachgewiesener Abbruch", async () => {
+  for (const exitCode of [1, 128]) {
+    const s = world({ "a/b": [{ number: 7, status: "working" }] },
+      [{ repo: "a/b", issue: 7, running: false, exitCode }], { autoFill: fill });
+    await s.ticks();
+    assert.equal(s.issues["a/b"][0].status, "failed");
+    assert.deepEqual(s.w.starts, []);
+  }
+});
+
+test("66A: strukturiertes Anbieterlimit erlaubt einen Versuch, ein Textzitat nie", async () => {
+  for (const errorKind of ["rate_limit", "other"]) {
+    const s = world({ "a/b": [{ number: 7, status: "failed" }] }, [], { autoFill: fill });
+    await finishRun("build", { "openai-result.json": oaiResult({ isError: true, errorKind, resultText: "gh: HTTP 429" }) },
+      1, undefined, { config: s.conf, container: oai.container });
+    await s.ticks();
+    assert.deepEqual(s.w.starts, errorKind === "rate_limit" ? ["a/b#7"] : []);
+    assert.equal(capacity(s).reason, undefined);
+  }
+});
+
+test("66A: ausdrücklicher Änderungswunsch im Review bleibt möglich", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "review", comments: [reviewMarker(), human("factory-change")] }] },
+    [], { ...trustedCfg(), autoFill: fill });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, ["a/b#7"]);
+});
+
+test("66A: nach Aufhebung eines Halts ist ein unbekannter Fehler kein verlorener Lauf", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "working", labels: ["factory:halt"] }] },
+    [{ repo: "a/b", issue: 7, running: false, exitCode: 128 }], { autoFill: fill });
+  await s.ticks();
+  s.issues["a/b"][0].labels = [];
+  await s.ticks();
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  assert.deepEqual(s.w.starts, []);
+});
+
+test("66A: scheitert die Statusänderung, startet derselbe menschliche Auftrag nur einmal", async () => {
+  for (const status of ["review", "question", "failed", "paused"]) {
+    const command = status === "review" ? "factory-change" : status === "failed" ? "factory-retry"
+      : status === "paused" ? "factory-resume" : "Bitte weiter";
+    const s = world({ "a/b": [{ number: 7, status, comments: [bot(`<!-- software-factory:${status}:build -->`), human(command)] }] },
+      [], { ...trustedCfg(), autoFill: fill });
+    s.w.more = cmd => cmd[1] === "issue" && cmd[2] === "edit" ? { out: "", code: 1 } : undefined;
+    await s.ticks();
+    s.containers.clear();
+    await s.ticks();
+    assert.deepEqual(s.w.starts, ["a/b#7"], status);
+    s.issues["a/b"][0].comments!.push({ ...human(command), createdAt: "2026-11-11T12:00:00Z" });
+    await s.ticks();
+    assert.equal(s.w.starts.length, 2);
+  }
+});
+
+test("66A: zweites factory-resume behält die Phase nach gescheitertem Labelwechsel", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "paused", comments: [
+    bot("<!-- software-factory:paused:check -->"), human("factory-resume"),
+  ] }] }, [], { ...trustedCfg(), autoFill: fill });
+  s.w.more = cmd => cmd[1] === "issue" && cmd[2] === "edit" ? { out: "", code: 1 } : undefined;
+  await s.ticks();
+  s.containers.clear();
+  const comments = s.issues["a/b"][0].comments!;
+  comments.push(bot("<!-- software-factory:resumed:check -->"));
+  await s.ticks();
+  assert.equal(s.w.starts.length, 1);
+  comments.push({ ...human("factory-resume"), createdAt: "2026-11-11T12:00:00Z" });
+  await s.ticks();
+  assert.equal(s.containers.get("sf-a-b-7")?.labels?.["sf.phase"], "check");
+});
+
+test("66A: nach Patchbefund und abgebrochener Korrektur keine GitHub-Wiederaufnahme", async () => {
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [], { autoFill: fill });
+  const ticket = "unterbrochen";
+  interruptedJob(s, ticket);
+  const state = join(s.conf.dataDir, "state");
+  writeFileSync(join(state, hashText("sf-a-b-7/" + ticket) + ".patch-filter"),
+    JSON.stringify({ findings: [{ file: "info.md", line: 9, pattern: "TOKEN" }] }));
+  await finishRun("build", { "openai-result.json": oaiResult({ isError: true, errorKind: "runner" }) }, 1, undefined,
+    { config: s.conf, container: { ...oai.container, ticket, accessId: EXTRA_ID } });
+  s.containers.clear();
+  await s.ticks();
+  assert.deepEqual(s.w.starts, []);
+  assert.equal(JSON.parse(readFileSync(join(state, "a__b__7.json"), "utf8")).patchBlocked, true);
+});
+
+test("66A: Vorlage begrenzt die Sperre auf #560–566 und ist ausdrücklich aktivierbar", async () => {
+  const template = join(REPO_ROOT, "factory.config.example.json");
+  assert.equal(loadConfig(template).autoFill, undefined);
+  const autoFill = JSON.parse(readFileSync(template, "utf8"))._autoFill;
+  const path = join(tmp(), "config.json");
+  writeFileSync(path, JSON.stringify({ repos: [], autoFill }));
+  const policy = loadConfig(path).autoFill!;
+  const repo = "Budricks/openclaw-betrieb";
+  assert.deepEqual(policy.priority, [repo, "Budricks/hausverwaltung"]);
+  const s = world({ [repo]: Array.from({ length: 9 }, (_, i) => ({ number: 559 + i, status: "new" })) },
+    [], { maxParallel: 6, autoFill: policy });
+  await s.ticks();
+  assert.deepEqual(s.w.starts, [repo + "#559", repo + "#567"]);
+  writeFileSync(path, JSON.stringify({ repos: [], autoFill: { ...policy, version: 2 } }));
+  assert.throws(() => loadConfig(path), /autoFill/);
+});
+
+test("66A: Tagesgrenze und drei GitHub-Wiederaufnahmen gelten zusammen", async t => {
+  let now = Date.parse("2027-01-01T09:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] }, [], { autoFill: fill });
+  for (let i = 0; i < 3; i++) { interruptedJob(s, "job-" + i); await s.ticks(); }
+  assert.equal(s.w.starts.length, 2);
+  now += 86400_000;
+  await s.ticks();
+  assert.equal(s.w.starts.length, 3);
+  interruptedJob(s, "job-4");
+  await s.ticks();
+  assert.equal(s.w.starts.length, 3);
+  assert.equal(s.issues["a/b"][0].status, "failed");
+});
+
+test("66A: während der GitHub-Pause nach einem Timeout Belegung neu messen", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] },
+    [{ repo: "a/b", issue: 7, startedAt: new Date(now - 89 * 60_000).toISOString() }], { autoFill: fill });
+  s.w.more = cmd => {
+    if (isDiscovery(cmd)) return { code: 1, out: "HTTP/2 429\r\nRetry-After: 120\r\n\r\n" };
+    if (cmd[1] === "kill") s.containers.get(cmd[2])!.running = false;
+  };
+  await s.ticks();
+  now += 90_000;
+  await s.ticks();
+  assert.equal(capacity(s).occupied, 0);
+});
+
+test("66A: maximal zwei automatische Versuche pro Berliner Tag, auch nach Runner-Neustart", async t => {
+  let now = Date.parse("2027-01-01T22:45:00Z");
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [{ number: 7, status: "working" }] },
+    [{ repo: "a/b", issue: 7, running: false, exitCode: 137 }], { autoFill: fill });
+  for (let i = 1; i <= 3; i++) {
+    await world({}).ticks();
+    await s.ticks();
+    assert.equal(s.w.starts.length, Math.min(i, 2));
+    const job = s.containers.get("sf-a-b-7");
+    if (job) { job.running = false; job.exitCode = 137; }
+  }
+  assert.equal(s.issues["a/b"][0].status, "failed");
+  now += 16 * 60_000;
+  await s.ticks();
+  assert.equal(s.w.starts.length, 3);
+});
+
+test("66A: Leerstand und Pause auch ohne GitHub-Zugriff ausweisen", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const s = world({ "a/b": [] }, [], { maxParallel: 6, autoFill: fill });
+  await s.ticks();
+  now += 601_000;
+  await s.ticks();
+  assert.equal(capacity(s).reason, "Vorrat leer");
+  s.issues["a/b"].push({ number: 560, status: "new" });
+  await s.ticks();
+  assert.equal(capacity(s).reason, "Sperre");
+  s.w.more = cmd => isDiscovery(cmd) ? { code: 1, out: "HTTP/2 429\r\nRetry-After: 900\r\n\r\n" } : undefined;
+  await s.ticks();
+  assert.equal(capacity(s).reason, "Ratenlimit-Pause");
+  s.issues["a/b"].push({ number: 2, status: "new" });
+  now += 601_000;
+  await s.ticks();
+  assert.equal(capacity(s).reason, "Ratenlimit-Pause");
+  assert.ok(calls.every(c => c.cmd[0] !== "gh"));
+  assert.deepEqual(s.w.starts, []);
+});
 
 function cascadeWorld(extra: Partial<FakeIssue> = {}, enabled = true) {
   const dataDir = tmp();

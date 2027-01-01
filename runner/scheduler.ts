@@ -30,7 +30,7 @@ export const repoOfKey = (key: string) => key.slice(0, key.lastIndexOf("#"));
  * Ein startfähiger Auftrag. Der Runner hängt eigene Felder an (z. B. Startfunktion); der Planer reicht sie durch.
  * Ohne `kind`/`waitingSince` gilt der Auftrag als neue Prüfung, die gerade erst wartet.
  */
-export type Candidate = { repo: string; issue: number; kind?: JobKind; waitingSince?: string };
+export type Candidate = { repo: string; issue: number; kind?: JobKind; waitingSince?: string; createdAt?: string };
 /** Ein laufender Job (Container oder Codex-Prüfung), zählt gegen globales und Projektlimit. */
 export type RunningJob = { repo: string; issue: number };
 /**
@@ -42,6 +42,8 @@ export type RunningJob = { repo: string; issue: number };
 export type WaitReason = "global-limit" | "repo-limit" | "next-round" | "dependency";
 
 export type PlanInput<C extends Candidate> = {
+  /** 66A: feste Reihenfolge statt Reihum. Übrige Repos folgen in Konfigurationsreihenfolge. */
+  priority?: string[];
   /** Konfigurierte Repositories; ihre Reihenfolge entscheidet nur bei vollständigem Gleichstand. */
   repos: string[];
   /** Startfähige Aufträge aller Repos. Die Reihenfolge je Repo bestimmt der Planer (Priorität und Alterung). */
@@ -82,7 +84,11 @@ export function plan<C extends Candidate>(input: PlanInput<C>): Plan<C> {
   const mark = (c: C) => (c.waitingSince ? Date.parse(c.waitingSince) : now) - HEAD_START_MINUTES[c.kind ?? "check"] * 60_000;
   const queues = new Map<string, C[]>();
   for (const c of input.candidates) queues.set(c.repo, [...(queues.get(c.repo) ?? []), c]);
-  for (const q of queues.values()) q.sort((a, b) => mark(a) - mark(b) || a.issue - b.issue);
+  const rank = input.priority
+    ? [...new Set([...input.priority, ...input.repos].map(r => r.toLowerCase()))] : undefined;
+  const age = (c: C) => c.createdAt ? Date.parse(c.createdAt) : Infinity;
+  for (const q of queues.values()) q.sort((a, b) =>
+    (rank ? age(a) - age(b) : mark(a) - mark(b)) || a.issue - b.issue);
 
   // Reihum-Reihenfolge der Repos, nur aus dauerhaften Daten (laufende Container, gespeicherte Startzeiten),
   // damit ein Neustart des Runners sie nicht verändert:
@@ -92,6 +98,7 @@ export function plan<C extends Candidate>(input: PlanInput<C>): Plan<C> {
   const served = new Map<string, string>(Object.entries(input.lastStarted ?? {}));
   const order = (r: string) => { const i = input.repos.indexOf(r); return i < 0 ? Infinity : i; };
   const before = (a: string, b: string) => {
+    if (rank) return rank.indexOf(a.toLowerCase()) < rank.indexOf(b.toLowerCase());
     const la = load.get(a) ?? 0, lb = load.get(b) ?? 0;
     if (la !== lb) return la < lb;
     const sa = served.get(a) ?? "", sb = served.get(b) ?? "";
