@@ -59,6 +59,52 @@ export function patchFindings(patch: string, secrets: string[],
   return hits;
 }
 
+/** Nur vollständig gezählte Unified-Diff-Hunks liefern einen Nachweis für eine Löschung.
+ * Die Ersatzzeile "-" erhält die Koordinaten für patchFindings. Metadaten bleiben prüfbar. */
+function deletionView(patch: string, secrets: string[]) {
+  if (!patch.includes("\n--- ") && !patch.startsWith("--- ")) return patch;
+  const rows = patch.split("\n");
+  const removed = new Set<number>();
+  let headers = false;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.startsWith("diff --git ")) headers = false;
+    if (row.startsWith("--- ")) {
+      headers = /^(?:--- a\/|--- "a\/|--- \/dev\/null(?:\t|$))/.test(row)
+        && /^(?:\+\+\+ b\/|\+\+\+ "b\/|\+\+\+ \/dev\/null(?:\t|$))/.test(rows[i + 1] ?? "");
+      continue;
+    }
+    if (!headers || !row.startsWith("@@")) continue;
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: |$)/.exec(row);
+    if (!hunk) return patch;
+    let old = Number(hunk[1] ?? 1), next = Number(hunk[2] ?? 1);
+    while (old || next) {
+      const body = rows[++i];
+      if (body === "\\ No newline at end of file") continue;
+      if (body?.startsWith("-") && old > 0) { removed.add(i); old--; }
+      else if (body?.startsWith("+") && next > 0) next--;
+      else if (body?.startsWith(" ") && old > 0 && next > 0) { old--; next--; }
+      else return patch;
+    }
+  }
+  if (!removed.size) return patch;
+
+  // Ein mehrzeiliger Treffer kann auf der alten Seite beginnen und in eine neue
+  // oder Kontextzeile reichen. Der Vollscan muss dieselben Ersetzungen vornehmen
+  // wie die unabhängige Prüfung der zusammenhängenden Zeilengruppen.
+  const parts: string[] = [];
+  for (let start = 0; start < rows.length;) {
+    let end = start + 1;
+    while (end < rows.length && removed.has(end) === removed.has(start)) end++;
+    const part = rows.slice(start, end).join("\n") + (end < rows.length ? "\n" : "");
+    parts.push(redactProtocol(part, secrets));
+    start = end;
+  }
+  if (parts.join("") !== redactProtocol(patch, secrets)) return patch;
+  for (const index of removed) rows[index] = "-";
+  return rows.join("\n");
+}
+
 export function correctionHint(hits: PatchFinding[]): string {
   return [
     "Der Patch wurde vom Schutzfilter gesperrt. Korrigiere nur die Treffer im bestehenden Arbeitsstand, erhalte die übrigen Änderungen.",
@@ -74,8 +120,30 @@ export function buildPatchFilter(task: string, secrets: string[]) {
   const findings: (PatchFinding & { attempt: number })[] = [];
   const checks: ((file: string) => boolean)[] = [];
   let previous: ReturnType<typeof protocolLocations> | undefined;
+  const fieldChecks: ((text: string) => boolean)[] = [];
+  let rawPrevious: ReturnType<typeof protocolLocations> | undefined;
+  function view(patch: string) {
+    const retained = deletionView(patch, secrets);
+    if (retained !== patch) {
+      // Gelöschte Werte dürfen weder im Bericht noch im Pfad einer Fundstelle erscheinen.
+      const raw = protocolLocations(patch, secrets, MAX_FINDINGS);
+      rawPrevious = raw;
+      let all: typeof raw | undefined;
+      fieldChecks.push(text => {
+        if (!raw.overflow) return !!raw.repeated(text);
+        // Bei großen Löschungen die kurzen Statusfelder weiterhin gezielt prüfen.
+        // Freitext bleibt im Überlauffall vollständig maskiert.
+        if (text.length > 64) return true;
+        all ??= protocolLocations(patch, secrets, Infinity);
+        return !!all.repeated(text);
+      });
+      checks.push(raw.safe);
+      for (const hit of findings) if (!raw.safe(hit.file)) hit.file = HIDDEN;
+    }
+    return retained;
+  }
   function inspect(patch: string, repeated?: { index: number; pattern: string }) {
-    if (!checks.length) checks.push(protocolLocations(task, secrets, MAX_FINDINGS).safe);
+    if (!previous) checks.push(protocolLocations(task, secrets, MAX_FINDINGS).safe);
     previous = protocolLocations(patch, secrets, MAX_FINDINGS);
     const { matches, safe } = previous;
     if (!matches.length && repeated) matches.push(repeated);
@@ -87,17 +155,20 @@ export function buildPatchFilter(task: string, secrets: string[]) {
   return {
     findings,
     cleanField(text: string) {
-      return previous?.repeated(text) ? MASK : redactProtocol(text, secrets);
+      return fieldChecks.some(contains => contains(text)) || previous?.repeated(text) ? MASK : redactProtocol(text, secrets);
     },
-    correction(patch: string) {
+    correction(input: string) {
+      const patch = view(input);
       if (redactProtocol(patch, secrets) === patch) return;
       const hits = inspect(patch);
-      if (!hits.length || previous?.overflow || hits.some(h => h.pattern === "KNOWN_SECRET")) return;
+      if (!hits.length || rawPrevious?.overflow || previous?.overflow || hits.some(h => h.pattern === "KNOWN_SECRET")) return;
       findings.push(...hits.map(h => ({ attempt: 1, ...h })));
       return correctionHint(hits);
     },
-    blocked(patch: string) {
-      const repeated = previous?.repeated(patch);
+    blocked(input: string) {
+      const prior = rawPrevious;
+      const patch = view(input);
+      const repeated = previous?.repeated(patch) ?? prior?.repeated(patch);
       if (!repeated && redactProtocol(patch, secrets) === patch) return false;
       const attempt = findings.length ? 2 : 1;
       findings.push(...inspect(patch, repeated).map(h => ({ attempt, ...h })));

@@ -734,3 +734,55 @@ test("URL-Muster bleibt linear: langer Lauf aus Schema-Zeichen ohne :// dauert u
   redactProtocol(JSON.stringify({ content: text }), []);
   assert.ok(performance.now() - t0 < 1000, `${Math.round(performance.now() - t0)} ms`);
 });
+
+function issue208Diff(header: string, ...rows: string[]) {
+  return ["diff --git a/modul.py b/modul.py", "--- a/modul.py", "+++ b/modul.py", header, ...rows, ""].join("\n");
+}
+
+test("#208 reine Löschung wie #567 braucht weder Korrektur noch Sperre", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const patch = issue208Diff("@@ -19,2 +19 @@", '-    password = "' + value + '"', " bleibt");
+  const filter = buildPatchFilter("", []);
+  assert.ok(!filter.correction(patch));
+  assert.equal(filter.blocked(patch), false);
+  assert.deepEqual(filter.findings, []);
+  assert.equal(filter.cleanField(value), MASK);
+});
+
+test("#208 Hinzufügung, Änderung, identische Neuzeile und Kontext bleiben gesperrt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID(), row = '    password = "' + value + '"';
+  for (const patch of [
+    issue208Diff("@@ -0,0 +19 @@", "+" + row),
+    issue208Diff("@@ -19 +19 @@", "-alt", "+" + row),
+    issue208Diff("@@ -19 +19 @@", "-" + row, "+" + row),
+    issue208Diff("@@ -19,2 +19 @@", " " + row, "-alt"),
+  ]) {
+    const filter = buildPatchFilter("", []);
+    assert.ok(filter.correction(patch));
+    assert.ok(filter.blocked(patch));
+    assert.ok(!JSON.stringify(filter.findings).includes(value));
+    assert.ok(filter.findings.every(h => h.file === "modul.py" && h.line === 19 && h.side === undefined));
+  }
+});
+
+test("#208 Minus außerhalb eines vollständigen Hunks und gemischter mehrzeiliger Treffer bleiben gesperrt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID(), row = '-    password = "' + value + '"';
+  const mixed = issue208Diff("@@ -1 +1,2 @@", "------BEGIN " + "PRIVATE KEY-----", "+" + value, "+-----END " + "PRIVATE KEY-----");
+  for (const patch of [row, issue208Diff("@@ -19,2 +18,0 @@", row), mixed]) {
+    assert.ok(buildPatchFilter("", []).blocked(patch));
+  }
+});
+
+test("#208 viele reine Löschungen lassen den Status lesbar und verbergen gelöschte Werte", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const values = Array.from({ length: 52 }, () => crypto.randomUUID());
+  const patch = issue208Diff("@@ -1,52 +0,0 @@", ...values.map(v => '-    password = "' + v + '"'));
+  const filter = buildPatchFilter("", []);
+  assert.equal(filter.correction(patch), undefined);
+  assert.equal(filter.blocked(patch), false);
+  assert.equal(filter.cleanField("built"), "built");
+  assert.equal(filter.cleanField(values.at(-1)!), MASK);
+});

@@ -607,7 +607,10 @@ Der Laufbericht enthält bei einem Fehler die Klasse (`errorKind`) und, soweit b
 den Schritt (`errorStage`). Beispielsweise bedeutet `model` bei `exec`, dass der
 Modellaufruf die Auswahl abgelehnt hat. Freie Fehlertexte bleiben ausgeblendet.
 
-Wenn der Schutzfilter den Baupatch verändern würde, bleibt der gesamte Patch gesperrt.
+Der Schutzfilter prüft neue Zeilen, Kontext und Metadaten des Baupatches. Reine
+Löschzeilen in vollständig erkannten Diff-Blöcken lösen keine Sperre aus. Bei
+Änderungen zählt die neue Zeile, auch beim identischen Wiedereinfügen. Reicht
+ein Treffer über die Löschung hinaus, prüft der Runner den vollständigen Patch.
 Im lokalen Laufbericht enthält `patchFilter` je Versuch bis zu 50 Fundstellen mit
 `attempt`, `file`, `line` und `pattern`. Die Zeile zählt ab 1 im neuen Stand,
 bei Löschungen im alten Stand (`side: old`). Für Metadaten ohne Quellzeile
@@ -620,7 +623,7 @@ Bei einem reinen Mustertreffer darf er einmal im selben Arbeitsverzeichnis nachb
 Das Zeitlimit läuft weiter und der Runner prüft die Freigabe vor dem zweiten Aufruf erneut.
 Der erste Befund bleibt auch bei Erfolg im Bericht. Bei einer Rückfrage wird kein Patch weitergegeben.
 Jeder weitere Treffer führt zu `output / patch / patch-filter`. Auch das bloße Entfernen
-des Schlüsselworts genügt nicht. Die Prüfung umfasst Kontext und gelöschte Zeilen.
+des Schlüsselworts genügt nicht. Auch der Folgepatch durchläuft dieselbe Prüfung.
 
 Mit `access.extra.maxParallel` lässt sich die Zahl gleichzeitiger Läufe für alle
 Projekte zusammen einstellen. Ohne Angabe ist ein Lauf erlaubt. Gültig sind ganze Zahlen
