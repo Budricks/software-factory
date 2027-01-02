@@ -116,6 +116,14 @@ def keyword_positions(tree, active):
             invalid.add((scope, getattr(node, "name", None) or getattr(node, "rest", None)))
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bind(scope, node.name, node)
+        # Vorgaben und Dekoratoren werden außerhalb der Funktion ausgewertet.
+        # Die Sichtung darf sie zuordnen, der aktive Filter nimmt sie nie aus.
+        if not active and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            visit(node.args, scope)
+            for expr in getattr(node, "decorator_list", ()):
+                visit(expr, scope)
+            if getattr(node, "returns", None):
+                visit(node.returns, scope)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             outer[node] = outer[scope] if isinstance(scope, ast.ClassDef) else scope
             direct.update(node.body)
@@ -136,7 +144,7 @@ def keyword_positions(tree, active):
         elif isinstance(node, ast.ClassDef):
             outer[node] = scope
             for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not active or isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     visit(child, node)
         elif isinstance(node, (ast.Lambda, ast.ListComp, ast.DictComp,
                                ast.SetComp, ast.GeneratorExp)):
@@ -144,15 +152,22 @@ def keyword_positions(tree, active):
             # Filter bleiben Aufrufe in diesen Ausdrücken unbelegt.
             if active:
                 return
-            outer[node] = scope
+            outer[node] = outer[scope] if isinstance(scope, ast.ClassDef) else scope
             if isinstance(node, ast.Lambda):
                 for arg in ast.iter_child_nodes(node.args):
                     if isinstance(arg, ast.arg):
                         bind(node, arg.arg, None)
                 visit(node.body, node)
             else:
+                # Nur die erste Iterationsquelle liegt im äußeren Bereich.
+                for i, gen in enumerate(node.generators):
+                    visit(gen.iter, scope if i == 0 else node)
+                    visit(gen.target, node)
+                    for cond in gen.ifs:
+                        visit(cond, node)
                 for child in ast.iter_child_nodes(node):
-                    visit(child, node)
+                    if not isinstance(child, ast.comprehension):
+                        visit(child, node)
         else:
             for child in ast.iter_child_nodes(node):
                 visit(child, scope)

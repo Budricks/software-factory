@@ -140,6 +140,10 @@ for (const [label, source] of Object.entries({
   Liste: "[sorted(rows, key=lambda item: item.rank) for rows in groups]",
   Generator: "(sorted(rows, key=lambda item: item.rank) for rows in groups)",
   Verschachtelt: "select = lambda rows: sorted(rows, key=lambda item: item.rank)",
+  ErsteIteration: "[sorted for sorted in sorted(rows, key=lambda item: item.rank)]",
+  Vorgabe: "select = lambda sorted=sorted(rows, key=lambda item: item.rank): sorted",
+  BenannteVorgabe: "select = lambda *, items=sorted(rows, key=lambda item: item.rank): items",
+  Funktionsvorgabe: "def select(items=sorted(rows, key=lambda item: item.rank)): return items",
 })) {
   test(`#220 Sichtung erkennt Sortierfunktion ohne Freigabe: ${label}`, async () => {
     const {patch, files} = fixture(source);
@@ -164,6 +168,8 @@ test("#220 Sichtung ordnet unklare Namen keiner Sortierfunktion zu", () => {
     "[sorted(rows, key=lambda item: item.rank) for sorted in functions]",
     "(sorted(rows, key=lambda item: item.rank) for sorted in functions)",
     "select = lambda sorted: sorted(rows, key=lambda item: item.rank)",
+    "def select(sorted): return [x for x in sorted(rows, key=lambda item: item.rank)]",
+    "def select(sorted): return lambda items=sorted(rows, key=lambda item: item.rank): items",
   ]) {
     const {patch, files} = fixture(source);
     assert.deepEqual(pythonKeyCandidates(patch, [], files), []);
