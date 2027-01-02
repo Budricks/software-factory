@@ -611,6 +611,11 @@ Der Schutzfilter prüft neue Zeilen, Kontext und Metadaten des Baupatches. Reine
 Löschzeilen in vollständig erkannten Diff-Blöcken lösen keine Sperre aus. Bei
 Änderungen zählt die neue Zeile, auch beim identischen Wiedereinfügen. Reicht
 ein Treffer über die Löschung hinaus, prüft der Runner den vollständigen Patch.
+Benachbarte Python-Literale werden auch als zusammengesetzter Wert geprüft.
+Ist ein betroffener Python-Ausschnitt nicht eindeutig lesbar, bleibt der Patch
+gesperrt. Git liefert Rename- und Copy-Ziele als vollständige Hinzufügungen.
+Unaufgelöste Metadaten und undurchsichtige Ziele bleiben gesperrt. Fehlt ein
+geprüfter Zielinhalt, kann die Diagnose den Dateinamen ausblenden.
 Im lokalen Laufbericht enthält `patchFilter` je Versuch bis zu 50 Fundstellen mit
 `attempt`, `file`, `line` und `pattern`. Die Zeile zählt ab 1 im neuen Stand,
 bei Löschungen im alten Stand (`side: old`). Für Metadaten ohne Quellzeile

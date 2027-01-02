@@ -13,7 +13,9 @@ def literals(rows):
         if tok.type == tokenize.STRING:
             group.append(tok)
             continue
-        if tok.type in (tokenize.COMMENT, tokenize.NL):
+        # Die öffnende Klammer kann vor dem sichtbaren Hunk liegen. Auch ein
+        # vom Ausschnitt als logisch gemeldeter Zeilenumbruch trennt dann nicht.
+        if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE):
             continue
         if len(group) > 1:
             values = [ast.literal_eval(t.string) for t in group]

@@ -826,3 +826,11 @@ test("Runde 1: Rename und Copy ohne Zielinhalt bleiben gesperrt", async () => {
     assert.ok(buildPatchFilter("", [crypto.randomUUID()]).blocked(patch));
   }
 });
+
+test("Literalverbund bleibt bei öffnender Klammer außerhalb des sichtbaren Hunks geschützt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const patch = issue208Diff("@@ -12,2 +12,3 @@", '-    password = "' + value + '"',
+    '+    "' + value.slice(0, 17) + '"', '+    "' + value.slice(17) + '"', "     # weiterer Kontext");
+  assert.ok(buildPatchFilter("", []).blocked(patch));
+});
