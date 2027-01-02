@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildPatchFilter } from "./patch-filter.ts";
+import { pythonKeyCandidates } from "./python-key.ts";
 
 function fixture(source: string) {
   const rows = source.trimEnd().split("\n");
@@ -99,6 +100,12 @@ for (const [label, source] of Object.entries({
   Import: "def submit(case_number):\n    import math as case_number\n    record(case_key=case_number)",
   Schatten: "def submit(sorted, rows):\n    return sorted(rows, key=lambda entry: entry.rank)",
   Unklar: "def submit(data):\n    for case_number in data:\n        record(case_key=case_number)",
+  Konstruktor: "class Entry:\n    def __init__(self, number): record(case_key=number)\nEntry(12345678)",
+  Empfaenger: "class Entry:\n    def __init__(this): this.number = 12345678\n    def report(this): return record(case_key=this.number)",
+  Aufrufobjekt: "class Entry:\n    def __call__(self, number): record(case_key=number)\nEntry()(12345678)",
+  EmpfaengerListe: "class Queue:\n    rows = [12345678]\n    def ordered(self): return sorted(self.rows, key=lambda entry: entry.rank)",
+  TieferIndex: "def ordered(rows): return sorted(rows, key=lambda entry: entry.items[12345678].rank)",
+  AufrufInListe: "def report(row):\n    number = [convert([12345678])][row.index]\n    record(case_key=number)",
 })) {
   test(`#220 Sperrprobe ${label} bei Erst- und Folgepatch`, async () => {
     const {patch, files} = fixture(source);
@@ -122,3 +129,36 @@ for (const [label, source] of Object.entries({
     assert.equal(filter.blocked(patch), false);
   });
 }
+
+// Die Sichtung erkennt die Rolle der Fundstelle. Sie ist kein Freigabenachweis.
+for (const [label, source] of Object.entries({
+  Methode: "def ordering(row): return transform(row)\nclass View:\n    def show(self, rows): rows.sort(key=ordering)",
+  Lambda: "def show(rows): rows.sort(key=lambda row: transform(row))",
+  Vergleich: "def ordering(row): return row.rank is None, row.rank\ndef show(rows): return sorted(rows, key=ordering)",
+  Index: "def show(rows, indices): return sorted(indices, key=lambda pos: rows[pos].rank)",
+  LokalerVerweis: "def show(groups):\n    for rows in groups:\n        def ordering(pos): return rows[pos].rank\n        yield sorted(indices, key=ordering)",
+})) {
+  test(`#220 Sichtung erkennt Sortierfunktion ohne Freigabe: ${label}`, async () => {
+    const {patch, files} = fixture(source);
+    assert.deepEqual(pythonKeyCandidates(patch, [], files), [patch.indexOf("key=")]);
+    const filter = buildPatchFilter("", []);
+    await filter.prepare(patch, files);
+    assert.ok(filter.correction(patch));
+    await filter.prepare(patch, files);
+    assert.equal(filter.blocked(patch), true);
+  });
+}
+
+test("#220 Sichtung ordnet unklare Namen keiner Sortierfunktion zu", () => {
+  const declaration = "def ordering(row): return row.rank\n";
+  const use = "rows.sort(key=ordering)";
+  for (const source of [
+    use, use + "\n" + declaration, declaration + "ordering = other\n" + use,
+    declaration + "def show(ordering): " + use, declaration + "submit(key=ordering)",
+    "if ready:\n    " + declaration + use, "@wrapper\n" + declaration + use,
+    declaration + "def show(rows): return sorted(rows, key=ordering)\nsorted = other",
+  ]) {
+    const {patch, files} = fixture(source);
+    assert.deepEqual(pythonKeyCandidates(patch, [], files), []);
+  }
+});
