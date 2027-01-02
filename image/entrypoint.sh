@@ -174,9 +174,12 @@ branch_ref="refs/heads/$BRANCH"
 remote_head=""
 if advertised=$(git ls-remote --exit-code --heads origin "$branch_ref"); then
   remote_head=${advertised%%$'\t'*}
-elif [ "$?" != 2 ]; then
-  log "Kartenzweig konnte nicht geprüft werden."
-  exit 1
+else
+  ref_status=$?
+  if [ "$ref_status" != 2 ] || { [ "$PHASE" = accept ] && [[ "${MODE:-}" == retry || "${MODE:-}" == rework ]]; }; then
+    log "Kartenzweig konnte nicht bestätigt werden."
+    exit "$ref_status"
+  fi
 fi
 fetch_refs=("+refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH")
 if [ -n "$remote_head" ] && [ "$BRANCH" != "$BASE_BRANCH" ]; then
@@ -190,17 +193,24 @@ if [ -n "${FACTORY_BASE_SHA:-}" ] && [ "$BASE_SHA" != "$FACTORY_BASE_SHA" ]; the
 fi
 log "Basiszweig: $BASE_BRANCH · Basis-SHA: $BASE_SHA"
 printf '%s\n%s\n' "$BASE_BRANCH" "$BASE_SHA" > "$WORK_DIR/run-basis"
+if [[ "${MODE:-}" == retry || "${MODE:-}" == rework ]] && [ "$PHASE" = build ]; then
+  work_status=$(git status --porcelain --untracked-files=normal)
+  if [ -n "$work_status" ]; then
+    log "Wiederanlauf angehalten: Der Arbeitsbaum enthält unveröffentlichte Änderungen."
+    exit 1
+  fi
+  # Ein vor dem Push abgebrochener Job kann einen sauberen Baum mit lokalen Commits haben.
+  if local_head=$(git rev-parse --verify --quiet "refs/heads/$BRANCH^{commit}"); then
+    if ! git merge-base --is-ancestor "$local_head" "${remote_head:-$BASE_SHA}"; then
+      git update-ref "refs/factory/retry-backup/$BRANCH/$local_head" "$local_head"
+    fi
+  fi
+fi
 if [ -n "$remote_head" ]; then
   fetched_head=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")
   if [ "$fetched_head" != "$remote_head" ]; then
     log "Kartenzweig hat sich während der Vorbereitung geändert."
     exit 1
-  fi
-  if [[ "${MODE:-}" == retry || "${MODE:-}" == rework ]] && [ "$PHASE" = build ]; then
-    if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
-      log "Wiederanlauf angehalten: Der Arbeitsbaum enthält unveröffentlichte Änderungen."
-      exit 1
-    fi
   fi
   git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
   [ "$(git rev-parse --verify HEAD)" = "$fetched_head" ] || exit 1
