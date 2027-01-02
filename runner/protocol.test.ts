@@ -834,3 +834,32 @@ test("Literalverbund bleibt bei öffnender Klammer außerhalb des sichtbaren Hun
     '+    "' + value.slice(0, 17) + '"', '+    "' + value.slice(17) + '"', "     # weiterer Kontext");
   assert.ok(buildPatchFilter("", []).blocked(patch));
 });
+
+for (const kind of ["Shebang", "Addition"] as const) {
+  test("#213 gelöschter Wert bleibt gesperrt: " + kind, async () => {
+    const { buildPatchFilter } = await import("./patch-filter.ts");
+    const value = crypto.randomUUID();
+    const path = kind === "Shebang" ? "bin/werkzeug" : "modul.py";
+    const op = kind === "Addition" ? " + " : " ";
+    const patch = ["diff --git a/" + path + " b/" + path, "--- a/" + path, "+++ b/" + path,
+      "@@ -1,2 +1,2 @@", " #!/usr/bin/env python3", '-password = "' + value + '"',
+      '+anzeige = "' + value.slice(0, 17) + '"' + op + '"' + value.slice(17) + '"', ""].join("\n");
+    const filter = buildPatchFilter("", []);
+    const hint = filter.correction(patch);
+    assert.ok(hint);
+    assert.ok(filter.blocked(patch));
+    assert.deepEqual(filter.findings.map(h => [h.file, h.line]), [[path, 2], [path, 2]]);
+    assert.ok(!hint.includes(value.slice(0, 17)) && !hint.includes(value.slice(17)));
+  });
+}
+
+test("#213 geklammerte Konstantenaddition im späteren Hunk eines endungslosen Skripts", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const patch = issue208Diff("@@ -12 +12 @@", '-password = "' + value + '"',
+    '+anzeige = ("' + value.slice(0, 12) + '" + ("' + value.slice(12, 24) + '" + "' + value.slice(24) + '"))')
+    .replaceAll("modul.py", "werkzeug");
+  assert.ok(buildPatchFilter("", []).blocked(patch));
+  const clean = patch.replace(value.slice(24), "harmlos");
+  assert.equal(buildPatchFilter("", []).blocked(clean), false);
+});

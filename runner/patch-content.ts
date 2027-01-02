@@ -9,17 +9,38 @@ export function contentHit(patch: string, inspect: (text: string) => string | un
   const opaque = /^(?:(?:rename|copy) (?:from|to) |GIT binary patch$|Binary files |new file mode (?:120000|160000)$)/m.exec(patch);
   if (opaque) return { index: opaque.index, pattern: "UNVERIFIED_TARGET" };
   const groups: { rows: string[]; offsets: number[] }[] = [];
-  let python = false, group: typeof groups[number] | undefined;
-  let start = 0;
+  let python = false, extensionless = false, group: typeof groups[number] | undefined;
+  let firstLinePending = false, start = 0;
   for (const row of patch.split("\n")) {
-    if (row.startsWith("diff --git ")) { python = false; group = undefined; }
-    else if (!group && row.startsWith("+++ ")) python = /\.pyi?"?(?:\t|$)/i.test(row);
-    else if (python && row.startsWith("@@ ")) { group = { rows: [], offsets: [] }; groups.push(group); }
-    else if (group && /^[ +]/.test(row)) { group.rows.push(row.slice(1)); group.offsets.push(start); }
+    if (row.startsWith("diff --git ")) { python = extensionless = false; group = undefined; }
+    else if (!group && row.startsWith("+++ ")) {
+      const path = row.slice(4).split("\t", 1)[0].replace(/"$/, "");
+      python = /\.pyi?$/i.test(path);
+      extensionless = !path.split("/").at(-1)?.includes(".");
+    } else if (row.startsWith("@@ ") && (python || extensionless)) {
+      // Der Shebang liegt bei Änderungen weiter unten oft außerhalb des Hunks.
+      // Solche endungslosen Ziele vorsorglich auf Python-Literale prüfen.
+      firstLinePending = extensionless && /^@@ -\d+(?:,\d+)? \+1(?:,\d+)? @@/.test(row);
+      group = { rows: [], offsets: [] };
+      groups.push(group);
+    } else if (group && /^[ +]/.test(row)) {
+      const line = row.slice(1);
+      if (firstLinePending) {
+        firstLinePending = false;
+        if (line.startsWith("#!")) {
+          python = /(?:python|pypy)/i.test(line);
+          extensionless = false;
+        }
+      }
+      if (python || extensionless) { group.rows.push(line); group.offsets.push(start); }
+    }
     start += row.length + 1;
   }
   // Erst bei möglichen Nachbarliteralen den isolierten Tokenizer starten.
-  const candidates = groups.filter(g => /["'](?:[\s\\]|#[^\n]*\n)*(?:[brutf]{0,2})["']/i.test(g.rows.join("\n")));
+  const candidates = groups.filter(g => {
+    const source = g.rows.join("\n");
+    return /["'](?:[\s\\]|#[^\n]*\n)*(?:[brutf]{0,2})["']/i.test(source) || (source.includes("+") && /["']/.test(source));
+  });
   if (!candidates.length) return;
   const script = fileURLToPath(new URL("./python_literals.py", import.meta.url));
   const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", script], {
