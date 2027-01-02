@@ -149,6 +149,14 @@ for (const workflow of ["starter-kit", "pocock"]) test(`#189: Schreibweisen erre
   assert.match(prompt, /Dokumentation.*<PLATZHALTER>.*\$\{NAME\}/);
   assert.match(prompt, /Testdaten.*zur Laufzeit.*uuid\.uuid4\(\).*crypto\.randomUUID\(\)/);
   assert.match(prompt, /Zugangsdaten.*aufteilen.*verschleiern/);
+  const bauregel = [
+    "Benenne interne Fallkennungen und Fristmerkmale nach ihrer fachlichen Bedeutung.",
+    "Drücke Rangfolgen durch fachliche Vergleichsmerkmale aus und übergib Uhr oder Datum als benannte Funktion.",
+    "Erhalte öffentliche Feldnamen, Sortierrichtung, Gleichstände, Leerfälle und den Zeitpunkt der Auswertung.",
+    "Prüfe nach einer Korrektur den vollständigen Folgepatch mit dem bestehenden Schutzfilter.",
+    "Behandle echte oder unklare Zugangswerte weiterhin als Sperrgrund.",
+  ].join(" ");
+  assert.ok(prompt.includes(bauregel), "Fachliche Schreibweisen fehlen im Bauauftrag");
 });
 
 test("#189: bereinigte Beispiele behalten ihre Bedeutung und der Patchfilter sperrt zusätzliche Geheimwerte", async () => {
