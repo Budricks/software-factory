@@ -106,3 +106,26 @@ test("#222 Nachweis ist an den Kopf gebunden und enthält nur feste Ausgabeklass
     {sha: head, tests: [{...row, exit: null}]}, {sha: head, tests: [{...row, output: sample}]},
   ]) assert.throws(() => hvDbEvidence(evidence, head), /invalid-test-evidence/);
 });
+
+test("#222 ein ausdrücklich als T1 ausgeführter Test benötigt keine Job-Datenbank", t => {
+  const dir = mkdtempSync(join(tmpdir(), "hv-t1-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args: string[]) => {
+    const r = spawnSync("git", args, {cwd: dir, encoding: "utf8"});
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  writeFileSync(join(dir, "package.json"), JSON.stringify({
+    scripts: {"test:fachfall-t1": "tsx scripts/test-t2-fachfall.ts --t1"}
+  }));
+  writeFileSync(join(dir, "prompt.md"), "## Issue: T1\nBitte test:fachfall-t1 prüfen.\n## Verlauf\n");
+  git("init", "--quiet");
+  git("add", ".");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
+  const r = spawnSync(process.execPath, [join(import.meta.dirname, "../bin/factory-hv-db-test"), "--auftrag"], {
+    cwd: dir, encoding: "utf8", env: {PATH: process.env.PATH, REPO: "Budricks/hausverwaltung",
+      FACTORY_WORK: dir, FACTORY_DEADLINE: new Date(Date.now() + 10000).toISOString()}
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), {sha: git("rev-parse", "HEAD"), tests: []});
+});

@@ -30,6 +30,7 @@ function selected() {
   const tests = [];
   for (const name of names) {
     const script = scripts?.[name] ?? "";
+    if (automatic && script.endsWith(" --t1")) continue;
     const m = /^(?:tsx |node --import tsx ((?:--experimental-test-module-mocks )?(?:--test )?))(scripts\/test-[a-z0-9-]+\.ts)(?: (--t2|--streng))?$/.exec(script);
     const t2 = name.startsWith("test:t2-") || script.includes("scripts/test-t2-") || script.endsWith(" --t2");
     if (t2 && m && /^test:[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) {
