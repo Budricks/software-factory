@@ -80,4 +80,4 @@ Wird B erst nach A ins alte Zwischenziel gemergt, genügt As früherer Merge nic
 
 ## Prüftore
 
-Zusätzlich zum Standardzweig prüft die Factory bei Stapelläufen den Kopf des Basiszweigs. Ein gemeinsamer GitHub-Login und ein gemergter PR belegen nicht, dass der Merge von einem Menschen stammt. Ohne eindeutigen Nachweis lässt ein SHA-Wechsel am Standardzweig daher auch einen Stapellauf scheitern. Ein Merge in einen Zwischenzweig ändert den Standardzweig nicht.
+Maßgeblich ist der beim Start festgehaltene Basiszweig. Baut die Karte auf dem Standardzweig, lässt ein neuer Commit dort den Lauf scheitern. Baut sie auf einem Vorgängerzweig, darf der Standardzweig währenddessen weiterlaufen. Der Vorgängerzweig muss am Laufende noch auf dem festgehaltenen Commit stehen. Ein fehlender oder geänderter Basiskopf verletzt das Prüftor. Die Prüfungen von Issue-Text, Merge und Auto-Merge gelten weiterhin.

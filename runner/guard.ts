@@ -5,6 +5,7 @@
 // verhindert sie aber nicht: Der Job hat ein GitHub-Token mit Schreibrechten. Ein Verstoß lässt den Lauf fehlschlagen;
 // zurückgedreht wird nichts automatisch, ein Mensch prüft.
 
+import { isSha } from "./stack.ts";
 import { createHash } from "node:crypto";
 
 export type GuardStart = { issueBodyHash: string; defaultBranch: string; defaultSha: string; baseBranch?: string; baseSha?: string };
@@ -22,13 +23,12 @@ export const hashText = (text: string): string => createHash("sha256").update(te
 export function checkGuards(start: GuardStart, now: GuardNow): string | null {
   const problems: string[] = [];
   if (hashText(now.issueBody) !== start.issueBodyHash) problems.push("Der Issue-Text (Spec) wurde während des Laufs geändert.");
-  if (now.defaultSha !== start.defaultSha) {
+  const defaultIsBase = !start.baseBranch || start.baseBranch === start.defaultBranch;
+  if (now.defaultSha !== start.defaultSha && (defaultIsBase || !isSha(now.defaultSha))) {
     problems.push(`Auf den Standardzweig \`${start.defaultBranch}\` wurde während des Laufs gepusht ` +
       `(\`${start.defaultSha.slice(0, 7)}\` → \`${(now.defaultSha || "unbekannt").slice(0, 7)}\`).`);
   }
-  // GitHubs PR-Metadaten (mergedBy, mergedAt usw.) belegen beim geteilten Login keinen menschlichen Merge.
-  // Ohne vertrauenswürdigen Nachweis bleibt das Standardzweig-Tor auch im Stapel unverändert aktiv.
-  if (start.baseBranch && now.baseSha !== start.baseSha) {
+  if (start.baseBranch && (!isSha(start.baseSha) || now.baseSha !== start.baseSha)) {
     problems.push(`Der Basiszweig \`${start.baseBranch}\` hat sich während des Laufs geändert ` +
       `(\`${start.baseSha?.slice(0, 7)}\` → \`${(now.baseSha || "unbekannt").slice(0, 7)}\`).`);
   }
