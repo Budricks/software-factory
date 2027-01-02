@@ -185,4 +185,9 @@ test("#198 Wiederanlauf verwendet den extern aktualisierten PR-Kopf trotz engem 
   git(src, "push", bare, "HEAD:refs/heads/factory/7");
   prepare();
   assert.equal(git(checkout, "rev-parse", "HEAD"), git(src, "rev-parse", "HEAD"));
+  env.BRANCH = "factory/8";
+  asRepoUser("touch", [join(checkout, "lokaler-entwurf")], { env });
+  assert.throws(prepare);
+  assert.equal(git(checkout, "branch", "--show-current"), "factory/7");
+  assert.ok(existsSync(join(checkout, "lokaler-entwurf")));
 });

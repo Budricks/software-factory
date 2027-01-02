@@ -190,17 +190,18 @@ if [ -n "${FACTORY_BASE_SHA:-}" ] && [ "$BASE_SHA" != "$FACTORY_BASE_SHA" ]; the
 fi
 log "Basiszweig: $BASE_BRANCH · Basis-SHA: $BASE_SHA"
 printf '%s\n%s\n' "$BASE_BRANCH" "$BASE_SHA" > "$WORK_DIR/run-basis"
+if [[ "${MODE:-}" == retry || "${MODE:-}" == rework ]] && [ "$PHASE" = build ]; then
+  work_status=$(git status --porcelain --untracked-files=normal)
+  if [ -n "$work_status" ]; then
+    log "Wiederanlauf angehalten: Der Arbeitsbaum enthält unveröffentlichte Änderungen."
+    exit 1
+  fi
+fi
 if [ -n "$remote_head" ]; then
   fetched_head=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")
   if [ "$fetched_head" != "$remote_head" ]; then
     log "Kartenzweig hat sich während der Vorbereitung geändert."
     exit 1
-  fi
-  if [[ "${MODE:-}" == retry || "${MODE:-}" == rework ]] && [ "$PHASE" = build ]; then
-    if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
-      log "Wiederanlauf angehalten: Der Arbeitsbaum enthält unveröffentlichte Änderungen."
-      exit 1
-    fi
   fi
   git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
   [ "$(git rev-parse --verify HEAD)" = "$fetched_head" ] || exit 1
