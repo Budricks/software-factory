@@ -160,7 +160,12 @@ git config --global init.defaultBranch main
 cd "$WORK_DIR"
 rm -f -- stack-prep-question
 # Unveröffentlichte Änderungen eines früheren Laufs bleiben unberührt.
-if [ "${FACTORY_EXTRA:-}" = 1 ]; then cd "$(mktemp -d)"; fi
+if [ "${FACTORY_EXTRA:-}" = 1 ]; then
+  # Der HV-Job hält PostgreSQL in /tmp (tmpfs). Der große Checkout mit
+  # ausführbaren npm-Werkzeugen gehört auf die private Container-Platte.
+  if [[ "${REPO,,}" = budricks/hausverwaltung ]]; then cd "$(mktemp -d "$HOME/hv-checkout.XXXXXXXX")"
+  else cd "$(mktemp -d)"; fi
+fi
 if [ ! -d repo/.git ]; then
   log "Klone $REPO"
   gh repo clone "$REPO" repo -- --quiet

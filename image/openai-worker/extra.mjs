@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { hvDbEvidence as verifyHvEvidence } from "./hv-db-evidence.mjs";
 import { mergeSetup } from "../setup-config.mjs";
 
 const { REPO, ISSUE, BRANCH, PHASE, MODEL, WORKFLOW, FACTORY_WORK: work, FACTORY_TICKET: id,
@@ -67,8 +68,8 @@ async function run() {
     const evidenceFile = join(work, "hv-db-basis.json");
     if (existsSync(evidenceFile)) unlinkSync(evidenceFile);
     const env = {PATH: process.env.PATH, REPO, FACTORY_WORK: work, FACTORY_DEADLINE: process.env.FACTORY_DEADLINE};
-    hvDbEvidence = JSON.parse(call("factory-hv-db-test", ["--auftrag"], undefined, env));
-    requireOk(hvDbEvidence.sha === head && Array.isArray(hvDbEvidence.tests), "invalid-test-evidence");
+    hvDbEvidence = verifyHvEvidence(JSON.parse(call("factory-hv-db-test", ["--auftrag"], undefined, env)), head);
+    for (const row of hvDbEvidence.tests) console.log(`[factory] HV-T2 ${head} ${row.name} ${row.output} (Exit ${row.exit})`);
     writeFileSync(evidenceFile, JSON.stringify(hvDbEvidence), {flag: "wx", mode: 0o600});
     requireOk(!git("status", "--porcelain"), "checkout-changed");
     stage = "request";

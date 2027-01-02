@@ -22,6 +22,7 @@ for (const mode of ["hv-basisrot", "build", "failed", "wrong-head", "wrong-stage
     mkdirSync(at("bin"));
     mkdirSync(at("worker"));
     copyFileSync(join(import.meta.dirname, "extra.mjs"), at("worker/extra.mjs"));
+    copyFileSync(join(import.meta.dirname, "hv-db-evidence.mjs"), at("worker/hv-db-evidence.mjs"));
     copyFileSync(join(import.meta.dirname, "../setup-config.mjs"), at("setup-config.mjs"));
     writeFileSync(at("playbook.md"), "Test");
     mkdirSync(at("workflows/test"), { recursive: true });
@@ -93,3 +94,15 @@ printf '%s\n' '{"sha":"${head}","tests":[{"name":"test:skonto-altplan","exit":1,
         : { isError: true, errorKind: "worker", errorStage: "verify", errorCode: "command-failed" });
   });
 }
+
+test("#222 Nachweis ist an den Kopf gebunden und enthält nur feste Ausgabeklassen", async () => {
+  const { hvDbEvidence } = await import("./hv-db-evidence.mjs");
+  const head = "a".repeat(40), sample = "synthetische-private-Ausgabe";
+  const row = {name: "test:probe", exit: 1, output: "assertion-failed"};
+  assert.deepEqual(hvDbEvidence({sha: head, detail: sample, tests: [{...row, stderr: sample}]}, head),
+    {sha: head, tests: [row]});
+  for (const evidence of [
+    {sha: "b".repeat(40), tests: [row]}, {sha: head, modified: true, tests: [row]},
+    {sha: head, tests: [{...row, exit: null}]}, {sha: head, tests: [{...row, output: sample}]},
+  ]) assert.throws(() => hvDbEvidence(evidence, head), /invalid-test-evidence/);
+});

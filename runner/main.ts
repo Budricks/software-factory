@@ -44,6 +44,7 @@ import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } fro
 import type { OpenaiLimits } from "./limits.ts";
 import { createPrivate, isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
 import { expireBlockedPatches, retentionDays, saveBlockedPatch, studioQuarantine, type Quarantine } from "./patch-quarantine.ts";
+import { hvDbEvidence } from "../image/openai-worker/hv-db-evidence.mjs";
 import { buildPatchFilter } from "./patch-filter.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
@@ -1312,7 +1313,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       ...(repo.toLowerCase() === "budricks/hausverwaltung" && message.hvDbEvidence?.sha === headSha &&
         Array.isArray(message.hvDbEvidence.tests) && message.hvDbEvidence.tests.length ? [
         "Diese benannten T2-Tests liefen vor der Bearbeitung im Job-Container auf dem angegebenen Kopf mit migrierter Wegwerf-Datenbank. Nutze den Nachweis im lokalen Checkout:",
-        JSON.stringify(message.hvDbEvidence),
+        JSON.stringify(hvDbEvidence(message.hvDbEvidence, headSha)),
       ] : []),
       prompt.split("\n").slice(0, -1).join("\n"),
       `Basis ${baseSha}, Kopf ${headSha}.`,
