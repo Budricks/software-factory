@@ -18,6 +18,7 @@ const examples = [
   "def ranking(row):\n    return row.rank\nselected = max(rows, key=ranking)",
   "def lookup(rows, weights):\n    return sorted(rows, key=weights.get)",
   "def submit(case_number):\n    return record(case_key=case_number)",
+  "def submit(row):\n    case_number = row.id, day(), sequence()\n    return record(case_key=case_number)",
   "def report(summary):\n    return record(verpasste_termine=summary.count)",
 ];
 for (const [i, source] of examples.entries()) {

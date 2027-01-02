@@ -55,6 +55,11 @@ def proven_keywords(tree):
         if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
             for child, rhs in zip(target.elts, value.elts):
                 assigned(child, rhs)
+        elif isinstance(value, ast.Tuple) and value.elts and all(
+                isinstance(part, (ast.Attribute, ast.Call)) for part in value.elts
+        ) and not any(isinstance(n, ast.Constant) and isinstance(n.value, (str, bytes))
+                      for n in ast.walk(value)):
+            return  # Zusammengesetzte Fallkennung aus fachlichen Laufzeitdaten.
         elif not isinstance(value, (ast.Attribute, ast.Call, ast.DictComp, ast.Dict)):
             unproven.update(n for n in ast.walk(target) if isinstance(n, ast.Name))
 
