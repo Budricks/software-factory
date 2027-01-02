@@ -14,7 +14,7 @@ if (process.getuid?.() === 0) {
   process.setuid!(65534);
   assert.notEqual(process.getuid(), 0);
 }
-for (const mode of ["build", "failed", "wrong-head", "wrong-stage", "limit", "model", "restart", "accept", "moved", "dirty", "invalid-document"]) {
+for (const mode of ["hv-basisrot", "build", "failed", "wrong-head", "wrong-stage", "limit", "model", "restart", "accept", "moved", "dirty", "invalid-document"]) {
   test(`Job mit Attrappen: ${mode}`, t => {
     const dir = mkdtempSync(join(tmpdir(), "job-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -47,20 +47,33 @@ ${script}
     esac`);
     cmd("factory-verify", mode === "failed" ? "exit 1" : 'test -z "$GH_TOKEN" && test "$1" = "$PWD" && touch verified');
     cmd("factory-report", "exit 0");
+    if (mode === "hv-basisrot") {
+      writeFileSync(at("prompt.md"), "## Issue: DB-Test\nBitte test:skonto-altplan prüfen.\n\n## Verlauf\n");
+      cmd("factory-hv-db-test", `test -z "$GH_TOKEN" || exit 71
+printf '%s\n' '{"sha":"${head}","tests":[{"name":"test:skonto-altplan","exit":1,"output":"assertion-failed"}]}'`);
+    }
     const response = mode === "model" ? { errorKind: "model", errorStage: "exec", raw: "synthetisch" }
       : mode === "restart" ? { errorKind: "runner", errorStage: "reply", errorCode: "runner-restarted" }
       : mode === "limit" ? { errorKind: "limit", resetAt: 123 } : {
       headSha: mode === "wrong-head" ? "a".repeat(40) : head, patch: "test", summary: "ok", body: "ok",
       stage: accept || mode === "wrong-stage" ? "accepted" : "built",
     };
+    if (mode === "hv-basisrot") {
+      Object.assign(response, {stage: "question", question: "Fachliche Rückfrage"});
+    }
     writeFileSync(at(`reply-${id}`), JSON.stringify(response));
     const r = spawnSync(process.execPath, [at("worker/extra.mjs")], { cwd: dir, encoding: "utf8", env: {
       PATH: at("bin") + ":" + process.env.PATH, WORKFLOW: "test", MODEL: "test-selected", FACTORY_TICKET: id, FACTORY_WORK: dir, FACTORY_BASE_SHA: head,
       FACTORY_DEADLINE: new Date(Date.now() + 10000).toISOString(), FACTORY_BASE_BRANCH: "main",
-      ISSUE: "7", BRANCH: "factory/7", REPO: "a/b", PHASE: accept ? "accept" : "build", GH_TOKEN: "synthetisch",
+      ISSUE: "7", BRANCH: "factory/7", REPO: mode === "hv-basisrot" ? "Budricks/hausverwaltung" : "a/b", PHASE: accept ? "accept" : "build", GH_TOKEN: "synthetisch",
     } });
     const calls = readFileSync(at("calls"), "utf8");
-    assert.equal(r.status, mode === "build" || mode === "accept" ? 0 : 1, calls);
+    if (mode === "hv-basisrot") {
+      assert.match(calls, /factory-hv-db-test --auftrag/);
+      assert.deepEqual(JSON.parse(readFileSync(at("hv-db-basis.json"), "utf8")).tests,
+        [{name: "test:skonto-altplan", exit: 1, output: "assertion-failed"}]);
+    }
+    assert.equal(r.status, ["hv-basisrot", "build", "accept"].includes(mode) ? 0 : 1, calls);
     assert.doesNotMatch(r.stdout + r.stderr + calls, /synthetisch/);
     if (mode === "build") {
       assert.match(calls, /git apply[\s\S]+git commit[\s\S]+factory-verify[\s\S]+git push origin \w+:refs\/heads\/factory\/7[\s\S]+gh pr create[\s\S]+factory-report built/);

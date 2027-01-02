@@ -1339,6 +1339,16 @@ const runArgs = (phase: "check" | "build" | "accept", env: Record<string, string
     startedAt: fixedStart,
   }, undefined, env);
 
+test("#222 Nur HV-Jobs erhalten einen privaten, beim Containerstopp verworfenen Temp-Bereich", () => {
+  for (const repo of ["Budricks/hausverwaltung", "Budricks/openclaw-betrieb"]) {
+    const { args } = dockerRunArgs(cfg(), {name: "sf-job", repo, issue: 1, phase: "build", mode: "new",
+      dir: "/jobs/test", scen: "/scenarios/test", image: "job"});
+    const i = args.indexOf("--tmpfs");
+    if (repo.endsWith("/hausverwaltung")) assert.match(args[i + 1] ?? "", /^\/tmp:.*mode=1777/);
+    else assert.equal(i, -1);
+  }
+});
+
 test("Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-Naht", () => {
   const { args } = runArgs("build", { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-x" });
   assert.deepEqual(args, [
