@@ -291,9 +291,9 @@ const docker = (args: string[], env?: Record<string, string>, timeoutMs?: number
 // Der Runner läuft als root: Er liest und schreibt dort deshalb nur normale Dateien und folgt keinen Links.
 
 /** Legt eine Datei neu an (ein vorhandener Link wird entfernt, nicht verfolgt) und übergibt sie dem Container-Nutzer. */
-export function writeJobFile(path: string, content: string, uid = CONTAINER_UID, gid = uid) {
+export function writeJobFile(path: string, content: string, uid = CONTAINER_UID, gid = uid, mode = 0o644) {
   rmSync(path, { force: true });
-  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
   try { writeSync(fd, content); fchownSync(fd, uid, gid); } finally { closeSync(fd); }
 }
 
@@ -1269,7 +1269,8 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
     if (await running() && !stopped.signal.aborted) timer = setTimeout(monitor, 5000);
   };
   const respond = (value: unknown) => {
-    writeJobFile(reply + ".tmp", JSON.stringify(value));
+    // Der freigegebene Diff kann gelöschten Alttext enthalten. Nur der Job liest die Antwort.
+    writeJobFile(reply + ".tmp", JSON.stringify(value), CONTAINER_UID, CONTAINER_UID, 0o600);
     renameSync(reply + ".tmp", reply);
   };
   const job = { repo, issue };

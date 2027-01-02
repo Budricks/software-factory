@@ -664,3 +664,27 @@ test("Widerruf vor dem Modellstart verhindert den Aufruf und gibt die Reservieru
   } finally { await slot.release(); }
   s.assertClean();
 });
+
+test("Runde 1: vollständiges Rename- und Copy-Ziel wird auf bekannte Werte geprüft", async t => {
+  const { diffScript } = await import("./codex-isolation.ts");
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const { at } = setup(t, "");
+  const cwd = at("remote");
+  const git = (...args: string[]) => assert.equal(spawnSync("git", [
+    "-c", "commit.gpgSign=false", "-c", "user.name=Test", "-c", "user.email=t@example.invalid", ...args
+  ], { cwd }).status, 0);
+  const value = crypto.randomUUID();
+  writeFileSync(join(cwd, "original"), value);
+  git("add", "original");
+  git("commit", "-qm", "Basis");
+  for (const move of [false, true]) {
+    if (move) renameSync(join(cwd, "original"), join(cwd, "moved"));
+    else writeFileSync(join(cwd, "copy"), value);
+    git("add", "-A");
+    const r = spawnSync("bash", ["-c", diffScript], { cwd, encoding: "utf8" });
+    assert.equal(r.status, 0);
+    assert.ok(r.stdout.includes("+" + value));
+    assert.ok(buildPatchFilter("", [value]).blocked(r.stdout));
+    assert.equal(buildPatchFilter("", []).blocked(r.stdout), false);
+  }
+});
