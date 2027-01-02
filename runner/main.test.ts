@@ -8567,7 +8567,11 @@ test("Zusatzstufe liefert Projektkarte, Pflichtquellen und Workflow bis zum Mode
   writeFileSync(join(dir, "factory-report"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   const image = join(dir, "image");
   mkdirSync(join(image, "worker"), { recursive: true });
-  for (const [from, to] of [["image/openai-worker/extra.mjs", "worker/extra.mjs"], ["image/setup-config.mjs", "setup-config.mjs"]]) {
+  for (const [from, to] of [
+    ["image/openai-worker/extra.mjs", "worker/extra.mjs"],
+    ["image/openai-worker/hv-db-evidence.mjs", "worker/hv-db-evidence.mjs"],
+    ["image/setup-config.mjs", "setup-config.mjs"],
+  ]) {
     copyFileSync(join(REPO_ROOT, from), join(image, to));
   }
   symlinkSync(join(REPO_ROOT, "workflows"), join(image, "workflows"));
