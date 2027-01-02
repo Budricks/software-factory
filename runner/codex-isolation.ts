@@ -479,11 +479,11 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal, kind: key
   }
 }
 
-const diffScript = `set -eo pipefail
+export const diffScript = `set -eo pipefail
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0
-git diff --no-ext-diff --no-textconv --binary HEAD --
+git diff --no-renames --no-ext-diff --no-textconv --binary HEAD --
 git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do
-  git diff --no-index --no-ext-diff --no-textconv --binary -- /dev/null "$f" || test $? = 1
+  git diff --no-index --no-renames --no-ext-diff --no-textconv --binary -- /dev/null "$f" || test $? = 1
 done`;
 
 // Das Jobprotokoll und der Filter erwarten Text. Erst nach verlustfreier Prüfung weiterreichen.

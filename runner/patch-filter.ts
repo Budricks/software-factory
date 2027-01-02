@@ -1,4 +1,5 @@
 // Der Diff ist fremde Eingabe. In Hinweis und Laufbericht gehören nur geprüfte Pfade, Zeilennummern und feste Klassen.
+import { contentHit } from "./patch-content.ts";
 import { MASK, protocolLocations, redactProtocol } from "./protocol.ts";
 
 export type PatchFinding = { file: string; line: number; pattern: string; side?: "old" | "patch" };
@@ -125,13 +126,16 @@ export function buildPatchFilter(task: string, secrets: string[]) {
   let priorRaw: Locations["repeated"] | undefined;
   function view(input: string) {
     const patch = deletionView(input, secrets);
-    if (patch === input) return { patch };
+    const check = (text: string) => previous?.repeated(text)?.pattern ?? priorRaw?.(text)?.pattern ??
+      (redactProtocol(text, secrets) === text ? undefined :
+        protocolLocations(text, secrets, 1).matches[0]?.pattern ?? "LITERAL_VALUE");
+    if (patch === input) return { patch, copied: contentHit(patch, check) };
     // Originalwerte bleiben für Pfade, Freitext und Wiederholungen geschützt.
     const raw = protocolLocations(input, secrets, MAX_FINDINGS, true);
     checks.push(raw.safe);
     for (const hit of findings) if (!raw.safe(hit.file)) hit.file = HIDDEN;
     fieldChecks.push(raw.repeated);
-    return { patch, raw, copied: raw.repeated(patch) };
+    return { patch, raw, copied: contentHit(patch, text => raw.repeated(text)?.pattern ?? check(text)) ?? raw.repeated(patch) };
   }
   // Korrektur und Abschluss erhalten häufig denselben Diff. Nur identischer
   // Inhalt darf die bereits geprüfte Ansicht dieses Bauversuchs wiederverwenden.
@@ -160,7 +164,7 @@ export function buildPatchFilter(task: string, secrets: string[]) {
       if (!copied && redactProtocol(patch, secrets) === patch) return;
       priorRaw = raw?.repeated;
       const hits = inspect(patch, copied);
-      if (!hits.length || raw?.overflow || previous?.overflow || hits.some(h => h.pattern === "KNOWN_SECRET")) return;
+      if (!hits.length || copied?.pattern === "KNOWN_SECRET" || raw?.overflow || previous?.overflow || hits.some(h => h.pattern === "KNOWN_SECRET")) return;
       findings.push(...hits.map(h => ({ attempt: 1, ...h })));
       return correctionHint(hits);
     },

@@ -1,0 +1,37 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+type Hit = { index: number; pattern: string };
+type Literal = [number, string, string];
+
+/** Positionen beziehen sich auf die geprüfte Diffansicht, auch nach dem Ausblenden alter Zeilen. */
+export function contentHit(patch: string, inspect: (text: string) => string | undefined): Hit | undefined {
+  const opaque = /^(?:(?:rename|copy) (?:from|to) |GIT binary patch$|Binary files |new file mode (?:120000|160000)$)/m.exec(patch);
+  if (opaque) return { index: opaque.index, pattern: "UNVERIFIED_TARGET" };
+  const groups: { rows: string[]; offsets: number[] }[] = [];
+  let python = false, group: typeof groups[number] | undefined;
+  let start = 0;
+  for (const row of patch.split("\n")) {
+    if (row.startsWith("diff --git ")) { python = false; group = undefined; }
+    else if (!group && row.startsWith("+++ ")) python = /\.pyi?"?(?:\t|$)/i.test(row);
+    else if (python && row.startsWith("@@ ")) { group = { rows: [], offsets: [] }; groups.push(group); }
+    else if (group && /^[ +]/.test(row)) { group.rows.push(row.slice(1)); group.offsets.push(start); }
+    start += row.length + 1;
+  }
+  // Erst bei möglichen Nachbarliteralen den isolierten Tokenizer starten.
+  const candidates = groups.filter(g => /["'](?:[\s\\]|#[^\n]*\n)*(?:[brutf]{0,2})["']/i.test(g.rows.join("\n")));
+  if (!candidates.length) return;
+  const script = fileURLToPath(new URL("./python_literals.py", import.meta.url));
+  const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", script], {
+    input: JSON.stringify(candidates.map(g => g.rows)), env: {}, cwd: "/", encoding: "utf8",
+    timeout: 3000, maxBuffer: 8_000_000, stdio: ["pipe", "pipe", "ignore"],
+  });
+  if (run.status !== 0) return { index: candidates[0].offsets[0], pattern: "UNVERIFIED_LITERAL" };
+  const groupsFound: Literal[][] = JSON.parse(run.stdout);
+  for (const [i, literals] of groupsFound.entries()) {
+    for (const [row, value, assignment] of literals) {
+      const pattern = inspect(value) ?? inspect(assignment);
+      if (pattern) return { index: candidates[i].offsets[row], pattern };
+    }
+  }
+}

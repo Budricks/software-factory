@@ -807,3 +807,22 @@ test("#208 hinter der Meldegrenze bleiben Sonderzeichen wörtlich geschützt", a
   assert.equal(filter.cleanField(values.at(-1)!), MASK);
   assert.ok(filter.blocked(issue208Diff("@@ -1,1200 +1 @@", ...removed, "+Text " + values.at(-1))));
 });
+
+test("Runde 1: neuer Python-Literalverbund enthält den gelöschten Wert", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const patch = issue208Diff("@@ -1 +1 @@", '-password = "' + value + '"',
+    '+label = "' + value.slice(0, 17) + '" "' + value.slice(17) + '"');
+  const filter = buildPatchFilter("", []);
+  assert.ok(filter.correction(patch));
+  assert.ok(filter.blocked(patch));
+  assert.ok(!JSON.stringify(filter.findings).includes(value.slice(0, 17)));
+});
+
+test("Runde 1: Rename und Copy ohne Zielinhalt bleiben gesperrt", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  for (const op of ["rename", "copy"]) {
+    const patch = ["diff --git a/alt b/neu", "similarity index 100%", op + " from alt", op + " to neu", ""].join("\n");
+    assert.ok(buildPatchFilter("", [crypto.randomUUID()]).blocked(patch));
+  }
+});
