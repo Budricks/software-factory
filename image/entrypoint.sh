@@ -174,9 +174,12 @@ branch_ref="refs/heads/$BRANCH"
 remote_head=""
 if advertised=$(git ls-remote --exit-code --heads origin "$branch_ref"); then
   remote_head=${advertised%%$'\t'*}
-elif [ "$?" != 2 ]; then
-  log "Kartenzweig konnte nicht geprüft werden."
-  exit 1
+else
+  ref_status=$?
+  if [ "$ref_status" != 2 ] || [ "$PHASE" = accept ]; then
+    log "Kartenzweig konnte nicht bestätigt werden."
+    exit "$ref_status"
+  fi
 fi
 fetch_refs=("+refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH")
 if [ -n "$remote_head" ] && [ "$BRANCH" != "$BASE_BRANCH" ]; then
