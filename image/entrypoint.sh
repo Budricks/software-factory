@@ -176,7 +176,7 @@ if advertised=$(git ls-remote --exit-code --heads origin "$branch_ref"); then
   remote_head=${advertised%%$'\t'*}
 else
   ref_status=$?
-  if [ "$ref_status" != 2 ] || [ "$PHASE" = accept ]; then
+  if [ "$ref_status" != 2 ] || { [ "$PHASE" = accept ] && [[ "${MODE:-}" == retry || "${MODE:-}" == rework ]]; }; then
     log "Kartenzweig konnte nicht bestätigt werden."
     exit "$ref_status"
   fi
