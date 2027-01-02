@@ -14,6 +14,8 @@ import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type
 import { extraFailure, codexOutputReader } from "./codex-output.ts";
 import { sumUsage, type Usage } from "./usage.ts";
 import { extraParallelism, extraReset } from "./extra.ts";
+import { completePythonFiles, pythonPaths, type PythonFiles } from "./python-patch.ts";
+import { patchFindings } from "./patch-filter.ts";
 import { readJobFile } from "./jobfile.ts";
 
 export type CodexIsolationConfig = {
@@ -479,20 +481,21 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal, kind: key
   }
 }
 
-const diffScript = `set -eo pipefail
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0
-git diff --no-ext-diff --no-textconv --binary HEAD --
-git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do
-  git diff --no-index --no-ext-diff --no-textconv --binary -- /dev/null "$f" || test $? = 1
+const diffScript = (full = false) => `set -eo pipefail
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0 GIT_LITERAL_PATHSPECS=1
+${full ? 'while IFS= read -r -d "" f; do set -- "$@" "$f"; done; test "$#" -gt 0' : ""}
+git diff --no-ext-diff --no-textconv --binary ${full ? "--unified=4000000" : ""} HEAD -- "$@"
+git ls-files --others --exclude-standard -z -- "$@" | while IFS= read -r -d '' f; do
+  git diff --no-index --no-ext-diff --no-textconv --binary ${full ? "--unified=4000000" : ""} -- /dev/null "$f" || test $? = 1
 done`;
 
 // Das Jobprotokoll und der Filter erwarten Text. Erst nach verlustfreier Prüfung weiterreichen.
-async function readPatch(cmd: string[], cwd: string, parent: AbortSignal): Promise<string> {
+async function readPatch(cmd: string[], cwd: string, parent: AbortSignal, input = ""): Promise<string> {
   const signal = AbortSignal.any([parent, AbortSignal.timeout(STEP_MS)]);
   const bytes = new Uint8Array(4_000_000);
   let size = 0;
   const end = await runProcess({ cmd, cwd, env: BASE_ENV }, {
-    input: "", signal, graceMs: 2_000, onBytes(chunk) {
+    input, signal, graceMs: 2_000, onBytes(chunk) {
       if (size + chunk.length <= bytes.length) bytes.set(chunk, size);
       size += chunk.length;
     },
@@ -511,7 +514,8 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
   const { sys, account, run, release } = await reserve(cfg, signal, "extra", extraParallelism(maxParallel));
   let used = false;
   return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha"> & {
-    model: string; last?: boolean; correction?: (patch: string, usage?: Usage | null) => string | undefined;
+    model: string; last?: boolean; prepare?: (patch: string, files?: PythonFiles) => Promise<void>;
+    correction?: (patch: string, usage?: Usage | null) => string | undefined;
   }, phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {
     if (used || !active.has(run.dir)) throw refuse("Keine Reservierung.");
     used = true;
@@ -557,10 +561,22 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
         try { stage = JSON.parse(out.finalText)?.stage; } catch { /* serveExtra meldet den Dekodierfehler */ }
         if (source.correction && stage !== "built") return { text: out.finalText, patch, usage: out.usage };
         try {
-          patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), run.checkout, signal);
+          patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript()], true)), run.checkout, signal);
         } catch (e) {
           return { errorKind: "output", errorStage: "patch", errorCode: e instanceof PatchFailure ? e.message : "patch-command", ...measured } as const;
         }
+      }
+      if (source.prepare) {
+        let pythonFiles: PythonFiles | undefined;
+        const paths = patch.includes(".py") ? pythonPaths(patchFindings(patch, [])) : [];
+        if (paths.length) {
+          try {
+            const args = ["/bin/bash", "-c", diffScript(true)];
+            const full = await readPatch(command(sandboxArgs(run.checkout, args, true)), run.checkout, signal, paths.join("\0") + "\0");
+            pythonFiles = completePythonFiles(full);
+          } catch { /* Ohne vollständigen Syntaxnachweis bleibt die Sperre aktiv. */ }
+        }
+        await source.prepare(patch, pythonFiles);
       }
       return { text: out.finalText, patch, usage: out.usage };
     };

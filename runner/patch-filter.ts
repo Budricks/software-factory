@@ -1,6 +1,9 @@
 // Der Diff ist fremde Eingabe. In Hinweis und Laufbericht gehören nur geprüfte Pfade, Zeilennummern und feste Klassen.
 import { MASK, protocolLocations, redactProtocol } from "./protocol.ts";
 
+import { provenPythonKeys } from "./python-key.ts";
+import type { PythonFiles } from "./python-patch.ts";
+
 export type PatchFinding = { file: string; line: number; pattern: string; side?: "old" | "patch" };
 const MAX_FINDINGS = 50;
 const HIDDEN = "[Datei ausgeblendet]";
@@ -68,15 +71,41 @@ export function correctionHint(hits: PatchFinding[]): string {
   ].join("\n");
 }
 
+/** Den bestätigten Argumenttrenner ausschließlich für den zweiten Scan ausblenden.
+ * Alle übrigen Bytes bleiben am selben Index; bekannte Werte und andere Regeln
+ * müssen auch dann erhalten bleiben, wenn ihr Treffer den Trenner überlappt. */
+async function checkedPatch(patch: string, secrets: string[], files?: PythonFiles) {
+  if (!files?.size) return patch;
+  const indices = new Set(await provenPythonKeys(patch, secrets, files));
+  if (!indices.size) return patch;
+  const parts: string[] = [];
+  let start = 0;
+  for (const i of indices) {
+    const prefix = /^[a-zA-Z_]\w*[ \t]*=/.exec(patch.slice(i));
+    if (!prefix) return patch;
+    const equals = i + prefix[0].length - 1;
+    parts.push(patch.slice(start, equals), ";");
+    start = equals + 1;
+  }
+  const checked = parts.join("") + patch.slice(start);
+  const before = protocolLocations(patch, secrets, MAX_FINDINGS);
+  const after = protocolLocations(checked, secrets, MAX_FINDINGS);
+  if (before.overflow || after.overflow || before.matches.some(m =>
+    !(m.pattern === "KEYED_VALUE" && indices.has(m.index)) &&
+    !after.matches.some(other => other.index === m.index && other.pattern === m.pattern))) return patch;
+  return checked;
+}
+
 /** Die Pfadprüfung gilt über den gesamten Bau. Ein als Wert erkannter Text darf auch im Dateinamen
  * eines anderen Versuchs nicht wieder auftauchen. Die ungefilterten Patches werden nicht gespeichert. */
 export function buildPatchFilter(task: string, secrets: string[]) {
   const findings: (PatchFinding & { attempt: number })[] = [];
   const checks: ((file: string) => boolean)[] = [];
+  let prepared: { original: string; checked: string } | undefined;
   let previous: ReturnType<typeof protocolLocations> | undefined;
-  function inspect(patch: string, repeated?: { index: number; pattern: string }) {
+  function inspect(patch: string, checked: string, repeated?: { index: number; pattern: string }) {
     if (!checks.length) checks.push(protocolLocations(task, secrets, MAX_FINDINGS).safe);
-    previous = protocolLocations(patch, secrets, MAX_FINDINGS);
+    previous = protocolLocations(checked, secrets, MAX_FINDINGS);
     const { matches, safe } = previous;
     if (!matches.length && repeated) matches.push(repeated);
     checks.push(safe);
@@ -86,21 +115,27 @@ export function buildPatchFilter(task: string, secrets: string[]) {
   }
   return {
     findings,
+    async prepare(patch: string, files?: PythonFiles) {
+      prepared = undefined;
+      if (files?.size) prepared = {original: patch, checked: await checkedPatch(patch, secrets, files)};
+    },
     cleanField(text: string) {
       return previous?.repeated(text) ? MASK : redactProtocol(text, secrets);
     },
     correction(patch: string) {
-      if (redactProtocol(patch, secrets) === patch) return;
-      const hits = inspect(patch);
+      const checked = prepared?.original === patch ? prepared.checked : patch;
+      if (redactProtocol(checked, secrets) === checked) return;
+      const hits = inspect(patch, checked);
       if (!hits.length || previous?.overflow || hits.some(h => h.pattern === "KNOWN_SECRET")) return;
       findings.push(...hits.map(h => ({ attempt: 1, ...h })));
       return correctionHint(hits);
     },
     blocked(patch: string) {
+      const checked = prepared?.original === patch ? prepared.checked : patch;
       const repeated = previous?.repeated(patch);
-      if (!repeated && redactProtocol(patch, secrets) === patch) return false;
+      if (!repeated && redactProtocol(checked, secrets) === checked) return false;
       const attempt = findings.length ? 2 : 1;
-      findings.push(...inspect(patch, repeated).map(h => ({ attempt, ...h })));
+      findings.push(...inspect(patch, checked, repeated).map(h => ({ attempt, ...h })));
       return true;
     },
   };

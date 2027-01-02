@@ -1349,7 +1349,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       return hint;
     };
     const result = await slot.execute({ headSha, baseSha, model, last, remote: `https://github.com/${repo}.git`,
-      correction: phase === "build" ? correction : undefined }, phase, clean(task), signal, mayStart);
+      prepare: phase === "build" ? filter.prepare : undefined, correction: phase === "build" ? correction : undefined }, phase, clean(task), signal, mayStart);
     errorStage = "patch";
     // Unabhängig von der Diagnose immer den vollständigen letzten Patch vor der Übergabe prüfen.
     const blocked = !result.errorKind && filter.blocked(result.patch);
