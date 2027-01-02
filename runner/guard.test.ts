@@ -27,10 +27,14 @@ test("Stapelbasis geändert oder nicht ermittelbar: Prüftor verletzt", () => {
   assert.match(checkGuards(stack, ok)!, /Basiszweig/);
 });
 
-test("Gemeinsamer Login und gemergter PR sind kein eindeutiger Nachweis: auch Stapellauf scheitert", () => {
-  const stack = { ...start, baseBranch: "factory/8", baseSha: "c".repeat(40) };
-  const changed = { ...ok, baseSha: stack.baseSha, defaultSha: "b".repeat(40), mergedBy: "gemeinsam", predecessorMerged: true };
-  assert.match(checkGuards(stack, changed)!, /Standardzweig `main`/);
+test("#215 Standardzweig wechselt: nur Läufe mit betroffener Basis scheitern", () => {
+  const changed = { ...ok, defaultSha: "b".repeat(40), baseSha: "c".repeat(40) };
+  const predecessor = { ...start, baseBranch: "factory/439", baseSha: changed.baseSha };
+  assert.equal(checkGuards(predecessor, changed), null);
+  assert.match(checkGuards({ ...start, baseBranch: "main", baseSha: start.defaultSha }, changed)!, /Standardzweig/);
+  assert.match(checkGuards(predecessor, { ...changed, baseSha: "d".repeat(40) })!, /Basiszweig/);
+  assert.match(checkGuards(predecessor, { ...changed, baseSha: undefined })!, /Basiszweig/);
+  assert.match(checkGuards(predecessor, { ...changed, pr: { mergedAt: "heute", autoMergeRequest: null } })!, /gemergt/);
 });
 
 test("Merge und Auto-Merge werden erkannt; mehrere Verstöße in einer Meldung", () => {
