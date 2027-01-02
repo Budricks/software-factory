@@ -138,8 +138,22 @@ def keyword_positions(tree, active):
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     visit(child, node)
-        elif not isinstance(node, (ast.Lambda, ast.ListComp, ast.DictComp,
-                                   ast.SetComp, ast.GeneratorExp)):
+        elif isinstance(node, (ast.Lambda, ast.ListComp, ast.DictComp,
+                               ast.SetComp, ast.GeneratorExp)):
+            # Eigene Bindungen nur für die Sichtung erfassen. Im aktiven
+            # Filter bleiben Aufrufe in diesen Ausdrücken unbelegt.
+            if active:
+                return
+            outer[node] = scope
+            if isinstance(node, ast.Lambda):
+                for arg in ast.iter_child_nodes(node.args):
+                    if isinstance(arg, ast.arg):
+                        bind(node, arg.arg, None)
+                visit(node.body, node)
+            else:
+                for child in ast.iter_child_nodes(node):
+                    visit(child, node)
+        else:
             for child in ast.iter_child_nodes(node):
                 visit(child, scope)
 

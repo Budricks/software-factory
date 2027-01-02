@@ -137,6 +137,9 @@ for (const [label, source] of Object.entries({
   Vergleich: "def ordering(row): return row.rank is None, row.rank\ndef show(rows): return sorted(rows, key=ordering)",
   Index: "def show(rows, indices): return sorted(indices, key=lambda pos: rows[pos].rank)",
   LokalerVerweis: "def show(groups):\n    for rows in groups:\n        def ordering(pos): return rows[pos].rank\n        yield sorted(indices, key=ordering)",
+  Liste: "[sorted(rows, key=lambda item: item.rank) for rows in groups]",
+  Generator: "(sorted(rows, key=lambda item: item.rank) for rows in groups)",
+  Verschachtelt: "select = lambda rows: sorted(rows, key=lambda item: item.rank)",
 })) {
   test(`#220 Sichtung erkennt Sortierfunktion ohne Freigabe: ${label}`, async () => {
     const {patch, files} = fixture(source);
@@ -158,6 +161,9 @@ test("#220 Sichtung ordnet unklare Namen keiner Sortierfunktion zu", () => {
     "if ready:\n    " + declaration + use, "@wrapper\n" + declaration + use,
     declaration + "def show(rows): return sorted(rows, key=ordering)\nsorted = other",
     "def show(sorted, rows): return sorted(rows, key=lambda item: item.rank)",
+    "[sorted(rows, key=lambda item: item.rank) for sorted in functions]",
+    "(sorted(rows, key=lambda item: item.rank) for sorted in functions)",
+    "select = lambda sorted: sorted(rows, key=lambda item: item.rank)",
   ]) {
     const {patch, files} = fixture(source);
     assert.deepEqual(pythonKeyCandidates(patch, [], files), []);
