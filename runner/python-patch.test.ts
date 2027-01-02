@@ -21,40 +21,49 @@ const examples = [
   "def report(summary):\n    return record(verpasste_termine=summary.count)",
 ];
 for (const [i, source] of examples.entries()) {
-  test(`#220 Python-Ausdruck ohne Wert, Fall ${i + 1}`, () => {
+  test(`#220 Python-Ausdruck ohne Wert, Fall ${i + 1}`, async () => {
     const {patch, files} = fixture(source);
     const filter = buildPatchFilter("", []);
-    assert.equal(filter.correction(patch, files), undefined);
-    assert.equal(filter.blocked(patch, files), false);
+    await filter.prepare(patch, files);
+    assert.equal(filter.correction(patch), undefined);
+    assert.equal(filter.blocked(patch), false);
     assert.deepEqual(filter.findings, []);
   });
 }
 
-test("#220 Zweifelsfälle, zusätzliche Treffer und unbekannte Dateistände bleiben gesperrt", () => {
+test("#220 Zweifelsfälle, zusätzliche Treffer und unbekannte Dateistände bleiben gesperrt", async () => {
   const synthetic = "pruefdaten-" + "x".repeat(12);
   for (const [source, secrets] of [
     [examples[0] + '\ncredential = "' + synthetic + '"', []],
     [examples[0], ["entry.rank"]],
     ['record(case_key=unknown_reference)', []],
+    ['case_number = "' + synthetic + '"\nrecord(case_key=case_number)', []],
+    ['x = max(rows, key=ranking)\ndef ranking(row):\n    return row.rank', []],
+    ['def metric(row):\n    return max(row, key=lambda entry: (entry, unknown_reference))', []],
     ['def report():\n    return record(case_key="' + synthetic + '")', []],
     ['selected = sorted(rows, key=lambda row: "' + synthetic + '")', []],
     ['message = """sorted(rows, key=lambda row: row.rank)"""', []],
   ] as const) {
     const {patch, files} = fixture(source);
-    assert.ok(buildPatchFilter("", [...secrets]).blocked(patch, files));
+    const filter = buildPatchFilter("", [...secrets]);
+    await filter.prepare(patch, files);
+    assert.ok(filter.blocked(patch));
   }
   const {patch} = fixture(examples[0]);
-  assert.ok(buildPatchFilter("", []).blocked(patch, new Map()));
+  assert.ok(buildPatchFilter("", []).blocked(patch));
 });
 
-test("#220 Korrektur merkt nur den tatsächlichen Verdacht für den Folgepatch", () => {
+test("#220 Korrektur merkt nur den tatsächlichen Verdacht für den Folgepatch", async () => {
   const synthetic = "pruefdaten-" + "q".repeat(15);
   const first = fixture(examples[0] + '\ncredential = "' + synthetic + '"');
   const filter = buildPatchFilter("", []);
-  assert.ok(filter.correction(first.patch, first.files));
+  await filter.prepare(first.patch, first.files);
+  assert.ok(filter.correction(first.patch));
   assert.equal(filter.findings.length, 1);
   const fixed = fixture(examples[0]);
-  assert.equal(filter.blocked(fixed.patch, fixed.files), false);
+  await filter.prepare(fixed.patch, fixed.files);
+  assert.equal(filter.blocked(fixed.patch), false);
   const repeated = fixture(examples[0] + '\nmessage = "' + synthetic + '"');
-  assert.ok(filter.blocked(repeated.patch, repeated.files));
+  await filter.prepare(repeated.patch, repeated.files);
+  assert.ok(filter.blocked(repeated.patch));
 });

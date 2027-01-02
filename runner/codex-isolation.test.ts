@@ -410,6 +410,21 @@ test("Patchfilter: genau eine Korrektur im selben Checkout und Verbrauch beider 
   s.assertClean();
 });
 
+test("#220: Sortiercode erreicht beide Patchprüfungen mit dem nachgewiesenen Dateistand", { skip }, async t => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const source = "scores = sorted(rows, key=lambda row: row.rank)\n";
+  const s = setup(t, `fs.writeFileSync("ranking.py", ${JSON.stringify(source)});` + print('{"stage":"built","summary":"ok"}'));
+  const signal = AbortSignal.timeout(30_000);
+  const filter = buildPatchFilter("", []);
+  const slot = await reserveExtra(s.config, signal);
+  try {
+    const r = await slot.execute({ ...s.input, prepare: filter.prepare, correction: filter.correction }, "build", "auftrag", signal, async () => true);
+    assert.equal(s.calls().filter(c => c.args.includes("exec")).length, 1);
+    assert.ok(r.patch?.includes("ranking.py"));
+    assert.equal(filter.blocked(r.patch!), false);
+  } finally { await slot.release(); }
+});
+
 test("Patchfilter: unvollständiger Verbrauch erhält die bekannte Teilsumme", { skip }, async t => {
   const s = setup(t, `
     if (!fs.existsSync("work.txt")) {

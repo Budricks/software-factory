@@ -15,7 +15,7 @@ def lines(source):
     return [s + "\n" for s in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
-def sort_expression(expr):
+def sort_expression(expr, bound):
     # Nur eine Projektion aus dem Element. Keine Vorgabewerte oder konstanten
     # Rückgaben. Textliterale dürfen ausschließlich einen Feldzugriff bezeichnen.
     if not isinstance(expr, ast.Lambda) or expr.args.defaults or expr.args.kw_defaults:
@@ -26,7 +26,11 @@ def sort_expression(expr):
     if not any(isinstance(n, ast.Name) and n.id == expr.args.args[0].arg for n in body):
         return False
     indices = {s.slice for s in body if isinstance(s, ast.Subscript)}
+    receivers = {n.value for n in body if isinstance(n, (ast.Attribute, ast.Subscript))}
     for n in body:
+        if isinstance(n, ast.Name) and n.id != expr.args.args[0].arg:
+            if n not in receivers or not bound(n, n, False):
+                return False
         if isinstance(n, ast.Constant):
             if n not in indices or not (type(n.value) is int or
                     isinstance(n.value, str) and n.value.isidentifier()):
@@ -46,8 +50,26 @@ def proven_keywords(tree):
     scopes = {}
     outer = {}
     bindings = {}
+    unproven = set()
+    def assigned(target, value):
+        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+            for child, rhs in zip(target.elts, value.elts):
+                assigned(child, rhs)
+        elif not isinstance(value, (ast.Attribute, ast.Call, ast.DictComp, ast.Dict)):
+            unproven.update(n for n in ast.walk(target) if isinstance(n, ast.Name))
+
     def visit(node, scope):
         scopes[node] = scope
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                assigned(target, node.value)
+        if isinstance(node, ast.AnnAssign):
+            assigned(node.target, node.value)
+        if isinstance(node, ast.arguments):
+            with_defaults = list(zip(node.kwonlyargs, node.kw_defaults))
+            args = node.posonlyargs + node.args
+            with_defaults.extend(zip(args[len(args)-len(node.defaults):], node.defaults))
+            unproven.update(arg for arg, default in with_defaults if default is not None)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bindings.setdefault((scope, node.name), []).append(node)
         if isinstance(node, ast.arg):
@@ -62,20 +84,26 @@ def proven_keywords(tree):
             visit(child, scope)
     visit(tree, tree)
 
-    def reference(kw, function):
-        value = kw.value
+    def bound(at, value, function):
+        attr = isinstance(value, ast.Attribute)
         while isinstance(value, ast.Attribute):
             value = value.value
         if not isinstance(value, ast.Name):
             return False
-        scope = scopes[kw]
+        scope = scopes.get(at)
+        use_scope = scope
         while scope is not None:
             declarations = bindings.get((scope, value.id), [])
             if declarations:
-                return any(isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
-                           or (not function or isinstance(kw.value, ast.Attribute))
-                           and d.lineno <= kw.lineno for d in declarations)
+                return all(d not in unproven and (
+                    (isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and (d.lineno < at.lineno or scope is not use_scope))
+                    or (not function or attr) and d.lineno <= at.lineno
+                    and not isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ) for d in declarations)
             scope = outer.get(scope)
+            while isinstance(scope, ast.ClassDef):
+                scope = outer.get(scope)
         return False
 
     for call in ast.walk(tree):
@@ -86,11 +114,12 @@ def proven_keywords(tree):
                    or (isinstance(f, ast.Attribute) and f.attr == "sort"))
         for kw in call.keywords:
             if sorting and kw.arg == "key":
-                ok = sort_expression(kw.value) or reference(kw, True)
+                ok = sort_expression(kw.value, bound) or bound(kw, kw.value, True)
             else:
                 # Nur fachliche Kennungen und Fristmerkmale. Bei Zugangs-
                 # bezeichnungen oder unbekannter Bedeutung bleibt der Riegel zu.
-                ok = (kw.arg in ("case_key", "fall_key") or "verpasst" in (kw.arg or "")) and reference(kw, False)
+                ok = (kw.arg in ("case_key", "fall_key") or re.fullmatch(
+                    r"(?:verpasste_(?:termine|fristen)|kritisch_verpasst)", kw.arg or "")) and bound(kw, kw.value, False)
             if ok:
                 yield kw.lineno - 1, kw.col_offset
 

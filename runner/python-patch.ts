@@ -3,20 +3,20 @@
 export type PythonFiles = ReadonlyMap<string, { old: string | null; next: string | null }>;
 const header = /^diff --git a\/([\w./-]+\.py) b\/\1$/;
 
-export function pythonPaths(patch: string): string[] {
+export function pythonPaths(findings: ReadonlyArray<{file: string; pattern: string}>): string[] {
   const paths = new Set<string>();
-  for (const row of patch.split("\n")) {
-    const path = header.exec(row)?.[1];
-    if (path && path.length <= 300 && path.split("/").every(p => p && p !== "." && p !== ".." && p !== ".git")) paths.add(path);
+  for (const {file, pattern} of findings) {
+    if (pattern === "KEYED_VALUE" && /^[\w./-]+\.py$/.test(file) &&
+        file.split("/").every(p => p && p !== "." && p !== ".." && p !== ".git")) paths.add(file);
   }
-  return paths.size <= 100 ? [...paths] : [];
+  return [...paths];
 }
 
 export function completePythonFiles(fullDiff: string): PythonFiles {
   const files = new Map<string, { old: string | null; next: string | null }>();
   const seen = new Set<string>();
   for (const section of fullDiff.split(/^(?=diff --git )/m)) {
-    const rows = section.trimEnd() === "" ? [] : section.split("\n");
+    const rows = section.split("\n");
     const path = header.exec(rows[0] ?? "")?.[1];
     if (!path) continue;
     if (seen.has(path)) { files.delete(path); continue; }

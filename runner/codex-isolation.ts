@@ -15,7 +15,7 @@ import { extraFailure, codexOutputReader } from "./codex-output.ts";
 import { sumUsage, type Usage } from "./usage.ts";
 import { extraParallelism, extraReset } from "./extra.ts";
 import { completePythonFiles, pythonPaths, type PythonFiles } from "./python-patch.ts";
-import { redactProtocol } from "./protocol.ts";
+import { patchFindings } from "./patch-filter.ts";
 import { readJobFile } from "./jobfile.ts";
 
 export type CodexIsolationConfig = {
@@ -483,18 +483,19 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal, kind: key
 
 const diffScript = (full = false) => `set -eo pipefail
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0 GIT_LITERAL_PATHSPECS=1
+${full ? 'while IFS= read -r -d "" f; do set -- "$@" "$f"; done; test "$#" -gt 0' : ""}
 git diff --no-ext-diff --no-textconv --binary ${full ? "--unified=4000000" : ""} HEAD -- "$@"
 git ls-files --others --exclude-standard -z -- "$@" | while IFS= read -r -d '' f; do
   git diff --no-index --no-ext-diff --no-textconv --binary ${full ? "--unified=4000000" : ""} -- /dev/null "$f" || test $? = 1
 done`;
 
 // Das Jobprotokoll und der Filter erwarten Text. Erst nach verlustfreier Prüfung weiterreichen.
-async function readPatch(cmd: string[], cwd: string, parent: AbortSignal): Promise<string> {
+async function readPatch(cmd: string[], cwd: string, parent: AbortSignal, input = ""): Promise<string> {
   const signal = AbortSignal.any([parent, AbortSignal.timeout(STEP_MS)]);
   const bytes = new Uint8Array(4_000_000);
   let size = 0;
   const end = await runProcess({ cmd, cwd, env: BASE_ENV }, {
-    input: "", signal, graceMs: 2_000, onBytes(chunk) {
+    input, signal, graceMs: 2_000, onBytes(chunk) {
       if (size + chunk.length <= bytes.length) bytes.set(chunk, size);
       size += chunk.length;
     },
@@ -513,7 +514,8 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
   const { sys, account, run, release } = await reserve(cfg, signal, "extra", extraParallelism(maxParallel));
   let used = false;
   return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha"> & {
-    model: string; last?: boolean; correction?: (patch: string, usage?: Usage | null, pythonFiles?: PythonFiles) => string | undefined;
+    model: string; last?: boolean; prepare?: (patch: string, files?: PythonFiles) => Promise<void>;
+    correction?: (patch: string, usage?: Usage | null) => string | undefined;
   }, phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {
     if (used || !active.has(run.dir)) throw refuse("Keine Reservierung.");
     used = true;
@@ -553,7 +555,6 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
         return { errorKind: kind, errorStage: "exec", ...measured } as const;
       }
       let patch = "";
-      let pythonFiles: PythonFiles | undefined;
       if (build) {
         // Eine Rückfrage darf weder einen Patch transportieren noch die Nachbesserung starten.
         let stage: unknown;
@@ -565,23 +566,25 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
           return { errorKind: "output", errorStage: "patch", errorCode: e instanceof PatchFailure ? e.message : "patch-command", ...measured } as const;
         }
       }
-      if (patch && redactProtocol(patch, []) !== patch) {
-        const paths = pythonPaths(patch);
+      if (source.prepare) {
+        let pythonFiles: PythonFiles | undefined;
+        const paths = patch.includes(".py") ? pythonPaths(patchFindings(patch, [])) : [];
         if (paths.length) {
           try {
-            const args = ["/bin/bash", "-c", diffScript(true), "diff", ...paths];
-            const full = await readPatch(command(sandboxArgs(run.checkout, args, true)), run.checkout, signal);
+            const args = ["/bin/bash", "-c", diffScript(true)];
+            const full = await readPatch(command(sandboxArgs(run.checkout, args, true)), run.checkout, signal, paths.join("\0") + "\0");
             pythonFiles = completePythonFiles(full);
           } catch { /* Ohne vollständigen Syntaxnachweis bleibt die Sperre aktiv. */ }
         }
+        await source.prepare(patch, pythonFiles);
       }
-      return { text: out.finalText, patch, usage: out.usage, pythonFiles };
+      return { text: out.finalText, patch, usage: out.usage };
     };
 
     // Die Reservierung bleibt einmalig. Nur der Bau darf denselben Arbeitsstand im selben Zeitfenster korrigieren.
     const first = await attempt(prompt);
     if (!build || first.errorKind || !first.patch || signal.aborted) return first;
-    const hint = source.correction?.(first.patch, first.usage, first.pythonFiles);
+    const hint = source.correction?.(first.patch, first.usage);
     if (!hint) return first;
     const second = await attempt(prompt + "\n\n" + hint, true);
     const total = sumUsage([first.usage, second.usage]);
