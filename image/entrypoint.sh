@@ -199,6 +199,12 @@ if [[ "${MODE:-}" == retry || "${MODE:-}" == rework ]] && [ "$PHASE" = build ]; 
     log "Wiederanlauf angehalten: Der Arbeitsbaum enthält unveröffentlichte Änderungen."
     exit 1
   fi
+  # Ein vor dem Push abgebrochener Job kann einen sauberen Baum mit lokalen Commits haben.
+  if local_head=$(git rev-parse --verify --quiet "refs/heads/$BRANCH^{commit}"); then
+    if ! git merge-base --is-ancestor "$local_head" "${remote_head:-$BASE_SHA}"; then
+      git update-ref "refs/factory/retry-backup/$BRANCH/$local_head" "$local_head"
+    fi
+  fi
 fi
 if [ -n "$remote_head" ]; then
   fetched_head=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")

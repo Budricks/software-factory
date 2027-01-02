@@ -179,12 +179,16 @@ test("#198 Wiederanlauf verwendet den extern aktualisierten PR-Kopf trotz engem 
   git(src, "push", bare, "HEAD:refs/heads/factory/7");
   prepare();
   assert.equal(git(checkout, "rev-parse", "HEAD"), git(src, "rev-parse", "HEAD"));
+  git(checkout, "-c", "user.email=t@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgSign=false",
+    "commit", "--allow-empty", "-qm", "lokaler unveröffentlichter Commit");
+  const local = git(checkout, "rev-parse", "HEAD");
   git(checkout, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
   git(src, "-c", "user.email=t@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgSign=false",
     "commit", "--allow-empty", "-qm", "externer Nachzug");
   git(src, "push", bare, "HEAD:refs/heads/factory/7");
   prepare();
   assert.equal(git(checkout, "rev-parse", "HEAD"), git(src, "rev-parse", "HEAD"));
+  assert.equal(git(checkout, "rev-parse", "refs/factory/retry-backup/factory/7/" + local), local);
   env.BRANCH = "factory/8";
   asRepoUser("touch", [join(checkout, "lokaler-entwurf")], { env });
   assert.throws(prepare);
