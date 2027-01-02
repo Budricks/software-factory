@@ -1140,6 +1140,7 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
       "- Formuliere eine Prüfmeldung im Erklärungstext verständlich, etwa „Prüfung bestanden“. Behalte PASS als vereinbarten Status und bestehende Protokollfelder und Schnittstellen bei.",
       "- Verwende in der Dokumentation <PLATZHALTER> im Freitext und ${NAME} in Zuweisungen oder JSON-Stringwerten. Zeige keine vollständigen Anbieterwerte.",
       "- Erzeuge synthetische Testdaten erst zur Laufzeit, etwa mit uuid.uuid4() in Python oder crypto.randomUUID() in JavaScript. Echte Zugangsdaten niemals übernehmen, aufteilen oder verschleiern.",
+      "- Benenne interne Fallkennungen und Fristmerkmale nach ihrer fachlichen Bedeutung. Drücke Rangfolgen durch fachliche Vergleichsmerkmale aus und übergib Uhr oder Datum als benannte Funktion. Erhalte öffentliche Feldnamen, Sortierrichtung, Gleichstände, Leerfälle und den Zeitpunkt der Auswertung. Prüfe nach einer Korrektur den vollständigen Folgepatch mit dem bestehenden Schutzfilter. Behandle echte oder unklare Zugangswerte weiterhin als Sperrgrund.",
     ] : []),
     ``, `## Issue: ${issue.title}`, ``, issue.body || "_(kein Text)_",
     ``, `## Verlauf`, ``, comments || "_(keine Kommentare)_",
