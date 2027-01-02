@@ -163,3 +163,26 @@ test("Grenzen aus OPENAI_LIMITS erreichen den Arbeiter; ungültige Werte brechen
     assert.match(readFileSync(join(r.work, "openai.err"), "utf8"), /Ungültige Grenzen/, bad);
   }
 });
+
+test("#198 Wiederanlauf verwendet den extern aktualisierten PR-Kopf trotz engem Fetch-Refspec",
+  { skip: isRoot && !hasPwuser }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-retry-head-"));
+  const bare = bareRepo(dir), bin = fakeBin(dir, bare), work = join(dir, "work");
+  asRepoUser("mkdir", ["-p", work]);
+  const env = { ...process.env, HOME: dir, PATH: bin + ":" + process.env.PATH,
+    FACTORY_WORK: work, FACTORY_STAGE: "prepare", PROVIDER: "openai", REPO: "a/b",
+    ISSUE: "7", BRANCH: "factory/7", MODE: "retry", PHASE: "build" };
+  const git = (cwd: string, ...args: string[]) =>
+    asRepoUser("git", ["-C", cwd, ...args], { env }).toString().trim();
+  const prepare = () => asRepoUser("bash", [ENTRYPOINT], { env });
+  const src = join(dir, "src"), checkout = join(work, "repo");
+  git(src, "push", bare, "HEAD:refs/heads/factory/7");
+  prepare();
+  assert.equal(git(checkout, "rev-parse", "HEAD"), git(src, "rev-parse", "HEAD"));
+  git(checkout, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
+  git(src, "-c", "user.email=t@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgSign=false",
+    "commit", "--allow-empty", "-qm", "externer Nachzug");
+  git(src, "push", bare, "HEAD:refs/heads/factory/7");
+  prepare();
+  assert.equal(git(checkout, "rev-parse", "HEAD"), git(src, "rev-parse", "HEAD"));
+});
