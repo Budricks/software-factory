@@ -40,6 +40,7 @@ test("#220 Zweifelsfälle, zusätzliche Treffer und unbekannte Dateistände blei
     ['record(case_key=unknown_reference)', []],
     ['case_number = "' + synthetic + '"\nrecord(case_key=case_number)', []],
     ['x = max(rows, key=ranking)\ndef ranking(row):\n    return row.rank', []],
+    ['scores = [max(rows, key=ranking) for rows in batches]\ndef ranking(row):\n    return row.rank', []],
     ['def metric(row):\n    return max(row, key=lambda entry: (entry, unknown_reference))', []],
     ['def report():\n    return record(case_key="' + synthetic + '")', []],
     ['selected = sorted(rows, key=lambda row: "' + synthetic + '")', []],

@@ -70,23 +70,31 @@ def proven_keywords(tree):
                 assigned(target, node.value)
         if isinstance(node, ast.AnnAssign):
             assigned(node.target, node.value)
-        if isinstance(node, ast.arguments):
-            with_defaults = list(zip(node.kwonlyargs, node.kw_defaults))
-            args = node.posonlyargs + node.args
-            with_defaults.extend(zip(args[len(args)-len(node.defaults):], node.defaults))
-            unproven.update(arg for arg, default in with_defaults if default is not None)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bindings.setdefault((scope, node.name), []).append(node)
-        if isinstance(node, ast.arg):
-            bindings.setdefault((scope, node.arg), []).append(node)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             bindings.setdefault((scope, node.id), []).append(node)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
                              ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
             outer[node] = scope
             scope = node
-        for child in ast.iter_child_nodes(node):
-            visit(child, scope)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # Dekoratoren, Annotationen und Default-Ausdrücke werden außerhalb
+            # des Funktionskörpers ausgewertet. Dort keinen Nachweis erteilen.
+            args = node.args
+            for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+                if arg:
+                    bindings.setdefault((scope, arg.arg), []).append(arg)
+            defaults = list(zip(args.kwonlyargs, args.kw_defaults))
+            positional = args.posonlyargs + args.args
+            defaults.extend(zip(positional[len(positional)-len(args.defaults):], args.defaults))
+            unproven.update(arg for arg, default in defaults if default is not None)
+            body = [node.body] if isinstance(node, ast.Lambda) else node.body
+            for child in body:
+                visit(child, scope)
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child, scope)
     visit(tree, tree)
 
     def bound(at, value, function):
@@ -96,22 +104,25 @@ def proven_keywords(tree):
         if not isinstance(value, ast.Name):
             return False
         scope = scopes.get(at)
-        use_scope = scope
+        deferred = False
         while scope is not None:
             declarations = bindings.get((scope, value.id), [])
             if declarations:
                 return all(d not in unproven and (
                     (isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
-                     and (d.lineno < at.lineno or scope is not use_scope))
+                     and (d.lineno < at.lineno or deferred))
                     or (not function or attr) and d.lineno <= at.lineno
                     and not isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
                 ) for d in declarations)
+            # Ein eigener Namensraum allein verschiebt die Auswertung nicht:
+            # Klassenkörper und Listenkomprehensionen laufen sofort.
+            deferred |= isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
             scope = outer.get(scope)
             while isinstance(scope, ast.ClassDef):
                 scope = outer.get(scope)
         return False
 
-    for call in ast.walk(tree):
+    for call in scopes:
         if not isinstance(call, ast.Call):
             continue
         f = call.func
