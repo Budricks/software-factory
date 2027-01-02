@@ -15,7 +15,87 @@ def lines(source):
     return [s + "\n" for s in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
-def candidates(source):
+def sort_expression(expr):
+    # Nur eine Projektion aus dem Element. Keine Vorgabewerte oder konstanten
+    # Rückgaben. Textliterale dürfen ausschließlich einen Feldzugriff bezeichnen.
+    if not isinstance(expr, ast.Lambda) or expr.args.defaults or expr.args.kw_defaults:
+        return False
+    if len(expr.args.args) != 1 or expr.args.vararg or expr.args.kwarg or expr.args.posonlyargs:
+        return False
+    body = list(ast.walk(expr.body))
+    if not any(isinstance(n, ast.Name) and n.id == expr.args.args[0].arg for n in body):
+        return False
+    indices = {s.slice for s in body if isinstance(s, ast.Subscript)}
+    for n in body:
+        if isinstance(n, ast.Constant):
+            if n not in indices or not (type(n.value) is int or
+                    isinstance(n.value, str) and n.value.isidentifier()):
+                return False
+        elif isinstance(n, ast.Call):
+            if not isinstance(n.func, ast.Attribute) or n.keywords:
+                return False
+        elif not isinstance(n, (ast.Name, ast.Load, ast.Attribute, ast.Subscript,
+                                ast.Tuple, ast.UnaryOp, ast.USub)):
+            return False
+    return True
+
+
+def proven_keywords(tree):
+    # Bindungen je Gültigkeitsbereich. Ein bloß ähnlich aussehendes Wort an
+    # einer anderen Stelle der Datei ist kein Nachweis für einen Verweis.
+    scopes = {}
+    outer = {}
+    bindings = {}
+    def visit(node, scope):
+        scopes[node] = scope
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings.setdefault((scope, node.name), []).append(node)
+        if isinstance(node, ast.arg):
+            bindings.setdefault((scope, node.arg), []).append(node)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings.setdefault((scope, node.id), []).append(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                             ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
+            outer[node] = scope
+            scope = node
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+    visit(tree, tree)
+
+    def reference(kw, function):
+        value = kw.value
+        while isinstance(value, ast.Attribute):
+            value = value.value
+        if not isinstance(value, ast.Name):
+            return False
+        scope = scopes[kw]
+        while scope is not None:
+            declarations = bindings.get((scope, value.id), [])
+            if declarations:
+                return any(isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
+                           or (not function or isinstance(kw.value, ast.Attribute))
+                           and d.lineno <= kw.lineno for d in declarations)
+            scope = outer.get(scope)
+        return False
+
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        f = call.func
+        sorting = ((isinstance(f, ast.Name) and f.id in ("min", "max", "sorted"))
+                   or (isinstance(f, ast.Attribute) and f.attr == "sort"))
+        for kw in call.keywords:
+            if sorting and kw.arg == "key":
+                ok = sort_expression(kw.value) or reference(kw, True)
+            else:
+                # Nur fachliche Kennungen und Fristmerkmale. Bei Zugangs-
+                # bezeichnungen oder unbekannter Bedeutung bleibt der Riegel zu.
+                ok = (kw.arg in ("case_key", "fall_key") or "verpasst" in (kw.arg or "")) and reference(kw, False)
+            if ok:
+                yield kw.lineno - 1, kw.col_offset
+
+
+def candidates(source, active):
     if source is None or len(source.encode()) > 256 * 1024 or re.search(r"\r(?!\n)", source):
         return set()
     try:
@@ -23,6 +103,8 @@ def candidates(source):
         compile(tree, "<syntax>", "exec", dont_inherit=True)
     except (SyntaxError, ValueError, RecursionError):
         return set()
+    if active:
+        return set(proven_keywords(tree))
     result = set()
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
@@ -41,7 +123,7 @@ HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?")
 KEY = re.compile(rb"key[ \t]*=[ \t]*lambda(?=[ \t]|$)")
 
 
-def inspect(rows, first, last, versions, targets):
+def inspect(rows, first, last, versions, targets, active):
     # Unklare Pfade, Umbenennungen und unbekannte Diff-Formate bleiben ungeklärt.
     header = re.fullmatch(r"diff --git a/(.+\.py) b/\1", rows[first])
     if not header or header[1] not in versions:
@@ -78,7 +160,7 @@ def inspect(rows, first, last, versions, targets):
             if after and (b >= len(right) or right[b] != content):
                 return []
             for col, index in targets.get(i, ()):
-                if KEY.match(row[1:].encode(), col):
+                if active or KEY.match(row[1:].encode(), col):
                     positions.append((a if before else None, b if after else None, col, index))
             a += before
             b += after
@@ -87,7 +169,7 @@ def inspect(rows, first, last, versions, targets):
             return []
     if left[a:] != right[b:] or not positions:
         return []
-    prev, curr = candidates(old), candidates(new)
+    prev, curr = candidates(old, active), candidates(new, active)
     return [idx for a, b, col, idx in positions
             if (a is None or (a, col) in prev) and (b is None or (b, col) in curr)]
 
@@ -119,7 +201,7 @@ def main():
     for first, last in zip(sections, sections[1:] + [len(rows)]):
         if headers[rows[first]] != 1:
             continue
-        found.extend(inspect(rows, first, last, data["files"], targets))
+        found.extend(inspect(rows, first, last, data["files"], targets, data.get("active", False)))
     print(json.dumps(found))
 
 

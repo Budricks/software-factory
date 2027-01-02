@@ -14,6 +14,8 @@ import { NotRun, startCodexReview, type CodexReview, type CodexReviewInput, type
 import { extraFailure, codexOutputReader } from "./codex-output.ts";
 import { sumUsage, type Usage } from "./usage.ts";
 import { extraParallelism, extraReset } from "./extra.ts";
+import { completePythonFiles, pythonPaths, type PythonFiles } from "./python-patch.ts";
+import { redactProtocol } from "./protocol.ts";
 import { readJobFile } from "./jobfile.ts";
 
 export type CodexIsolationConfig = {
@@ -479,11 +481,11 @@ async function reserve(cfg: CodexIsolationConfig, signal: AbortSignal, kind: key
   }
 }
 
-const diffScript = `set -eo pipefail
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0
-git diff --no-ext-diff --no-textconv --binary HEAD --
-git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do
-  git diff --no-index --no-ext-diff --no-textconv --binary -- /dev/null "$f" || test $? = 1
+const diffScript = (full = false) => `set -eo pipefail
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0 GIT_LITERAL_PATHSPECS=1
+git diff --no-ext-diff --no-textconv --binary ${full ? "--unified=4000000" : ""} HEAD -- "$@"
+git ls-files --others --exclude-standard -z -- "$@" | while IFS= read -r -d '' f; do
+  git diff --no-index --no-ext-diff --no-textconv --binary ${full ? "--unified=4000000" : ""} -- /dev/null "$f" || test $? = 1
 done`;
 
 // Das Jobprotokoll und der Filter erwarten Text. Erst nach verlustfreier Prüfung weiterreichen.
@@ -511,7 +513,7 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
   const { sys, account, run, release } = await reserve(cfg, signal, "extra", extraParallelism(maxParallel));
   let used = false;
   return { release, async execute(source: Pick<IsolatedReviewInput, "remote" | "headSha" | "baseSha"> & {
-    model: string; last?: boolean; correction?: (patch: string, usage?: Usage | null) => string | undefined;
+    model: string; last?: boolean; correction?: (patch: string, usage?: Usage | null, pythonFiles?: PythonFiles) => string | undefined;
   }, phase: "check" | "build" | "accept", prompt: string, signal: AbortSignal, allowed: () => Promise<boolean>) {
     if (used || !active.has(run.dir)) throw refuse("Keine Reservierung.");
     used = true;
@@ -551,24 +553,35 @@ export async function reserveExtra(cfg: CodexIsolationConfig, signal: AbortSigna
         return { errorKind: kind, errorStage: "exec", ...measured } as const;
       }
       let patch = "";
+      let pythonFiles: PythonFiles | undefined;
       if (build) {
         // Eine Rückfrage darf weder einen Patch transportieren noch die Nachbesserung starten.
         let stage: unknown;
         try { stage = JSON.parse(out.finalText)?.stage; } catch { /* serveExtra meldet den Dekodierfehler */ }
         if (source.correction && stage !== "built") return { text: out.finalText, patch, usage: out.usage };
         try {
-          patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript], true)), run.checkout, signal);
+          patch = await readPatch(command(sandboxArgs(run.checkout, ["/bin/bash", "-c", diffScript()], true)), run.checkout, signal);
         } catch (e) {
           return { errorKind: "output", errorStage: "patch", errorCode: e instanceof PatchFailure ? e.message : "patch-command", ...measured } as const;
         }
       }
-      return { text: out.finalText, patch, usage: out.usage };
+      if (patch && redactProtocol(patch, []) !== patch) {
+        const paths = pythonPaths(patch);
+        if (paths.length) {
+          try {
+            const args = ["/bin/bash", "-c", diffScript(true), "diff", ...paths];
+            const full = await readPatch(command(sandboxArgs(run.checkout, args, true)), run.checkout, signal);
+            pythonFiles = completePythonFiles(full);
+          } catch { /* Ohne vollständigen Syntaxnachweis bleibt die Sperre aktiv. */ }
+        }
+      }
+      return { text: out.finalText, patch, usage: out.usage, pythonFiles };
     };
 
     // Die Reservierung bleibt einmalig. Nur der Bau darf denselben Arbeitsstand im selben Zeitfenster korrigieren.
     const first = await attempt(prompt);
     if (!build || first.errorKind || !first.patch || signal.aborted) return first;
-    const hint = source.correction?.(first.patch, first.usage);
+    const hint = source.correction?.(first.patch, first.usage, first.pythonFiles);
     if (!hint) return first;
     const second = await attempt(prompt + "\n\n" + hint, true);
     const total = sumUsage([first.usage, second.usage]);

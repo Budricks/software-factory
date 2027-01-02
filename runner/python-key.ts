@@ -4,9 +4,9 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { protocolLocations } from "./protocol.ts";
 
-type Versions = { old: string | null; next: string | null };
+import type { PythonFiles } from "./python-patch.ts";
 const limit = 4 * 1024 * 1024;
-export function pythonKeyCandidates(patch: string, secrets: string[], files: ReadonlyMap<string, Versions>): number[] {
+export function pythonKeyCandidates(patch: string, secrets: string[], files: PythonFiles, active = false): number[] {
   if (Buffer.byteLength(patch) > limit || !files.size || files.size > 100) return [];
   const { matches, overflow } = protocolLocations(patch, secrets, 51);
   if (overflow || matches.length > 50 || matches.some(m => m.pattern === "KNOWN_SECRET")) return [];
@@ -26,7 +26,7 @@ export function pythonKeyCandidates(patch: string, secrets: string[], files: Rea
   }
   const script = fileURLToPath(new URL("./python_key.py", import.meta.url));
   const run = spawnSync("/usr/bin/python3", ["-I", "-S", "-B", script], {
-    input: JSON.stringify({ patch, files: Object.fromEntries(files), targets }), timeout: 3000, killSignal: "SIGKILL",
+    input: JSON.stringify({ patch, active, files: Object.fromEntries(files), targets }), timeout: 3000, killSignal: "SIGKILL",
     maxBuffer: 4096, stdio: ["pipe", "pipe", "ignore"], encoding: "utf8", env: {}, cwd: "/",
   });
   if (run.status !== 0 || run.error) return [];

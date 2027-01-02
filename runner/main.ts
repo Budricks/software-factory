@@ -44,6 +44,7 @@ import { predecessorLine, predecessorPr, stackPr, stackRef, STACK_CONTINUE } fro
 import type { OpenaiLimits } from "./limits.ts";
 import { createPrivate, isPositiveNumber, keepProtocol, protocolRetention, redactProtocol, redactPatterns, secretAssignment } from "./protocol.ts";
 import { expireBlockedPatches, retentionDays, saveBlockedPatch, studioQuarantine, type Quarantine } from "./patch-quarantine.ts";
+import type { PythonFiles } from "./python-patch.ts";
 import { buildPatchFilter } from "./patch-filter.ts";
 import {
   countPreviewExit, previewBlockedText, previewDisabledBySetup, previewPhase, previewRecordFor, previewRemovalReason, previewSlots,
@@ -1339,8 +1340,8 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       try { saveBlockedPatch(quarantine, repo, issue, attempt, patch); }
       catch { throw new QuarantineUnavailable(); }
     };
-    const correction = (patch: string, usage?: Usage | null) => {
-      const hint = filter.correction(patch);
+    const correction = (patch: string, usage?: Usage | null, pythonFiles?: PythonFiles) => {
+      const hint = filter.correction(patch, pythonFiles);
       if (hint) {
         record(usage, false);
         quarantinePatch(patch);
@@ -1352,7 +1353,7 @@ async function serveExtra(cfg: Config, repo: string, issue: number, phase: Phase
       correction: phase === "build" ? correction : undefined }, phase, clean(task), signal, mayStart);
     errorStage = "patch";
     // Unabhängig von der Diagnose immer den vollständigen letzten Patch vor der Übergabe prüfen.
-    const blocked = !result.errorKind && filter.blocked(result.patch);
+    const blocked = !result.errorKind && filter.blocked(result.patch, result.pythonFiles);
     record(result.usage, result.usageComplete);
     if (result.errorKind === "limit") markAccess(cfg, EXTRA_ID, "limit", Date.now(), result.resetAt, ticket);
     if (signal.aborted) return;
