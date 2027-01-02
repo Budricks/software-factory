@@ -42,7 +42,43 @@ def sort_expression(expr):
             and projection(body, args.args[0].arg))
 
 
-def proven_keywords(tree):
+def sort_references(tree, scopes, resolve):
+    """Nur Sichtung. Ein Funktionsverweis belegt keine Literalfreiheit."""
+    # Auch eine lokale Definition in einer Schleife muss vor dem Aufruf
+    # im selben Anweisungsblock stehen. Keine Bindung aus einem anderen Zweig.
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def precedes(decl, call):
+        if decl.end_lineno >= call.lineno:
+            return False
+        parent = parents[decl]
+        while call in parents and parents[call] is not parent:
+            call = parents[call]
+        return any(isinstance(block, list) and decl in block and call in block
+                   for _, block in ast.iter_fields(parent))
+
+    for call, scope in scopes.items():
+        if not isinstance(call, ast.Call) or not call.keywords:
+            continue
+        f = call.func
+        if isinstance(f, ast.Name) and f.id in ("min", "max", "sorted"):
+            if resolve(scope, f.id)[1] is not None:
+                continue
+        elif not (isinstance(f, ast.Attribute) and f.attr == "sort"):
+            continue
+        for kw in call.keywords:
+            if kw.arg != "key":
+                continue
+            if isinstance(kw.value, ast.Lambda):
+                yield kw.lineno - 1, kw.col_offset
+            elif isinstance(kw.value, ast.Name):
+                decl, _ = resolve(scope, kw.value.id)
+                if (isinstance(decl, ast.FunctionDef) and not decl.decorator_list
+                        and precedes(decl, call)):
+                    yield kw.lineno - 1, kw.col_offset
+
+
+def keyword_positions(tree, active):
     # Nur eindeutige Bindungen im selben Block. Jede weitere Schreibstelle
     # (auch Schleifen, Entpacken und Attributänderungen) entzieht den Beleg.
     bindings = {}
@@ -87,7 +123,11 @@ def proven_keywords(tree):
             positional = args.posonlyargs + args.args
             required = len(positional) - len(args.defaults)
             for i, arg in enumerate(positional):
-                bind(node, arg.arg, arg if i < required else None)
+                # Der Empfänger kann bereits gespeicherte Werte tragen. Bei
+                # Spezialmethoden sind auch die übrigen Argumente implizit.
+                implicit = isinstance(scope, ast.ClassDef) and (
+                    i == 0 or node.name.startswith("__") and node.name.endswith("__"))
+                bind(node, arg.arg, arg if i < required and not implicit else None)
             for arg in [*args.kwonlyargs, args.vararg, args.kwarg]:
                 if arg:
                     bind(node, arg.arg, None)
@@ -114,6 +154,10 @@ def proven_keywords(tree):
                 return (decls[0] if len(decls) == 1 else None), scope
             scope = outer.get(scope)
         return None, None
+
+    if not active:
+        yield from sort_references(tree, scopes, resolve)
+        return
 
     # Jede weitere Verwendung kann die Referenz weitergeben oder verändern,
     # auch in verschachtelten Funktionen, Komprehensionen und über Mutatoren.
@@ -193,24 +237,11 @@ def candidates(source, active):
         compile(tree, "<syntax>", "exec", dont_inherit=True)
     except (SyntaxError, ValueError, RecursionError):
         return set()
-    if active:
-        return set(proven_keywords(tree))
-    result = set()
-    for call in ast.walk(tree):
-        if not isinstance(call, ast.Call) or not call.keywords:
-            continue
-        f = call.func
-        if not ((isinstance(f, ast.Name) and f.id in ("min", "max", "sorted"))
-                or (isinstance(f, ast.Attribute) and f.attr == "sort")):
-            continue
-        for kw in call.keywords:
-            if kw.arg == "key" and isinstance(kw.value, ast.Lambda):
-                result.add((kw.lineno - 1, kw.col_offset))
-    return result
+    return set(keyword_positions(tree, active))
 
 
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?")
-KEY = re.compile(rb"key[ \t]*=[ \t]*lambda(?=[ \t]|$)")
+KEY = re.compile(rb"key[ \t]*=")
 
 
 def inspect(rows, first, last, versions, targets, active):

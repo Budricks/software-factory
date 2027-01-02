@@ -157,6 +157,7 @@ test("#220 Sichtung ordnet unklare Namen keiner Sortierfunktion zu", () => {
     declaration + "def show(ordering): " + use, declaration + "submit(key=ordering)",
     "if ready:\n    " + declaration + use, "@wrapper\n" + declaration + use,
     declaration + "def show(rows): return sorted(rows, key=ordering)\nsorted = other",
+    "def show(sorted, rows): return sorted(rows, key=lambda item: item.rank)",
   ]) {
     const {patch, files} = fixture(source);
     assert.deepEqual(pythonKeyCandidates(patch, [], files), []);

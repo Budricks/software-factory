@@ -37,6 +37,7 @@ function positions(output: string, keys: {index: number}[]): number[] {
   } catch { return []; }
 }
 
+/** Nur Quarantänesichtung. Lambdas und lokale Funktionsverweise können Literale enthalten. */
 export function pythonKeyCandidates(patch: string, secrets: string[], files: PythonFiles): number[] {
   const data = request(patch, secrets, files, false);
   if (!data) return [];
