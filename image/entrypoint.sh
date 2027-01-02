@@ -166,9 +166,23 @@ if [ ! -d repo/.git ]; then
   gh repo clone "$REPO" repo -- --quiet
 fi
 cd repo
-git fetch --quiet origin
 DEFAULT_BRANCH=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
 BASE_BRANCH="${FACTORY_BASE_BRANCH:-$DEFAULT_BRANCH}"
+# Lokale Tracking-Refs können nach einem engen Clone veraltet sein.
+# Nur eine bestätigte Abwesenheit des Kartenzweigs erlaubt den Start auf der Basis.
+branch_ref="refs/heads/$BRANCH"
+remote_head=""
+if advertised=$(git ls-remote --exit-code --heads origin "$branch_ref"); then
+  remote_head=${advertised%%$'\t'*}
+elif [ "$?" != 2 ]; then
+  log "Kartenzweig konnte nicht geprüft werden."
+  exit 1
+fi
+fetch_refs=("+refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH")
+if [ -n "$remote_head" ] && [ "$BRANCH" != "$BASE_BRANCH" ]; then
+  fetch_refs+=("+$branch_ref:refs/remotes/origin/$BRANCH")
+fi
+git fetch --quiet origin "${fetch_refs[@]}"
 BASE_SHA=$(git rev-parse --verify "refs/remotes/origin/$BASE_BRANCH^{commit}")
 if [ -n "${FACTORY_BASE_SHA:-}" ] && [ "$BASE_SHA" != "$FACTORY_BASE_SHA" ]; then
   log "Basiszweig $BASE_BRANCH hat sich vor dem Checkout geändert ($FACTORY_BASE_SHA → $BASE_SHA)."
@@ -176,8 +190,20 @@ if [ -n "${FACTORY_BASE_SHA:-}" ] && [ "$BASE_SHA" != "$FACTORY_BASE_SHA" ]; the
 fi
 log "Basiszweig: $BASE_BRANCH · Basis-SHA: $BASE_SHA"
 printf '%s\n%s\n' "$BASE_BRANCH" "$BASE_SHA" > "$WORK_DIR/run-basis"
-if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" >/dev/null 2>&1; then
+if [ -n "$remote_head" ]; then
+  fetched_head=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")
+  if [ "$fetched_head" != "$remote_head" ]; then
+    log "Kartenzweig hat sich während der Vorbereitung geändert."
+    exit 1
+  fi
+  if [[ "${MODE:-}" == retry || "${MODE:-}" == rework ]] && [ "$PHASE" = build ]; then
+    if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+      log "Wiederanlauf angehalten: Der Arbeitsbaum enthält unveröffentlichte Änderungen."
+      exit 1
+    fi
+  fi
   git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
+  [ "$(git rev-parse --verify HEAD)" = "$fetched_head" ] || exit 1
   # Die Abnahme startet immer mit genau dem gepushten Stand, ohne Reste früherer Läufe
   if [ "$PHASE" = "accept" ]; then git reset --quiet --hard "origin/$BRANCH" && git clean -ffdxq; fi
   if [ "$PHASE" != "check" ] && [ -n "${FACTORY_STACK_PREDECESSOR:-}" ] && ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
