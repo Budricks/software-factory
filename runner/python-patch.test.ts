@@ -69,3 +69,28 @@ test("#220 Korrektur merkt nur den tatsächlichen Verdacht für den Folgepatch",
   await filter.prepare(repeated.patch, repeated.files);
   assert.ok(filter.blocked(repeated.patch));
 });
+
+const marker = "synthetisch" + "x".repeat(16);
+for (const [label, source] of Object.entries({
+  Textindex: `sorted(rows, key=lambda row: row["${marker}"])`,
+  Zahlindex: "sorted(rows, key=lambda row: row[12345678])",
+  Aufruf: `case_number = make("${marker}")\nrecord(case_key=case_number)`,
+  Schleife: `for case_number in ["${marker}"]:\n    record(case_key=case_number)`,
+  Zuordnung: `case_number = {"id": "${marker}"}\nrecord(case_key=case_number)`,
+  Verschachtelung: "case_number = make(wrap([12345678]))\nrecord(case_key=case_number)",
+  Bezug: "def submit(row):\n    case_number = row.id, day(12345678), sequence()\n    record(case_key=case_number)",
+  Attribut: "case_number = make(12345678).id\nrecord(case_key=case_number)",
+  Funktion: "def ranking(row):\n    return row[12345678]\nsorted(rows, key=ranking)",
+  Alias: "def submit(row):\n    row.id = 12345678\n    record(case_key=row.id)",
+  Mehrfach: "def submit(row):\n    case_number = row.id\n    case_number = make(12345678)\n    record(case_key=case_number)",
+  Unklar: "def submit(data):\n    for case_number in data:\n        record(case_key=case_number)",
+})) {
+  test(`#220 Sperrprobe ${label} bei Erst- und Folgepatch`, async () => {
+    const {patch, files} = fixture(source);
+    const filter = buildPatchFilter("", []);
+    await filter.prepare(patch, files);
+    assert.ok(filter.correction(patch));
+    await filter.prepare(patch, files);
+    assert.equal(filter.blocked(patch), true);
+  });
+}
