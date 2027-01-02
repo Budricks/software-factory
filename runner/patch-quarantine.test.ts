@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { writeFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expireBlockedPatches, saveBlockedPatch } from "./patch-quarantine.ts";
+import { quarantineEnabled, expireBlockedPatches, saveBlockedPatch } from "./patch-quarantine.ts";
 
 test("Quarantäne löscht nach genau 14 Tagen und entfernt den leeren Ordner", t => {
   const parent = mkdtempSync(join(tmpdir(), "sf-retention-"));
@@ -35,4 +35,36 @@ test("Quarantäne lehnt verlinkte, fremde oder lesbarere Ablagen ab", t => {
   chmodSync(target, 0o750);
   assert.throws(() => saveBlockedPatch({ dir: target, uid }, "a/b", 2, 1, crypto.randomUUID()));
   assert.deepEqual(readdirSync(target), []);
+});
+
+test("Ohne root-Freigabe keine Speicherung, bestehende Quarantäne verfällt auch nach Abschaltung", t => {
+  const parent = mkdtempSync(join(tmpdir(), "sf-off-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  let on = false;
+  const q = { dir: join(parent, "patches"), uid: process.getuid!(), enabled: () => on };
+  const now = Date.now();
+  saveBlockedPatch(q, "a/b", 1, 1, crypto.randomUUID(), now);
+  assert.equal(existsSync(q.dir), false);
+  on = true;
+  saveBlockedPatch(q, "a/b", 1, 1, crypto.randomUUID(), now);
+  on = false;
+  saveBlockedPatch(q, "a/b", 2, 1, crypto.randomUUID(), now);
+  assert.equal(readdirSync(q.dir).length, 1);
+  assert.equal(expireBlockedPatches(q, now + 15 * 86_400_000), 1);
+});
+
+test("Aktivierung verlangt die leere root-eigene reguläre Einstellungsdatei mit Modus 0600", t => {
+  const parent = mkdtempSync(join(tmpdir(), "sf-marker-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const flag = join(parent, "enabled"), link = join(parent, "link");
+  assert.equal(quarantineEnabled(flag), false);
+  writeFileSync(flag, "", { mode: 0o600 });
+  assert.equal(quarantineEnabled(flag), process.getuid!() === 0);
+  symlinkSync(flag, link);
+  assert.equal(quarantineEnabled(link), false);
+  chmodSync(flag, 0o666);
+  assert.equal(quarantineEnabled(flag), false);
+  chmodSync(flag, 0o600);
+  writeFileSync(flag, "aus");
+  assert.equal(quarantineEnabled(flag), false);
 });

@@ -1,20 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { hostname } from "node:os";
 import { closeSync, constants, fchmodSync, fchownSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-export type Quarantine = { dir: string; uid: number };
+export type Quarantine = { dir: string; uid: number; enabled?: () => boolean };
 export const retentionDays = 14;
 const day = 86_400_000;
 const entry = /^(\d{13})-[0-9a-f]{12}-[1-9]\d*-[12]-[0-9a-f-]{36}\.patch$/;
 
 // Der root-Runner und das persönliche Studio-Konto haben unterschiedliche UIDs.
 // Weder Job, Repo noch Karte können Ablageort oder Eigentümer festlegen.
+export function quarantineEnabled(flag = "/private/etc/software-factory-quarantine.enabled") {
+  const st = lstatSync(flag, { throwIfNoEntry: false });
+  return !!st && st.isFile() && st.uid === 0 && (st.mode & 0o7777) === 0o600 && st.size === 0;
+}
+
 export function studioQuarantine(): Quarantine | undefined {
-  if (process.platform !== "darwin" || hostname().split(".")[0].toLowerCase() !== "mac-studio") return;
+  if (process.platform !== "darwin") return;
   let owner: number | undefined;
   return {
+    enabled: quarantineEnabled,
     dir: "/private/var/software-factory-quarantaene",
     get uid() {
       if (owner !== undefined) return owner;
@@ -50,6 +55,7 @@ function privateDir(q: Quarantine, create: boolean): boolean {
 }
 
 export function saveBlockedPatch(q: Quarantine, repo: string, issue: number, attempt: 1 | 2, patch: string, now = Date.now()) {
+  if (q.enabled && !q.enabled()) return;
   privateDir(q, true);
   if (!Number.isSafeInteger(issue) || issue < 1) throw Error("Ungültige Kartennummer.");
   const repoId = createHash("sha256").update(repo).digest("hex").slice(0, 12);
