@@ -18,7 +18,7 @@ const examples = [
   "def ranking(row):\n    return row.rank\nselected = max(rows, key=ranking)",
   "def lookup(rows, weights):\n    return sorted(rows, key=weights.get)",
   "def submit(case_number):\n    return record(case_key=case_number)",
-  "def submit(row):\n    case_number = row.id, day(), sequence()\n    return record(case_key=case_number)",
+  "def submit(row):\n    case_number = row.id, row.day, row.sequence\n    return record(case_key=case_number)",
   "def report(summary):\n    return record(verpasste_termine=summary.count)",
 ];
 for (const [i, source] of examples.entries()) {
@@ -83,6 +83,14 @@ for (const [label, source] of Object.entries({
   Funktion: "def ranking(row):\n    return row[12345678]\nsorted(rows, key=ranking)",
   Alias: "def submit(row):\n    row.id = 12345678\n    record(case_key=row.id)",
   Mehrfach: "def submit(row):\n    case_number = row.id\n    case_number = make(12345678)\n    record(case_key=case_number)",
+  UnbekannteAufrufe: "def submit(row):\n    case_number = row.id, day(), sequence()\n    return record(case_key=case_number)",
+  Parameter: `def submit(case_number):\n    record(case_key=case_number)\nsubmit("${marker}")`,
+  Indirekt: `def submit(case_number):\n    record(case_key=case_number)\ncall = submit\ncall("${marker}")`,
+  Aufrufliste: `sorted(["${marker}"], key=lambda entry: entry.rank)`,
+  Bedingt: "def submit(row):\n    if ready: case_number = row.id\n    record(case_key=case_number)",
+  Entfernt: "def submit(case_number):\n    del case_number\n    record(case_key=case_number)",
+  Import: "def submit(case_number):\n    import math as case_number\n    record(case_key=case_number)",
+  Schatten: "def submit(sorted, rows):\n    return sorted(rows, key=lambda entry: entry.rank)",
   Unklar: "def submit(data):\n    for case_number in data:\n        record(case_key=case_number)",
 })) {
   test(`#220 Sperrprobe ${label} bei Erst- und Folgepatch`, async () => {
@@ -92,5 +100,18 @@ for (const [label, source] of Object.entries({
     assert.ok(filter.correction(patch));
     await filter.prepare(patch, files);
     assert.equal(filter.blocked(patch), true);
+  });
+}
+
+for (const [label, source] of Object.entries({
+  Unabhängig: examples[3] + "\ndef update(case_number):\n    case_number.status = True",
+  Methode: "class Queue:\n    def ordered(self, rows):\n        return sorted(rows, key=lambda entry: entry.rank)",
+  Viele: "a=0\n".repeat(34000) + examples[0],
+})) {
+  test(`#220 eigenständige Projektion bleibt frei: ${label}`, async () => {
+    const {patch, files} = fixture(source);
+    const filter = buildPatchFilter("", []);
+    await filter.prepare(patch, files);
+    assert.equal(filter.blocked(patch), false);
   });
 }

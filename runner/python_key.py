@@ -15,127 +15,149 @@ def lines(source):
     return [s + "\n" for s in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
-def sort_expression(expr, bound):
-    # Nur eine Projektion aus dem Element. Keine Vorgabewerte oder konstanten
-    # Rückgaben. Textliterale dürfen ausschließlich einen Feldzugriff bezeichnen.
-    if not isinstance(expr, ast.Lambda) or expr.args.defaults or expr.args.kw_defaults:
+def projection(expr, arg):
+    # Positivliste: nur das Element, seine Attribute und Tupel daraus.
+    # Insbesondere ist auch ein Index ein Wert. Keine Aufrufe auswerten.
+    if isinstance(expr, ast.Tuple):
+        return bool(expr.elts) and all(projection(x, arg) for x in expr.elts)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
+        return projection(expr.operand, arg)
+    while isinstance(expr, ast.Attribute):
+        expr = expr.value
+    return isinstance(expr, ast.Name) and expr.id == arg
+
+
+def sort_expression(expr):
+    if isinstance(expr, ast.Lambda):
+        body = expr.body
+    elif (isinstance(expr, ast.FunctionDef) and not expr.decorator_list
+          and len(expr.body) == 1 and isinstance(expr.body[0], ast.Return)):
+        body = expr.body[0].value
+    else:
         return False
-    if len(expr.args.args) != 1 or expr.args.vararg or expr.args.kwarg or expr.args.posonlyargs:
-        return False
-    body = list(ast.walk(expr.body))
-    if not any(isinstance(n, ast.Name) and n.id == expr.args.args[0].arg for n in body):
-        return False
-    indices = {s.slice for s in body if isinstance(s, ast.Subscript)}
-    receivers = {n.value for n in body if isinstance(n, (ast.Attribute, ast.Subscript))}
-    for n in body:
-        if isinstance(n, ast.Name) and n.id != expr.args.args[0].arg:
-            if n not in receivers or not bound(n, n, False):
-                return False
-        if isinstance(n, ast.Constant):
-            if n not in indices or not (type(n.value) is int or
-                    isinstance(n.value, str) and n.value.isidentifier()):
-                return False
-        elif isinstance(n, ast.Call):
-            if not isinstance(n.func, ast.Attribute) or n.keywords:
-                return False
-        elif not isinstance(n, (ast.Name, ast.Load, ast.Attribute, ast.Subscript,
-                                ast.Tuple, ast.UnaryOp, ast.USub)):
-            return False
-    return True
+    args = expr.args
+    return (len(args.args) == 1 and not args.defaults and not args.kwonlyargs
+            and not args.vararg and not args.kwarg and not args.posonlyargs
+            and not any(isinstance(n, ast.Constant) for n in ast.walk(expr))
+            and projection(body, args.args[0].arg))
 
 
 def proven_keywords(tree):
-    # Bindungen je Gültigkeitsbereich. Ein bloß ähnlich aussehendes Wort an
-    # einer anderen Stelle der Datei ist kein Nachweis für einen Verweis.
+    # Nur eindeutige Bindungen im selben Block. Jede weitere Schreibstelle
+    # (auch Schleifen, Entpacken und Attributänderungen) entzieht den Beleg.
+    bindings = {}
     scopes = {}
     outer = {}
-    bindings = {}
-    unproven = set()
-    def assigned(target, value):
-        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
-            for child, rhs in zip(target.elts, value.elts):
-                assigned(child, rhs)
-        elif isinstance(value, ast.Tuple) and value.elts and all(
-                isinstance(part, (ast.Attribute, ast.Call)) for part in value.elts
-        ) and not any(isinstance(n, ast.Constant) and isinstance(n.value, (str, bytes))
-                      for n in ast.walk(value)):
-            return  # Zusammengesetzte Fallkennung aus fachlichen Laufzeitdaten.
-        elif not isinstance(value, (ast.Attribute, ast.Call, ast.DictComp, ast.Dict)):
-            unproven.update(n for n in ast.walk(target) if isinstance(n, ast.Name))
+    assignments = {}
+    invalid = set()
+    # Ein Zuweisungsausdruck kann aus einer Komprehension heraus binden.
+    uncertain = {n.target.id for n in ast.walk(tree) if isinstance(n, ast.NamedExpr)}
+    # Wird eine Funktion in derselben Datei verwendet oder weitergereicht,
+    # wären die Herkunft aller Aufrufargumente und Aliase zu beweisen.
+    referenced = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    referenced.update(n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute))
+    direct = set(tree.body)
+
+    def bind(scope, name, node):
+        bindings.setdefault((scope, name), []).append(node)
 
     def visit(node, scope):
         scopes[node] = scope
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                assigned(target, node.value)
-        if isinstance(node, ast.AnnAssign):
-            assigned(node.target, node.value)
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bind(scope, node.id, node)
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load):
+            invalid.update((scope, n.id) for n in ast.walk(node) if isinstance(n, ast.Name))
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if node in direct:
+                assignments[node.targets[0]] = node.value
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            invalid.update((scope, a.asname or a.name.split(".")[0]) for a in node.names)
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            uncertain.update(node.names)
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            invalid.add((scope, node.name))
+        if type(node).__name__ in ("MatchAs", "MatchStar", "MatchMapping"):
+            invalid.add((scope, getattr(node, "name", None) or getattr(node, "rest", None)))
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bindings.setdefault((scope, node.name), []).append(node)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            bindings.setdefault((scope, node.id), []).append(node)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
-                             ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp)):
-            outer[node] = scope
-            scope = node
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            # Dekoratoren, Annotationen und Default-Ausdrücke werden außerhalb
-            # des Funktionskörpers ausgewertet. Dort keinen Nachweis erteilen.
+            bind(scope, node.name, node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            outer[node] = outer[scope] if isinstance(scope, ast.ClassDef) else scope
+            direct.update(node.body)
             args = node.args
-            for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
-                if arg:
-                    bindings.setdefault((scope, arg.arg), []).append(arg)
-            defaults = list(zip(args.kwonlyargs, args.kw_defaults))
             positional = args.posonlyargs + args.args
-            defaults.extend(zip(positional[len(positional)-len(args.defaults):], args.defaults))
-            unproven.update(arg for arg, default in defaults if default is not None)
-            body = [node.body] if isinstance(node, ast.Lambda) else node.body
-            for child in body:
-                visit(child, scope)
-        else:
+            required = len(positional) - len(args.defaults)
+            for i, arg in enumerate(positional):
+                bind(node, arg.arg, arg if i < required else None)
+            for arg in [*args.kwonlyargs, args.vararg, args.kwarg]:
+                if arg:
+                    bind(node, arg.arg, None)
+            for child in node.body:
+                visit(child, node)
+        elif isinstance(node, ast.ClassDef):
+            outer[node] = scope
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit(child, node)
+        elif not isinstance(node, (ast.Lambda, ast.ListComp, ast.DictComp,
+                                   ast.SetComp, ast.GeneratorExp)):
             for child in ast.iter_child_nodes(node):
                 visit(child, scope)
+
     visit(tree, tree)
 
-    def bound(at, value, function):
-        attr = isinstance(value, ast.Attribute)
-        while isinstance(value, ast.Attribute):
-            value = value.value
-        if not isinstance(value, ast.Name):
-            return False
-        scope = scopes.get(at)
-        deferred = False
+    def resolve(scope, name):
         while scope is not None:
-            declarations = bindings.get((scope, value.id), [])
-            if declarations:
-                return all(d not in unproven and (
-                    (isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
-                     and (d.lineno < at.lineno or deferred))
-                    or (not function or attr) and d.lineno <= at.lineno
-                    and not isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
-                ) for d in declarations)
-            # Ein eigener Namensraum allein verschiebt die Auswertung nicht:
-            # Klassenkörper und Listenkomprehensionen laufen sofort.
-            deferred |= isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+            if name in uncertain or (scope, name) in invalid or (scope, "*") in invalid:
+                return None, scope
+            decls = bindings.get((scope, name))
+            if decls:
+                return (decls[0] if len(decls) == 1 else None), scope
             scope = outer.get(scope)
-            while isinstance(scope, ast.ClassDef):
-                scope = outer.get(scope)
-        return False
+        return None, None
 
-    for call in scopes:
-        if not isinstance(call, ast.Call):
+    def parameter(expr, scope):
+        while isinstance(expr, ast.Attribute):
+            expr = expr.value
+        if not isinstance(expr, ast.Name):
+            return False
+        decl, owner = resolve(scope, expr.id)
+        return (owner is scope and isinstance(decl, ast.arg)
+                and scope.name not in referenced and not scope.decorator_list)
+
+    def reference(expr, scope):
+        if parameter(expr, scope):
+            return True
+        if not isinstance(expr, ast.Name):
+            return False
+        decl, owner = resolve(scope, expr.id)
+        rhs = assignments.get(decl)
+        if owner is not scope or rhs is None or rhs.end_lineno >= expr.lineno:
+            return False
+        parts = rhs.elts if isinstance(rhs, ast.Tuple) else [rhs]
+        return bool(parts) and all(isinstance(x, ast.Attribute) and parameter(x, scope) for x in parts)
+
+    for call, scope in scopes.items():
+        if not isinstance(call, ast.Call) or not call.keywords:
+            continue
+        if any(isinstance(n, ast.Constant) for n in ast.walk(call)):
             continue
         f = call.func
-        sorting = ((isinstance(f, ast.Name) and f.id in ("min", "max", "sorted"))
-                   or (isinstance(f, ast.Attribute) and f.attr == "sort"))
+        sorting = (isinstance(f, ast.Name) and f.id in ("min", "max", "sorted")
+                   and resolve(scope, f.id)[1] is None
+                   or isinstance(f, ast.Attribute) and f.attr == "sort" and parameter(f, scope))
         for kw in call.keywords:
+            value = kw.value
             if sorting and kw.arg == "key":
-                ok = sort_expression(kw.value, bound) or bound(kw, kw.value, True)
+                ok = sort_expression(value)
+                if isinstance(value, ast.Name):
+                    decl, owner = resolve(scope, value.id)
+                    ok = (isinstance(decl, ast.FunctionDef) and decl in direct
+                          and decl.end_lineno < call.lineno and sort_expression(decl))
+                elif isinstance(value, ast.Attribute):
+                    ok = parameter(value, scope)
             else:
-                # Nur fachliche Kennungen und Fristmerkmale. Bei Zugangs-
-                # bezeichnungen oder unbekannter Bedeutung bleibt der Riegel zu.
-                ok = (kw.arg in ("case_key", "fall_key") or re.fullmatch(
-                    r"(?:verpasste_(?:termine|fristen)|kritisch_verpasst)", kw.arg or "")) and bound(kw, kw.value, False)
+                ok = kw.arg in ("case_key", "fall_key", "verpasste_termine",
+                                "verpasste_fristen", "kritisch_verpasst") and reference(value, scope)
             if ok:
                 yield kw.lineno - 1, kw.col_offset
 
@@ -152,7 +174,7 @@ def candidates(source, active):
         return set(proven_keywords(tree))
     result = set()
     for call in ast.walk(tree):
-        if not isinstance(call, ast.Call):
+        if not isinstance(call, ast.Call) or not call.keywords:
             continue
         f = call.func
         if not ((isinstance(f, ast.Name) and f.id in ("min", "max", "sorted"))
