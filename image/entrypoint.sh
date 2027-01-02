@@ -131,7 +131,7 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
     --pass-env GH_TOKEN --pass-env REPO --pass-env ISSUE --pass-env BRANCH --pass-env MODEL --pass-env WORKFLOW \
     --pass-env PHASE --pass-env MODE --pass-env PROVIDER --pass-env FACTORY_WORK --pass-env NODE_PATH \
     --pass-env PLAYWRIGHT_BROWSERS_PATH --pass-env FACTORY_DEFAULT_BRANCH --pass-env FACTORY_BASE_BRANCH \
-    --pass-env FACTORY_BASE_SHA --pass-env FACTORY_STACK_PREDECESSOR --key-stdin \
+    --pass-env FACTORY_BASE_SHA --pass-env FACTORY_STACK_PREDECESSOR --pass-env FACTORY_DEADLINE --key-stdin \
     2> >("${DROP[@]}" tee -a "$WORK_DIR/openai.err" >&2)
   CODE=${PIPESTATUS[1]}
   set -e
