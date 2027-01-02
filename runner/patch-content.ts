@@ -36,10 +36,12 @@ export function contentHit(patch: string, inspect: (text: string) => string | un
     }
     start += row.length + 1;
   }
-  // Erst bei möglichen Nachbarliteralen den isolierten Tokenizer starten.
+  // Nur mögliche Literalgrenzen untersuchen. Klammern, Kommentare und Zeilenfortsetzungen
+  // dürfen zwischen den Operanden einer Addition liegen.
   const candidates = groups.filter(g => {
     const source = g.rows.join("\n");
-    return /["'](?:[\s\\]|#[^\n]*\n)*(?:[brutf]{0,2})["']/i.test(source) || (source.includes("+") && /["']/.test(source));
+    return /["'](?:[\s\\]|#[^\n]*\n)*(?:[brutf]{0,2})["']/i.test(source)
+      || /["'](?:[\s\\)]|#[^\n]*\n)*\+(?:[\s\\(]|#[^\n]*\n)*(?:[brutf]{0,2})["']/i.test(source);
   });
   if (!candidates.length) return;
   const script = fileURLToPath(new URL("./python_literals.py", import.meta.url));
@@ -48,8 +50,9 @@ export function contentHit(patch: string, inspect: (text: string) => string | un
     timeout: 3000, maxBuffer: 8_000_000, stdio: ["pipe", "pipe", "ignore"],
   });
   if (run.status !== 0) return { index: candidates[0].offsets[0], pattern: "UNVERIFIED_LITERAL" };
-  const groupsFound: Literal[][] = JSON.parse(run.stdout);
+  const groupsFound: (Literal[] | null)[] = JSON.parse(run.stdout);
   for (const [i, literals] of groupsFound.entries()) {
+    if (literals === null) return { index: candidates[i].offsets[0], pattern: "UNVERIFIED_LITERAL" };
     for (const [row, value, assignment] of literals) {
       const pattern = inspect(value) ?? inspect(assignment);
       if (pattern) return { index: candidates[i].offsets[row], pattern };

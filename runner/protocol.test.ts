@@ -860,6 +860,16 @@ test("#213 geklammerte Konstantenaddition im späteren Hunk eines endungslosen S
     '+anzeige = ("' + value.slice(0, 12) + '" + ("' + value.slice(12, 24) + '" + "' + value.slice(24) + '"))')
     .replaceAll("modul.py", "werkzeug");
   assert.ok(buildPatchFilter("", []).blocked(patch));
-  const clean = patch.replace(value.slice(24), "harmlos");
+  const clean = patch.replace(' + "' + value.slice(24) + '"', ' + "harmlos"');
   assert.equal(buildPatchFilter("", []).blocked(clean), false);
+});
+
+test("#213 harmlose Addition in einem Hunk ab else bleibt zulässig", async () => {
+  const { buildPatchFilter } = await import("./patch-filter.ts");
+  const value = crypto.randomUUID();
+  const patch = issue208Diff("@@ -18,2 +18,2 @@", " else:", '-    password = "' + value + '"',
+    '+    beschreibung = "Werk" + "statt"');
+  const filter = buildPatchFilter("", []);
+  assert.equal(filter.correction(patch), undefined);
+  assert.equal(filter.blocked(patch), false);
 });

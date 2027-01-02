@@ -2,51 +2,53 @@
 import ast
 import io
 import json
+import re
 import sys
-import textwrap
+import resource
 import tokenize
 
 
-def additions(rows):
-    # Nur Syntax lesen. Namen, Aufrufe und andere Operatoren werden nie ausgewertet.
-    source = textwrap.dedent("\n".join(rows))
-    tree = ast.parse(source)
-    nodes = list(ast.walk(tree))
-    constant = set()
-    children = set()
-    for node in reversed(nodes):
-        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
-            constant.add(node)
-        elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
-              and node.left in constant and node.right in constant):
-            constant.add(node)
-            children.update((node.left, node.right))
-    lines = source.split("\n")
-    for node in nodes:
-        if node not in constant or node in children or not isinstance(node, ast.BinOp):
+def normalized(rows, group):
+    parts = [ast.literal_eval(tok.string) for tok in group]
+    value = parts[0][:0].join(parts)
+    if isinstance(value, bytes):
+        value = value.decode("latin1")
+    row, column = group[0].start
+    return [row - 1, value, rows[row - 1][:column] + json.dumps(value, ensure_ascii=False)]
+
+
+def additions(rows, tokens):
+    # Bei reinen Additionen trennt zwei Literale nur „) … + ( …“ oder
+    # implizite Nachbarschaft. Dadurch reicht der Ausschnitt auch mitten in
+    # einem else-Block; Namen und sonstige Ausdrücke werden nie ausgeführt.
+    group, operators = [], []
+    has_add = False
+    for tok in tokens:
+        if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE,
+                        tokenize.INDENT, tokenize.DEDENT):
             continue
-        stack, parts = [node], []
-        while stack:
-            part = stack.pop()
-            if isinstance(part, ast.Constant):
-                parts.append(part.value)
-            else:
-                stack.extend((part.right, part.left))
-        value = parts[0][:0].join(parts)
-        if isinstance(value, bytes):
-            value = value.decode("latin1")
-        row = node.lineno - 1
-        prefix = lines[row].encode()[:node.col_offset].decode()
-        yield [row, value, prefix + json.dumps(value, ensure_ascii=False)]
+        if tok.type == tokenize.OP and tok.string in ("(", ")", "+"):
+            operators.append(tok.string)
+            continue
+        if tok.type == tokenize.STRING and group:
+            bridge = "".join(operators)
+            if not bridge or re.fullmatch(r"\)*\+\(*", bridge):
+                has_add |= bool(bridge)
+                group.append(tok)
+                operators.clear()
+                continue
+        if has_add:
+            yield normalized(rows, group)
+        has_add = False
+        operators.clear()
+        group = [tok] if tok.type == tokenize.STRING else []
 
 
 def literals(rows):
     source = "\n".join(rows) + "\n"
     group = []
-    has_add = False
-    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-        if tok.type == tokenize.OP and tok.string == "+":
-            has_add = True
+    tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    for tok in tokens:
         if tok.type == tokenize.STRING:
             group.append(tok)
             continue
@@ -55,21 +57,25 @@ def literals(rows):
         if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE):
             continue
         if len(group) > 1:
-            values = [ast.literal_eval(t.string) for t in group]
-            combined = values[0][:0].join(values)
-            if isinstance(combined, bytes):
-                combined = combined.decode("latin1")
-            row, column = group[0].start
-            yield [row - 1, combined, rows[row - 1][:column] + json.dumps(combined, ensure_ascii=False)]
+            yield normalized(rows, group)
         group.clear()
         if tokenize.tok_name[tok.type].startswith(("FSTRING", "TSTRING")):
             raise ValueError("dynamic literal")
 
-    if has_add:
-        yield from additions(rows)
+    yield from additions(rows, tokens)
+
+
+def inspect_hunk(rows):
+    try:
+        return list(literals(rows))
+    except (SyntaxError, tokenize.TokenError, ValueError, TypeError):
+        return None
 
 
 try:
-    json.dump([list(literals(rows)) for rows in json.load(sys.stdin)], sys.stdout)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if sys.platform == "linux":
+        resource.setrlimit(resource.RLIMIT_AS, (256 << 20, 256 << 20))
+    json.dump([inspect_hunk(rows) for rows in json.load(sys.stdin)], sys.stdout)
 except Exception:
     sys.exit(1)
