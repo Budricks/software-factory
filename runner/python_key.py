@@ -115,14 +115,28 @@ def proven_keywords(tree):
             scope = outer.get(scope)
         return None, None
 
-    def parameter(expr, scope):
+    # Jede weitere Verwendung kann die Referenz weitergeben oder verändern,
+    # auch in verschachtelten Funktionen, Komprehensionen und über Mutatoren.
+    uses = {}
+
+    def names(root):
+        return Counter(n.id for n in ast.walk(root) if isinstance(n, ast.Name)
+                       and isinstance(n.ctx, ast.Load))
+
+    def exclusive(scope, name, count=1):
+        if scope not in uses:
+            uses[scope] = names(scope)
+        return uses[scope][name] == count
+
+    def parameter(expr, scope, allowed=None):
         while isinstance(expr, ast.Attribute):
             expr = expr.value
         if not isinstance(expr, ast.Name):
             return False
         decl, owner = resolve(scope, expr.id)
         return (owner is scope and isinstance(decl, ast.arg)
-                and scope.name not in referenced and not scope.decorator_list)
+                and scope.name not in referenced and not scope.decorator_list
+                and exclusive(scope, expr.id, 1 if allowed is None else allowed[expr.id]))
 
     def reference(expr, scope):
         if parameter(expr, scope):
@@ -134,32 +148,41 @@ def proven_keywords(tree):
         if owner is not scope or rhs is None or rhs.end_lineno >= expr.lineno:
             return False
         parts = rhs.elts if isinstance(rhs, ast.Tuple) else [rhs]
-        return bool(parts) and all(isinstance(x, ast.Attribute) and parameter(x, scope) for x in parts)
+        allowed = names(rhs)
+        return (bool(parts) and exclusive(scope, expr.id)
+                and all(isinstance(x, ast.Attribute) and parameter(x, scope, allowed) for x in parts))
 
     for call, scope in scopes.items():
-        if not isinstance(call, ast.Call) or not call.keywords:
+        if not isinstance(call, ast.Call) or len(call.keywords) != 1:
             continue
         if any(isinstance(n, ast.Constant) for n in ast.walk(call)):
             continue
         f = call.func
-        sorting = (isinstance(f, ast.Name) and f.id in ("min", "max", "sorted")
-                   and resolve(scope, f.id)[1] is None
-                   or isinstance(f, ast.Attribute) and f.attr == "sort" and parameter(f, scope))
-        for kw in call.keywords:
-            value = kw.value
-            if sorting and kw.arg == "key":
-                ok = sort_expression(value)
-                if isinstance(value, ast.Name):
-                    decl, owner = resolve(scope, value.id)
-                    ok = (isinstance(decl, ast.FunctionDef) and decl in direct
-                          and decl.end_lineno < call.lineno and sort_expression(decl))
-                elif isinstance(value, ast.Attribute):
-                    ok = parameter(value, scope)
+        kw = call.keywords[0]
+        value = kw.value
+        if kw.arg == "key":
+            if isinstance(f, ast.Name) and f.id in ("min", "max", "sorted"):
+                if (resolve(scope, f.id)[1] is not None or len(call.args) != 1
+                        or not parameter(call.args[0], scope)):
+                    continue
+            elif not (isinstance(f, ast.Attribute) and f.attr == "sort"
+                      and not call.args and parameter(f.value, scope)):
+                continue
+            if isinstance(value, ast.Name):
+                decl, _ = resolve(scope, value.id)
+                ok = (isinstance(decl, ast.FunctionDef) and decl in direct
+                      and decl.end_lineno < call.lineno and sort_expression(decl))
+            elif isinstance(value, ast.Attribute):
+                ok = parameter(value, scope)
             else:
-                ok = kw.arg in ("case_key", "fall_key", "verpasste_termine",
-                                "verpasste_fristen", "kritisch_verpasst") and reference(value, scope)
-            if ok:
-                yield kw.lineno - 1, kw.col_offset
+                ok = sort_expression(value)
+        else:
+            ok = (isinstance(f, ast.Name) and not call.args
+                  and kw.arg in ("case_key", "fall_key", "verpasste_termine",
+                                 "verpasste_fristen", "kritisch_verpasst")
+                  and reference(value, scope))
+        if ok:
+            yield kw.lineno - 1, kw.col_offset
 
 
 def candidates(source, active):

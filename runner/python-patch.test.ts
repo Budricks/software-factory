@@ -15,7 +15,7 @@ function fixture(source: string) {
 
 const examples = [
   "def ordered(rows):\n    return sorted(rows, key=lambda entry: entry.rank)",
-  "def ranking(row):\n    return row.rank\nselected = max(rows, key=ranking)",
+  "def ranking(row):\n    return row.rank\ndef select(rows):\n    return max(rows, key=ranking)",
   "def lookup(rows, weights):\n    return sorted(rows, key=weights.get)",
   "def submit(case_number):\n    return record(case_key=case_number)",
   "def submit(row):\n    case_number = row.id, row.day, row.sequence\n    return record(case_key=case_number)",
@@ -85,6 +85,7 @@ for (const [label, source] of Object.entries({
   AliasSchreibzugriff: "def submit(row):\n    other = row\n    other.id = 12345678\n    record(case_key=row.id)",
   Mutation: "def submit(row):\n    setattr(row, 'id', 12345678)\n    record(case_key=row.id)",
   AliasSchleife: "def submit(row):\n    for item in [row]: item.id = 12345678\n    record(case_key=row.id)",
+  UnbelegteListe: "sorted(rows, key=lambda entry: entry.rank)",
   Sortierliste: "rows = [12345678]\nsorted(rows, key=lambda entry: entry)",
   Nebeneingang: "rows = [12345678]\ndef submit(row):\n    record(rows, case_key=row.id)",
   ZweiteBindung: "def submit(row):\n    case_number = row.id\n    other = case_number\n    other.id = 12345678\n    record(case_key=case_number)",

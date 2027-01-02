@@ -412,7 +412,7 @@ test("Patchfilter: genau eine Korrektur im selben Checkout und Verbrauch beider 
 
 test("#220: Sortiercode erreicht beide Patchprüfungen mit dem nachgewiesenen Dateistand", { skip }, async t => {
   const { buildPatchFilter } = await import("./patch-filter.ts");
-  const source = "scores = sorted(rows, key=lambda row: row.rank)\n";
+  const source = "def ordered(rows):\n    return sorted(rows, key=lambda row: row.rank)\n";
   const s = setup(t, `fs.writeFileSync("ranking.py", ${JSON.stringify(source)});` + print('{"stage":"built","summary":"ok"}'));
   const signal = AbortSignal.timeout(30_000);
   const filter = buildPatchFilter("", []);
