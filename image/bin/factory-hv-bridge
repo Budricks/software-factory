@@ -1,0 +1,24 @@
+#!/bin/bash
+# Nur im Agent-Container. Der Runner verwendet feste Befehle und liest keine Jobdatei.
+set -euo pipefail
+dir=/tmp/hv-transfer
+case "$1" in
+  wait)
+    touch /tmp/hv-service
+    while [[ ! -f "$dir/ready" ]]; do sleep 0.25; done
+    mv "$dir/ready" "$dir/running" ;;
+  send)
+    # .git enthält die Vergleichsbasis für verify. Nicht dem Link auf das
+    # Arbeitsverzeichnis im Archiv folgen, sondern dort den Lauf beginnen.
+    tar -cf - -C "$dir" request.json -C "$dir/repo" --exclude='./node_modules' --exclude='./.next' \
+      --exclude='./.env' --exclude='./.env.*' --transform='s,^\.,repo,S' . \
+      -C "$dir/deps" --transform='s,^node_modules,repo/node_modules,S' node_modules | gzip -1 ;;
+  receive)
+    head -c 41943041 > "$dir/response" ;;
+  stopped)
+    rm -f /tmp/hv-service
+    if [[ -d "$dir" ]]; then touch "$dir/failed"; fi ;;
+  done|failed)
+    touch "$dir/$1" ;;
+  *) exit 2 ;;
+esac

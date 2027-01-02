@@ -1,0 +1,131 @@
+#!/usr/bin/env node
+// Einzelne T2-Tests im HV-Job. Nur der feste Bericht verlässt den Prozess.
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+
+const profile = "/tmp/wegwerf-db.env";
+const cluster = "/tmp/wegwerf-db/daten";
+const offline = process.env.FACTORY_HV_OFFLINE === "1";
+const automatic = process.argv[2] === "--auftrag";
+const batch = process.argv[2] === "--batch";
+const environment = { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" };
+let privateHome;
+const deadline = Date.parse(process.env.FACTORY_DEADLINE ?? "");
+function fail(code) { throw new Error(code); }
+function run(program, args, env = environment) {
+  const remaining = deadline - Date.now();
+  if (!(remaining > 0)) fail("job-deadline");
+  return spawnSync(program, args, {env, encoding: "utf8", timeout: remaining, killSignal: "SIGKILL",
+    maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"]});
+}
+function required(program, args, code, env) {
+  const r = run(program, args, env);
+  if (r.status !== 0 || r.error) fail(code);
+  return r.stdout.trim();
+}
+function selected() {
+  const scripts = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts;
+  const prompt = automatic ? fs.readFileSync(path.join(process.env.FACTORY_WORK || "/work", "prompt.md"), "utf8") : "";
+  const issue = prompt.split(/^## Issue: /m)[1]?.split(/^## Verlauf$/m)[0] ?? "";
+  const names = automatic ? [...new Set(issue.match(/\btest:[a-z0-9]+(?:-[a-z0-9]+)*\b/g) ?? [])] : process.argv.slice(batch ? 3 : 2);
+  const tests = [];
+  for (const name of names) {
+    const script = scripts?.[name] ?? "";
+    if (automatic && script.endsWith(" --t1")) continue;
+    const m = /^(?:tsx |node --import tsx ((?:--experimental-test-module-mocks )?(?:--test )?))(scripts\/test-[a-z0-9-]+\.ts)(?: (--t2|--streng))?$/.exec(script);
+    const t2 = name.startsWith("test:t2-") || script.includes("scripts/test-t2-") || script.endsWith(" --t2");
+    if (t2 && m && /^test:[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) {
+      const flags = (m[1] ?? "").trim().split(" ").filter(Boolean);
+      tests.push({name, args: ["--import", "tsx", ...flags, m[2], ...(m[3] ? [m[3]] : [])]});
+    } else if (!automatic || t2) fail("unsupported-t2-test");
+  }
+  if (!automatic && !tests.length) fail("missing-t2-test");
+  return tests;
+}
+function privateJob() {
+  if (process.platform !== "linux" || process.getuid() === 0 || !fs.existsSync("/.dockerenv")) fail("job-required");
+  const mounts = fs.readFileSync("/proc/self/mountinfo", "utf8").trim().split("\n");
+  if (!mounts.some(line => line.split(" ")[4] === "/tmp" && line.includes(" - tmpfs ")) ||
+      mounts.some(line => line.split(" ")[4].startsWith("/tmp/wegwerf-db"))) fail("private-tmp-required");
+  if (fs.existsSync(".env") || fs.existsSync("prisma/.env")) fail("unexpected-dotenv");
+}
+function testEnvironment() {
+  const st = fs.lstatSync(profile);
+  if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o777) !== 0o600 || st.size > 4096 ||
+      fs.realpathSync(cluster) !== cluster) fail("invalid-local-profile");
+  const vars = {};
+  // Keine Shell-Auswertung und keine Übernahme von PG*- oder beliebigen Zielvariablen.
+  for (const line of fs.readFileSync(profile, "utf8").trimEnd().split("\n")) {
+    if (!line.startsWith("export ")) fail("invalid-local-profile");
+    for (const pair of line.slice(7).split(" ")) {
+      const m = /^(DATABASE_URL|TEST_DATABASE_URL|PROD_DATABASE_URL|HV_TARGET_ENV|NODE_ENV|VERCEL_ENV|NEXT_PUBLIC_ENV)=([^\s]+)$/.exec(pair);
+      if (!m || Object.hasOwn(vars, m[1])) fail("invalid-local-profile");
+      vars[m[1]] = m[2];
+    }
+  }
+  const target = new URL(vars.DATABASE_URL), dummy = new URL(vars.PROD_DATABASE_URL);
+  if (vars.DATABASE_URL !== vars.TEST_DATABASE_URL || target.protocol !== "postgresql:" ||
+      target.hostname !== "127.0.0.1" || target.port !== "5433" || target.pathname !== "/hausverwaltung_pruef" ||
+      target.username !== "hvbau_t2" || target.search || target.hash || dummy.hostname !== "127.0.0.1" ||
+      dummy.protocol !== "postgresql:" || dummy.port !== "1" || dummy.password || dummy.search || dummy.hash ||
+      vars.HV_TARGET_ENV !== "test" || vars.NODE_ENV !== "test") fail("invalid-local-profile");
+  required("/usr/lib/postgresql/16/bin/pg_ctl", ["-D", cluster, "status"], "job-db-stopped");
+  return {...environment, ...vars};
+}
+function main() {
+  if (process.env.REPO?.toLowerCase() !== "budricks/hausverwaltung") fail("wrong-repository");
+  const sha = required("git", ["rev-parse", "--verify", "HEAD"], "no-head");
+  if (!/^[a-f0-9]{40}$/.test(sha)) fail("no-head");
+  const tests = selected(), results = [];
+  const dirty = () => Boolean(required("git", ["status", "--porcelain"], "checkout-status"));
+  let modified = dirty();
+  if (tests.length) {
+    if (!offline) {
+      const result = required("/usr/local/bin/factory-hv-request", ["--batch", ...tests.map(t => t.name)],
+        "offline-job", {...environment, REPO: process.env.REPO, FACTORY_DEADLINE: process.env.FACTORY_DEADLINE});
+      const report = JSON.parse(result);
+      if (report.modified) modified = true;
+      if (report.sha !== sha || report.tests.length !== tests.length ||
+          report.tests.some((row, i) => row.name !== tests[i].name)) fail("checkout-changed");
+      results.push(...report.tests);
+    } else {
+      if (fs.readdirSync("/sys/class/net").join() !== "lo") fail("network-required-off");
+      privateJob();
+      privateHome = fs.mkdtempSync("/home/pwuser/.hv-t2-home-");
+      environment.HOME = privateHome;
+      if (!fs.existsSync(profile)) {
+        if (fs.existsSync("/tmp/wegwerf-db")) fail("incomplete-job-db");
+        required("node_modules/.bin/prisma", ["generate"], "prisma-generate");
+        if (fs.existsSync(profile) || fs.existsSync("/tmp/wegwerf-db")) fail("incomplete-job-db");
+        required("/bin/bash", [".factory/wegwerf-db.sh"], "job-db-setup");
+      }
+      const env = testEnvironment();
+      required("node_modules/.bin/prisma", ["migrate", "status"], "job-db-migrations", env);
+      for (const {name, args} of tests) {
+        const r = run(process.execPath, args, env);
+        if (r.error || r.status === null) fail("test-incomplete");
+        const text = r.stdout + "\n" + r.stderr;
+        let output = r.status === 0 ? "completed" : "test-failed";
+        if (r.status === 0 && /^PASS\b/m.test(text)) output = "PASS";
+        if (r.status !== 0 && /AssertionError|Expected values|^\s*\d{3} !== \d{3}\s*$/m.test(text)) output = "assertion-failed";
+        results.push({name, exit: r.status, output});
+      }
+    }
+  }
+  if (sha !== required("git", ["rev-parse", "--verify", "HEAD"], "no-head")) fail("checkout-changed");
+  modified ||= dirty();
+  if (automatic && modified) fail("checkout-changed");
+  console.log(JSON.stringify({sha, ...(modified ? {modified: true} : {}), tests: results}));
+  if (!automatic && !batch) process.exitCode = results.find(r => r.exit !== 0)?.exit ?? 0;
+}
+try { main(); } catch (e) {
+  // Bibliotheksfehler (z.B. URL-Parsing) können Eingaben enthalten.
+  const codes = ["job-deadline","checkout-changed","checkout-status","wrong-repository","no-head","unsupported-t2-test","missing-t2-test","job-required",
+    "private-tmp-required","unexpected-dotenv","invalid-local-profile","job-db-stopped","incomplete-job-db",
+    "offline-job","network-required-off","prisma-generate","job-db-setup","job-db-migrations","test-incomplete"];
+  console.error("[factory] HV-T2 " + (codes.includes(e.message) ? e.message : "setup-failed"));
+  process.exitCode = 2;
+} finally {
+  if (privateHome) fs.rmSync(privateHome, {recursive: true, force: true});
+}

@@ -131,7 +131,7 @@ if [ "$PROVIDER" = openai ] && [ "${FACTORY_STAGE:-}" = openai ]; then
     --pass-env GH_TOKEN --pass-env REPO --pass-env ISSUE --pass-env BRANCH --pass-env MODEL --pass-env WORKFLOW \
     --pass-env PHASE --pass-env MODE --pass-env PROVIDER --pass-env FACTORY_WORK --pass-env NODE_PATH \
     --pass-env PLAYWRIGHT_BROWSERS_PATH --pass-env FACTORY_DEFAULT_BRANCH --pass-env FACTORY_BASE_BRANCH \
-    --pass-env FACTORY_BASE_SHA --pass-env FACTORY_STACK_PREDECESSOR --key-stdin \
+    --pass-env FACTORY_BASE_SHA --pass-env FACTORY_STACK_PREDECESSOR --pass-env FACTORY_DEADLINE --key-stdin \
     2> >("${DROP[@]}" tee -a "$WORK_DIR/openai.err" >&2)
   CODE=${PIPESTATUS[1]}
   set -e
@@ -160,7 +160,12 @@ git config --global init.defaultBranch main
 cd "$WORK_DIR"
 rm -f -- stack-prep-question
 # Unveröffentlichte Änderungen eines früheren Laufs bleiben unberührt.
-if [ "${FACTORY_EXTRA:-}" = 1 ]; then cd "$(mktemp -d)"; fi
+if [ "${FACTORY_EXTRA:-}" = 1 ]; then
+  # Der HV-Job hält PostgreSQL in /tmp (tmpfs). Der große Checkout mit
+  # ausführbaren npm-Werkzeugen gehört auf die private Container-Platte.
+  if [[ "${REPO,,}" = budricks/hausverwaltung ]]; then cd "$(mktemp -d "$HOME/hv-checkout.XXXXXXXX")"
+  else cd "$(mktemp -d)"; fi
+fi
 if [ ! -d repo/.git ]; then
   log "Klone $REPO"
   gh repo clone "$REPO" repo -- --quiet
@@ -225,7 +230,10 @@ if [ "${FACTORY_EXTRA:-}" = 1 ]; then
 fi
 
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
-if [ "$PHASE" != "check" ]; then
+if [[ "${REPO,,}" = budricks/hausverwaltung ]]; then
+  # Die HV-Installation startet auch die Datenbank. Nur offline zulassen.
+  log "HV-Setup und Tests laufen im isolierten Prüfcontainer."
+elif [ "$PHASE" != "check" ]; then
   SETUP=$(node "$ENTRYPOINT_DIR/setup-config.mjs")
   if [ -n "$SETUP" ] || [ -f .factory/setup.json ]; then
     if [ -n "$SETUP" ]; then

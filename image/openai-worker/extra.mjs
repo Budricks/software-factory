@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { hvDbEvidence as verifyHvEvidence } from "./hv-db-evidence.mjs";
 import { mergeSetup } from "../setup-config.mjs";
 
 const { REPO, ISSUE, BRANCH, PHASE, MODEL, WORKFLOW, FACTORY_WORK: work, FACTORY_TICKET: id,
@@ -18,7 +19,7 @@ const checks = () => {
   const { GH_TOKEN, GITHUB_TOKEN, ...env } = process.env;
   const setup = mergeSetup(process.cwd(), { verify: true });
   const install = setup && JSON.parse(setup.replace(/^ALT\n\uFEFF?/, "")).install;
-  if (install) call("bash", ["-lc", install], undefined, env);
+  if (REPO.toLowerCase() !== "budricks/hausverwaltung" && install) call("bash", ["-lc", install], undefined, env);
   call("factory-verify", [process.cwd()], undefined, env);
 };
 
@@ -61,7 +62,19 @@ async function run() {
   const book = new URL(`../workflows/${WORKFLOW}/playbook.md`, import.meta.url);
   const rules = readFileSync(existsSync(book) ? book : new URL("../playbook.md", import.meta.url), "utf8");
   const workflow = readFileSync(new URL("workflow.md", book), "utf8");
-  const payload = JSON.stringify({ head, base, rules, workflow, docs: projectDocs(head) });
+  let hvDbEvidence;
+  if (REPO.toLowerCase() === "budricks/hausverwaltung") {
+    stage = "hv-db-test";
+    const evidenceFile = join(work, "hv-db-basis.json");
+    if (existsSync(evidenceFile)) unlinkSync(evidenceFile);
+    const env = {PATH: process.env.PATH, REPO, FACTORY_WORK: work, FACTORY_DEADLINE: process.env.FACTORY_DEADLINE};
+    hvDbEvidence = verifyHvEvidence(JSON.parse(call("factory-hv-db-test", ["--auftrag"], undefined, env)), head);
+    for (const row of hvDbEvidence.tests) console.log(`[factory] HV-T2 ${head} ${row.name} ${row.output} (Exit ${row.exit})`);
+    writeFileSync(evidenceFile, JSON.stringify(hvDbEvidence), {flag: "wx", mode: 0o600});
+    requireOk(!git("status", "--porcelain"), "checkout-changed");
+    stage = "request";
+  }
+  const payload = JSON.stringify({ head, base, rules, workflow, docs: projectDocs(head), hvDbEvidence });
   requireOk(Buffer.byteLength(payload) <= 500_000, "context-size");
   writeFileSync(request + ".tmp", payload, { flag: "wx" });
   renameSync(request + ".tmp", request);

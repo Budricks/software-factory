@@ -13,6 +13,15 @@ rm -f -- "$WORKDIR/verify.json" "$WORKDIR/verify.md" || exit 2
 SETUP_LOADER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../setup-config.mjs"
 [ -f "$SETUP_LOADER" ] || SETUP_LOADER=/factory/setup-config.mjs
 cd "${1:-$WORKDIR/repo}" || exit 2
+repo="${REPO:-}"
+if [[ "${repo,,}" == budricks/hausverwaltung ]]; then
+  if [[ "${FACTORY_HV_OFFLINE:-}" != 1 ]]; then
+    export FACTORY_WORK="$WORKDIR"
+    exec /usr/local/bin/factory-hv-request verify
+  fi
+  [[ "$(ls -1 /sys/class/net)" == lo ]] || { echo 'HV-Netztrennung fehlt' >&2; exit 2; }
+  git rev-parse --verify HEAD >/dev/null 2>&1 || { echo 'kein Git-Checkout' >&2; exit 2; }
+fi
 GIT_STATUS=$(git status --porcelain) || exit 2
 # Fehlende Leserechte können bereits als Git-Änderung erscheinen. Zuerst die
 # Setup-Diagnose ausgeben, aber auch bei gültigem Setup keinen schmutzigen Stand prüfen.

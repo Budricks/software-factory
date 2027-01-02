@@ -1339,6 +1339,16 @@ const runArgs = (phase: "check" | "build" | "accept", env: Record<string, string
     startedAt: fixedStart,
   }, undefined, env);
 
+test("#222 Nur HV-Jobs erhalten einen privaten, beim Containerstopp verworfenen Temp-Bereich", () => {
+  for (const repo of ["Budricks/hausverwaltung", "Budricks/openclaw-betrieb"]) {
+    const { args } = dockerRunArgs(cfg(), {name: "sf-job", repo, issue: 1, phase: "build", mode: "new",
+      dir: "/jobs/test", scen: "/scenarios/test", image: "job"});
+    const i = args.indexOf("--tmpfs");
+    if (repo.endsWith("/hausverwaltung")) assert.match(args[i + 1] ?? "", /^\/tmp:.*mode=1777/);
+    else assert.equal(i, -1);
+  }
+});
+
 test("Ohne Anbieterangabe: dieselben docker-run-Argumente wie vor der Anbieter-Naht", () => {
   const { args } = runArgs("build", { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-x" });
   assert.deepEqual(args, [
@@ -8557,7 +8567,11 @@ test("Zusatzstufe liefert Projektkarte, Pflichtquellen und Workflow bis zum Mode
   writeFileSync(join(dir, "factory-report"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   const image = join(dir, "image");
   mkdirSync(join(image, "worker"), { recursive: true });
-  for (const [from, to] of [["image/openai-worker/extra.mjs", "worker/extra.mjs"], ["image/setup-config.mjs", "setup-config.mjs"]]) {
+  for (const [from, to] of [
+    ["image/openai-worker/extra.mjs", "worker/extra.mjs"],
+    ["image/openai-worker/hv-db-evidence.mjs", "worker/hv-db-evidence.mjs"],
+    ["image/setup-config.mjs", "setup-config.mjs"],
+  ]) {
     copyFileSync(join(REPO_ROOT, from), join(image, to));
   }
   symlinkSync(join(REPO_ROOT, "workflows"), join(image, "workflows"));
@@ -9429,3 +9443,17 @@ test("#209 gesperrter Patch liegt ausschließlich in Thomas' privater Quarantän
   }
   assert.ok(outputs.every(out => !out.includes(value) && !out.includes(marker)), "Patchinhalt außerhalb der Quarantäne");
 });
+
+for (const phase of ["check", "build", "accept"] as const) {
+  test(`#222 ${phase} trennt den DB-Lauf vom Netz und von allen Jobzugängen`, () => {
+    const { hvTestArgs } = dockerRunArgs(cfg(), {name: "sf-job", repo: "Budricks/hausverwaltung",
+      issue: 1, phase, mode: "new", dir: "/jobs/test", scen: "/scenarios/test", image: "job"});
+    assert.ok(hvTestArgs);
+    assert.equal(hvTestArgs[hvTestArgs.indexOf("--network") + 1], "none");
+    assert.equal(hvTestArgs.filter(a => a === "--network").length, 1);
+    assert.ok(hvTestArgs.includes("--rm"));
+    assert.match(hvTestArgs[hvTestArgs.indexOf("--tmpfs") + 1], /^\/tmp:.*mode=1777/);
+    assert.doesNotMatch(hvTestArgs.join(" "), /TOKEN|API_KEY|--privileged|--mount| -v |docker\.sock|--volumes-from/);
+    assert.equal(hvTestArgs.at(-1), "job");
+  });
+}

@@ -1,0 +1,27 @@
+#!/bin/bash
+# Neuer Prozessraum pro Aufruf. Die Kontrolle kommt vor dem ersten Projektbefehl.
+set -euo pipefail
+[[ "$(ls -1 /sys/class/net)" = lo && "$(id -u)" != 0 ]]
+# Auch nach einem Abbruch des Host-Prozesses darf der Test nicht weiterlaufen.
+if [[ "${1:-}" != --timed ]]; then
+  seconds=$(( $(date -d "$FACTORY_DEADLINE" +%s) - $(date +%s) ))
+  (( seconds > 0 ))
+  exec timeout -k 2 "$seconds" "$0" --timed
+fi
+cd "$(mktemp -d /home/pwuser/hv-run.XXXXXXXX)"
+tar -xzf - --no-same-owner
+export FACTORY_WORK="$PWD" FACTORY_HV_OFFLINE=1 npm_config_offline=true
+FACTORY_DEFAULT_BRANCH=$(jq -er .branch request.json)
+FACTORY_BASE_BRANCH=$(jq -er .base request.json)
+FACTORY_BASE_SHA=$(jq -er .sha request.json)
+export FACTORY_DEFAULT_BRANCH FACTORY_BASE_BRANCH FACTORY_BASE_SHA
+mapfile -t args < <(jq -er '.args[]' request.json)
+cd repo
+if [[ "${args[0]}" = verify ]]; then
+  node_modules/.bin/prisma generate >/dev/null 2>&1
+  factory-verify "$PWD" >/dev/null 2>&1 || [[ -f "$FACTORY_WORK/verify.json" ]]
+  jq -cn --slurpfile report "$FACTORY_WORK/verify.json" --rawfile md "$FACTORY_WORK/verify.md" \
+    '{verify:$report[0],markdown:$md}'
+else
+  factory-hv-db-test "${args[@]}"
+fi
