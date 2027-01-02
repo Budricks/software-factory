@@ -9443,3 +9443,17 @@ test("#209 gesperrter Patch liegt ausschließlich in Thomas' privater Quarantän
   }
   assert.ok(outputs.every(out => !out.includes(value) && !out.includes(marker)), "Patchinhalt außerhalb der Quarantäne");
 });
+
+for (const phase of ["check", "build", "accept"] as const) {
+  test(`#222 ${phase} trennt den DB-Lauf vom Netz und von allen Jobzugängen`, () => {
+    const { hvTestArgs } = dockerRunArgs(cfg(), {name: "sf-job", repo: "Budricks/hausverwaltung",
+      issue: 1, phase, mode: "new", dir: "/jobs/test", scen: "/scenarios/test", image: "job"});
+    assert.ok(hvTestArgs);
+    assert.equal(hvTestArgs[hvTestArgs.indexOf("--network") + 1], "none");
+    assert.equal(hvTestArgs.filter(a => a === "--network").length, 1);
+    assert.ok(hvTestArgs.includes("--rm"));
+    assert.match(hvTestArgs[hvTestArgs.indexOf("--tmpfs") + 1], /^\/tmp:.*mode=1777/);
+    assert.doesNotMatch(hvTestArgs.join(" "), /TOKEN|API_KEY|--privileged|--mount| -v |docker\.sock|--volumes-from/);
+    assert.equal(hvTestArgs.at(-1), "job");
+  });
+}
