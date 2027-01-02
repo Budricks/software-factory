@@ -1,0 +1,53 @@
+#!/bin/bash
+# Nur die Pakete bereitstellen. Keine Installationsskripte, npm-Konfiguration
+# oder Prüfkommandos aus dem Projekt im Netz ausführen.
+set -euo pipefail
+umask 077
+dir=/tmp/hv-transfer
+deadline=$(date -d "${FACTORY_DEADLINE:?}" +%s)
+(( deadline > $(date +%s) )) || exit 2
+[[ "${REPO,,}" = budricks/hausverwaltung && ! -e .env && ! -e prisma/.env ]]
+for i in {1..50}; do [[ ! -f /tmp/hv-service ]] || break; sleep 0.1; done
+[[ -f /tmp/hv-service ]] || { echo 'HV-DB-Dienst fehlt' >&2; exit 2; }
+mkdir "$dir"
+trap 'rm -rf -- "$dir"' EXIT
+ln -s "$PWD" "$dir/repo"
+deps=$(mktemp -d /home/pwuser/hv-deps.XXXXXXXX)
+trap 'rm -rf -- "$dir" "$deps"' EXIT
+ln -s "$deps" "$dir/deps"
+for manifest in package.json package-lock.json; do
+  [[ -f $manifest && ! -L $manifest ]]
+  cp "$manifest" "$deps/"
+done
+(
+  cd "$deps"
+  export HOME="$deps/home"
+  mkdir "$HOME" engine
+  env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$HOME" npm ci --ignore-scripts --no-audit --no-fund
+  # Die Engine ohne Laden der Prisma-Konfiguration des Projekts vorhalten.
+  version=$(jq -er '.packages["node_modules/@prisma/engines"].version | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' package-lock.json)
+  cd engine
+  env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$HOME" npm install --prefix . --no-audit --no-fund "@prisma/engines@$version"
+  cp node_modules/@prisma/engines/schema-engine-* "$deps/node_modules/@prisma/engines/"
+) >/dev/null 2>&1
+jq -n --arg branch "${FACTORY_DEFAULT_BRANCH:-codex-handwerk-disposition-test}" \
+  --arg base "${FACTORY_BASE_BRANCH:-}" --arg sha "${FACTORY_BASE_SHA:-}" --args \
+  '{branch:$branch, base:$base, sha:$sha, args:$ARGS.positional}' -- "$@" > "$dir/request.json"
+touch "$dir/ready"
+until [[ -f "$dir/done" ]]; do
+  (( deadline > $(date +%s) )) || exit 2
+  [[ ! -f "$dir/failed" ]] || { echo 'HV-Offline-Lauf fehlgeschlagen' >&2; exit 2; }
+  sleep 0.25
+done
+if [[ "$1" = verify ]]; then
+  work=${FACTORY_WORK:-/work}
+  out=$(mktemp -d "$work/.verify.XXXXXXXX")
+  trap 'rm -rf -- "$dir" "$deps" "$out"' EXIT
+  jq -er .markdown "$dir/response" > "$out/verify.md"
+  jq -ce .verify "$dir/response" > "$out/verify.json"
+  mv -T "$out/verify.md" "$work/verify.md"
+  mv -T "$out/verify.json" "$work/verify.json"
+  jq -e '.ok == true' "$work/verify.json" >/dev/null
+else
+  cat "$dir/response"
+fi

@@ -6,7 +6,9 @@ const { spawnSync } = require("node:child_process");
 
 const profile = "/tmp/wegwerf-db.env";
 const cluster = "/tmp/wegwerf-db/daten";
+const offline = process.env.FACTORY_HV_OFFLINE === "1";
 const automatic = process.argv[2] === "--auftrag";
+const batch = process.argv[2] === "--batch";
 const environment = { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" };
 let privateHome;
 const deadline = Date.parse(process.env.FACTORY_DEADLINE ?? "");
@@ -26,7 +28,7 @@ function selected() {
   const scripts = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts;
   const prompt = automatic ? fs.readFileSync(path.join(process.env.FACTORY_WORK || "/work", "prompt.md"), "utf8") : "";
   const issue = prompt.split(/^## Issue: /m)[1]?.split(/^## Verlauf$/m)[0] ?? "";
-  const names = automatic ? [...new Set(issue.match(/\btest:[a-z0-9]+(?:-[a-z0-9]+)*\b/g) ?? [])] : process.argv.slice(2);
+  const names = automatic ? [...new Set(issue.match(/\btest:[a-z0-9]+(?:-[a-z0-9]+)*\b/g) ?? [])] : process.argv.slice(batch ? 3 : 2);
   const tests = [];
   for (const name of names) {
     const script = scripts?.[name] ?? "";
@@ -77,45 +79,51 @@ function main() {
   if (!/^[a-f0-9]{40}$/.test(sha)) fail("no-head");
   const tests = selected(), results = [];
   const dirty = () => Boolean(required("git", ["status", "--porcelain"], "checkout-status"));
-  const initiallyModified = dirty();
+  let modified = dirty();
   if (tests.length) {
-    privateJob();
-    privateHome = fs.mkdtempSync("/home/pwuser/.hv-t2-home-");
-    environment.HOME = privateHome;
-    if (!fs.existsSync(profile)) {
-      if (fs.existsSync("/tmp/wegwerf-db")) fail("incomplete-job-db");
-      // Der Zusatzlauf kommt vor dem normalen Install-Schritt. Beim manuellen
-      // Aufruf kann der Job seine Abhängigkeiten bereits installiert haben.
-      if (automatic || !fs.existsSync("node_modules/.bin/prisma") || !fs.existsSync("node_modules/.bin/tsx")) {
-        required("npm", ["ci", "--no-audit", "--no-fund"], "dependencies");
+    if (!offline) {
+      const result = required("/usr/local/bin/factory-hv-request", ["--batch", ...tests.map(t => t.name)],
+        "offline-job", {...environment, REPO: process.env.REPO, FACTORY_DEADLINE: process.env.FACTORY_DEADLINE});
+      const report = JSON.parse(result);
+      if (report.modified) modified = true;
+      if (report.sha !== sha || report.tests.length !== tests.length ||
+          report.tests.some((row, i) => row.name !== tests[i].name)) fail("checkout-changed");
+      results.push(...report.tests);
+    } else {
+      if (fs.readdirSync("/sys/class/net").join() !== "lo") fail("network-required-off");
+      privateJob();
+      privateHome = fs.mkdtempSync("/home/pwuser/.hv-t2-home-");
+      environment.HOME = privateHome;
+      if (!fs.existsSync(profile)) {
+        if (fs.existsSync("/tmp/wegwerf-db")) fail("incomplete-job-db");
+        required("node_modules/.bin/prisma", ["generate"], "prisma-generate");
+        if (fs.existsSync(profile) || fs.existsSync("/tmp/wegwerf-db")) fail("incomplete-job-db");
+        required("/bin/bash", [".factory/wegwerf-db.sh"], "job-db-setup");
       }
-      required("node_modules/.bin/prisma", ["generate"], "prisma-generate");
-      if (fs.existsSync(profile) || fs.existsSync("/tmp/wegwerf-db")) fail("incomplete-job-db");
-      required("/bin/bash", [".factory/wegwerf-db.sh"], "job-db-setup");
-    }
-    const env = testEnvironment();
-    required("node_modules/.bin/prisma", ["migrate", "status"], "job-db-migrations", env);
-    for (const {name, args} of tests) {
-      const r = run(process.execPath, args, env);
-      if (r.error || r.status === null) fail("test-incomplete");
-      const text = r.stdout + "\n" + r.stderr;
-      let output = r.status === 0 ? "completed" : "test-failed";
-      if (r.status === 0 && /^PASS\b/m.test(text)) output = "PASS";
-      if (r.status !== 0 && /AssertionError|Expected values|^\s*\d{3} !== \d{3}\s*$/m.test(text)) output = "assertion-failed";
-      results.push({name, exit: r.status, output});
+      const env = testEnvironment();
+      required("node_modules/.bin/prisma", ["migrate", "status"], "job-db-migrations", env);
+      for (const {name, args} of tests) {
+        const r = run(process.execPath, args, env);
+        if (r.error || r.status === null) fail("test-incomplete");
+        const text = r.stdout + "\n" + r.stderr;
+        let output = r.status === 0 ? "completed" : "test-failed";
+        if (r.status === 0 && /^PASS\b/m.test(text)) output = "PASS";
+        if (r.status !== 0 && /AssertionError|Expected values|^\s*\d{3} !== \d{3}\s*$/m.test(text)) output = "assertion-failed";
+        results.push({name, exit: r.status, output});
+      }
     }
   }
   if (sha !== required("git", ["rev-parse", "--verify", "HEAD"], "no-head")) fail("checkout-changed");
-  const modified = initiallyModified || dirty();
+  modified ||= dirty();
   if (automatic && modified) fail("checkout-changed");
   console.log(JSON.stringify({sha, ...(modified ? {modified: true} : {}), tests: results}));
-  if (!automatic) process.exitCode = results.find(r => r.exit !== 0)?.exit ?? 0;
+  if (!automatic && !batch) process.exitCode = results.find(r => r.exit !== 0)?.exit ?? 0;
 }
 try { main(); } catch (e) {
   // Bibliotheksfehler (z.B. URL-Parsing) können Eingaben enthalten.
   const codes = ["job-deadline","checkout-changed","checkout-status","wrong-repository","no-head","unsupported-t2-test","missing-t2-test","job-required",
     "private-tmp-required","unexpected-dotenv","invalid-local-profile","job-db-stopped","incomplete-job-db",
-    "dependencies","prisma-generate","job-db-setup","job-db-migrations","test-incomplete"];
+    "offline-job","network-required-off","prisma-generate","job-db-setup","job-db-migrations","test-incomplete"];
   console.error("[factory] HV-T2 " + (codes.includes(e.message) ? e.message : "setup-failed"));
   process.exitCode = 2;
 } finally {

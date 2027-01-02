@@ -230,7 +230,10 @@ if [ "${FACTORY_EXTRA:-}" = 1 ]; then
 fi
 
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
-if [ "$PHASE" != "check" ]; then
+if [[ "${REPO,,}" = budricks/hausverwaltung ]]; then
+  # Die HV-Installation startet auch die Datenbank. Nur offline zulassen.
+  log "HV-Setup und Tests laufen im isolierten Prüfcontainer."
+elif [ "$PHASE" != "check" ]; then
   SETUP=$(node "$ENTRYPOINT_DIR/setup-config.mjs")
   if [ -n "$SETUP" ] || [ -f .factory/setup.json ]; then
     if [ -n "$SETUP" ]; then

@@ -19,7 +19,7 @@ const checks = () => {
   const { GH_TOKEN, GITHUB_TOKEN, ...env } = process.env;
   const setup = mergeSetup(process.cwd(), { verify: true });
   const install = setup && JSON.parse(setup.replace(/^ALT\n\uFEFF?/, "")).install;
-  if (install) call("bash", ["-lc", install], undefined, env);
+  if (REPO.toLowerCase() !== "budricks/hausverwaltung" && install) call("bash", ["-lc", install], undefined, env);
   call("factory-verify", [process.cwd()], undefined, env);
 };
 

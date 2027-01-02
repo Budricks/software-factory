@@ -129,3 +129,15 @@ test("#222 ein ausdrücklich als T1 ausgeführter Test benötigt keine Job-Daten
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(JSON.parse(r.stdout), {sha: git("rev-parse", "HEAD"), tests: []});
 });
+
+test("#222 HV-Verify akzeptiert im Netz keinen bloßen Offline-Schalter", t => {
+  if (process.platform !== "linux") return t.skip("Linux-Netzschnittstellen erforderlich");
+  const dir = mkdtempSync(join(tmpdir(), "hv-verify-"));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const r = spawnSync("bash", [join(import.meta.dirname, "../bin/factory-verify"), dir], {
+    env: {PATH: process.env.PATH, REPO: "Budricks/hausverwaltung", FACTORY_WORK: dir, FACTORY_HV_OFFLINE: "1"},
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /HV-Netztrennung fehlt|kein Git-Checkout/);
+});

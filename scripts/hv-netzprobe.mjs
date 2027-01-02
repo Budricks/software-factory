@@ -15,4 +15,5 @@ udp.on("error", err => {
     console.log("PASS externe Adresse unerreichbar");
   });
 });
-udp.connect(5432, address, () => { throw Error("externe Route vorhanden"); });
+udp.on("connect", () => { throw Error("externe Route vorhanden"); });
+udp.connect(5432, address);
